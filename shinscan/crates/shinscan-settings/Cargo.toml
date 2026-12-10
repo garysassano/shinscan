@@ -1,0 +1,10 @@
+[package]
+name = "shinscan-settings"
+description = "Schema-driven settings panel for rune (G5)"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+rune = { workspace = true }
+rune-kit = { workspace = true }

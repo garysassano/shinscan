@@ -1,0 +1,398 @@
+use shinscan_image as si;
+
+fn check(name: &str, src: &str) {
+    let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
+    naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+}
+
+#[test]
+fn shaders_validate() {
+    check("view", &si::view_wgsl());
+    check("hist", &si::hist_wgsl());
+    check("hist_draw", &si::hist_draw_wgsl());
+}
+
+#[test]
+fn params_is_144_bytes() {
+    assert_eq!(std::mem::size_of::<si::Params>(), 144);
+}
+
+#[test]
+fn negative_develops_to_grey_ramp() {
+    let img = si::synthetic_negative(400, 280);
+    let rgb = si::develop_rgb16(&img, &si::Tone::default());
+    let i = (245 * 400 + 200) * 3;
+    let (r, g, b) = (rgb[i] as i32, rgb[i + 1] as i32, rgb[i + 2] as i32);
+    assert!((r - g).abs() < 3000 && (g - b).abs() < 3000, "grey stays grey: {r} {g} {b}");
+    let bins = si::histogram(&img, &si::Tone::default());
+    assert_eq!(bins[..256].iter().sum::<u32>(), 100 * 70);
+}
+
+#[test]
+fn print_develops_without_inversion() {
+    let img = si::synthetic_print(400, 280);
+    let tone = si::Tone { invert: false, ..si::Tone::default() };
+    let rgb = si::develop_rgb16(&img, &tone);
+    // Bottom-left of the grey ramp is black, bottom-right is white.
+    let px = |x: usize| rgb[(245 * 400 + x) * 3] as i32;
+    assert!(px(30) < px(370), "ramp rises: {} {}", px(30), px(370));
+}
+
+#[test]
+fn samples_and_files_round_trip() {
+    let gray8 = [0u8, 128, 255, 64];
+    let img = si::Image16::from_samples(2, 2, 1, si::Samples::U8(&gray8)).unwrap();
+    assert_eq!(&img.data[4..8], &[128 * 257, 128 * 257, 128 * 257, 65535]);
+    let dir = std::env::temp_dir().join(format!("shinscan-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let rgb: Vec<u16> = img.data.chunks(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let tif = dir.join("t.tif");
+    si::save_tiff16(&tif, 2, 2, &rgb).unwrap();
+    let back = si::load_tiff(&tif).unwrap();
+    assert_eq!(back.data, img.data);
+    si::save_png8(&dir.join("t.png"), 2, 2, &rgb).unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn srgb_scans_are_shown_as_delivered() {
+    // A scanner's sRGB grey 128 must stay 128: no second gamma.
+    let img = si::Image16::from_samples(1, 1, 3, si::Samples::U8(&[128, 64, 200])).unwrap();
+    assert!(img.srgb);
+    let out = si::develop_rgb16(&img, &si::Tone { invert: false, ..si::Tone::default() });
+    assert_eq!(out.iter().map(|&v| (v as f32 / 257.0).round() as u8).collect::<Vec<_>>(), [128, 64, 200]);
+}
+
+/// A yellowed page (paper 235/225/200) with grey-brown ink (60/55/50) and a tinted grey patch.
+fn yellowed_page() -> si::Image16 {
+    let (w, h) = (60u32, 60u32);
+    let mut px = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            px.extend_from_slice(match (x, y) {
+                (_, 0..10) => &[60u8, 55, 50],
+                (0..20, 20..40) => &[150, 140, 120],
+                _ => &[235, 225, 200],
+            });
+        }
+    }
+    si::Image16::from_samples(w, h, 3, si::Samples::U8(&px)).unwrap()
+}
+
+fn developed_at(img: &si::Image16, t: &si::Tone, x: u32, y: u32) -> [u8; 3] {
+    let i = (y * img.width + x) as usize * 4;
+    let raw = [0, 1, 2].map(|c| img.data[i + c] as f32 / 65535.0);
+    si::develop_px(raw, &si::Tone { srgb_input: true, ..*t }).map(|v| (v * 255.0).round() as u8)
+}
+
+#[test]
+fn samplers_work_like_photoshops_eyedroppers() {
+    let img = yellowed_page();
+    let mut t = si::Tone { invert: false, ..si::Tone::default() };
+    { let c = si::sampler::pick(&img, &t, 40, 50, 2); si::sampler::set_white(&mut t.levels, c); }
+    assert_eq!(developed_at(&img, &t, 40, 50), [255, 255, 255], "white sampler on paper: pure white, tint gone");
+    { let c = si::sampler::pick(&img, &t, 30, 5, 2); si::sampler::set_black(&mut t.levels, c); }
+    assert_eq!(developed_at(&img, &t, 30, 5), [0, 0, 0], "black sampler on ink: pure black");
+    assert_eq!(developed_at(&img, &t, 40, 50), [255, 255, 255], "paper stays white");
+    let before = developed_at(&img, &t, 10, 30);
+    assert!(before[0] as i32 - before[2] as i32 > 8, "the grey patch is still tinted: {before:?}");
+    { let c = si::sampler::pick(&img, &t, 10, 30, 2); si::sampler::set_grey(&mut t.levels, c); }
+    let after = developed_at(&img, &t, 10, 30);
+    assert!(after.iter().max().unwrap() - after.iter().min().unwrap() <= 2, "grey sampler: neutral {after:?}");
+    let lum = |c: [u8; 3]| 0.2126 * c[0] as f32 + 0.7152 * c[1] as f32 + 0.0722 * c[2] as f32;
+    assert!((lum(after) - lum(before)).abs() < 3.0, "same brightness");
+    // The image itself never changes: the samplers only edit the recipe.
+    assert_eq!(img.data, yellowed_page().data);
+}
+
+#[test]
+fn auto_levels_whiten_paper_and_blacken_ink() {
+    let img = yellowed_page();
+    let mut t = si::Tone { invert: false, ..si::Tone::default() };
+    t.levels = si::auto_levels(&img, &t).unwrap();
+    let paper = developed_at(&img, &t, 40, 50);
+    let ink = developed_at(&img, &t, 30, 5);
+    assert!(paper.iter().all(|&v| v == 255), "paper {paper:?}");
+    assert!(ink.iter().all(|&v| v <= 12), "ink {ink:?}");
+    // GPU and CPU agree on the layout of the new uniforms.
+    let p = si::Params::new([0.0; 4], (1.0, 1.0), (1, 1), si::View::default(), true, &t);
+    assert_eq!(p.lv_white[..3], t.levels.white[..]);
+}
+
+#[test]
+fn a_receipt_is_placed_at_actual_size_in_the_middle_of_a4() {
+    // 200 dpi scan of the glass (white lid) with a 58 mm wide receipt's printing near the top-left.
+    let dpi = 200.0;
+    let mm = |v: f32| (v / 25.4 * dpi) as u32;
+    let (w, h) = (mm(216.0), mm(297.0));
+    let mut px = vec![250u8; (w * h * 3) as usize];
+    let lines: Vec<(u32, u32, u32, u32)> = (0..20).map(|i| (mm(12.0), mm(15.0 + i as f32 * 5.0), mm(12.0 + 50.0 - (i % 3) as f32 * 8.0), mm(17.0 + i as f32 * 5.0))).collect();
+    for &(x0, y0, x1, y1) in &lines {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = ((y * w + x) * 3) as usize;
+                px[i..i + 3].copy_from_slice(&[20, 20, 20]);
+            }
+        }
+    }
+    let mut img = si::Image16::from_samples(w, h, 3, si::Samples::U8(&px)).unwrap();
+    let before = img.clone();
+    // Exact rectangle of the dark pixels.
+    let ink_box = |im: &si::Image16| {
+        let mut b = [usize::MAX, usize::MAX, 0, 0];
+        for (i, p) in im.data.chunks_exact(4).enumerate() {
+            if p[0] < 30000 {
+                let (x, y) = (i % im.width as usize, i / im.width as usize);
+                b = [b[0].min(x), b[1].min(y), b[2].max(x + 1), b[3].max(y + 1)];
+            }
+        }
+        b
+    };
+    let [bx0, by0, bx1, by1] = ink_box(&img);
+    let placed = si::place_on_paper(&mut img, dpi, (210.0, 297.0), None);
+    let si::Placement::Placed { item_mm } = placed else { panic!("{placed:?}") };
+    assert!((item_mm.0 - 56.0).abs() < 2.0 && (item_mm.1 - 103.0).abs() < 2.0, "{item_mm:?}");
+    assert_eq!((img.width, img.height), ((210.0 / 25.4 * dpi as f32).round() as u32, (297.0 / 25.4 * dpi as f32).round() as u32));
+    // Centred: equal margins left/right and top/bottom (to a pixel), and the printing copied
+    // pixel for pixel (no resampling).
+    let [cx0, cy0, cx1, cy1] = ink_box(&img);
+    let (lm, rm) = (cx0 as i64, img.width as i64 - cx1 as i64);
+    let (tm, bm) = (cy0 as i64, img.height as i64 - cy1 as i64);
+    assert!((lm - rm).abs() <= 2 * (dpi / 25.4) as i64 && (tm - bm).abs() <= 2 * (dpi / 25.4) as i64, "margins {lm} {rm} {tm} {bm}");
+    let (dx, dy) = (cx0 as i64 - bx0 as i64, cy0 as i64 - by0 as i64);
+    for y in by0..by1 {
+        for x in bx0..bx1 {
+            let a = &before.data[(y * before.width as usize + x) * 4..][..3];
+            let b = &img.data[((y as i64 + dy) as usize * img.width as usize + (x as i64 + dx) as usize) * 4..][..3];
+            assert_eq!(a, b);
+        }
+    }
+    // As a PDF, the page is A4 in points.
+    let dir = std::env::temp_dir().join(format!("shinscan-pdf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let rgb = si::develop_rgb16(&img, &si::Tone { invert: false, ..si::Tone::default() });
+    si::save_pdf(&dir.join("r.pdf"), img.width, img.height, &rgb, dpi).unwrap();
+    let pdf = String::from_utf8_lossy(&std::fs::read(dir.join("r.pdf")).unwrap()).into_owned();
+    let mb: Vec<f32> = pdf.split("/MediaBox [").nth(1).unwrap().split(']').next().unwrap().split_whitespace().map(|v| v.parse().unwrap()).collect();
+    assert!((mb[2] - 595.3).abs() < 1.0 && (mb[3] - 841.9).abs() < 1.0, "{mb:?}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// An A4 letter scanned on a glass wider than A4 (216 × 297 mm, like the HP's): Place on A4
+/// gives exactly an A4 page, at the same scale, losing no printed pixel, whether the printing
+/// stops short of 210 mm or runs a little beyond it.
+#[test]
+fn a_full_page_on_a_bigger_glass_becomes_a4_without_scaling_or_loss() {
+    let dpi = 200.0;
+    let mm = |v: f32| (v / 25.4 * dpi) as u32;
+    for right_mm in [195.0, 213.0] {
+        let (w, h) = (mm(216.0), mm(296.9));
+        let mut px = vec![250u8; (w * h * 3) as usize];
+        for i in 0..40 {
+            let (y0, y1) = (mm(20.0 + i as f32 * 6.0), mm(22.0 + i as f32 * 6.0));
+            for y in y0..y1 {
+                for x in mm(15.0)..mm(right_mm) {
+                    let k = ((y * w + x) * 3) as usize;
+                    px[k..k + 3].copy_from_slice(&[10, 10, 10]);
+                }
+            }
+        }
+        let mut img = si::Image16::from_samples(w, h, 3, si::Samples::U8(&px)).unwrap();
+        let before = img.clone();
+        let p = si::place_on_paper(&mut img, dpi, (210.0, 297.0), None);
+        let si::Placement::Framed { offset_mm } = p else { panic!("{p:?}") };
+        assert_eq!((img.width, img.height), ((210.0f32 / 25.4 * dpi).round() as u32, (297.0f32 / 25.4 * dpi).round() as u32));
+        // Same scale and every dark pixel kept: the output is the scan shifted by a whole offset.
+        let ox = (offset_mm.0 / 25.4 * dpi).round() as usize;
+        assert_eq!(ox == 0, right_mm < 210.0, "the window moves only when the printing needs it ({offset_mm:?})");
+        let dark_before = before.data.chunks_exact(4).filter(|p| p[0] < 30000).count();
+        let dark_after = img.data.chunks_exact(4).filter(|p| p[0] < 30000).count();
+        assert_eq!(dark_before, dark_after, "no printed pixel lost");
+        for y in (0..h as usize).step_by(7) {
+            for x in (ox..w as usize).step_by(5).filter(|&x| x - ox < img.width as usize) {
+                assert_eq!(before.data[(y * w as usize + x) * 4], img.data[(y * img.width as usize + x - ox) * 4]);
+            }
+        }
+    }
+}
+
+#[test]
+fn quarter_turns_are_lossless_and_reduce_averages() {
+    use shinscan_image::{Image16, reduce, rotate_quarters};
+    // 3 × 2: pixel value = index.
+    let data: Vec<u16> = (0..6u16).flat_map(|i| [i, i, i, 65535]).collect();
+    let img = Image16 { width: 3, height: 2, data, srgb: true };
+    let r = rotate_quarters(&img, 1);
+    assert_eq!((r.width, r.height), (2, 3));
+    // Clockwise: the bottom-left pixel (3) goes to the top-left.
+    let px = |i: &Image16, x: usize, y: usize| i.data[(y * i.width as usize + x) * 4];
+    assert_eq!([px(&r, 0, 0), px(&r, 1, 0), px(&r, 0, 2), px(&r, 1, 2)], [3, 0, 5, 2]);
+    let back = rotate_quarters(&rotate_quarters(&rotate_quarters(&r, 1), 1), 1);
+    assert!(back.data == img.data && back.width == 3);
+    assert!(rotate_quarters(&img, 2).data.iter().step_by(4).copied().eq([5, 4, 3, 2, 1, 0]));
+    let small = reduce(&img, 2);
+    assert_eq!((small.width, small.height), (2, 1));
+    assert_eq!(px(&small, 0, 0), (0 + 1 + 3 + 4) / 4);
+}
+
+/// A fed sheet with a printed ruler near its left edge on the feeder's white background: the
+/// ruler must not be taken for the page edge (it was, and the corner marks beyond it were cut),
+/// while a page on a dark background is still cropped at its edge. Fed sheets frame centred.
+#[test]
+fn printing_is_never_cut_as_a_page_edge_and_fed_sheets_frame_centred() {
+    let dpi = 100.0;
+    let mm = |v: f32| (v / 25.4 * dpi) as usize;
+    let (w, h) = (mm(215.9), mm(297.0));
+    let paint = |px: &mut [u8], x0: usize, x1: usize, y0: usize, y1: usize, v: u8| {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let k = (y * w + x) * 3;
+                px[k..k + 3].copy_from_slice(&[v; 3]);
+            }
+        }
+    };
+    let sheet = |lid: u8| {
+        let mut px = vec![lid; w * h * 3];
+        // A4 sheet centred across the width (as the feeder registers it).
+        let left = (w - mm(210.0)) / 2;
+        paint(&mut px, left, left + mm(210.0), 0, h, 252);
+        // Ruler line 15 mm in, with ticks on its inner side, and corner dots 10 mm in.
+        let rx = left + mm(15.0);
+        paint(&mut px, rx, rx + 1, mm(15.0), h - mm(15.0), 20);
+        for i in 0..250 {
+            let y = mm(20.0) + i * mm(1.0);
+            paint(&mut px, rx, rx + mm(if i % 10 == 0 { 4.0 } else { 2.0 }), y, y + 1, 20);
+        }
+        for (cx, cy) in [(10.0, 10.0), (10.0, 287.0), (200.0, 10.0), (200.0, 287.0)] {
+            paint(&mut px, left + mm(cx - 2.0), left + mm(cx + 2.0), mm(cy - 2.0), mm(cy + 2.0), 20);
+        }
+        // Text block.
+        for i in 0..30 {
+            paint(&mut px, left + mm(30.0), left + mm(180.0), mm(40.0 + i as f32 * 7.0), mm(42.0 + i as f32 * 7.0), 20);
+        }
+        (si::Image16::from_samples(w as u32, h as u32, 3, si::Samples::U8(&px)).unwrap(), left)
+    };
+    let opts = si::PageOptions { crop: true, ..Default::default() };
+    let dots = |img: &si::Image16| img.data.chunks_exact(4).filter(|p| p[0] < 30000).count();
+
+    // White background: no printed pixel may be cut.
+    let (img, left) = sheet(255);
+    let mut fit = si::find_page_with(&img, opts);
+    si::keep_printing(&mut fit, &img, dpi);
+    let cut = si::straighten(&img, &fit);
+    assert_eq!(dots(&cut), dots(&img), "printing cut at {:?}", fit.crop);
+    // Framed as A4, the fed sheet's window is centred: the corner dots sit 10 mm in on both sides.
+    let mut a4 = cut.clone();
+    let p = si::place_on_paper_fed(&mut a4, dpi, (210.0, 297.0), None, true);
+    assert!(matches!(p, si::Placement::Framed { .. }), "{p:?}");
+    let row = mm(10.0);
+    let xs: Vec<usize> = (0..a4.width as usize).filter(|&x| a4.data[(row * a4.width as usize + x) * 4] < 30000).collect();
+    let (l, r) = (xs[0], a4.width as usize - 1 - xs[xs.len() - 1]);
+    assert!(l.abs_diff(r) <= 2 && l.abs_diff(mm(8.0)) <= 2, "dots {l} / {r} px from the sides (left margin {left})");
+    assert_eq!(dots(&a4), dots(&img), "no printed pixel lost in framing");
+
+    // Dark background: the sheet's real edges are still found and cut.
+    let (img, left) = sheet(60);
+    let mut fit = si::find_page_with(&img, opts);
+    si::keep_printing(&mut fit, &img, dpi);
+    assert!(fit.edges[0] && (fit.crop[0] - left as f32).abs() <= mm(2.0) as f32, "edge {:?} (sheet at {left})", fit.crop);
+}
+
+/// Blank, see-through (the back of a printed sheet) and printed pages are told apart; one short
+/// line of small text is enough to count as printed.
+#[test]
+fn blank_show_through_and_printed_pages_are_told_apart() {
+    let (w, h) = (850usize, 1100usize); // letter at 100 dpi
+    let page = |marks: &[(usize, usize, usize, usize, u8)]| {
+        let mut px = vec![253u8; w * h * 3];
+        for &(x0, x1, y0, y1, v) in marks {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    px[(y * w + x) * 3..][..3].copy_from_slice(&[v; 3]);
+                }
+            }
+        }
+        si::Image16::from_samples(w as u32, h as u32, 3, si::Samples::U8(&px)).unwrap()
+    };
+    assert_eq!(si::ink(&page(&[])), si::Ink::Blank);
+    // Show-through: big shapes and text lines, all faint (200 on 253 paper).
+    let faint: Vec<_> = (0..20).map(|i| (100, 700, 100 + i * 40, 110 + i * 40, 200)).collect();
+    assert_eq!(si::ink(&page(&faint)), si::Ink::FaintOnly);
+    // One 6 pt line of real ink (about 1 × 60 mm of strokes at 30% coverage).
+    assert_eq!(si::ink(&page(&[(100, 340, 500, 503, 40)])), si::Ink::Printed);
+}
+
+/// Text-like lines (x-height bands with more ascenders than descenders, as in Latin text) are
+/// recognised in all four turns; a page of only solid blocks is left alone.
+#[test]
+fn pages_are_turned_upright_from_their_text() {
+    let (w, h) = (1240usize, 1754usize); // A4 at 150 dpi
+    let mut px = vec![250u8; w * h * 3];
+    let mut dot = |x: usize, y: usize| px[(y * w + x) * 3..][..3].copy_from_slice(&[20; 3]);
+    for line in 0..40 {
+        let base = 150 + line * 35; // baseline
+        for ch in 0..90 {
+            let x0 = 100 + ch * 11;
+            // x-height body 10 rows, 7 columns wide (rows base-10 .. base).
+            for y in base - 10..base {
+                for x in x0..x0 + 7 {
+                    dot(x, y);
+                }
+            }
+            // Every 3rd letter has an ascender (6 rows above), every 9th a descender (5 below).
+            if ch % 3 == 0 {
+                for y in base - 16..base - 10 {
+                    dot(x0, y);
+                    dot(x0 + 1, y);
+                }
+            }
+            if ch % 9 == 4 {
+                for y in base..base + 5 {
+                    dot(x0 + 5, y);
+                    dot(x0 + 6, y);
+                }
+            }
+        }
+    }
+    let page = si::Image16::from_samples(w as u32, h as u32, 3, si::Samples::U8(&px)).unwrap();
+    for q in 0..4u8 {
+        let turned = si::rotate_quarters(&page, q);
+        let u = si::upright(&turned, 150.0).unwrap_or_else(|| panic!("no answer at {q} turns"));
+        assert_eq!(u.turns, (4 - q) % 4, "turned {q}: {u:?}");
+    }
+    let mut blocks = vec![250u8; w * h * 3];
+    for y in 300..700 {
+        for x in 200..1000 {
+            blocks[(y * w + x) * 3..][..3].copy_from_slice(&[20; 3]);
+        }
+    }
+    let blocks = si::Image16::from_samples(w as u32, h as u32, 3, si::Samples::U8(&blocks)).unwrap();
+    assert_eq!(si::upright(&blocks, 150.0), None);
+}
+
+/// Faded print (a thermal receipt: ink at 75% of the paper) becomes black text only when asked;
+/// the normal clean-up leaves it as it was (faint ink is not mistaken for print by default).
+#[test]
+fn faded_ink_is_restored_to_black() {
+    let (w, h) = (600usize, 800usize);
+    let mut px = vec![242u8; w * h * 3];
+    for line in 0..20 {
+        for y in 100 + line * 30..104 + line * 30 {
+            for x in (60..540).filter(|x| x % 9 < 3) {
+                px[(y * w + x) * 3..][..3].copy_from_slice(&[182; 3]);
+            }
+        }
+    }
+    let page = si::Image16::from_samples(w as u32, h as u32, 3, si::Samples::U8(&px)).unwrap();
+    assert_eq!(si::ink(&page), si::Ink::FaintOnly);
+    let stroke = |img: &si::Image16| img.data[((101 * w) + 63) * 4] as f32 / 65535.0; // 63 % 9 == 0: a stroke
+    let paper = |img: &si::Image16| img.data[((20 * w) + 20) * 4] as f32 / 65535.0;
+    let mut normal = page.clone();
+    si::clean_document(&mut normal);
+    assert!(stroke(&normal) > 0.6, "normal clean-up keeps faint ink faint: {}", stroke(&normal));
+    let mut restored = page.clone();
+    si::clean_document_with(&mut restored, true);
+    assert!(stroke(&restored) < 0.1 && paper(&restored) > 0.99, "restored ink {} paper {}", stroke(&restored), paper(&restored));
+}

@@ -1,0 +1,20 @@
+[package]
+name = "gpui-viewer"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+scan-core = { path = "../scan-core" }
+gpui = "0.3"
+gpui_platform = "0.3"
+png = "0.18"
+image = { version = "0.25", default-features = false }
+smallvec = "1.6"
+
+[features]
+ce = []
+
+[profile.release]
+debug = 1

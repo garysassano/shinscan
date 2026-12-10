@@ -1,0 +1,12 @@
+[package]
+name = "rune-gpu-widget"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+# G4 prototype: a per-element "GPU widget" layer over rune's `Compositor` (docs/rune-gaps/G4-gpu-api.md).
+[dependencies]
+rune = { path = "../../third_party/rune/crates/rune", features = ["tooling"] }
+wgpu = { version = "~30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl", "dx12"] }
+naga = { version = "30.0.1", features = ["wgsl-in"] }
+bytemuck = "1"

@@ -1,0 +1,26 @@
+[package]
+name = "gpuice-viewer"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+# Same source as gpui-viewer, built against the gpui-ce fork.
+[[bin]]
+name = "gpuice-viewer"
+path = "../gpui-viewer/src/main.rs"
+
+[dependencies]
+scan-core = { path = "../scan-core" }
+gpui = { package = "gpui-ce", version = "0.3" }
+gpui_platform = { package = "gpui_ce_platform", version = "0.3" }
+png = "0.18"
+image = { version = "0.25", default-features = false }
+smallvec = "1.6"
+
+[features]
+ce = []
+default = ["ce"]
+
+[profile.release]
+debug = 1

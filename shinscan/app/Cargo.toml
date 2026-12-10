@@ -1,0 +1,21 @@
+[package]
+name = "shinscan"
+description = "ShinScan: a full-Rust scanning app"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[features]
+# rune's agent/dev flags (--snap, --tree, --script) in optimised builds; debug builds always have them.
+dev-tools = ["rune/tooling"]
+default = ["dev-tools"]
+
+[dependencies]
+shinscan-image = { workspace = true }
+shinscan-gpu = { workspace = true }
+shinscan-settings = { workspace = true }
+shinscan-devices = { workspace = true }
+rune = { workspace = true }
+rune-kit = { workspace = true }
+wgpu = { workspace = true }
+bytemuck = { workspace = true }

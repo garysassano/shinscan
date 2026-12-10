@@ -1,0 +1,12 @@
+[package]
+name = "shinscan-gpu"
+description = "Per-element GPU widgets on rune's compositor (G4)"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+rune = { workspace = true }
+wgpu = { workspace = true }
+naga = { workspace = true }
+bytemuck = { workspace = true }

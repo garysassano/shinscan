@@ -1,0 +1,36 @@
+{"events": [
+  {"t": 0.20, "type": "drag", "x": 868, "y": 300, "dx": -200, "dur": 0.4},
+
+  {"t": 1.00, "type": "down", "key": "t-queue"},
+  {"t": 1.10, "type": "move", "x": 1000, "y": 100},
+  {"t": 1.20, "type": "move", "x": 1000, "y": 160},
+  {"t": 1.35, "type": "move", "x": 600, "y": 400},
+  {"t": 1.50, "type": "move", "x": 333, "y": 600},
+  {"t": 1.60, "type": "move", "x": 334, "y": 602},
+  {"t": 1.80, "type": "up", "x": 334, "y": 602},
+
+  {"t": 2.40, "type": "down", "key": "t-curves"},
+  {"t": 2.50, "type": "move", "x": 1200, "y": 600},
+  {"t": 2.60, "type": "move", "x": 1200, "y": 660},
+  {"t": 2.70, "type": "move", "x": 800, "y": 720},
+  {"t": 2.80, "type": "move", "x": 333, "y": 758},
+  {"t": 2.85, "type": "move", "x": 334, "y": 759},
+  {"t": 3.00, "type": "up", "x": 334, "y": 759},
+
+  {"t": 3.60, "type": "down", "key": "t-histogram"},
+  {"t": 3.70, "type": "move", "x": 1000, "y": 620},
+  {"t": 3.80, "type": "move", "x": 1000, "y": 680},
+  {"t": 3.90, "type": "move", "x": 1300, "y": 500},
+  {"t": 4.00, "type": "move", "x": 1392, "y": 450},
+  {"t": 4.05, "type": "move", "x": 1393, "y": 451},
+  {"t": 4.20, "type": "up", "x": 1393, "y": 451},
+
+  {"t": 4.80, "type": "double-click", "key": "t-preview"},
+  {"t": 5.60, "type": "double-click", "key": "t-preview"},
+
+  {"t": 6.20, "type": "tap", "key": "t-options/pill/status/close"},
+  {"t": 6.60, "type": "tap", "key": "save"},
+  {"t": 7.00, "type": "tap", "key": "reopen-options"},
+  {"t": 7.40, "type": "tap", "key": "reset"},
+  {"t": 7.80, "type": "tap", "key": "restore"}
+]}

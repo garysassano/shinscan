@@ -1,0 +1,16 @@
+[package]
+name = "shinscan-image"
+description = "ShinScan image engine: 16-bit scan buffer, tone/view, WGSL shaders, CPU develop"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+bytemuck = { workspace = true }
+rayon = { workspace = true }
+tiff = { workspace = true }
+png = { workspace = true }
+flate2 = "1"
+
+[dev-dependencies]
+naga = { workspace = true }

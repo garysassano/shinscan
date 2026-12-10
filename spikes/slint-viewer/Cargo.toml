@@ -1,0 +1,18 @@
+[package]
+name = "slint-viewer"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+scan-core = { path = "../scan-core" }
+slint = { version = "1.19", features = ["unstable-wgpu-30", "renderer-femtovg-wgpu"] }
+bytemuck = "1"
+png = "0.18"
+
+[build-dependencies]
+slint-build = "1.19"
+
+[profile.release]
+debug = 1

@@ -1,0 +1,10 @@
+[package]
+name = "shinscan-target"
+description = "ShinScan test chart: printable PDF, synthetic render and scan analyser from one layout"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+shinscan-image = { workspace = true }
+shinscan-devices = { workspace = true }

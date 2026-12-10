@@ -1,0 +1,15 @@
+[package]
+name = "iced-viewer"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+scan-core = { path = "../scan-core" }
+iced = { version = "0.14", features = ["wgpu", "advanced", "tokio"] }
+bytemuck = "1"
+png = "0.18"
+
+[profile.release]
+debug = 1

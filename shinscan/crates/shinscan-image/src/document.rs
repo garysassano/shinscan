@@ -1,0 +1,808 @@
+//! Document clean-up: what a careful person does in a photo editor with the white and black
+//! samplers, done automatically and area by area.
+//!
+//! * **Paper to white.** The paper's brightness is estimated everywhere on the page (a local
+//!   maximum over a window larger than text strokes, smoothed), so grey patches, shading and
+//!   uneven paper are corrected where they are, and paper tint is neutralised per channel.
+//!   Areas covered by large dark content (photos, filled boxes) fall back to the page's overall
+//!   paper level instead of being "corrected" to white.
+//! * **Ink to black.** The darkest ink (the darkest half percent, usually text) becomes black;
+//!   one grey level for all channels, so coloured ink keeps its hue.
+//! * **Centre content.** The bounding box of everything printed (dust specks and the scan's
+//!   border ignored) is moved to the middle of the page.
+
+use rayon::prelude::*;
+
+use crate::Image16;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cleanup {
+    /// The page's overall paper colour before clean-up (0..1, as scanned).
+    pub paper: [f32; 3],
+    /// The ink level that became black (0..1 of the paper level).
+    pub black: f32,
+}
+
+/// What a page holds, judged against its own paper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Ink {
+    /// Print: real ink (darker than half the paper's brightness) in more than a speck's worth.
+    #[default]
+    Printed,
+    /// Only faint marks: the back of a printed sheet seen through the paper, or very faded print.
+    FaintOnly,
+    /// Nothing at all.
+    Blank,
+}
+
+/// Classifies a page as printed, faint-only or blank. Print, even one line of 6 pt text, has
+/// thousands of pixels below half the paper level (black ink scans near 20%); the back of a
+/// printed sheet on the HP feeder had 4 in 10.7 million, with 0.4% faint marks (show-through).
+pub fn ink(img: &Image16) -> Ink {
+    let n = img.data.len() / 4;
+    if n == 0 {
+        return Ink::Blank;
+    }
+    let lum = |p: &[u16]| (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0;
+    // Paper: the 90th percentile of a sample.
+    let step = (n / 200_000).max(1);
+    let mut sample: Vec<f32> = img.data.chunks_exact(4).step_by(step).map(lum).collect();
+    let k = sample.len() * 9 / 10;
+    sample.select_nth_unstable_by(k, f32::total_cmp);
+    let paper = sample[k].max(0.05);
+    let (dark, faint) = img
+        .data
+        .par_chunks(4 * 4096)
+        .map(|c| {
+            c.chunks_exact(4).fold((0usize, 0usize), |(d, f), p| {
+                let l = lum(p) / paper;
+                (d + (l < 0.5) as usize, f + (l < 0.94) as usize)
+            })
+        })
+        .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+    if dark as f64 > n as f64 * 2e-5 {
+        Ink::Printed
+    } else if faint as f64 > n as f64 * 1e-3 {
+        Ink::FaintOnly
+    } else {
+        Ink::Blank
+    }
+}
+
+/// Paper brightness map at a coarse grid, per channel, then the full-resolution correction.
+pub fn clean_document(img: &mut Image16) -> Option<Cleanup> {
+    clean_document_with(img, false)
+}
+
+/// [`clean_document`]; `faded` restores faded print (thermal receipts, old photocopies): the
+/// faintest ink still found becomes black, instead of only ink darker than 60% of the paper.
+/// Only for pages known to hold faint print, not show-through (see [`ink`]).
+pub fn clean_document_with(img: &mut Image16, faded: bool) -> Option<Cleanup> {
+    let (fw, fh) = (img.width as usize, img.height as usize);
+    if fw < 64 || fh < 64 {
+        return None;
+    }
+    // Grid of ~0.3 mm cells on an A4 page (long side ≈ 1000 cells), each the cell's mean.
+    let f = fw.max(fh).div_ceil(1000).max(1);
+    let (w, h) = (fw.div_ceil(f), fh.div_ceil(f));
+    let mut grid = vec![[0f32; 3]; w * h];
+    grid.par_chunks_mut(w).enumerate().for_each(|(gy, row)| {
+        for (gx, cell) in row.iter_mut().enumerate() {
+            let (mut s, mut n) = ([0f32; 3], 0f32);
+            for y in gy * f..((gy + 1) * f).min(fh) {
+                for x in gx * f..((gx + 1) * f).min(fw) {
+                    let p = &img.data[(y * fw + x) * 4..];
+                    for c in 0..3 {
+                        s[c] += p[c] as f32;
+                    }
+                    n += 1.0;
+                }
+            }
+            *cell = s.map(|v| v / n / 65535.0);
+        }
+    });
+    let lum = |p: [f32; 3]| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
+
+    // Local paper level: maximum over a window wider than text (≈ 7 mm), per channel.
+    let r = (w.max(h) / 40).max(3);
+    let mut bg = grid.clone();
+    max_filter(&mut bg, w, h, r);
+    // The page's paper level: the typical local maximum.
+    let mut lums: Vec<f32> = bg.iter().map(|&p| lum(p)).collect();
+    let k = lums.len() * 3 / 4;
+    lums.select_nth_unstable_by(k, f32::total_cmp);
+    let paper_lum = lums[k];
+    if paper_lum < 0.2 {
+        return None; // a dark page (or nothing on the glass): leave it alone
+    }
+    let mut sum = ([0f64; 3], 0f64);
+    for &p in &bg {
+        if (lum(p) - paper_lum).abs() < 0.03 {
+            for c in 0..3 {
+                sum.0[c] += p[c] as f64;
+            }
+            sum.1 += 1.0;
+        }
+    }
+    let paper = sum.0.map(|v| (v / sum.1.max(1.0)) as f32);
+    // Where content covers the whole window the "maximum" is content, not paper.
+    for p in bg.iter_mut() {
+        if lum(*p) < paper_lum * 0.85 {
+            *p = paper;
+        }
+    }
+    box_blur(&mut bg, w, h, r);
+    box_blur(&mut bg, w, h, r);
+
+    // Ink level: the darkest 0.5 % after flattening, as one grey level.
+    let mut flat: Vec<f32> = grid.iter().zip(&bg).map(|(g, b)| lum([0, 1, 2].map(|c| g[c] / b[c].max(1e-3)))).collect();
+    // Faded print covers little of the page (a receipt's text, show-through): its darkest
+    // 0.05% rather than 0.5%.
+    let k = flat.len() / if faded { 2000 } else { 200 };
+    flat.select_nth_unstable_by(k, f32::total_cmp);
+    let darkest = flat[..=k].iter().sum::<f32>() / (k + 1) as f32;
+    // Only if there is real ink; a blank page keeps its (white) self.
+    // Faded print: anything clearly darker than paper noise counts as ink.
+    let black = if darkest < if faded { 0.92 } else { 0.6 } { darkest.max(0.0) } else { 0.0 };
+    // Paper noise and faint marks above this become clean white.
+    const WHITE: f32 = 0.94;
+
+    let data = &mut img.data;
+    data.par_chunks_mut(fw * 4).enumerate().for_each(|(y, row)| {
+        let gy = ((y as f32 + 0.5) / f as f32 - 0.5).clamp(0.0, (h - 1) as f32);
+        let (y0, ty) = (gy as usize, gy.fract());
+        let y1 = (y0 + 1).min(h - 1);
+        for x in 0..fw {
+            let gx = ((x as f32 + 0.5) / f as f32 - 0.5).clamp(0.0, (w - 1) as f32);
+            let (x0, tx) = (gx as usize, gx.fract());
+            let x1 = (x0 + 1).min(w - 1);
+            for c in 0..3 {
+                let b = |xx: usize, yy: usize| bg[yy * w + xx][c];
+                let level = (b(x0, y0) * (1.0 - tx) + b(x1, y0) * tx) * (1.0 - ty) + (b(x0, y1) * (1.0 - tx) + b(x1, y1) * tx) * ty;
+                let v = row[x * 4 + c] as f32 / 65535.0 / level.max(1e-3);
+                let out = ((v - black) / (WHITE - black)).clamp(0.0, 1.0);
+                row[x * 4 + c] = (out * 65535.0).round() as u16;
+            }
+        }
+    });
+    Some(Cleanup { paper, black })
+}
+
+/// Separable sliding maximum with radius `r` (clamped at the borders), per channel.
+fn max_filter(m: &mut [[f32; 3]], w: usize, h: usize, r: usize) {
+    let pass = |src: &[[f32; 3]], n: usize, at: &dyn Fn(usize, usize) -> usize, lines: usize| -> Vec<(usize, [f32; 3])> {
+        let mut out = Vec::with_capacity(src.len());
+        for l in 0..lines {
+            for c in 0..3 {
+                // Monotonic deque of indices along the line.
+                let mut dq: std::collections::VecDeque<usize> = Default::default();
+                let mut vals = vec![0f32; n];
+                for i in 0..n + r {
+                    if i < n {
+                        let v = src[at(l, i)][c];
+                        while dq.back().is_some_and(|&j| src[at(l, j)][c] <= v) {
+                            dq.pop_back();
+                        }
+                        dq.push_back(i);
+                    }
+                    if i >= r {
+                        let centre = i - r;
+                        while dq.front().is_some_and(|&j| j + r < centre) {
+                            dq.pop_front();
+                        }
+                        vals[centre] = src[at(l, *dq.front().unwrap())][c];
+                    }
+                }
+                for (i, v) in vals.into_iter().enumerate() {
+                    out.push((at(l, i) * 3 + c, [v, 0.0, 0.0]));
+                }
+            }
+        }
+        out
+    };
+    for horizontal in [true, false] {
+        let src = m.to_vec();
+        let (n, lines) = if horizontal { (w, h) } else { (h, w) };
+        let at = |l: usize, i: usize| if horizontal { l * w + i } else { i * w + l };
+        for (slot, v) in pass(&src, n, &at, lines) {
+            m[slot / 3][slot % 3] = v[0];
+        }
+    }
+}
+
+/// Separable box blur with radius `r` (clamped at the borders), per channel.
+fn box_blur(m: &mut [[f32; 3]], w: usize, h: usize, r: usize) {
+    for horizontal in [true, false] {
+        let src = m.to_vec();
+        let (n, lines) = if horizontal { (w, h) } else { (h, w) };
+        let at = |l: usize, i: usize| if horizontal { l * w + i } else { i * w + l };
+        for l in 0..lines {
+            let mut prefix = vec![[0f32; 3]; n + 1];
+            for i in 0..n {
+                for c in 0..3 {
+                    prefix[i + 1][c] = prefix[i][c] + src[at(l, i)][c];
+                }
+            }
+            for i in 0..n {
+                let (a, b) = (i.saturating_sub(r), (i + r + 1).min(n));
+                for c in 0..3 {
+                    m[at(l, i)][c] = (prefix[b][c] - prefix[a][c]) / (b - a) as f32;
+                }
+            }
+        }
+    }
+}
+
+/// Moves everything printed to the middle of the page. `dpi` sizes the dust filter and the
+/// ignored border; returns the shift in pixels, or `None` when there is nothing to move.
+pub fn center_content(img: &mut Image16, dpi: f32) -> Option<(i64, i64)> {
+    let (fw, fh) = (img.width as usize, img.height as usize);
+    let cell = ((dpi / 25.4).round() as usize).max(1);
+    let [cx0, cy0, cx1, cy1] = content_bounds(img, dpi)?;
+    let dx = (fw as i64 - (cx0 + cx1) as i64) / 2;
+    let dy = (fh as i64 - (cy0 + cy1) as i64) / 2;
+    if dx.unsigned_abs() < cell as u64 && dy.unsigned_abs() < cell as u64 {
+        return None; // already centred to within a millimetre
+    }
+    // The new page is paper everywhere, with the content rectangle copied into place.
+    let fill = paper_rgb(img);
+    let mut out = vec![0u16; fw * fh * 4];
+    for px in out.chunks_exact_mut(4) {
+        px.copy_from_slice(&[fill[0], fill[1], fill[2], 65535]);
+    }
+    for y in cy0..cy1 {
+        let ty = (y as i64 + dy) as usize;
+        let (src, dst) = ((y * fw + cx0) * 4, (ty * fw + (cx0 as i64 + dx) as usize) * 4);
+        out[dst..dst + (cx1 - cx0) * 4].copy_from_slice(&img.data[src..src + (cx1 - cx0) * 4]);
+    }
+    img.data = out;
+    Some((dx, dy))
+}
+
+/// Typical paper brightness (luminance, 0..1): the 90th percentile of a sparse sample.
+fn paper_level(img: &Image16) -> f32 {
+    let mut l: Vec<f32> = img.data.chunks_exact(4).step_by(97).map(|p| (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0).collect();
+    if l.is_empty() {
+        return 1.0;
+    }
+    let k = l.len() * 9 / 10;
+    *l.select_nth_unstable_by(k, f32::total_cmp).1
+}
+
+fn paper_rgb(img: &Image16) -> [u16; 3] {
+    let level = paper_level(img);
+    let (mut s, mut n) = ([0u64; 3], 0u64);
+    for p in img.data.chunks_exact(4).step_by(97) {
+        let l = (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0;
+        if (l - level).abs() < 0.02 {
+            for c in 0..3 {
+                s[c] += p[c] as u64;
+            }
+            n += 1;
+        }
+    }
+    if n == 0 { [65535; 3] } else { s.map(|v| (v / n) as u16) }
+}
+
+/// Whitens dust and specks: small dark marks (under 0.5 mm²) with no larger ink within
+/// 1.2 mm, so dots on letters and full stops next to words stay. Run after
+/// [`clean_document`] (paper is then white). Returns how many marks were removed.
+pub fn remove_specks(img: &mut Image16, dpi: f32) -> usize {
+    let (w, h) = (img.width as usize, img.height as usize);
+    let ppmm = dpi / 25.4;
+    let max_area = (0.5 * ppmm * ppmm).max(2.0) as usize;
+    let reach = (1.2 * ppmm).ceil().max(2.0) as usize;
+    let paper = paper_level(img);
+    let lum = |p: &[u16]| (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0;
+    let ink: Vec<bool> = img.data.par_chunks(4).map(|p| lum(p) < paper * 0.55).collect();
+
+    // Components; small ones are candidates, big ones mark "text is here" on a coarse grid.
+    let cell = reach.max(1);
+    let (gw, gh) = (w.div_ceil(cell), h.div_ceil(cell));
+    let mut big = vec![false; gw * gh];
+    let mut label = vec![0u32; w * h];
+    let mut specks: Vec<(Vec<usize>, [usize; 4])> = Vec::new();
+    let mut stack = Vec::new();
+    let mut next = 0u32;
+    for start in 0..w * h {
+        if !ink[start] || label[start] != 0 {
+            continue;
+        }
+        next += 1;
+        label[start] = next;
+        stack.push(start);
+        let mut pixels = Vec::new();
+        let mut b = [usize::MAX, usize::MAX, 0, 0];
+        let mut too_big = false;
+        while let Some(i) = stack.pop() {
+            let (x, y) = (i % w, i / w);
+            b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+            if too_big {
+                big[(y / cell) * gw + x / cell] = true;
+            } else {
+                pixels.push(i);
+                if pixels.len() > max_area {
+                    too_big = true;
+                    for &j in &pixels {
+                        big[(j / w / cell) * gw + (j % w) / cell] = true;
+                    }
+                }
+            }
+            for (dx, dy) in [(-1i64, -1i64), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+                let (nx, ny) = (x as i64 + dx, y as i64 + dy);
+                if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
+                    let j = ny as usize * w + nx as usize;
+                    if ink[j] && label[j] == 0 {
+                        label[j] = next;
+                        stack.push(j);
+                    }
+                }
+            }
+        }
+        if !too_big {
+            specks.push((pixels, b));
+        }
+    }
+    // A speck sits on clean paper: nearly all of a margin around it is paper-bright. Halftone
+    // dots in printed greys and colours, and texture in photos, have darker surroundings.
+    let light: Vec<bool> = img.data.par_chunks(4).map(|p| lum(p) >= paper * 0.85).collect();
+    let margin = (0.4 * ppmm).ceil().max(2.0) as usize;
+    let on_clean_paper = |b: [usize; 4]| {
+        let (x0, y0) = (b[0].saturating_sub(margin), b[1].saturating_sub(margin));
+        let (x1, y1) = ((b[2] + margin).min(w - 1), (b[3] + margin).min(h - 1));
+        let (mut n, mut bright) = (0usize, 0usize);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                if x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3] {
+                    continue;
+                }
+                n += 1;
+                bright += light[y * w + x] as usize;
+            }
+        }
+        n > 0 && bright * 100 >= n * 95
+    };
+    // Dust is scattered; dashes, dotted lines and dot leaders repeat at close spacing. A mark
+    // with two or more other small marks within 2 mm is part of a pattern and stays.
+    let near = 2.0 * ppmm;
+    let centres: Vec<(f32, f32)> = specks.iter().map(|(_, b)| ((b[0] + b[2]) as f32 / 2.0, (b[1] + b[3]) as f32 / 2.0)).collect();
+    let hcell = near.ceil().max(1.0) as usize;
+    let mut grid: std::collections::HashMap<(usize, usize), Vec<usize>> = std::collections::HashMap::new();
+    for (i, c) in centres.iter().enumerate() {
+        grid.entry((c.0 as usize / hcell, c.1 as usize / hcell)).or_default().push(i);
+    }
+    let neighbours = |i: usize| -> Vec<usize> {
+        let c = centres[i];
+        let (gx, gy) = (c.0 as usize / hcell, c.1 as usize / hcell);
+        let mut out = Vec::new();
+        for yy in gy.saturating_sub(1)..=gy + 1 {
+            for xx in gx.saturating_sub(1)..=gx + 1 {
+                for &j in grid.get(&(xx, yy)).map(Vec::as_slice).unwrap_or(&[]) {
+                    let d = centres[j];
+                    if j != i && (d.0 - c.0).hypot(d.1 - c.1) <= near {
+                        out.push(j);
+                    }
+                }
+            }
+        }
+        out
+    };
+    let near_count: Vec<usize> = (0..centres.len()).map(|i| neighbours(i).len()).collect();
+    // In a pattern: two neighbours, or the end of a run (its neighbour has two). A lone pair of
+    // dust specks is not a pattern.
+    let in_pattern = |i: usize| near_count[i] >= 2 || neighbours(i).iter().any(|&j| near_count[j] >= 2);
+    let fill = paper_rgb(img);
+    let mut removed = 0;
+    for (k, (pixels, b)) in specks.into_iter().enumerate() {
+        if in_pattern(k) {
+            continue;
+        }
+        // Any big ink in the cells within `reach` of the speck keeps it.
+        let (cx0, cy0) = (b[0].saturating_sub(reach) / cell, b[1].saturating_sub(reach) / cell);
+        let (cx1, cy1) = (((b[2] + reach) / cell).min(gw - 1), ((b[3] + reach) / cell).min(gh - 1));
+        let near_text = (cy0..=cy1).any(|cy| (cx0..=cx1).any(|cx| big[cy * gw + cx]));
+        if near_text || !on_clean_paper(b) {
+            continue;
+        }
+        removed += 1;
+        // The mark and its soft edge (one pixel around it).
+        for &i in &pixels {
+            let (x, y) = ((i % w) as i64, (i / w) as i64);
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let (nx, ny) = (x + dx, y + dy);
+                    if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
+                        let j = (ny as usize * w + nx as usize) * 4;
+                        img.data[j..j + 3].copy_from_slice(&fill);
+                    }
+                }
+            }
+        }
+    }
+    removed
+}
+
+/// Removes brown stains (rust, foxing, coffee): marks whose pixels are mostly a muted warm
+/// tint (orange-brown-yellow, low saturation), which neither black text nor paper have. Runs
+/// on the scan as delivered, before [`clean_document`] (which would neutralise the tint).
+/// Saturated colour (printed red/orange/yellow) and anything larger than 4 cm² (a photo, a
+/// coloured box) are kept. Returns how many stains were removed.
+pub fn remove_stains(img: &mut Image16, dpi: f32) -> usize {
+    let (w, h) = (img.width as usize, img.height as usize);
+    let ppmm = dpi / 25.4;
+    let max_area = (400.0 * ppmm * ppmm) as usize;
+    let paper = paper_level(img);
+    let fill = paper_rgb(img);
+    // Per pixel: 0 = paper, 1 = grey (stain shading or text), 2 = muted warm tint, 3 = ink
+    // (dark and neutral: text strokes, never touched even inside a stain).
+    let class: Vec<u8> = img
+        .data
+        .par_chunks(4)
+        .map(|p| {
+            let [r, g, b] = [p[0], p[1], p[2]].map(|v| v as f32 / 65535.0);
+            let chroma = r.max(g).max(b) - r.min(g).min(b);
+            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            if chroma >= 0.05 && chroma < 0.4 && r >= g && g >= b {
+                2
+            } else if lum < paper * 0.4 {
+                3
+            } else if lum < paper * 0.92 {
+                1
+            } else {
+                0
+            }
+        })
+        .collect();
+    let mut seen = vec![false; w * h];
+    let mut stack = Vec::new();
+    let mut removed = 0;
+    for start in 0..w * h {
+        if class[start] == 0 || seen[start] {
+            continue;
+        }
+        seen[start] = true;
+        stack.push(start);
+        let (mut pixels, mut warm, mut ink) = (Vec::new(), 0usize, 0usize);
+        while let Some(i) = stack.pop() {
+            pixels.push(i);
+            warm += (class[i] == 2) as usize;
+            ink += (class[i] == 3) as usize;
+            let (x, y) = (i % w, i / w);
+            for (dx, dy) in [(-1i64, -1i64), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+                let (nx, ny) = (x as i64 + dx, y as i64 + dy);
+                if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
+                    let j = ny as usize * w + nx as usize;
+                    if class[j] != 0 && !seen[j] {
+                        seen[j] = true;
+                        stack.push(j);
+                    }
+                }
+            }
+        }
+        // Mostly tinted (text joined to a stain doesn't count against it); ink pixels stay.
+        let light = pixels.len() - ink;
+        if light <= max_area && light > 0 && warm * 10 >= light * 3 {
+            removed += 1;
+            for &i in pixels.iter().filter(|&&i| class[i] != 3) {
+                img.data[i * 4..i * 4 + 3].copy_from_slice(&fill);
+            }
+        }
+    }
+    removed
+}
+
+/// Undoes page-edge cuts that would lose printing. A ruler or border printed near the edge of
+/// a sheet looks like a page edge when the sheet lies on a white background (a feeder, a white
+/// lid): if printing lies beyond a cut and the ground there is paper-bright, it was not the
+/// page's edge and that side is not cut. A dark lid or background beyond a real edge keeps it.
+pub fn keep_printing(fit: &mut crate::PageFit, img: &Image16, dpi: f32) {
+    if !fit.edges.iter().any(|&e| e) {
+        return;
+    }
+    let Some(cb) = content_bounds(img, dpi) else { return };
+    let (fw, fh) = (img.width as usize, img.height as usize);
+    let paper = paper_level(img);
+    let tol = dpi / 25.4; // 1 mm
+    // Median brightness of a rectangle, sampled (printed ticks and numbers don't move it; a dark
+    // lid or background does).
+    let mean = |x0: usize, x1: usize, y0: usize, y1: usize| -> f32 {
+        let step = ((x1 - x0) * (y1 - y0) / 20_000).max(1);
+        let mut v: Vec<f32> = Vec::new();
+        let mut i = 0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                i += 1;
+                if i % step == 0 {
+                    let p = &img.data[(y * fw + x) * 4..];
+                    v.push((0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0);
+                }
+            }
+        }
+        if v.is_empty() {
+            return 0.0;
+        }
+        let k = v.len() / 2;
+        *v.select_nth_unstable_by(k, f32::total_cmp).1
+    };
+    let bright = |m: f32| m >= paper - 0.05;
+    let c = fit.crop;
+    let (ya, yb, xa, xb) = (fh / 10, fh * 9 / 10, fw / 10, fw * 9 / 10);
+    let cut = |v: f32| (v.max(0.0) as usize).min(fw.max(fh));
+    if fit.edges[0] && (cb[0] as f32) + tol < c[0] && bright(mean(0, cut(c[0]).min(fw).max(1), ya, yb)) {
+        fit.crop[0] = 0.0;
+        fit.edges[0] = false;
+    }
+    if fit.edges[2] && (cb[2] as f32) > c[2] + tol && bright(mean(cut(c[2]).min(fw - 1), fw, ya, yb)) {
+        fit.crop[2] = fw as f32;
+        fit.edges[2] = false;
+    }
+    if fit.edges[1] && (cb[1] as f32) + tol < c[1] && bright(mean(xa, xb, 0, cut(c[1]).min(fh).max(1))) {
+        fit.crop[1] = 0.0;
+        fit.edges[1] = false;
+    }
+    if fit.edges[3] && (cb[3] as f32) > c[3] + tol && bright(mean(xa, xb, cut(c[3]).min(fh - 1), fh)) {
+        fit.crop[3] = fh as f32;
+        fit.edges[3] = false;
+    }
+}
+
+/// The rectangle holding everything visible on the page, in pixels `[x0, y0, x1, y1)`, found on a
+/// 1 mm grid: marks smaller than 4 mm² and anything within 2 mm of the scan's edge are ignored.
+pub fn content_bounds(img: &Image16, dpi: f32) -> Option<[usize; 4]> {
+    let (fw, fh) = (img.width as usize, img.height as usize);
+    // 1 mm cells; a cell is ink when enough of its pixels are clearly darker than paper.
+    let cell = ((dpi / 25.4).round() as usize).max(1);
+    let (w, h) = (fw.div_ceil(cell), fh.div_ceil(cell));
+    let paper = paper_level(img);
+    let mut ink = vec![false; w * h];
+    ink.par_chunks_mut(w).enumerate().for_each(|(gy, row)| {
+        for (gx, on) in row.iter_mut().enumerate() {
+            let (mut dark, mut n) = (0, 0);
+            for y in gy * cell..((gy + 1) * cell).min(fh) {
+                for x in gx * cell..((gx + 1) * cell).min(fw) {
+                    let p = &img.data[(y * fw + x) * 4..];
+                    let l = (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0;
+                    dark += (l < paper * 0.75) as usize;
+                    n += 1;
+                }
+            }
+            *on = dark * 20 >= n; // ≥ 5 % of the cell
+        }
+    });
+    // Ignore the outer 2 mm (scanner edge, lid shadow) and specks smaller than 4 mm².
+    let margin = 2;
+    let mut seen = vec![false; w * h];
+    let mut bbox: Option<[usize; 4]> = None;
+    let mut stack = Vec::new();
+    for start in 0..w * h {
+        if !ink[start] || seen[start] {
+            continue;
+        }
+        let (mut cells, mut b) = (0, [usize::MAX, usize::MAX, 0, 0]);
+        seen[start] = true;
+        stack.push(start);
+        while let Some(i) = stack.pop() {
+            let (x, y) = (i % w, i / w);
+            cells += 1;
+            b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+            for (dx, dy) in [(-1i64, -1i64), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+                let (nx, ny) = (x as i64 + dx, y as i64 + dy);
+                if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
+                    let j = ny as usize * w + nx as usize;
+                    if ink[j] && !seen[j] {
+                        seen[j] = true;
+                        stack.push(j);
+                    }
+                }
+            }
+        }
+        let inside = b[0] >= margin && b[1] >= margin && b[2] + margin < w && b[3] + margin < h;
+        if cells >= 4 && inside {
+            bbox = Some(match bbox {
+                None => b,
+                Some(a) => [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])],
+            });
+        }
+    }
+    let [x0, y0, x1, y1] = bbox?;
+    Some([x0 * cell, y0 * cell, ((x1 + 1) * cell).min(fw), ((y1 + 1) * cell).min(fh)])
+}
+
+/// What [`place_on_paper`] did.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Placement {
+    /// Centred at actual size; the item's size in mm.
+    Placed { item_mm: (f32, f32) },
+    /// A full page scanned on a larger glass: a sheet-sized window taken from this offset (mm),
+    /// pixels unchanged, nothing printed left out.
+    Framed { offset_mm: (f32, f32) },
+    /// The item is larger than the paper: left as it was (never scaled).
+    TooLarge { item_mm: (f32, f32) },
+    /// Nothing visible was found to place.
+    Empty,
+}
+
+/// Puts the item at its actual size in the middle of a sheet of `paper_mm` (e.g. a receipt on
+/// A4), with the paper colour around it. The item is `item` (from [`find_item`], measured on
+/// the scan as acquired) when given; otherwise the whole image when it fits the sheet (it was
+/// cropped to the page's edges), else the visible content plus 3 mm (the crop was the glass).
+/// Whole pixels only: nothing is resampled.
+pub fn place_on_paper(img: &mut Image16, dpi: f32, paper_mm: (f32, f32), item: Option<[usize; 4]>) -> Placement {
+    place_on_paper_fed(img, dpi, paper_mm, item, false)
+}
+
+/// [`place_on_paper`] for a sheet that a feeder centred across the scan width (`fed`): the sheet
+/// window starts centred instead of at the glass corner, and still moves only as far as needed
+/// to keep every printed mark.
+pub fn place_on_paper_fed(img: &mut Image16, dpi: f32, paper_mm: (f32, f32), item: Option<[usize; 4]>, fed: bool) -> Placement {
+    let ppmm = dpi / 25.4;
+    let (fw, fh) = (img.width as usize, img.height as usize);
+    // An image that doesn't fit the sheet is the whole glass (edges found were the scanner's
+    // own borders), not the item: trim to the content instead.
+    let fits = fw <= (paper_mm.0 * ppmm).round() as usize && fh <= (paper_mm.1 * ppmm).round() as usize;
+    let [x0, y0, x1, y1] = if let Some([a, b, c, d]) = item {
+        [a.min(fw), b.min(fh), c.min(fw), d.min(fh)]
+    } else if !fits {
+        let Some([a, b, c, d]) = content_bounds(img, dpi) else { return Placement::Empty };
+        let m = (3.0 * ppmm).round() as usize;
+        [a.saturating_sub(m), b.saturating_sub(m), (c + m).min(fw), (d + m).min(fh)]
+    } else {
+        [0, 0, fw, fh]
+    };
+    let (iw, ih) = (x1 - x0, y1 - y0);
+    let item_mm = (iw as f32 / ppmm, ih as f32 / ppmm);
+    let (pw, ph) = ((paper_mm.0 * ppmm).round() as usize, (paper_mm.1 * ppmm).round() as usize);
+    let fill = paper_rgb(img);
+    // A full page (the printing spans most of the sheet) scanned on a larger glass: frame a
+    // sheet-sized window over the scan, starting at the glass corner the page lies against and
+    // moving only as far as needed to keep every printed mark. Small items are centred instead.
+    let content = content_bounds(img, dpi);
+    // A fed sheet is a whole sheet: its layout stays as printed (a lone note is not an "item"
+    // to centre), so it is always framed, even when blank.
+    let page_sized = fed || content.is_some_and(|[a, b, c, d]| (c - a) * 100 >= pw * 70 || (d - b) * 100 >= ph * 70);
+    let (src, dst, size) = if page_sized {
+        let start = if fed { fw.saturating_sub(pw) / 2 } else { 0 };
+        let [a, b, c, d] = content.unwrap_or([start, 0, start.min(fw), 0]);
+        if c - a > pw || d - b > ph {
+            return Placement::TooLarge { item_mm: ((c - a) as f32 / ppmm, (d - b) as f32 / ppmm) };
+        }
+        // Window origin: as near the corner (0, 0) as possible while containing the content
+        // (fed sheets: as near the centre of the scan width).
+        let (wx, wy) = (start.max(c.saturating_sub(pw)).min(a), d.saturating_sub(ph).min(b));
+        ((wx, wy), (0, 0), ((fw - wx).min(pw), (fh - wy).min(ph)))
+    } else {
+        if iw > pw || ih > ph {
+            return Placement::TooLarge { item_mm };
+        }
+        ((x0, y0), ((pw - iw) / 2, (ph - ih) / 2), (iw, ih))
+    };
+    let mut out = vec![0u16; pw * ph * 4];
+    out.par_chunks_mut(4).for_each(|px| px.copy_from_slice(&[fill[0], fill[1], fill[2], 65535]));
+    for y in 0..size.1 {
+        let s0 = ((src.1 + y) * fw + src.0) * 4;
+        let d0 = ((dst.1 + y) * pw + dst.0) * 4;
+        out[d0..d0 + size.0 * 4].copy_from_slice(&img.data[s0..s0 + size.0 * 4]);
+    }
+    *img = Image16 { width: pw as u32, height: ph as u32, data: out, srgb: img.srgb };
+    if page_sized {
+        Placement::Framed { offset_mm: (src.0 as f32 / ppmm, src.1 as f32 / ppmm) }
+    } else {
+        Placement::Placed { item_mm }
+    }
+}
+
+/// Where a small item (a receipt, a ticket) lies on a white lid: `rect` in pixels
+/// `[x0, y0, x1, y1)`, and which edges (left, top, right, bottom) were actually seen; the rest
+/// are 3 mm outside the printing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ItemEdges {
+    pub rect: [usize; 4],
+    pub found: [bool; 4],
+}
+
+/// Finds a white item's edges on a white lid, as a person does by exaggerating contrast: a
+/// paper edge casts a faint shadow line under the scanner's lamp, a few levels darker than the
+/// paper on both sides. Looks within 25 mm of the printing for long thin dark lines parallel to
+/// it (torn edges may zigzag within 1 mm); when only the top and bottom (tear) lines are seen,
+/// their length gives the width. Run it on the scan as acquired: cleaning whitens the shadows.
+pub fn find_item(img: &Image16, dpi: f32) -> Option<ItemEdges> {
+    let ppmm = dpi / 25.4;
+    let (fw, fh) = (img.width as usize, img.height as usize);
+    let [cx0, cy0, cx1, cy1] = content_bounds(img, dpi)?;
+    let reach = (25.0 * ppmm) as usize;
+    let (rx0, ry0) = (cx0.saturating_sub(reach), cy0.saturating_sub(reach));
+    let (rx1, ry1) = ((cx1 + reach).min(fw), (cy1 + reach).min(fh));
+    let (w, h) = (rx1 - rx0, ry1 - ry0);
+    let lum: Vec<f32> = (0..w * h)
+        .into_par_iter()
+        .map(|i| {
+            let p = &img.data[((ry0 + i / w) * fw + rx0 + i % w) * 4..];
+            (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0
+        })
+        .collect();
+    let at = |x: usize, y: usize| lum[y * w + x];
+    // Ridge strength: darker than both sides 3 px away, along `horizontal` lines (smoothed
+    // over 5 px along the line to beat noise). Ink is excluded.
+    let ridge = |horizontal: bool| -> Vec<bool> {
+        let (along, across) = if horizontal { (w, h) } else { (h, w) };
+        let get = |a: usize, c: usize| if horizontal { at(a, c) } else { at(c, a) };
+        let smooth = |a: usize, c: usize| {
+            let (a0, a1) = (a.saturating_sub(2), (a + 2).min(along - 1));
+            (a0..=a1).map(|k| get(k, c)).sum::<f32>() / (a1 - a0 + 1) as f32
+        };
+        let strength: Vec<f32> = (0..along * across)
+            .into_par_iter()
+            .map(|i| {
+                let (a, c) = (i % along, i / along);
+                if c < 3 || c + 3 >= across || get(a, c) < 0.6 {
+                    return 0.0;
+                }
+                let mid = smooth(a, c).min(smooth(a, c - 1)).min(smooth(a, c + 1));
+                (smooth(a, c - 3) + smooth(a, c + 3)) / 2.0 - mid
+            })
+            .collect();
+        // Threshold from the noise: 5 × the median ridge response (≥ 3/255).
+        let mut sample: Vec<f32> = strength.iter().step_by(17).copied().filter(|v| *v > 0.0).collect();
+        let med = if sample.is_empty() { 0.0 } else { let k = sample.len() / 2; *sample.select_nth_unstable_by(k, |a, b| a.total_cmp(b)).1 };
+        let t = (med * 5.0).max(3.0 / 255.0);
+        strength.iter().map(|&v| v > t).collect()
+    };
+    let hr = ridge(true);
+    let vr = ridge(false);
+    let band = (1.0 * ppmm).ceil() as usize;
+    let gap = (1.0 * ppmm) as usize;
+    // Best line across `cross` lines (rows or columns) at positions `range` (moving away from
+    // the content), scored by the share of positions along [lo, hi) hit within ±band.
+    let line = |hits: &[bool], horizontal: bool, range: Vec<usize>, lo: usize, hi: usize| -> Option<(usize, usize, usize)> {
+        let along = if horizontal { w } else { h };
+        let hit = |a: usize, c: usize| if horizontal { hits[c * w + a] } else { hits[a * w + c] };
+        let limit = if horizontal { h } else { w };
+        for c in range {
+            let (c0, c1) = (c.saturating_sub(band), (c + band).min(limit - 1));
+            let cols: Vec<usize> = (lo.min(along)..hi.min(along)).filter(|&a| (c0..=c1).any(|cc| hit(a, cc))).collect();
+            if cols.len() * 100 >= (hi - lo) * 35 {
+                // Settle on the line itself: the row (column) with the most hits in the band.
+                let count = |cc: usize| (lo.min(along)..hi.min(along)).filter(|&a| hit(a, cc)).count();
+                let c = (c.saturating_sub(band)..=(c + band).min(limit - 1)).max_by_key(|&cc| count(cc)).unwrap_or(c);
+                // Extent along the line: follow the run of hits outward past the content, letting
+                // it drift with a torn edge (re-centring on each hit), across gaps up to 4 mm.
+                let ext = |dir: i64| {
+                    let mut a = if dir < 0 { cols[0] as i64 } else { *cols.last().unwrap() as i64 };
+                    let (mut cur, mut miss) = (c, 0);
+                    while a + dir >= 0 && ((a + dir) as usize) < along && miss < band * 4 {
+                        a += dir;
+                        let (k0, k1) = (cur.saturating_sub(band), (cur + band).min(limit - 1));
+                        match (k0..=k1).filter(|&cc| hit(a as usize, cc)).min_by_key(|&cc| cc.abs_diff(cur)) {
+                            Some(cc) => {
+                                cur = cc;
+                                miss = 0;
+                            }
+                            None => miss += 1,
+                        }
+                    }
+                    (a - dir * miss as i64) as usize
+                };
+                return Some((c, ext(-1), ext(1)));
+            }
+        }
+        None
+    };
+    let (lx0, lx1, ly0, ly1) = (cx0 - rx0, cx1 - rx0, cy0 - ry0, cy1 - ry0);
+    let top = line(&hr, true, (0..ly0.saturating_sub(gap)).rev().collect(), lx0, lx1);
+    let bottom = line(&hr, true, (ly1 + gap..h).collect(), lx0, lx1);
+    let left = line(&vr, false, (0..lx0.saturating_sub(gap)).rev().collect(), ly0, ly1);
+    let right = line(&vr, false, (lx1 + gap..w).collect(), ly0, ly1);
+    let m = (3.0 * ppmm) as usize;
+    let from_lines = |f: fn(&(usize, usize, usize)) -> usize, pick: fn(usize, usize) -> usize| {
+        match (top.as_ref().map(f), bottom.as_ref().map(f)) {
+            (Some(a), Some(b)) => Some(pick(a, b)),
+            (a, b) => a.or(b),
+        }
+    };
+    let x0 = left.map(|l| l.0).or_else(|| from_lines(|l| l.1, usize::min)).filter(|&x| x <= lx0).unwrap_or(lx0.saturating_sub(m));
+    let x1 = right.map(|l| l.0 + 1).or_else(|| from_lines(|l| l.2 + 1, usize::max)).filter(|&x| x >= lx1).unwrap_or((lx1 + m).min(w));
+    let y0 = top.map(|l| l.0).unwrap_or(ly0.saturating_sub(m));
+    let y1 = bottom.map(|l| l.0 + 1).unwrap_or((ly1 + m).min(h));
+    let found = [left.is_some() || top.is_some() || bottom.is_some(), top.is_some(), right.is_some() || top.is_some() || bottom.is_some(), bottom.is_some()];
+    Some(ItemEdges { rect: [rx0 + x0, ry0 + y0, rx0 + x1, ry0 + y1], found })
+}

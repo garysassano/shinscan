@@ -1,0 +1,138 @@
+import { CheckBox, Slider, ComboBox, LineEdit, Button, ListView, StandardTableView, SpinBox, Switch } from "std-widgets.slint";
+
+// One row of the options list: a group header or an option (kind 0 bool, 1 float, 2 int, 3 choice, 4 text).
+export struct OptRow {
+    header: bool,
+    open: bool,
+    group: int,
+    index: int,
+    label: string,
+    kind: int,
+    b: bool,
+    f: float,
+    min: float,
+    max: float,
+    i: int,
+    choice: int,
+    choices: [string],
+    text: string,
+}
+
+export component AppWindow inherits Window {
+    title: "SCAN-LAB spike — Slint";
+    preferred-width: 1600px;
+    preferred-height: 1000px;
+    background: #1e1e1e;
+
+    in-out property <bool> invert: true;
+    in-out property <float> dmax: 5.0;
+    in-out property <float> exposure: 0.0;
+    in-out property <float> black: 0.0;
+    in-out property <float> white: 1.0;
+    in-out property <float> gamma: 1.0;
+    in property <string> info;
+    in property <string> base-text;
+    in property <bool> picking;
+    in property <image> image;
+    in property <image> histogram;
+    in property <[OptRow]> options;
+    in property <[[StandardListViewItem]]> queue;
+    in-out property <string> file-name: "scan####.tif";
+    out property <length> image-w: img-area.width;
+    out property <length> image-h: img-area.height;
+
+    callback tone-changed();
+    callback toggle-pick();
+    callback reset();
+    callback toggle-group(int);
+    callback set-bool(int, bool);
+    callback set-float(int, float);
+    callback set-int(int, int);
+    callback set-choice(int, int);
+    callback set-text(int, string);
+    callback pointer-down(length, length, int);
+    callback pointer-move(length, length);
+    callback wheel(length, length, length);
+
+    MenuBar {
+        Menu { title: "File"; MenuItem { title: "Open…"; } MenuItem { title: "Save"; } MenuItem { title: "Save as…"; } MenuItem { title: "Print…"; } MenuItem { title: "Quit"; } }
+        Menu { title: "Edit"; MenuItem { title: "Undo"; } MenuItem { title: "Redo"; } MenuItem { title: "Copy image"; } MenuItem { title: "Preferences…"; } }
+        Menu { title: "Scan"; MenuItem { title: "Preview"; } MenuItem { title: "Scan"; } MenuItem { title: "Batch scan"; } MenuItem { title: "Abort"; } }
+        Menu { title: "Help"; MenuItem { title: "Documentation"; } MenuItem { title: "About"; } }
+    }
+
+    HorizontalLayout {
+        VerticalLayout {
+            width: 360px;
+            padding: 12px;
+            spacing: 6px;
+            Switch { text: "Negative (invert)"; checked <=> root.invert; toggled => { root.tone-changed(); } }
+            Text { text: "Density range (stops): " + round(root.dmax * 100) / 100; color: #ddd; font-size: 12px; }
+            Slider { minimum: 1; maximum: 8; value <=> root.dmax; changed => { root.tone-changed(); } }
+            Text { text: "Exposure (stops): " + round(root.exposure * 100) / 100; color: #ddd; font-size: 12px; }
+            Slider { minimum: -2; maximum: 2; value <=> root.exposure; changed => { root.tone-changed(); } }
+            Text { text: "Black point: " + round(root.black * 100) / 100; color: #ddd; font-size: 12px; }
+            Slider { minimum: 0; maximum: 0.5; value <=> root.black; changed => { root.tone-changed(); } }
+            Text { text: "White point: " + round(root.white * 100) / 100; color: #ddd; font-size: 12px; }
+            Slider { minimum: 0.5; maximum: 1; value <=> root.white; changed => { root.tone-changed(); } }
+            Text { text: "Gamma: " + round(root.gamma * 100) / 100; color: #ddd; font-size: 12px; }
+            Slider { minimum: 0.3; maximum: 3; value <=> root.gamma; changed => { root.tone-changed(); } }
+            Text { text: root.base-text; color: #aaa; font-size: 12px; }
+            HorizontalLayout {
+                spacing: 8px;
+                Button { text: root.picking ? "Click the image…" : "Pick film base"; clicked => { root.toggle-pick(); } }
+                Button { text: "Reset"; clicked => { root.reset(); } }
+            }
+            Text { text: root.info; color: #aaa; font-size: 12px; }
+            Image { source: root.histogram; height: 100px; image-fit: fill; }
+            HorizontalLayout {
+                spacing: 8px;
+                Text { text: "File name"; color: #ddd; vertical-alignment: center; font-size: 12px; }
+                LineEdit { text <=> root.file-name; }
+            }
+            // Virtualised: ListView only instantiates visible rows.
+            ListView {
+                vertical-stretch: 1;
+                for row in root.options: HorizontalLayout {
+                    height: 30px;
+                    spacing: 8px;
+                    if row.header: Button {
+                        text: (row.open ? "- " : "+ ") + row.label;
+                        clicked => { root.toggle-group(row.group); }
+                    }
+                    if !row.header: Text { text: row.label; width: 150px; color: #ccc; font-size: 12px; vertical-alignment: center; }
+                    if !row.header && row.kind == 0: CheckBox { checked: row.b; toggled => { root.set-bool(row.index, self.checked); } }
+                    if !row.header && row.kind == 1: HorizontalLayout {
+                        spacing: 6px;
+                        Slider { minimum: row.min; maximum: row.max; value: row.f; changed(v) => { root.set-float(row.index, v); } }
+                        Text { text: round(row.f * 100) / 100; width: 36px; color: #ccc; font-size: 12px; vertical-alignment: center; }
+                    }
+                    if !row.header && row.kind == 2: SpinBox { minimum: row.min; maximum: row.max; value: row.i; edited(v) => { root.set-int(row.index, v); } }
+                    if !row.header && row.kind == 3: ComboBox { model: row.choices; current-index: row.choice; selected => { root.set-choice(row.index, self.current-index); } }
+                    if !row.header && row.kind == 4: LineEdit { text: row.text; edited(t) => { root.set-text(row.index, t); } }
+                }
+            }
+        }
+        VerticalLayout {
+            img-area := Rectangle {
+                background: #1c1c1c;
+                Image { source: root.image; width: parent.width; height: parent.height; image-fit: fill; }
+                TouchArea {
+                    pointer-event(e) => {
+                        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                            root.pointer-down(self.mouse-x, self.mouse-y, 1);
+                        }
+                    }
+                    moved => { if (self.pressed) { root.pointer-move(self.mouse-x, self.mouse-y); } }
+                    double-clicked => { root.pointer-down(self.mouse-x, self.mouse-y, 2); }
+                    scroll-event(e) => { root.wheel(self.mouse-x, self.mouse-y, e.delta-y); accept }
+                }
+            }
+            StandardTableView {
+                height: 220px;
+                columns: [{ title: "#", width: 50px }, { title: "File" }, { title: "Size" }, { title: "DPI" }, { title: "Status" }];
+                rows: root.queue;
+            }
+        }
+    }
+}

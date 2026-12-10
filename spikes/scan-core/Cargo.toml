@@ -1,0 +1,13 @@
+[package]
+name = "scan-core"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+rayon = "1"
+tiff = "0.10"
+
+[dev-dependencies]
+naga = { version = "30", features = ["wgsl-in"] }

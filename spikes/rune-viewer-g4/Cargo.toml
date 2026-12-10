@@ -1,0 +1,30 @@
+[package]
+name = "rune-viewer-g4"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+scan-core = { path = "../scan-core" }
+rune = { path = "../../third_party/rune/crates/rune", features = ["tooling"] }
+rune-kit = { path = "../../third_party/rune/crates/rune-kit" }
+wgpu = { version = "~30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl", "dx12"] }
+bytemuck = "1"
+rune-gpu-widget = { path = "../rune-gpu-widget" }
+
+[profile.release]
+debug = 1
+
+# Rune's patched dependencies: Cargo ignores a dependency's [patch], so the app repeats it.
+[patch.crates-io]
+wgpu-hal = { path = "../../third_party/rune/vendor/wgpu-hal" }
+naga = { path = "../../third_party/rune/vendor/naga" }
+winit = { path = "../../third_party/rune/vendor/winit" }
+sctk-adwaita = { path = "../../third_party/rune/vendor/sctk-adwaita" }
+parley_engine = { path = "../../third_party/rune/vendor/parley_engine" }
+accesskit_windows = { path = "../../third_party/rune/vendor/accesskit_windows" }
+accesskit_atspi_common = { path = "../../third_party/rune/vendor/accesskit_atspi_common" }
+accesskit_unix = { path = "../../third_party/rune/vendor/accesskit_unix" }
+accesskit_macos = { path = "../../third_party/rune/vendor/accesskit_macos" }

@@ -1,0 +1,48 @@
+# ShinScan: a full-Rust scanning app (see ../docs/DESIGN.md).
+[workspace]
+resolver = "3"
+members = ["crates/*", "app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+shinscan-image = { path = "crates/shinscan-image" }
+shinscan-gpu = { path = "crates/shinscan-gpu" }
+shinscan-settings = { path = "crates/shinscan-settings" }
+shinscan-devices = { path = "crates/shinscan-devices" }
+rune = { path = "../third_party/rune/crates/rune" }
+rune-kit = { path = "../third_party/rune/crates/rune-kit" }
+wgpu = { version = "~30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl", "dx12"] }
+naga = { version = "30.0.1", features = ["wgsl-in"] }
+bytemuck = { version = "1", features = ["derive"] }
+rayon = "1"
+tiff = "0.10"
+png = "0.18"
+
+# Day-to-day optimised builds (benchmarks, manual testing).
+[profile.release]
+debug = 1
+
+# Shipping build (G2/G3): `cargo build --profile dist`. opt-level 3, not "s": "s" slowed UI
+# commits 6–11% (docs/rune-gaps/G3-startup.md).
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+debug = 0
+strip = true
+
+# rune's patched dependencies: Cargo ignores a dependency's [patch], so the workspace repeats it.
+# Keep in sync with third_party/rune/Cargo.toml.
+[patch.crates-io]
+wgpu-hal = { path = "../third_party/rune/vendor/wgpu-hal" }
+naga = { path = "../third_party/rune/vendor/naga" }
+winit = { path = "../third_party/rune/vendor/winit" }
+sctk-adwaita = { path = "../third_party/rune/vendor/sctk-adwaita" }
+parley_engine = { path = "../third_party/rune/vendor/parley_engine" }
+accesskit_windows = { path = "../third_party/rune/vendor/accesskit_windows" }
+accesskit_atspi_common = { path = "../third_party/rune/vendor/accesskit_atspi_common" }
+accesskit_unix = { path = "../third_party/rune/vendor/accesskit_unix" }
+accesskit_macos = { path = "../third_party/rune/vendor/accesskit_macos" }

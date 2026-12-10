@@ -1,0 +1,19 @@
+[package]
+name = "egui-viewer"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+scan-core = { path = "../scan-core" }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu", "accesskit"] }
+egui-wgpu = "0.38"
+wgpu = { version = "30", features = ["dx12", "wgsl"] }
+bytemuck = "1"
+png = "0.18"
+egui_extras = "0.38"
+
+[profile.release]
+debug = 1

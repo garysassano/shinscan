@@ -1,0 +1,517 @@
+//! Schema-driven settings panel for rune (gap G5, docs/rune-gaps/G5-settings-panel.md).
+//!
+//! One [`Setting`] per option generates its control. [`SettingsPanel`] owns the values and every
+//! widget's state (text drafts, number drafts, the open dropdown, folded sections, the search
+//! query); the app keeps one panel and hands [`panel`] a [`Lens`] to it. Built on G1's rules:
+//! options are paged into tabs, every row is a `memo` keyed by the option id and versioned by a
+//! per-option revision, a select builds its trigger in the row and its overlay at the root, and
+//! only the search-all list uses `virtual_rows`, with a small overscan.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use rune::{El, GrowthSpec, ScrollSpec, TextEdit, col, el, memo, row, text};
+use rune_kit::{Badge, Button, ButtonVariant, Checkbox, Collapsible, ControlSize, IconButton, IconButtonVariant, Kit, NumberField, NumberFieldState, SegmentedControl, Select, Slider, TextInput};
+
+// ---------------------------------------------------------------------------------------------
+// Schema
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
+    Bool,
+    Int { min: i64, max: i64 },
+    Float { min: f32, max: f32, decimals: usize },
+    Choice(Vec<&'static str>),
+    Text { placeholder: &'static str },
+}
+
+#[derive(Clone, Debug, PartialEq, Hash)]
+pub enum Value {
+    Bool(bool),
+    Int(i64),
+    Float(OrdF32),
+    Choice(usize),
+    Text(String),
+}
+
+/// An `f32` that hashes by its bits, so values can version memos and presets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OrdF32(pub f32);
+impl std::hash::Hash for OrdF32 {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.0.to_bits().hash(h)
+    }
+}
+
+/// When a setting is shown, from other settings' values (declarative, so it can be listed,
+/// saved and checked; `Custom` is the escape hatch).
+#[derive(Clone, Debug)]
+pub enum Rule {
+    Always,
+    /// Shown while the bool setting at this index is on.
+    On(usize),
+    /// Shown while the setting at this index has this value.
+    Equals(usize, Value),
+    Custom(fn(&[Value]) -> bool),
+}
+
+impl Rule {
+    fn holds(&self, v: &[Value]) -> bool {
+        match self {
+            Rule::Always => true,
+            Rule::On(i) => v[*i] == Value::Bool(true),
+            Rule::Equals(i, x) => v[*i] == *x,
+            Rule::Custom(f) => f(v),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Setting {
+    /// Stable key: values are saved and found under it.
+    pub id: String,
+    /// What the row says, within its section ("Amount" under "Sharpen").
+    pub label: String,
+    pub page: &'static str,
+    pub section: String,
+    pub kind: Kind,
+    pub default: Value,
+    pub unit: &'static str,
+    pub visible: Rule,
+}
+
+impl Setting {
+    pub fn new(id: impl Into<String>, label: impl Into<String>, page: &'static str, section: impl Into<String>, kind: Kind) -> Setting {
+        let default = match &kind {
+            Kind::Bool => Value::Bool(false),
+            Kind::Int { min, max } => Value::Int((min + max) / 2),
+            Kind::Float { min, max, .. } => Value::Float(OrdF32((min + max) / 2.0)),
+            Kind::Choice(_) => Value::Choice(0),
+            Kind::Text { .. } => Value::Text(String::new()),
+        };
+        Setting { id: id.into(), label: label.into(), page, section: section.into(), kind, default, unit: "", visible: Rule::Always }
+    }
+    pub fn unit(mut self, u: &'static str) -> Self {
+        self.unit = u;
+        self
+    }
+    pub fn visible(mut self, r: Rule) -> Self {
+        self.visible = r;
+        self
+    }
+    pub fn default(mut self, v: Value) -> Self {
+        self.default = v;
+        self
+    }
+}
+
+pub struct Section {
+    pub page: usize,
+    pub name: String,
+    pub items: Vec<usize>,
+}
+
+pub struct Schema {
+    pub settings: Vec<Setting>,
+    pub pages: Vec<&'static str>,
+    pub sections: Vec<Section>,
+    index: HashMap<String, usize>,
+}
+
+impl Schema {
+    /// Pages and sections in order of first appearance.
+    pub fn new(settings: Vec<Setting>) -> Schema {
+        let (mut pages, mut sections) = (Vec::<&'static str>::new(), Vec::<Section>::new());
+        for (i, s) in settings.iter().enumerate() {
+            let page = pages.iter().position(|p| *p == s.page).unwrap_or_else(|| {
+                pages.push(s.page);
+                pages.len() - 1
+            });
+            match sections.iter_mut().find(|x| x.page == page && x.name == s.section) {
+                Some(x) => x.items.push(i),
+                None => sections.push(Section { page, name: s.section.clone(), items: vec![i] }),
+            }
+        }
+        let index = settings.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
+        Schema { settings, pages, sections, index }
+    }
+    pub fn index_of(&self, id: &str) -> Option<usize> {
+        self.index.get(id).copied()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------------------------
+
+/// Typed reads: `panel.get::<f32>("opt12")`.
+pub trait FromValue: Sized {
+    fn from_value(v: &Value) -> Option<Self>;
+}
+impl FromValue for bool {
+    fn from_value(v: &Value) -> Option<Self> {
+        if let Value::Bool(b) = v { Some(*b) } else { None }
+    }
+}
+impl FromValue for i64 {
+    fn from_value(v: &Value) -> Option<Self> {
+        if let Value::Int(x) = v { Some(*x) } else { None }
+    }
+}
+impl FromValue for f32 {
+    fn from_value(v: &Value) -> Option<Self> {
+        if let Value::Float(x) = v { Some(x.0) } else { None }
+    }
+}
+impl FromValue for usize {
+    fn from_value(v: &Value) -> Option<Self> {
+        if let Value::Choice(x) = v { Some(*x) } else { None }
+    }
+}
+impl FromValue for String {
+    fn from_value(v: &Value) -> Option<Self> {
+        if let Value::Text(t) = v { Some(t.clone()) } else { None }
+    }
+}
+
+/// The panel's whole state: values plus all widget state. Widget state is a cache, made on a
+/// field's first edit and dropped when code sets the value, so it grows with fields touched.
+pub struct SettingsPanel {
+    schema: Rc<Schema>,
+    values: Vec<Value>,
+    /// Per-option revision: every row's memo version. Bumped by handlers and by `set`.
+    rev: Vec<u64>,
+    edits: HashMap<usize, TextEdit>,
+    nums: HashMap<usize, NumberFieldState>,
+    open_select: Option<usize>,
+    page: usize,
+    folded: Vec<bool>,
+    query: TextEdit,
+    changes: Vec<usize>,
+}
+
+impl SettingsPanel {
+    pub fn new(schema: Schema) -> SettingsPanel {
+        let values: Vec<Value> = schema.settings.iter().map(|s| s.default.clone()).collect();
+        SettingsPanel {
+            rev: vec![0; values.len()],
+            values,
+            edits: HashMap::new(),
+            nums: HashMap::new(),
+            open_select: None,
+            page: 0,
+            folded: vec![false; schema.sections.len()],
+            query: TextEdit::new(""),
+            changes: Vec::new(),
+            schema: Rc::new(schema),
+        }
+    }
+    pub fn schema(&self) -> &Schema {
+        &self.schema
+    }
+    pub fn value(&self, id: &str) -> Option<&Value> {
+        self.schema.index_of(id).map(|i| &self.values[i])
+    }
+    pub fn get<T: FromValue>(&self, id: &str) -> Option<T> {
+        self.value(id).and_then(T::from_value)
+    }
+    /// Sets a value from code: the field shows it at once (its draft, if any, is dropped).
+    pub fn set(&mut self, id: &str, v: Value) {
+        if let Some(i) = self.schema.index_of(id) {
+            self.edits.remove(&i);
+            self.nums.remove(&i);
+            self.write(i, v);
+        }
+    }
+    /// Indices of the options changed since the last call, oldest first.
+    pub fn take_changes(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.changes)
+    }
+    pub fn last_change(&self) -> Option<usize> {
+        self.changes.last().copied()
+    }
+    /// Live widget states: (text drafts, number drafts).
+    pub fn cached_states(&self) -> (usize, usize) {
+        (self.edits.len(), self.nums.len())
+    }
+    pub fn is_modified(&self, i: usize) -> bool {
+        self.values[i] != self.schema.settings[i].default
+    }
+    pub fn modified_count(&self) -> usize {
+        (0..self.values.len()).filter(|&i| self.is_modified(i)).count()
+    }
+    pub fn reset_all(&mut self) {
+        for i in 0..self.values.len() {
+            if self.is_modified(i) {
+                self.set(&self.schema.settings[i].id.clone(), self.schema.settings[i].default.clone());
+            }
+        }
+    }
+    fn reset_section(&mut self, sec: usize) {
+        let schema = self.schema.clone();
+        for &i in &schema.sections[sec].items {
+            if self.is_modified(i) {
+                self.set(&schema.settings[i].id, schema.settings[i].default.clone());
+            }
+        }
+    }
+    fn visible(&self, i: usize) -> bool {
+        self.schema.settings[i].visible.holds(&self.values)
+    }
+    /// Writes a typed value from a handler: clamps it, bumps the row, records the change.
+    fn write(&mut self, i: usize, v: Value) {
+        let v = match (&self.schema.settings[i].kind, v) {
+            (Kind::Int { min, max }, Value::Int(x)) => Value::Int(x.clamp(*min, *max)),
+            (Kind::Float { min, max, .. }, Value::Float(x)) => Value::Float(OrdF32(x.0.clamp(*min, *max))),
+            (Kind::Choice(c), Value::Choice(x)) => Value::Choice(x.min(c.len() - 1)),
+            (_, v) => v,
+        };
+        self.values[i] = v;
+        self.rev[i] += 1;
+        self.changes.push(i);
+    }
+    /// The text field's model, made from the value on first use. Each edit bumps the row.
+    fn edit(&mut self, i: usize) -> &mut TextEdit {
+        self.rev[i] += 1;
+        let t = String::from_value(&self.values[i]).unwrap_or_default();
+        self.edits.entry(i).or_insert_with(|| TextEdit::new(t.as_str()))
+    }
+    fn num(&mut self, i: usize) -> &mut NumberFieldState {
+        self.rev[i] += 1;
+        let v = i64::from_value(&self.values[i]).map(|x| x as f64);
+        self.nums.entry(i).or_insert_with(|| NumberFieldState::new(v))
+    }
+}
+
+/// How a view reaches the panel in app state: both ways, since lazily built rows get `&S`.
+pub struct Lens<S> {
+    pub get: fn(&S) -> &SettingsPanel,
+    pub get_mut: fn(&mut S) -> &mut SettingsPanel,
+}
+impl<S> Clone for Lens<S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<S> Copy for Lens<S> {}
+
+// ---------------------------------------------------------------------------------------------
+// View
+// ---------------------------------------------------------------------------------------------
+
+/// The whole panel: search field, then either the current tab or every match. Pushes the open
+/// dropdown's overlay into `layer`.
+pub fn panel<S: 'static>(p: &SettingsPanel, lens: Lens<S>, k: &Kit, layer: &mut Vec<El>) -> El {
+    let query = p.query.text.trim().to_owned();
+    let mut search = row().w_full().gap(4.0).center_y().child(
+        col().grow(1.0).min_w(0.0).child(
+            TextInput::new(&p.query)
+                .label("Search settings")
+                .placeholder(format!("Search {} settings", p.values.len()))
+                .leading_icon(k.glyph.search)
+                .width(None)
+                .on_edit(move |s: &mut S| {
+                    let p = (lens.get_mut)(s);
+                    p.open_select = None;
+                    &mut p.query
+                })
+                .build(k)
+                .key("search"),
+        ),
+    );
+    if !query.is_empty() {
+        search = search.child(
+            IconButton::new(k.glyph.close)
+                .label("Clear search")
+                .variant(IconButtonVariant::Ghost)
+                .on_press(move |s: &mut S| (lens.get_mut)(s).query = TextEdit::new(""))
+                .build(k),
+        );
+    }
+    let body = if query.is_empty() { page_view(p, lens, k) } else { search_view(p, lens, k, &query) };
+    if let Some(i) = p.open_select {
+        select_for(p, lens, i).build_overlay(k, layer);
+    }
+    col().key("settings").w_full().grow(1.0).min_h(0.0).gap(8.0).child(search).child(body)
+}
+
+/// One tab: its sections as collapsible groups; a folded group builds no rows.
+fn page_view<S: 'static>(p: &SettingsPanel, lens: Lens<S>, k: &Kit) -> El {
+    let sch = &p.schema;
+    let tabs = SegmentedControl::new(&sch.pages, Some(p.page))
+        .label("Settings page")
+        .width(None)
+        .on_pick(move |s: &mut S, i, _| {
+            let p = (lens.get_mut)(s);
+            p.page = i;
+            p.open_select = None;
+        })
+        .build(k);
+    let mut list = col().w_full().gap(2.0).padding(4.0);
+    for (si, sec) in sch.sections.iter().enumerate().filter(|(_, x)| x.page == p.page) {
+        let rows: Vec<usize> = sec.items.iter().copied().filter(|&i| p.visible(i)).collect();
+        let modified = rows.iter().filter(|&&i| p.is_modified(i)).count();
+        let open = !p.folded[si];
+        let mut trailing = row().gap(6.0).center_y();
+        if modified > 0 {
+            trailing = trailing.child(
+                Button::new(format!("Reset {modified}"))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut S| (lens.get_mut)(s).reset_section(si))
+                    .build(k),
+            );
+        }
+        trailing = trailing.child(Badge::new(rows.len().to_string()).build(k));
+        let mut c = Collapsible::new(sec.name.clone(), open).arrow_always().trailing(trailing).on_toggle(move |s: &mut S| {
+            let p = (lens.get_mut)(s);
+            p.folded[si] = !p.folded[si];
+        });
+        if open {
+            let mut body = col().w_full().gap(6.0).pl(8.0).pb(6.0);
+            for &i in &rows {
+                body = body.child(memo_row(p, lens, k, i, false));
+            }
+            c = c.child(body);
+        }
+        list = list.child(c.build(k));
+    }
+    col().w_full().grow(1.0).min_h(0.0).gap(8.0).child(tabs).child(
+        col().key(format!("page-{}", p.page)).w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list),
+    )
+}
+
+/// Every visible match across all tabs: the one long list, so the only virtualised one.
+fn search_view<S: 'static>(p: &SettingsPanel, lens: Lens<S>, k: &Kit, q: &str) -> El {
+    let fold = rune_kit::search::Fold::default();
+    let sch = &p.schema;
+    let hits: Rc<Vec<usize>> = Rc::new(
+        (0..p.values.len())
+            .filter(|&i| {
+                let st = &sch.settings[i];
+                p.visible(i) && [st.label.as_str(), st.section.as_str(), st.page].iter().any(|t| fold.contains(t, q))
+            })
+            .collect(),
+    );
+    let count = text(match hits.len() {
+        0 => format!("No settings match “{q}”"),
+        1 => "1 match".to_owned(),
+        n => format!("{n} matches"),
+    })
+    .font(k.caption())
+    .color(k.c.text_muted);
+    let (keys, rows, kit) = (hits.clone(), hits.clone(), k.clone());
+    let list = col()
+        .key("search-rows")
+        .w_full()
+        .gap(6.0)
+        .padding(4.0)
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            hits.len(),
+            40.0,
+            move |s: &S, j| (lens.get)(s).schema.settings[keys[j]].id.as_str().into(),
+            move |s: &S, j| memo_row((lens.get)(s), lens, &kit, rows[j], true),
+        )
+        .virtual_rows_version(&*hits)
+        .virtual_overscan(0.5, 0.25);
+    col().w_full().grow(1.0).min_h(0.0).gap(4.0).child(count).child(col().key("search-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list))
+}
+
+/// A row rebuilt only when its option's revision (or its dropdown's open state) changes.
+fn memo_row<S: 'static>(p: &SettingsPanel, lens: Lens<S>, k: &Kit, i: usize, in_search: bool) -> El {
+    let id = &p.schema.settings[i].id;
+    let memo_id = if in_search { format!("q-{id}") } else { id.clone() };
+    memo(memo_id, (p.rev[i], p.open_select == Some(i)), || setting_row(p, lens, k, i, in_search))
+}
+
+fn select_for<S: 'static>(p: &SettingsPanel, lens: Lens<S>, i: usize) -> Select {
+    let st = &p.schema.settings[i];
+    let (Kind::Choice(names), Value::Choice(c)) = (&st.kind, &p.values[i]) else { unreachable!("select on a non-choice") };
+    Select::new(st.id.clone(), names)
+        .current(Some(names[*c]))
+        .open(p.open_select == Some(i))
+        .on_toggle(move |s: &mut S| {
+            let p = (lens.get_mut)(s);
+            // The other open select's row must redraw closed too.
+            if let Some(o) = p.open_select {
+                p.rev[o] += 1;
+            }
+            p.open_select = if p.open_select == Some(i) { None } else { Some(i) };
+            p.rev[i] += 1;
+        })
+        .on_close(move |s: &mut S| {
+            let p = (lens.get_mut)(s);
+            p.open_select = None;
+            p.rev[i] += 1;
+        })
+        .on_choose(move |s: &mut S, picked: &str, _| {
+            let p = (lens.get_mut)(s);
+            if let Kind::Choice(names) = &p.schema.settings[i].kind {
+                let x = names.iter().position(|n| *n == picked).unwrap_or(0);
+                p.open_select = None;
+                p.write(i, Value::Choice(x));
+            }
+        })
+}
+
+fn fmt_num(v: f64, decimals: usize, unit: &str) -> String {
+    if unit.is_empty() { format!("{v:.decimals$}") } else { format!("{v:.decimals$} {unit}") }
+}
+
+/// One option row: modified dot, label, and the control its kind calls for.
+fn setting_row<S: 'static>(p: &SettingsPanel, lens: Lens<S>, k: &Kit, i: usize, in_search: bool) -> El {
+    let st = &p.schema.settings[i];
+    let control = match (&st.kind, &p.values[i]) {
+        (Kind::Bool, Value::Bool(b)) => Checkbox::new(*b)
+            .on_toggle(move |s: &mut S| {
+                let p = (lens.get_mut)(s);
+                let on = p.values[i] == Value::Bool(true);
+                p.write(i, Value::Bool(!on));
+            })
+            .build(k),
+        (Kind::Float { min, max, decimals }, Value::Float(v)) => Slider::new(st.id.clone(), v.0)
+            .range(*min..=*max)
+            .value_text(fmt_num(v.0 as f64, *decimals, st.unit))
+            .fill()
+            .on_change(move |s: &mut S, v, _| (lens.get_mut)(s).write(i, Value::Float(OrdF32(v))))
+            .build(k),
+        (Kind::Int { min, max }, Value::Int(v)) => {
+            let shown = p.nums.get(&i).cloned().unwrap_or_else(|| NumberFieldState::new(Some(*v as f64)));
+            let mut f = NumberField::new(&shown).label(st.label.clone()).range(*min as f64..=*max as f64).integer().stepper(true);
+            if !st.unit.is_empty() {
+                f = f.suffix(st.unit);
+            }
+            f.on_edit(move |s: &mut S| (lens.get_mut)(s).num(i))
+                .on_change(move |s: &mut S, v| {
+                    if let Some(v) = v {
+                        (lens.get_mut)(s).write(i, Value::Int(v as i64));
+                    }
+                })
+                .build(k)
+        }
+        (Kind::Choice(_), Value::Choice(_)) => select_for(p, lens, i).build_trigger(k),
+        (Kind::Text { placeholder }, Value::Text(t)) => {
+            let fresh = TextEdit::new(t.as_str());
+            TextInput::new(p.edits.get(&i).unwrap_or(&fresh))
+                .label(st.label.clone())
+                .placeholder(*placeholder)
+                .width(None)
+                .on_edit(move |s: &mut S| (lens.get_mut)(s).edit(i))
+                .on_change(move |s: &mut S, _| {
+                    let p = (lens.get_mut)(s);
+                    let t = p.edits.get(&i).map(|e| e.text.clone()).unwrap_or_default();
+                    p.write(i, Value::Text(t));
+                })
+                .build(k)
+        }
+        _ => text("?"),
+    };
+    let dot = el().size(6.0, 6.0).radius(3.0).fill(k.c.text_accent).opacity(if p.is_modified(i) { 1.0 } else { 0.0 });
+    let mut label = col().w(150.0).gap(1.0).child(text(st.label.clone()).font(k.ty.text_small).color(k.c.text_muted));
+    if in_search {
+        label = label.child(text(format!("{} › {}", st.page, st.section)).font(k.caption()).color(k.c.text_faint));
+    }
+    row().key(st.id.clone()).w_full().gap(8.0).center_y().child(dot).child(label).child(col().grow(1.0).min_w(0.0).child(control))
+}
