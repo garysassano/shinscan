@@ -663,3 +663,61 @@ fn remove_staple_marks_cleans_unrusted_corner_pinhole_pair_and_keeps_corner_text
     assert!(img.data[(70 * w + w - 106) * 4] < 12000, "corner page number '1' must stay untouched");
     assert!(img.data[(70 * w + w - 88) * 4] < 12000, "corner page number '2' must stay untouched");
 }
+
+#[test]
+fn a4_blend_preserves_light_blue_footer_near_bottom_and_deepens_normal_body_text() {
+    // 150 dpi flatbed scan slightly taller than A4 (216 × 300 mm = 1276 × 1772 px; A4 = 1240 × 1754 px).
+    let dpi = 150.0f32;
+    let (w, h) = (1276usize, 1772usize);
+    let mut img = si::Image16 { width: w as u32, height: h as u32, data: vec![63200; w * h * 4], srgb: true };
+    for p in img.data.chunks_exact_mut(4) {
+        p[3] = 65535;
+    }
+    let mut fill_rgb = |x0: usize, y0: usize, x1: usize, y1: usize, rgb: [u16; 3]| {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                img.data[(y * w + x) * 4..][..3].copy_from_slice(&rgb);
+            }
+        }
+    };
+    // Solid very dark horizontal rule (~0.06 lum) at top + body text strokes (~0.17 lum) in middle.
+    fill_rgb(80, 120, 1140, 145, [4000, 4000, 4000]);
+    for row_i in 0..12 {
+        let y0 = 260 + row_i * 60;
+        for x in (100..1080).step_by(20) {
+            fill_rgb(x, y0, x + 12, y0 + 10, [11200, 11200, 11200]);
+        }
+    }
+    // Fine light-blue footer near the very bottom (y = 1732..1756, ~5 mm from scan bottom,
+    // past A4 height if window starts at y=0 without seeing the footer!).
+    let footer_rgb = [37500u16, 42500, 54000]; // light blue (~0.66 lum, chroma ~0.25)
+    for x in (300..960).step_by(8) {
+        fill_rgb(x, 1738, x + 4, 1746, footer_rgb);
+    }
+
+    // 1. content_bounds must detect the light-blue footer near the bottom.
+    let cb = si::content_bounds(&img, dpi).expect("content bounds must be found");
+    assert!(cb[3] >= 1744, "content_bounds must include light-blue footer (got bottom={})", cb[3]);
+
+    // 2. Normal clean-up must deepen regular body text cleanly while preserving the colored footer.
+    let mut cleaned = img.clone();
+    si::clean_document_at(&mut cleaned, false, si::Strength::Normal).unwrap();
+    let body_lum = cleaned.data[(265 * w + 105) * 4] as f32 / 65535.0;
+    assert!(body_lum < 0.08, "Normal clean-up should deepen regular body text cleanly, got {body_lum:.3}");
+    let fp = &cleaned.data[(1742 * w + 302) * 4..];
+    assert!(fp[2] > fp[0] + 8000, "light-blue footer must keep its blue hue ({:?})", &fp[..3]);
+
+    // 3. Framing onto A4 (Blend) must keep the light-blue footer completely inside the A4 page.
+    let placement = si::place_on_paper_fed(&mut cleaned, dpi, (210.0, 297.0), None, false);
+    assert!(matches!(placement, si::Placement::Framed { .. }), "expected Framed placement, got {placement:?}");
+    assert_eq!(cleaned.size(), (1240, 1754));
+    // Verify blue footer pixels are present in the bottom 120 px of the resulting A4 sheet.
+    let blue_footer_px = (1630..1754usize)
+        .flat_map(|y| (250..1000usize).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            let p = &cleaned.data[(y * 1240 + x) * 4..];
+            p[2] > p[0].saturating_add(8000)
+        })
+        .count();
+    assert!(blue_footer_px > 200, "light-blue footer must survive A4 Blend without clipping (found {blue_footer_px} px)");
+}

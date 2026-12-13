@@ -200,7 +200,7 @@ pub(crate) fn build(
                 .min_h(0.0)
                 .child(col().w_full().grow(1.0).min_h(0.0).child(recipe_panel(s, k, layer, insp_w, short)));
             if is_dock {
-                panel = panel.child(sticky_export_footer(s, k));
+                panel = panel.child(sticky_export_footer(s, k, layer));
             }
             panel
         }
@@ -327,7 +327,7 @@ fn top_capture_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, dark: bo
     } else {
         bar = bar.child(col().grow(1.0));
     }
-    bar.child(export_button(s, k)).child(settings_menu(s, k, layer))
+    bar.child(export_button(s, k, layer)).child(settings_menu(s, k, layer))
 }
 
 fn dock_top_bar(s: &State, k: &Kit, layer: &mut Vec<El>, show_tools: bool) -> El {
@@ -404,7 +404,43 @@ fn left_capture_dock(
     dock.child(col().w_full().grow(1.0).min_h(0.0).child(pages_panel(s, k, Some(left_w), stage_w, body_h * 0.46)))
 }
 
-fn sticky_export_footer(s: &State, k: &Kit) -> El {
+fn sticky_export_footer(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+    let buttons = if s.pages.len() > 1 {
+        let page_num = doc::selected_index(s).map(|i| i + 1);
+        row()
+            .w_full()
+            .gap(6.0)
+            .child(
+                Button::new(format!("Export all ({})", s.pages.len()))
+                    .variant(ButtonVariant::Contrast)
+                    .trailing_with(|c| rune::icon(&icons::EXPORT, sz(14.0)).color(c))
+                    .shortcut("Ctrl+E")
+                    .help("Export every page as one binder PDF (or one image per page)")
+                    .on_press(|s: &mut State, tx: &mut rune::Tx| doc::export(s, tx))
+                    .build(k)
+                    .key("export")
+                    .h(sz(32.0))
+                    .radius(sz(9.0))
+                    .grow(1.0),
+            )
+            .child(
+                Button::new(match page_num {
+                    Some(n) => format!("Page {n}"),
+                    None => "This page".into(),
+                })
+                .variant(ButtonVariant::Neutral)
+                .shortcut("Ctrl+Shift+E")
+                .help("Export only the selected page")
+                .disabled(page_num.is_none())
+                .on_press(|s: &mut State, tx: &mut rune::Tx| doc::export_selected(s, tx))
+                .build(k)
+                .key("export-single-footer")
+                .h(sz(32.0))
+                .radius(sz(9.0)),
+            )
+    } else {
+        export_button(s, k, layer).w_full()
+    };
     col()
         .w_full()
         .child(col().w_full().h(1.0).fill(k.c.border_muted))
@@ -415,7 +451,7 @@ fn sticky_export_footer(s: &State, k: &Kit) -> El {
                 .py(10.0)
                 .gap(6.0)
                 .child(text(page_badge(s)).font(k.caption()).color(k.c.text_muted).truncate())
-                .child(export_button(s, k).w_full()),
+                .child(buttons),
         )
 }
 
@@ -578,7 +614,7 @@ fn unified_accordion_panel(
         )
         .child(col().w_full().grow(1.0).min_h(0.0).px(14.0).pb(14.0).scroll(ScrollSpec::default()).child(sections));
     if sticky_export {
-        inspector = inspector.child(sticky_export_footer(s, k));
+        inspector = inspector.child(sticky_export_footer(s, k, layer));
     }
     inspector
 }
@@ -657,7 +693,7 @@ fn tabs_inspector_panel(
                 .child(panel_body(s, k, layer, cur, right_w, short)),
         );
     if sticky_export {
-        panel = panel.child(sticky_export_footer(s, k));
+        panel = panel.child(sticky_export_footer(s, k, layer));
     }
     panel
 }

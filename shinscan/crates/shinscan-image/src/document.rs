@@ -53,8 +53,8 @@ impl Strength {
     fn black(self, darkest: f32) -> f32 {
         match self {
             Strength::Gentle => darkest * 0.5,
-            Strength::Normal => darkest,
-            Strength::Strong => (darkest + 0.12).min(self.white() - 0.3),
+            Strength::Normal => darkest.max((darkest + 0.055).min(self.white() - 0.35)),
+            Strength::Strong => darkest.max((darkest + 0.12).min(self.white() - 0.3)),
         }
     }
 
@@ -1030,12 +1030,14 @@ pub fn content_bounds(img: &Image16, dpi: f32) -> Option<[usize; 4]> {
             for y in gy * cell..((gy + 1) * cell).min(fh) {
                 for x in gx * cell..((gx + 1) * cell).min(fw) {
                     let p = &img.data[(y * fw + x) * 4..];
-                    let l = (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0;
-                    dark += (l < paper * 0.75) as usize;
+                    let [r, g, b] = [p[0] as f32 / 65535.0, p[1] as f32 / 65535.0, p[2] as f32 / 65535.0];
+                    let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                    let chroma = r.max(g).max(b) - r.min(g).min(b);
+                    dark += (l < paper * 0.83 || (chroma >= 0.08 && l < paper * 0.95)) as usize;
                     n += 1;
                 }
             }
-            *on = dark * 20 >= n; // ≥ 5 % of the cell
+            *on = dark * 33 >= n; // ≥ 3 % of the cell (catches fine light-blue footers too)
         }
     });
     // Ignore the outer 2 mm (scanner edge, lid shadow) and specks smaller than 4 mm².
@@ -1175,8 +1177,11 @@ fn place(img: &mut Image16, dpi: f32, paper_mm: (f32, f32), item: Option<[usize;
             return Placement::TooLarge { item_mm: ((c - a) as f32 / ppmm, (d - b) as f32 / ppmm) };
         }
         // Window origin: as near the corner (0, 0) as possible while containing the content
-        // (fed sheets: as near the centre of the scan width).
-        let (wx, wy) = (start.max(c.saturating_sub(pw)).min(a), d.saturating_sub(ph).min(b));
+        // plus a small breathing margin (fed sheets: as near the centre of the scan width).
+        let pad = (3.0 * ppmm).round() as usize;
+        let c_pad = (c + pad).min(fw);
+        let d_pad = (d + pad).min(fh);
+        let (wx, wy) = (start.max(c_pad.saturating_sub(pw)).min(a), d_pad.saturating_sub(ph).min(b));
         ((wx, wy), (0, 0), ((fw - wx).min(pw), (fh - wy).min(ph)))
     } else {
         if iw > pw || ih > ph {

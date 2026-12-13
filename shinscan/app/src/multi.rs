@@ -51,7 +51,7 @@ pub(crate) fn split(s: &mut State) {
     if items.len() < 2 {
         return;
     }
-    let paper = p.opts.and_then(|o| o.paper);
+    let paper = p.opts.and_then(|o| o.paper).or_else(|| doc::binder_paper(s, p.id));
     let capture_id = p.capture_id;
     let (req, original, path, name) = (p.req.clone(), p.original.clone(), p.original_file.clone(), p.name.clone());
     let mut pages = Vec::new();

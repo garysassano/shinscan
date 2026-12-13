@@ -109,6 +109,7 @@ pub(crate) enum OpenMenu {
     #[default]
     None,
     Settings,
+    Export,
     Device,
     Purpose,
     Theme,
@@ -117,6 +118,8 @@ pub(crate) enum OpenMenu {
 /// Typed identifier for every page-level setting that can override a document-type default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum PageField {
+    Paper,
+    SheetMode,
     Upright,
     Crop,
     Straighten,
@@ -134,6 +137,8 @@ pub(crate) enum PageField {
 impl PageField {
     pub(crate) const fn key(self) -> &'static str {
         match self {
+            Self::Paper => "page.paper",
+            Self::SheetMode => "page.sheet_mode",
             Self::Upright => "page.upright",
             Self::Crop => "page.crop",
             Self::Straighten => "page.straighten",
@@ -160,6 +165,7 @@ impl serde::Serialize for PageField {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum PageEdit {
     SetPaper(Option<(f32, f32)>),
+    ApplyPaperToAll,
     SetSheetMode(SheetMode),
     SetSheetOrientation(SheetOrientation),
     SetSheetAlign(SheetAlign),
@@ -226,6 +232,8 @@ pub(crate) fn preserve_manual(p: &doc::Page, next: &mut PageOptions) {
     let old = p.effective_opts();
     for &field in &p.manual {
         match field {
+            PageField::Paper => next.paper = old.paper,
+            PageField::SheetMode => next.sheet_mode = old.sheet_mode,
             PageField::Upright => next.upright = old.upright,
             PageField::Crop => next.crop = old.crop,
             PageField::Straighten => next.straighten = old.straighten,
@@ -318,6 +326,33 @@ pub(crate) fn close_page_overlays(s: &mut State) {
 /// Applies a page recipe edit synchronously to the currently shown page and triggers
 /// a background re-render if its processing options changed.
 pub(crate) fn edit_page(s: &mut State, edit: PageEdit) -> bool {
+    if let PageEdit::ApplyPaperToAll = edit {
+        let Some(paper) = doc::shown(s).map(|p| p.effective_opts().paper) else {
+            return false;
+        };
+        let mut changed_ids = Vec::new();
+        for p in &mut s.pages {
+            let mut o = p.effective_opts();
+            o.paper = paper;
+            p.manual.insert(PageField::Paper);
+            let next = normalize_opts(o, p.kind, p.film());
+            if p.opts != next {
+                p.opts = next;
+                changed_ids.push(p.id);
+            }
+        }
+        for id in &changed_ids {
+            doc::render(s, *id);
+        }
+        let label = match paper {
+            Some(mm) => crate::options::PAPERS[crate::options::paper_index(Some(mm))],
+            None => "No frame",
+        };
+        s.status = format!("Output size ({label}) applied to all {} pages.", s.pages.len());
+        return !changed_ids.is_empty();
+    }
+    let shown_id = doc::shown(s).map(|p| p.id);
+    let binder_paper = shown_id.and_then(|id| doc::binder_paper(s, id));
     let Some(page) = doc::shown_mut(s) else {
         return false;
     };
@@ -325,7 +360,7 @@ pub(crate) fn edit_page(s: &mut State, edit: PageEdit) -> bool {
     let film = page.film();
     let changed = match edit {
         PageEdit::ApplyKind(kind) => {
-            let next = kind.recipe(page);
+            let next = kind.recipe_in(page, binder_paper);
             let diff = page.kind != kind || page.opts != next;
             page.kind = kind;
             page.auto_detected = false;
@@ -333,9 +368,9 @@ pub(crate) fn edit_page(s: &mut State, edit: PageEdit) -> bool {
             diff
         }
         PageEdit::RestoreTypeDefaults => {
-            page.manual.clear();
+            page.manual.retain(|&f| f == PageField::Paper);
             let kind = page.kind;
-            let next = kind.recipe(page);
+            let next = kind.recipe_in(page, None);
             let diff = page.opts != next;
             page.opts = next;
             diff
@@ -345,11 +380,11 @@ pub(crate) fn edit_page(s: &mut State, edit: PageEdit) -> bool {
             let manual = match other {
                 PageEdit::SetPaper(sheet) => {
                     o.paper = sheet;
-                    None
+                    Some(PageField::Paper)
                 }
                 PageEdit::SetSheetMode(mode) => {
                     o.sheet_mode = mode;
-                    None
+                    Some(PageField::SheetMode)
                 }
                 PageEdit::SetSheetOrientation(orient) => {
                     o.sheet_orientation = orient;
@@ -407,7 +442,7 @@ pub(crate) fn edit_page(s: &mut State, edit: PageEdit) -> bool {
                     o.filters.sharpen = v.min(3);
                     Some(PageField::Sharpen)
                 }
-                PageEdit::ApplyKind(_) | PageEdit::RestoreTypeDefaults => unreachable!(),
+                PageEdit::ApplyKind(_) | PageEdit::RestoreTypeDefaults | PageEdit::ApplyPaperToAll => unreachable!(),
             };
             if let Some(field) = manual {
                 page.manual.insert(field);

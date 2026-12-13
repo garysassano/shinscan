@@ -215,6 +215,17 @@ pub fn find_mut(s: &mut State, id: u64) -> Option<&mut Page> {
     s.pages.iter_mut().find(|p| p.id == id)
 }
 
+/// Returns the output sheet size already in use by other pages in the binder, if any.
+/// Lets newly scanned or typed items (such as a receipt added to an A4 document binder)
+/// inherit the binder's sheet size automatically without modifying existing pages.
+pub(crate) fn binder_paper(s: &State, exclude_id: u64) -> Option<(f32, f32)> {
+    s.pages
+        .iter()
+        .rev()
+        .filter(|p| p.id != exclude_id)
+        .find_map(|p| p.effective_opts().paper)
+}
+
 /// Queues a render of page `id` from its original with its recipe.
 pub fn render(s: &mut State, id: u64) {
     s.render_rev += 1;
@@ -604,6 +615,51 @@ mod tests {
         assert_eq!(shown(&s).unwrap().opts, opts);
         assert!(sheet(&mut s).opts.is_none());
     }
+
+    #[test]
+    fn single_page_export_targets_only_selected_page_without_affecting_binder() {
+        let mut s = crate::initial_state();
+        let p1 = sheet(&mut s);
+        let p2 = sheet(&mut s);
+        let (id1, id2) = (p1.id, p2.id);
+        s.pages = vec![p1, p2];
+        render_now(&mut s, id1);
+        render_now(&mut s, id2);
+        select_id(&mut s, id2);
+
+        // Whole-binder target includes both pages.
+        s.export_page_id = None;
+        assert_eq!(export_targets(&s).iter().map(|p| p.id).collect::<Vec<_>>(), vec![id1, id2]);
+
+        // Single-page target selects ONLY page 2 and leaves the 2-page binder intact.
+        s.export_page_id = Some(id2);
+        let single = export_targets(&s);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].id, id2);
+        assert_eq!(s.pages.len(), 2);
+
+        // Writing single-page target produces a 1-page PDF; binder remains 2 pages.
+        let dir = std::env::temp_dir().join(format!("shinscan-single-export-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("page2.pdf");
+        let ep: Vec<jobs::ExportPage> = single
+            .into_iter()
+            .map(|p| jobs::ExportPage { image: p.image().unwrap(), crop: p.crop, tone: p.tone, dpi: p.dpi(), sheet: None })
+            .collect();
+        let out = {
+            let developed: Vec<Vec<u16>> = ep.iter().map(|p| shinscan_image::develop_rgb16(&p.image, &p.tone)).collect();
+            let pdf_pages: Vec<shinscan_image::PdfPage> = ep
+                .iter()
+                .zip(&developed)
+                .map(|(p, d)| shinscan_image::PdfPage { width: p.image.width, height: p.image.height, rgb16: d, dpi: p.dpi, sheet: p.sheet })
+                .collect();
+            shinscan_image::save_pdf_pages_with_info(&pdf_path, &pdf_pages, &[]).unwrap();
+            std::fs::read(&pdf_path).unwrap()
+        };
+        assert!(String::from_utf8_lossy(&out).contains("/Count 1"), "single-page export must produce a 1-page PDF");
+        assert_eq!(s.pages.len(), 2, "binder pages must remain untouched after single-page export");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 /// Turns the shown page by `quarters` × 90° (lossless; part of its recipe).
@@ -656,18 +712,47 @@ pub fn update_thumbs(s: &mut State) -> bool {
     built > 0
 }
 
+/// Pages targeted by the active export flow (`Some(id)` = that single page, `None` = entire binder).
+pub(crate) fn export_targets(s: &State) -> Vec<&Page> {
+    match s.export_page_id {
+        Some(id) => s.pages.iter().filter(|p| p.id == id).collect(),
+        None => s.pages.iter().collect(),
+    }
+}
+
 /// Export: asks where, then writes every page (one PDF, or a TIFF / PNG per page).
 pub fn export(s: &mut State, tx: &mut Tx) {
+    s.export_page_id = None;
+    start_export(s, tx);
+}
+
+/// Export only the currently selected document page (without affecting other pages in the binder).
+pub fn export_selected(s: &mut State, tx: &mut Tx) {
+    let Some(id) = (match s.selection {
+        Selection::Page(id) => Some(id),
+        Selection::None | Selection::Preview => None,
+    }) else {
+        s.status = "Select a scanned page first to export it on its own.".into();
+        return;
+    };
+    s.export_page_id = Some(id);
+    start_export(s, tx);
+}
+
+fn start_export(s: &mut State, tx: &mut Tx) {
     crate::page_state::set_tool(s, CanvasTool::Move);
     if s.busy != Busy::Idle {
         return;
     }
-    if s.pages.is_empty() {
+    let targets = export_targets(s);
+    if targets.is_empty() {
+        s.export_page_id = None;
         s.status = "Nothing to export yet: scan or open some pages first.".into();
         return;
     }
-    if let Some(i) = s.pages.iter().position(|p| p.pending || p.rendered.is_none()) {
-        s.status = format!("Page {} is still being prepared; export in a moment.", i + 1);
+    if let Some(p) = targets.iter().find(|p| p.pending || p.rendered.is_none()) {
+        let num = s.pages.iter().position(|q| q.id == p.id).map_or(1, |i| i + 1);
+        s.status = format!("Page {num} is still being prepared; export in a moment.");
         return;
     }
     s.export_keep.clear();
@@ -680,7 +765,14 @@ pub fn export(s: &mut State, tx: &mut Tx) {
 pub fn ask_where(s: &mut State, tx: &mut Tx) {
     let plan = crate::save_plan(s);
     let stem = jobs::next_stem(&plan.folder, &plan.pattern);
-    let mut o = rune::FileDialogOptions { title: "Export".into(), directory: Some(plan.folder.clone()), file_name: Some(format!("{stem}.pdf")), ..Default::default() };
+    let (title, file_name) = match s.export_page_id.filter(|_| s.pages.len() > 1) {
+        Some(id) => {
+            let num = s.pages.iter().position(|p| p.id == id).map_or(1, |i| i + 1);
+            (format!("Export page {num}"), format!("{stem}-p{num}.pdf"))
+        }
+        None => ("Export".into(), format!("{stem}.pdf")),
+    };
+    let mut o = rune::FileDialogOptions { title, directory: Some(plan.folder.clone()), file_name: Some(file_name), ..Default::default() };
     for (name, ext) in jobs::EXPORTS {
         o = o.filter(name, &[ext]);
     }
@@ -689,21 +781,29 @@ pub fn ask_where(s: &mut State, tx: &mut Tx) {
             let format = choice.filter_index.or_else(|| jobs::EXPORTS.iter().position(|(_, e)| choice.path.extension().is_some_and(|x| x.eq_ignore_ascii_case(e)))).unwrap_or(0);
             export_to(s, choice.path, format);
         }
-        Ok(None) => {}
-        Err(e) => s.status = format!("Couldn't open the save dialog: {e}"),
+        Ok(None) => {
+            s.export_page_id = None;
+        }
+        Err(e) => {
+            s.export_page_id = None;
+            s.status = format!("Couldn't open the save dialog: {e}");
+        }
     });
 }
 
-/// Exports every page (all rendered) to `path` in `jobs::EXPORTS[format]`.
+/// Exports targeted pages (all pages, or the single selected page when `s.export_page_id` is set)
+/// to `path` in `jobs::EXPORTS[format]`.
 pub fn export_to(s: &mut State, path: std::path::PathBuf, format: usize) {
     crate::page_state::set_tool(s, CanvasTool::Move);
-    if s.pages.iter().any(|p| p.pending || p.rendered.is_none()) {
+    let single_num = s.export_page_id.and_then(|id| s.pages.iter().position(|p| p.id == id).map(|i| i + 1));
+    let targets = export_targets(s);
+    if targets.is_empty() || targets.iter().any(|p| p.pending || p.rendered.is_none()) {
+        s.export_page_id = None;
         s.status = "A page is still updating. Export when the preview is ready.".into();
         return;
     }
-    let pages = s
-        .pages
-        .iter()
+    let pages: Vec<jobs::ExportPage> = targets
+        .into_iter()
         .map(|p| jobs::ExportPage {
             image: p.image().unwrap(),
             crop: p.crop,
@@ -712,8 +812,13 @@ pub fn export_to(s: &mut State, path: std::path::PathBuf, format: usize) {
             sheet: crate::page_state::pdf_sheet_for(p),
         })
         .collect();
+    let count = pages.len();
+    s.export_page_id = None;
     s.busy = Busy::Saving;
-    s.status = format!("Exporting {} page{}…", s.pages.len(), if s.pages.len() == 1 { "" } else { "s" });
+    s.status = match single_num {
+        Some(num) if s.pages.len() > 1 => format!("Exporting page {num}…"),
+        _ => format!("Exporting {count} page{}…", if count == 1 { "" } else { "s" }),
+    };
     jobs::export(pages, path, format, std::mem::take(&mut s.export_keep));
 }
 

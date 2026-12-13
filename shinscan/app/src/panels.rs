@@ -204,6 +204,21 @@ pub fn pages_panel(s: &State, k: &Kit, left: Option<f32>, stage: f32, height: f3
                     .on_press(|s: &mut State, tx: &mut Tx| doc::open_dialog(s, tx))
                     .build(k)
                     .key("pages-open-files"),
+            )
+            .child(
+                IconButton::new(&icons::EXPORT)
+                    .label("Export selected page")
+                    .shortcut("Ctrl+Shift+E")
+                    .help("Export only the selected page")
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        if doc_page {
+                            doc::export_selected(s, tx);
+                        }
+                    })
+                    .build(k)
+                    .key("export-page")
+                    .disabled(!doc_page)
+                    .opacity(if doc_page { 1.0 } else { 0.35 }),
             );
     }
     let title = if compact {
@@ -718,6 +733,22 @@ pub(crate) fn layout_tab(s: &State, k: &Kit) -> El {
     let mut sheet_body = col().w_full().gap(12.0)
         .child(paper_picker(s, k))
         .child(hint(k, summary).key("layout-summary"));
+    if s.pages.len() > 1 {
+        let cur_name = options::PAPERS[options::paper_index(size)];
+        sheet_body = sheet_body.child(
+            row().w_full().child(
+                Button::new(format!("Apply {cur_name} to all pages"))
+                    .control_size(rune_kit::ControlSize::Small)
+                    .variant(ButtonVariant::Ghost)
+                    .help("Use this output sheet size on every page (keeps each page's Embed or Blend mode)")
+                    .on_press(|s: &mut State| {
+                        edit_page(s, PageEdit::ApplyPaperToAll);
+                    })
+                    .build(k)
+                    .key("apply-paper-all"),
+            ),
+        );
+    }
     if size.is_some() {
         let mode_idx = match o.sheet_mode {
             SheetMode::Embed => 0,

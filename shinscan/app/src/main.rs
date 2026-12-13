@@ -209,6 +209,8 @@ pub struct State {
     pub(crate) text_size: f32,
     /// Info fields chosen to keep in the exported PDF.
     export_keep: Vec<(String, String)>,
+    /// When `Some(id)`, the active Export flow saves only that single page instead of all pages.
+    pub(crate) export_page_id: Option<u64>,
     auto_started: bool,
     /// Index of the active workspace.
     pub(crate) panel_tab: usize,
@@ -312,6 +314,7 @@ fn initial_state() -> State {
         pdf_hidden: std::collections::HashMap::new(),
         text_size: 1.0,
         export_keep: Vec::new(),
+        export_page_id: None,
         auto_started: false,
         panel_tab: 0,
         blanks_left_out: 0,
@@ -911,6 +914,7 @@ fn handle(s: &mut State, e: Event) {
         Event::Processed { id, rev, image, small, result } => {
             let skip = s.panel.get::<bool>(options::SKIP_BLANK).unwrap_or(false);
             let shown_id = doc::shown(s).map(|p| p.id);
+            let binder_paper = doc::binder_paper(s, id);
             let Some(p) = doc::find_mut(s, id) else { return };
             if p.rev != rev {
                 return;
@@ -942,7 +946,7 @@ fn handle(s: &mut State, e: Event) {
                 if let Some(kind) = result.suggested_kind {
                     p.kind = kind;
                     p.auto_detected = true;
-                    p.opts = kind.recipe(p);
+                    p.opts = kind.recipe_in(p, binder_paper);
                     doc::render(s, id);
                     if shown_id == Some(id) {
                         doc::refresh_image(s, true);

@@ -98,8 +98,12 @@ pub fn keys(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
     match (&e.key, ctrl) {
         (Key::Command('p'), true) | (Key::Text(_), true) if is_char(e, 'p') => start_scan(s, true),
         (Key::Enter, true) => start_scan(s, false),
-        (Key::Command('e'), true) | (Key::Text(_), true) if is_char(e, 'e') => doc::export(s, tx),
-        (Key::Command('s'), true) | (Key::Text(_), true) if is_char(e, 's') => doc::export(s, tx),
+        (Key::Command('e'), true) | (Key::Text(_), true) if is_char(e, 'e') => {
+            if e.mods.shift { doc::export_selected(s, tx) } else { doc::export(s, tx) }
+        }
+        (Key::Command('s'), true) | (Key::Text(_), true) if is_char(e, 's') => {
+            if e.mods.shift { doc::export_selected(s, tx) } else { doc::export(s, tx) }
+        }
         (Key::Command('o'), true) | (Key::Text(_), true) if is_char(e, 'o') => doc::open_dialog(s, tx),
         (Key::Command('r'), true) | (Key::Text(_), true) if is_char(e, 'r') => doc::rotate(s, if e.mods.shift { -1 } else { 1 }),
         (Key::Command('d'), true) | (Key::Text(_), true) if is_char(e, 'd') => doc::duplicate_selected(s),
@@ -198,18 +202,83 @@ pub(crate) fn select_workspace(s: &mut State, index: usize) {
     s.panel_tab = index;
 }
 
-pub(crate) fn export_button(s: &State, k: &Kit) -> El {
-    Button::new("Export")
+pub(crate) fn export_button(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+    let main = Button::new("Export")
         .variant(ButtonVariant::Contrast)
         .trailing_with(|c| rune::icon(&icons::EXPORT, sz(14.0)).color(c))
         .shortcut("Ctrl+E")
-        .help("Save the document: one PDF with every page, or a TIFF or PNG per page")
+        .help(if s.pages.len() > 1 {
+            "Export all pages together (or use the menu / Pages header to export one page)"
+        } else {
+            "Save the document: one PDF with every page, or a TIFF or PNG per page"
+        })
         .on_press(|s: &mut State, tx: &mut Tx| doc::export(s, tx))
         .build(k)
         .key("export")
         .h(sz(32.0))
         .radius(sz(9.0))
-        .opacity(if s.pages.is_empty() { 0.5 } else { 1.0 })
+        .opacity(if s.pages.is_empty() { 0.5 } else { 1.0 });
+    if s.pages.len() <= 1 {
+        return main;
+    }
+    let page_num = doc::selected_index(s).map(|i| i + 1);
+    let trigger = Button::new("▾")
+        .variant(ButtonVariant::Neutral)
+        .help("Choose export scope: all pages or only the current page")
+        .on_press(|s: &mut State| {
+            s.menu = if s.menu == OpenMenu::Export { OpenMenu::None } else { OpenMenu::Export };
+        })
+        .build(k)
+        .key("export-scope")
+        .h(sz(32.0))
+        .px(8.0)
+        .radius(sz(9.0));
+    let body = col()
+        .w_full()
+        .gap(6.0)
+        .child(
+            Button::new(format!("Export all {} pages", s.pages.len()))
+                .variant(ButtonVariant::Contrast)
+                .icon(&icons::EXPORT)
+                .shortcut("Ctrl+E")
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.menu = OpenMenu::None;
+                    doc::export(s, tx);
+                })
+                .build(k)
+                .w_full()
+                .key("export-all-menu"),
+        )
+        .child(
+            Button::new(match page_num {
+                Some(n) => format!("Export page {n} only"),
+                None => "Export current page only".into(),
+            })
+            .variant(ButtonVariant::Neutral)
+            .icon(&icons::EXPORT)
+            .shortcut("Ctrl+Shift+E")
+            .disabled(page_num.is_none())
+            .on_press(|s: &mut State, tx: &mut Tx| {
+                s.menu = OpenMenu::None;
+                doc::export_selected(s, tx);
+            })
+            .build(k)
+            .w_full()
+            .key("export-page-menu"),
+        );
+    let scope = Popover::new("export-menu")
+        .width(sz(240.0))
+        .trigger(trigger)
+        .title("Export scope")
+        .open(s.menu == OpenMenu::Export)
+        .on_close(|s: &mut State| {
+            if s.menu == OpenMenu::Export {
+                s.menu = OpenMenu::None;
+            }
+        })
+        .child(body)
+        .build(k, layer);
+    row().gap(4.0).center_y().child(main).child(scope)
 }
 
 /// The scanner choice and the search for scanners.

@@ -100,12 +100,36 @@ impl Kind {
         }
     }
 
+    /// Default PDF/canvas sheet mode for this document type:
+    /// full-page documents blend seamlessly onto white; smaller items (receipts, cards, photos)
+    /// embed at their exact cropped pixel bounds inside the PDF sheet.
+    pub(crate) fn default_sheet_mode(self) -> shinscan_image::SheetMode {
+        match self {
+            Document | Invoice(..) | Text | Faded | Notes | Magazine => shinscan_image::SheetMode::Blend,
+            Raw | Receipt | Terminal | Store | Id | Business | Photo | Postcard => shinscan_image::SheetMode::Embed,
+        }
+    }
+
     pub(crate) fn recipe(self, p: &doc::Page) -> Option<PageOptions> {
+        self.recipe_in(p, None)
+    }
+
+    pub(crate) fn recipe_in(self, p: &doc::Page, binder_paper: Option<(f32, f32)>) -> Option<PageOptions> {
         let prev = p.effective_opts();
         let fed = matches!(p.req.source, shinscan_devices::Source::Adf | shinscan_devices::Source::AdfDuplex);
+        let sheet_mode = if self == Raw { prev.sheet_mode } else { self.default_sheet_mode() };
+        let paper = if prev.paper.is_some() || self == Raw {
+            prev.paper
+        } else if binder_paper.is_some() {
+            binder_paper
+        } else if matches!(self, Document | Text | Faded | Notes | Magazine) {
+            infer_standard_paper(p)
+        } else {
+            None
+        };
         let mut o = PageOptions {
-            paper: prev.paper,
-            sheet_mode: prev.sheet_mode,
+            paper,
+            sheet_mode,
             sheet_orientation: prev.sheet_orientation,
             sheet_align: prev.sheet_align,
             fed,
@@ -144,6 +168,29 @@ impl Kind {
         // Type defaults apply only to controls that the user hasn't edited.
         crate::page_state::preserve_manual(p, &mut o);
         (self != Raw || o.fixes() || o.filters.any() || !p.manual.is_empty()).then_some(o)
+    }
+}
+
+/// Infers A4 or US Letter for a full-page flatbed/feeder document scan whose physical size
+/// matches a standard sheet (e.g. HP OfficeJet 215.9 × 296.9 mm → A4 210 × 297 mm).
+fn infer_standard_paper(p: &doc::Page) -> Option<(f32, f32)> {
+    if p.region.is_some() || p.original.width < 64 || p.original.height < 64 {
+        return None;
+    }
+    let dpi = p.dpi();
+    if !(50.0..=4800.0).contains(&dpi) {
+        return None;
+    }
+    let ppmm = dpi / 25.4;
+    let w_mm = p.original.width as f32 / ppmm;
+    let h_mm = p.original.height as f32 / ppmm;
+    let (short_mm, long_mm) = (w_mm.min(h_mm), w_mm.max(h_mm));
+    if (195.0..=222.0).contains(&short_mm) && (285.0..=315.0).contains(&long_mm) {
+        Some((210.0, 297.0)) // A4
+    } else if (205.0..=225.0).contains(&short_mm) && (268.0..=285.0).contains(&long_mm) {
+        Some((215.9, 279.4)) // Letter
+    } else {
+        None
     }
 }
 
@@ -633,7 +680,7 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
                 .key("reset-type"),
         );
     }
-    if !p.manual.is_empty() {
+    if p.manual.iter().any(|&f| f != crate::page_state::PageField::Paper) {
         kind = kind.child(Button::new("Restore type defaults").variant(ButtonVariant::Neutral)
             .help("Reset manual switches and filters. Keep the output sheet and hand edits.")
             .on_press(|s: &mut State| {
@@ -1161,5 +1208,61 @@ mod tests {
         let img = shinscan_image::Image16 { width: w as u32, height: h as u32, data, srgb: true };
         assert!(!has_meaningful_color(&img, None), "warm cream paper with black ink must NOT trigger false color");
         assert_eq!(classify(&img, dpi, None, shinscan_image::ink(&img)), Some(Text));
+    }
+
+    #[test]
+    fn a4_document_defaults_to_blend_and_subsequent_receipt_inherits_a4_embed() {
+        use crate::page_state::{PageEdit, edit_page};
+        use shinscan_image::SheetMode;
+        let mut s = crate::initial_state();
+        let req = ScanRequest {
+            source: Source::Flatbed,
+            resolution: 150,
+            color_mode: ColorMode::Color,
+            bit_depth: 8,
+            area_mm: None,
+        };
+        // Full A4-ish flatbed scan (216 × 297 mm at 150 dpi = 1276 × 1754 px).
+        let bed = Image16 { width: 1276, height: 1754, data: vec![64000; 1276 * 1754 * 4], srgb: true };
+        let p1 = doc::new_page(&mut s, bed.clone(), req.clone(), "invoice.png".into());
+        let p1_id = p1.id;
+        s.pages.push(p1);
+        doc::select_id(&mut s, p1_id);
+
+        // Standalone receipt in an empty binder stays No frame + Embed.
+        let solo_receipt = Terminal.recipe_in(&s.pages[0], None).unwrap();
+        assert_eq!(solo_receipt.paper, None, "standalone receipt should stay No frame by default");
+        assert_eq!(solo_receipt.sheet_mode, SheetMode::Embed, "receipt should default to Embed mode");
+
+        // Page 1 identified as Document automatically defaults to A4 + Blend!
+        edit_page(&mut s, PageEdit::ApplyKind(Document));
+        let o1 = s.pages[0].effective_opts();
+        assert_eq!(o1.paper, Some((210.0, 297.0)), "A4-sized Document should default to A4 sheet");
+        assert_eq!(o1.sheet_mode, SheetMode::Blend, "Document should default to Blend mode");
+
+        // Page 2 (receipt) added to the A4 binder automatically inherits A4 + Embed!
+        let p2 = doc::new_page(&mut s, bed, req, "receipt.png".into());
+        let p2_id = p2.id;
+        s.pages.push(p2);
+        doc::select_id(&mut s, p2_id);
+        edit_page(&mut s, PageEdit::ApplyKind(Terminal));
+        let o2 = s.pages[1].effective_opts();
+        assert_eq!(o2.paper, Some((210.0, 297.0)), "receipt added to A4 binder should inherit A4");
+        assert_eq!(o2.sheet_mode, SheetMode::Embed, "receipt in A4 binder must keep Embed mode");
+
+        // Manual override protection: explicitly choosing No frame on Page 1 survives a type change.
+        doc::select_id(&mut s, p1_id);
+        edit_page(&mut s, PageEdit::SetPaper(None));
+        edit_page(&mut s, PageEdit::ApplyKind(Text));
+        assert_eq!(s.pages[0].effective_opts().paper, None, "manual No frame choice must survive type change");
+        assert_eq!(s.pages[0].effective_opts().sheet_mode, SheetMode::Blend);
+
+        // ApplyPaperToAll updates every page's sheet size while preserving each page's Blend vs Embed mode.
+        edit_page(&mut s, PageEdit::SetPaper(Some((210.0, 297.0))));
+        edit_page(&mut s, PageEdit::ApplyPaperToAll);
+        assert_eq!(s.pages[0].effective_opts().paper, Some((210.0, 297.0)));
+        assert_eq!(s.pages[0].effective_opts().sheet_mode, SheetMode::Blend);
+        assert_eq!(s.pages[1].effective_opts().paper, Some((210.0, 297.0)));
+        assert_eq!(s.pages[1].effective_opts().sheet_mode, SheetMode::Embed);
     }
 }
