@@ -10,6 +10,8 @@ pub mod escl;
 mod registry;
 pub mod synthetic;
 #[cfg(windows)]
+pub mod twain;
+#[cfg(windows)]
 pub mod wia;
 
 use std::fmt;
@@ -17,7 +19,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 pub use decode::decode;
-pub use registry::{Registry, ScanOutcome};
+pub use registry::{FAILURE_KEPT_SECS, Registry, RouteFailure, ScanOutcome};
 pub use shinscan_image::Image16;
 
 /// How a route reaches a device. Declared in the default ranking order (§5): earlier is
@@ -30,6 +32,8 @@ pub enum Transport {
     EsclUsb,
     /// eSCL over the network.
     EsclNetwork,
+    /// A vendor TWAIN driver, through the `shinscan-twain` helper.
+    Twain,
     /// Windows Image Acquisition.
     Wia,
     /// Built-in test scanner: no hardware.
@@ -37,11 +41,30 @@ pub enum Transport {
 }
 
 impl Transport {
+    pub const ALL: [Transport; 6] = [Transport::Native, Transport::EsclUsb, Transport::EsclNetwork, Transport::Twain, Transport::Wia, Transport::Synthetic];
+
+    /// A stable name for saving (labels may change wording).
+    pub fn key(self) -> &'static str {
+        match self {
+            Transport::Native => "native",
+            Transport::EsclUsb => "escl-usb",
+            Transport::EsclNetwork => "escl-network",
+            Transport::Twain => "twain",
+            Transport::Wia => "wia",
+            Transport::Synthetic => "test",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Transport> {
+        Transport::ALL.into_iter().find(|t| t.key() == key)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Transport::Native => "ShinScan driver",
             Transport::EsclUsb => "eSCL (USB)",
             Transport::EsclNetwork => "eSCL (network)",
+            Transport::Twain => "TWAIN",
             Transport::Wia => "WIA",
             Transport::Synthetic => "Test scanner",
         }
@@ -49,7 +72,7 @@ impl Transport {
 }
 
 /// One way to reach a device.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Route {
     pub transport: Transport,
     /// Backend-specific address: a URL for eSCL, an id for others.
@@ -99,8 +122,8 @@ impl Source {
     pub fn label(self) -> &'static str {
         match self {
             Source::Flatbed => "Flatbed",
-            Source::Adf => "Document feeder",
-            Source::AdfDuplex => "Document feeder (duplex)",
+            Source::Adf => "ADF",
+            Source::AdfDuplex => "ADF (2-sided)",
             Source::Film => "Film / transparency",
         }
     }
@@ -146,6 +169,44 @@ pub struct Capabilities {
 impl Capabilities {
     pub fn source(&self, s: Source) -> Option<&SourceCaps> {
         self.sources.iter().find(|c| c.source == s)
+    }
+
+    /// Whether `req` is within these capabilities (the area is not checked: routes clip it).
+    pub fn allows(&self, req: &ScanRequest) -> bool {
+        self.source(req.source).is_some_and(|s| {
+            s.resolutions.contains(&req.resolution) && s.color_modes.contains(&req.color_mode) && (req.color_mode == ColorMode::BlackWhite || s.bit_depths.contains(&req.bit_depth))
+        })
+    }
+
+    /// Everything any of `all` can do (one device's routes), in the order first seen.
+    pub fn union<'a>(all: impl IntoIterator<Item = &'a Capabilities>) -> Capabilities {
+        fn add<T: PartialEq + Copy>(to: &mut Vec<T>, from: &[T]) {
+            for v in from {
+                if !to.contains(v) {
+                    to.push(*v);
+                }
+            }
+        }
+        let mut out = Capabilities::default();
+        for c in all {
+            for s in &c.sources {
+                match out.sources.iter_mut().find(|o| o.source == s.source) {
+                    Some(o) => {
+                        add(&mut o.resolutions, &s.resolutions);
+                        add(&mut o.color_modes, &s.color_modes);
+                        add(&mut o.bit_depths, &s.bit_depths);
+                        o.max_area_mm = (o.max_area_mm.0.max(s.max_area_mm.0), o.max_area_mm.1.max(s.max_area_mm.1));
+                        o.infrared |= s.infrared;
+                    }
+                    None => out.sources.push(s.clone()),
+                }
+            }
+        }
+        for s in &mut out.sources {
+            s.resolutions.sort();
+            s.bit_depths.sort();
+        }
+        out
     }
 }
 

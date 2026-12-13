@@ -1,0 +1,261 @@
+{
+  "$description": "ShinScan header D (top bar with the workspace bar), dark theme. W3C Design Tokens (DTCG) format. Spec: header-d.md. Values in px unless noted.",
+  "color": {
+    "$type": "color",
+    "bg": {
+      "base": {
+        "$value": "#0b0b0c",
+        "$description": "Top bar background (kit bg_base)"
+      },
+      "deep": {
+        "$value": "#121214",
+        "$description": "Workspace bar fill (kit bg_deep)"
+      }
+    },
+    "border": {
+      "muted": {
+        "$value": "#232327",
+        "$description": "Workspace bar border (kit border_muted)"
+      },
+      "divider": {
+        "$value": "#2a2a2e",
+        "$description": "Dividers between Scan, tabs and Export"
+      }
+    },
+    "text": {
+      "base": {
+        "$value": "#fafafa",
+        "$description": "App name, selected tab"
+      },
+      "muted": {
+        "$value": "#a1a1aa",
+        "$description": "Tab, not selected"
+      }
+    },
+    "accent": {
+      "base": {
+        "$value": "#3b82f6",
+        "$description": "Scan accent and focus ring (kit border_focus)"
+      }
+    },
+    "scan": {
+      "fill": {
+        "$value": "#192438",
+        "$description": "Scan not selected: accent at 16% over bg.deep (see-through tint)"
+      },
+      "fillHover": {
+        "$value": "#1d2f4f",
+        "$description": "Scan not selected, hover: accent at 26%"
+      },
+      "text": {
+        "$value": "#bfdbfe",
+        "$description": "Scan not selected: label and icon (10.9:1)"
+      },
+      "fillSelected": {
+        "$value": "#2563eb",
+        "$description": "Selected workspace, shared by all four tabs"
+      },
+      "fillSelectedHover": {
+        "$value": "#1d4ed8"
+      },
+      "ringSelected": {
+        "$value": "{color.scan.fillSelected}"
+      },
+      "textSelected": {
+        "$value": "#ffffff"
+      }
+    },
+    "tab": {
+      "text": {
+        "$value": "{color.text.muted}"
+      },
+      "fillSelected": {
+        "$value": "{color.scan.fillSelected}"
+      },
+      "fillSelectedHover": {
+        "$value": "{color.scan.fillSelectedHover}"
+      },
+      "textSelected": {
+        "$value": "{color.scan.textSelected}"
+      }
+    },
+    "export": {
+      "fill": {
+        "$value": "#fafafa"
+      },
+      "text": {
+        "$value": "#09090b"
+      }
+    }
+  },
+  "dimension": {
+    "$type": "dimension",
+    "topBar": {
+      "height": {
+        "$value": "56px"
+      },
+      "paddingX": {
+        "$value": "14px"
+      },
+      "logoSize": {
+        "$value": "26px"
+      },
+      "logoGap": {
+        "$value": "10px"
+      }
+    },
+    "workspaceBar": {
+      "padding": {
+        "$value": "4px"
+      },
+      "gap": {
+        "$value": "2px"
+      },
+      "radius": {
+        "$value": "20px"
+      },
+      "borderWidth": {
+        "$value": "1px"
+      }
+    },
+    "control": {
+      "height": {
+        "$value": "32px",
+        "$description": "Scan, tabs and Export"
+      },
+      "radius": {
+        "$value": "16px"
+      },
+      "tabPaddingX": {
+        "$value": "14px"
+      },
+      "scanPaddingLeft": {
+        "$value": "12px"
+      },
+      "scanPaddingRight": {
+        "$value": "14px"
+      },
+      "iconGap": {
+        "$value": "7px"
+      },
+      "scanIconSize": {
+        "$value": "15px"
+      },
+      "exportIconSize": {
+        "$value": "14px"
+      }
+    },
+    "divider": {
+      "width": {
+        "$value": "1px"
+      },
+      "height": {
+        "$value": "18px"
+      },
+      "marginX": {
+        "$value": "6px"
+      }
+    },
+    "focusRing": {
+      "width": {
+        "$value": "2px"
+      },
+      "offset": {
+        "$value": "2px"
+      }
+    }
+  },
+  "typography": {
+    "$type": "typography",
+    "label": {
+      "$value": {
+        "fontFamily": "Inter, system-ui, sans-serif",
+        "fontSize": "14px",
+        "fontWeight": 500,
+        "lineHeight": 1.2
+      }
+    },
+    "labelSelected": {
+      "$value": {
+        "fontFamily": "Inter, system-ui, sans-serif",
+        "fontSize": "14px",
+        "fontWeight": 500,
+        "lineHeight": 1.2
+      },
+      "$description": "Same as label: a heavier selected label is wider and moves the centred bar on every click"
+    },
+    "appName": {
+      "$value": {
+        "fontFamily": "Inter, system-ui, sans-serif",
+        "fontSize": "16px",
+        "fontWeight": 600,
+        "lineHeight": 1.2
+      }
+    }
+  },
+  "number": {
+    "$type": "number",
+    "exportDisabledOpacity": {
+      "$value": 0.5,
+      "$description": "Export when the document has no pages"
+    },
+    "scanTintAlpha": {
+      "$value": 0.16
+    },
+    "scanTintAlphaHover": {
+      "$value": 0.26
+    },
+    "scanTintAlphaSelected": {
+      "$value": 0.3
+    },
+    "scanTintAlphaSelectedHover": {
+      "$value": 0.36
+    }
+  },
+  "content": {
+    "$description": "Not DTCG tokens: the bar's labels and behaviour, for agents building it.",
+    "workspaces": [
+      {
+        "id": 0,
+        "label": "Scan",
+        "role": "tab",
+        "kind": "start",
+        "help": "Scanner, source and quality. Ctrl+Enter scans from any workspace"
+      },
+      {
+        "id": 1,
+        "label": "Crop and rotate",
+        "role": "tab",
+        "kind": "adjust",
+        "help": "Page size, turning, straightening and cropping"
+      },
+      {
+        "id": 2,
+        "label": "Clean up",
+        "role": "tab",
+        "kind": "adjust",
+        "help": "Whiter paper, specks, stains, grain and sharpening"
+      },
+      {
+        "id": 3,
+        "label": "Light and color",
+        "role": "tab",
+        "kind": "adjust",
+        "help": "Levels, color, tone and curve of the shown page"
+      }
+    ],
+    "export": {
+      "label": "Export",
+      "role": "button",
+      "kind": "end",
+      "shortcut": "Ctrl+E",
+      "help": "Save the document: one PDF with every page, or a TIFF or PNG per page"
+    },
+    "shortcuts": {
+      "scanFromAnywhere": "Ctrl+Enter",
+      "export": "Ctrl+E",
+      "cancelScan": "Esc"
+    },
+    "afterScan": "Select workspace 1 (Crop and rotate)"
+  }
+}

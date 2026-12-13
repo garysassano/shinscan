@@ -1,0 +1,202 @@
+//! Redaction (DESIGN §7b tool rail): drag boxes over what must not be shared (an account number,
+//! a name, a signature). Each box is part of the page's recipe (`Page.redactions`, page
+//! fractions) and is **burned into the pixels** of the page that shows and exports, after the
+//! marks are healed: an export holds solid black there and nothing of what was under it. The
+//! original scan kept on disk is not redacted; the bar says so.
+//!
+//! The Adjust tab lists a page's boxes (`list`): size and place in millimetres, a button to take
+//! each back, and the box outlined on the page while its row is hovered.
+
+use rune::{Drag, El, Phase, col, el::el, row, text};
+use rune_kit::{Button, ButtonVariant, IconButton, Kit, glyphs};
+
+use crate::{State, doc};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Redact {
+    /// The box being drawn, from the press to the pointer, in canvas points.
+    drawing: Option<([f32; 2], [f32; 2])>,
+}
+
+pub fn begin(s: &mut State) {
+    if doc::shown(s).is_none_or(|p| p.rendered.is_none()) {
+        return;
+    }
+    crate::crop::commit(s);
+    crate::brush::end(s);
+    s.sampler = None;
+    if s.before {
+        s.before = false;
+        doc::refresh_image(s, false);
+    }
+    s.redact = Some(Redact { drawing: None });
+}
+
+pub fn end(s: &mut State) {
+    s.redact = None;
+}
+
+pub fn toggle(s: &mut State) {
+    if s.redact.is_some() { end(s) } else { begin(s) }
+}
+
+pub fn drag(s: &mut State, d: &Drag) {
+    let Some(r) = &mut s.redact else { return };
+    let p = [d.x, d.y];
+    match d.phase {
+        Phase::Down => r.drawing = Some((p, p)),
+        Phase::Move => {
+            if let Some((a, _)) = r.drawing {
+                r.drawing = Some((a, p));
+            }
+        }
+        _ => {
+            let drawn = r.drawing.take();
+            if let Some((a, b)) = drawn.filter(|_| !d.cancelled()) {
+                // A click, or a box under 3 points, is not a redaction.
+                if (a[0] - b[0]).abs() >= 3.0 && (a[1] - b[1]).abs() >= 3.0 {
+                    add(s, a, b);
+                }
+            }
+        }
+    }
+}
+
+fn add(s: &mut State, a: [f32; 2], b: [f32; 2]) {
+    let (Some(p0), Some(p1)) = (crate::brush::to_page(s, a), crate::brush::to_page(s, b)) else { return };
+    let rect = [p0[0].min(p1[0]).clamp(0.0, 1.0), p0[1].min(p1[1]).clamp(0.0, 1.0), p0[0].max(p1[0]).clamp(0.0, 1.0), p0[1].max(p1[1]).clamp(0.0, 1.0)];
+    if rect[2] <= rect[0] || rect[3] <= rect[1] {
+        return;
+    }
+    let Some(p) = doc::shown_mut(s) else { return };
+    p.redactions.push(rect);
+    doc::remark(p);
+    let n = p.redactions.len();
+    doc::refresh_image(s, false);
+    s.status = format!("{n} area{} blacked out on this page, burned into what you export. Ctrl+Z takes the last one back.", if n == 1 { "" } else { "s" });
+}
+
+/// Takes the last box back (Ctrl+Z while the tool is out). Whether there was one.
+pub fn undo(s: &mut State) -> bool {
+    let Some(p) = doc::shown_mut(s) else { return false };
+    if p.redactions.pop().is_none() {
+        return false;
+    }
+    doc::remark(p);
+    doc::refresh_image(s, false);
+    true
+}
+
+pub fn clear(s: &mut State) {
+    let Some(p) = doc::shown_mut(s) else { return };
+    p.redactions.clear();
+    doc::remark(p);
+    doc::refresh_image(s, false);
+}
+
+/// Takes box `i` back.
+fn remove(s: &mut State, i: usize) {
+    let Some(p) = doc::shown_mut(s) else { return };
+    if i >= p.redactions.len() {
+        return;
+    }
+    p.redactions.remove(i);
+    doc::remark(p);
+    s.redaction_hover = None;
+    doc::refresh_image(s, false);
+    s.status = "Redaction taken back: what was under it shows again.".into();
+}
+
+/// The box being drawn (black, as it will be), or the listed box being pointed at, in a red
+/// outline.
+pub fn overlay(s: &State) -> Option<El> {
+    let red = rune::color::hex("#ff4050").unwrap_or(rune::Color::WHITE);
+    let frame = || el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).inert().clip_x().clip_y();
+    if let Some((a, b)) = s.redact.and_then(|r| r.drawing) {
+        let (x, y) = (a[0].min(b[0]), a[1].min(b[1]));
+        let (w, h) = ((a[0] - b[0]).abs(), (a[1] - b[1]).abs());
+        return Some(frame().child(el().absolute(x, y).w(w).h(h).fill(rune::Color::BLACK.alpha(0.85)).border(1.5, red)));
+    }
+    let i = s.redaction_hover?;
+    let r = *doc::shown(s)?.redactions.get(i)?;
+    let (a, b) = (crate::brush::to_screen(s, [r[0], r[1]])?, crate::brush::to_screen(s, [r[2], r[3]])?);
+    Some(frame().child(el().absolute(a[0] - 3.0, a[1] - 3.0).w(b[0] - a[0] + 6.0).h(b[1] - a[1] + 6.0).radius(3.0).border(2.0, red)))
+}
+
+/// The page's boxes, for the Adjust tab; `None` when it has none.
+pub fn list(s: &State, k: &Kit) -> Option<El> {
+    let p = doc::shown(s)?;
+    if p.redactions.is_empty() {
+        return None;
+    }
+    let (w, h) = p.rendered.as_ref().map_or((0, 0), |r| (r.width, r.height));
+    let mm = |f: f32, n: u32| f * n as f32 / p.dpi() * 25.4;
+    let mut c = col().w_full().gap(2.0).role("list").label("Redactions");
+    for (i, r) in p.redactions.iter().enumerate() {
+        let (bw, bh, x, y) = (mm(r[2] - r[0], w).round(), mm(r[3] - r[1], h).round(), mm(r[0], w).round(), mm(r[1], h).round());
+        let words = format!("{bw} × {bh} mm · at {x}, {y} mm");
+        let spoken = format!("Redaction {}: {bw} by {bh} millimetres, {x} from the left, {y} down", i + 1);
+        let hot = s.redaction_hover == Some(i);
+        c = c.child(
+            row()
+                .key(format!("redaction-{i}"))
+                .w_full()
+                .gap(8.0)
+                .px(6.0)
+                .py(2.0)
+                .center_y()
+                .radius(6.0)
+                .fill(if hot { k.c.bg_deep } else { rune::Color::TRANSPARENT })
+                .role("listitem")
+                .label(spoken)
+                .on_hover_change(move |s: &mut State, inside: bool, _: &mut rune::Tx| {
+                    if inside {
+                        s.redaction_hover = Some(i);
+                    } else if s.redaction_hover == Some(i) {
+                        s.redaction_hover = None;
+                    }
+                })
+                .child(el().w(10.0).h(10.0).radius(2.0).fill(rune::Color::BLACK).border(1.0, if hot { rune::color::hex("#ff4050").unwrap_or(k.c.text_muted) } else { k.c.text_muted }))
+                .child(text(words).a11y_hidden().font(k.ty.text_small).color(k.c.text_base).truncate().grow(1.0).min_w(0.0))
+                .child(IconButton::new(&glyphs::CLOSE).label("Take this redaction back").on_press(move |s: &mut State| remove(s, i)).build(k)),
+        );
+    }
+    Some(
+        col()
+            .w_full()
+            .gap(6.0)
+            .child(c)
+            .child(crate::ui::hint(k, "Black in every export of this page; the kept original is not redacted. Point at one to see it on the page.")),
+    )
+}
+
+/// Undo, Clear all and Done, with what redaction does and doesn't cover.
+pub fn bar(s: &State, k: &Kit, available: f32) -> Option<El> {
+    let narrow = available < crate::ui::sz(215.0);
+    s.redact?;
+    let n = doc::shown(s).map_or(0, |p| p.redactions.len());
+    Some(
+        row().pin(None, Some(12.0), None, None).w_full().justify_center().child(
+            row()
+                .gap(6.0)
+                .padding(6.0)
+                .center_y()
+                .radius(10.0)
+                .fill(k.c.bg_base)
+                .border(1.0, k.c.border_base)
+                .role("toolbar")
+                .label("Redact")
+                .help("Drag to black out an area. Exports are redacted. The saved original is unchanged.")
+                .children((available >= crate::ui::sz(525.0)).then(|| text("Redacts exports only. The original stays intact.")
+                    .font(k.ty.text_small).color(k.c.text_muted).px(6.0)))
+                .child(Button::new("Undo").control_size(rune_kit::ControlSize::Small).variant(ButtonVariant::Ghost).shortcut("Ctrl+Z").disabled(n == 0).help("Take the last box back").on_press(|s: &mut State| {
+                    undo(s);
+                }).build(k))
+                .child(if narrow {
+                    IconButton::new(&crate::icons::TRASH).label("Clear all").disabled(n == 0)
+                        .help("Take back every box on this page").on_press(clear).build(k)
+                } else { Button::new("Clear all").variant(ButtonVariant::Ghost).disabled(n == 0).help("Take back every box on this page").on_press(clear).build(k) })
+                .child(Button::new("Done").variant(ButtonVariant::Submit).shortcut("Esc").on_press(end).build(k)),
+        ),
+    )
+}

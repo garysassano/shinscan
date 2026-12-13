@@ -23,6 +23,51 @@ pub struct Cleanup {
     pub black: f32,
 }
 
+/// How hard clean-up works: how far paper is pushed to white and ink to black, and how large a
+/// mark counts as dust.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize)]
+pub enum Strength {
+    /// Keeps paper texture, pencil and light greys: only near-white paper becomes white, ink is
+    /// darkened halfway, and only tiny specks (0.2 mm²) are removed.
+    Gentle,
+    /// Paper white, the darkest ink black, specks up to 0.5 mm² removed.
+    #[default]
+    Normal,
+    /// For poor copies and faxes: light greys become white, ink a little lighter than the darkest
+    /// becomes black too (bolder text), marks up to 1.2 mm² removed.
+    Strong,
+}
+
+impl Strength {
+    /// Paper brightness (of the local paper level) from which everything is white.
+    fn white(self) -> f32 {
+        match self {
+            Strength::Gentle => 0.985,
+            Strength::Normal => 0.94,
+            Strength::Strong => 0.86,
+        }
+    }
+
+    /// The level that becomes black, from the darkest ink found.
+    fn black(self, darkest: f32) -> f32 {
+        match self {
+            Strength::Gentle => darkest * 0.5,
+            Strength::Normal => darkest,
+            Strength::Strong => (darkest + 0.12).min(self.white() - 0.3),
+        }
+    }
+
+    /// Largest mark removed as dust, in mm², and how near (mm) larger ink keeps a mark.
+    fn speck(self) -> (f32, f32) {
+        match self {
+            Strength::Gentle => (0.2, 1.5),
+            Strength::Normal => (0.5, 1.2),
+            Strength::Strong => (1.2, 0.8),
+        }
+    }
+}
+
 /// What a page holds, judged against its own paper.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Ink {
@@ -78,6 +123,11 @@ pub fn clean_document(img: &mut Image16) -> Option<Cleanup> {
 /// faintest ink still found becomes black, instead of only ink darker than 60% of the paper.
 /// Only for pages known to hold faint print, not show-through (see [`ink`]).
 pub fn clean_document_with(img: &mut Image16, faded: bool) -> Option<Cleanup> {
+    clean_document_at(img, faded, Strength::Normal)
+}
+
+/// [`clean_document_with`] at a chosen [`Strength`].
+pub fn clean_document_at(img: &mut Image16, faded: bool, strength: Strength) -> Option<Cleanup> {
     let (fw, fh) = (img.width as usize, img.height as usize);
     if fw < 64 || fh < 64 {
         return None;
@@ -143,9 +193,9 @@ pub fn clean_document_with(img: &mut Image16, faded: bool) -> Option<Cleanup> {
     let darkest = flat[..=k].iter().sum::<f32>() / (k + 1) as f32;
     // Only if there is real ink; a blank page keeps its (white) self.
     // Faded print: anything clearly darker than paper noise counts as ink.
-    let black = if darkest < if faded { 0.92 } else { 0.6 } { darkest.max(0.0) } else { 0.0 };
+    let black = if darkest < if faded { 0.92 } else { 0.6 } { strength.black(darkest.max(0.0)) } else { 0.0 };
     // Paper noise and faint marks above this become clean white.
-    const WHITE: f32 = 0.94;
+    let white = strength.white();
 
     let data = &mut img.data;
     data.par_chunks_mut(fw * 4).enumerate().for_each(|(y, row)| {
@@ -160,7 +210,7 @@ pub fn clean_document_with(img: &mut Image16, faded: bool) -> Option<Cleanup> {
                 let b = |xx: usize, yy: usize| bg[yy * w + xx][c];
                 let level = (b(x0, y0) * (1.0 - tx) + b(x1, y0) * tx) * (1.0 - ty) + (b(x0, y1) * (1.0 - tx) + b(x1, y1) * tx) * ty;
                 let v = row[x * 4 + c] as f32 / 65535.0 / level.max(1e-3);
-                let out = ((v - black) / (WHITE - black)).clamp(0.0, 1.0);
+                let out = ((v - black) / (white - black)).clamp(0.0, 1.0);
                 row[x * 4 + c] = (out * 65535.0).round() as u16;
             }
         }
@@ -288,10 +338,16 @@ fn paper_rgb(img: &Image16) -> [u16; 3] {
 /// 1.2 mm, so dots on letters and full stops next to words stay. Run after
 /// [`clean_document`] (paper is then white). Returns how many marks were removed.
 pub fn remove_specks(img: &mut Image16, dpi: f32) -> usize {
+    remove_specks_at(img, dpi, Strength::Normal)
+}
+
+/// [`remove_specks`] at a chosen [`Strength`] (the largest mark and the distance to text).
+pub fn remove_specks_at(img: &mut Image16, dpi: f32, strength: Strength) -> usize {
     let (w, h) = (img.width as usize, img.height as usize);
     let ppmm = dpi / 25.4;
-    let max_area = (0.5 * ppmm * ppmm).max(2.0) as usize;
-    let reach = (1.2 * ppmm).ceil().max(2.0) as usize;
+    let (area_mm2, reach_mm) = strength.speck();
+    let max_area = (area_mm2 * ppmm * ppmm).max(2.0) as usize;
+    let reach = (reach_mm * ppmm).ceil().max(2.0) as usize;
     let paper = paper_level(img);
     let lum = |p: &[u16]| (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0;
     let ink: Vec<bool> = img.data.par_chunks(4).map(|p| lum(p) < paper * 0.55).collect();
@@ -635,6 +691,21 @@ pub fn place_on_paper(img: &mut Image16, dpi: f32, paper_mm: (f32, f32), item: O
 /// window starts centred instead of at the glass corner, and still moves only as far as needed
 /// to keep every printed mark.
 pub fn place_on_paper_fed(img: &mut Image16, dpi: f32, paper_mm: (f32, f32), item: Option<[usize; 4]>, fed: bool) -> Placement {
+    place(img, dpi, paper_mm, item, fed, false)
+}
+
+/// Keep the entire detected outline, even if its ink spans most of the sheet.
+pub fn place_fitted(img: &mut Image16, dpi: f32, paper_mm: (f32, f32)) -> Placement {
+    let full = [0, 0, img.width as usize, img.height as usize];
+    // A card can lie either way around. Only turn the output if it cannot
+    // accommodate the item in portrait and it fits in landscape.
+    let (w, h) = paper_mm;
+    let px = |mm: f32| (mm / 25.4 * dpi).round() as u32;
+    let paper_mm = if img.width > px(w) && img.width <= px(h) && img.height <= px(w) { (h, w) } else { paper_mm };
+    place(img, dpi, paper_mm, Some(full), false, true)
+}
+
+fn place(img: &mut Image16, dpi: f32, paper_mm: (f32, f32), item: Option<[usize; 4]>, fed: bool, fitted: bool) -> Placement {
     let ppmm = dpi / 25.4;
     let (fw, fh) = (img.width as usize, img.height as usize);
     // An image that doesn't fit the sheet is the whole glass (edges found were the scanner's
@@ -656,7 +727,7 @@ pub fn place_on_paper_fed(img: &mut Image16, dpi: f32, paper_mm: (f32, f32), ite
     // A full page (the printing spans most of the sheet) scanned on a larger glass: frame a
     // sheet-sized window over the scan, starting at the glass corner the page lies against and
     // moving only as far as needed to keep every printed mark. Small items are centred instead.
-    let content = content_bounds(img, dpi);
+    let content = if fitted { None } else { content_bounds(img, dpi) };
     // A fed sheet is a whole sheet: its layout stays as printed (a lone note is not an "item"
     // to centre), so it is always framed, even when blank.
     let page_sized = fed || content.is_some_and(|[a, b, c, d]| (c - a) * 100 >= pw * 70 || (d - b) * 100 >= ph * 70);

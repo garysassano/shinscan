@@ -2,8 +2,14 @@
 //! that develop the image and build its histogram on the GPU, and the CPU mirror of the same
 //! maths for saving full-resolution output. No UI or wgpu dependency.
 
+mod curve;
 mod develop;
 pub mod document;
+mod filters;
+mod items;
+mod profile;
+pub use profile::{ItemProfile, deepen_receipt, fit_profile, fit_scan};
+mod marks;
 mod io;
 pub mod orient;
 pub mod page;
@@ -11,8 +17,12 @@ pub mod sampler;
 
 pub use sampler::auto as auto_levels;
 pub use develop::{develop_pre_levels, develop_px, develop_rgb16, histogram};
-pub use io::{PdfPage, save_pdf, save_pdf_pages, save_png8, save_tiff16};
-pub use document::{Cleanup, Ink, ItemEdges, Placement, center_content, clean_document, clean_document_with, place_on_paper_fed, content_bounds, find_item, place_on_paper, ink, keep_printing, remove_specks, remove_stains};
+pub use io::{JPEG_QUALITY, PdfPage, save_jpeg, save_pdf, save_pdf_pages, save_pdf_pages_with_info, save_png8, save_png8_dpi, save_tiff16, save_tiff16_dpi};
+pub use document::{Cleanup, Ink, ItemEdges, Placement, Strength, center_content, clean_document, clean_document_at, clean_document_with, remove_specks_at, place_on_paper_fed, content_bounds, find_item, place_on_paper, ink, keep_printing, remove_specks, remove_stains};
+pub use curve::{CURVE_MAX, Curve};
+pub use filters::{Filters, apply_filters};
+pub use items::{Item, cut_item, find_items, item_corners, suggest_area};
+pub use marks::{Mark, apply_marks, burn_boxes};
 pub use orient::{Upright, upright};
 pub use page::{PageFit, PageOptions, find_page, find_page_with, straighten};
 
@@ -56,6 +66,39 @@ impl Image16 {
             return [1.0; 3];
         }
         [(acc[0] / n) as f32, (acc[1] / n) as f32, (acc[2] / n) as f32]
+    }
+}
+
+/// A hand crop: left, top, right, bottom as fractions (0–1) of the page it was drawn on.
+pub type CropRect = [f32; 4];
+
+/// The pixel rectangle a crop covers on a `w`×`h` image: at least one pixel, inside the image.
+pub fn crop_pixels(f: CropRect, w: u32, h: u32) -> [u32; 4] {
+    let px = |v: f32, n: u32| (v.clamp(0.0, 1.0) * n as f32).round() as u32;
+    let (x0, y0) = (px(f[0], w).min(w - 1), px(f[1], h).min(h - 1));
+    let (x1, y1) = (px(f[2], w).clamp(x0 + 1, w), px(f[3], h).clamp(y0 + 1, h));
+    [x0, y0, x1, y1]
+}
+
+/// The part of `img` a crop keeps (pixels copied, never resampled).
+pub fn crop_fraction(img: &Image16, f: CropRect) -> Image16 {
+    let [x0, y0, x1, y1] = crop_pixels(f, img.width, img.height);
+    let (w, sw) = ((x1 - x0) as usize, img.width as usize);
+    let mut data = Vec::with_capacity(w * (y1 - y0) as usize * 4);
+    for y in y0 as usize..y1 as usize {
+        data.extend_from_slice(&img.data[(y * sw + x0 as usize) * 4..(y * sw + x1 as usize) * 4]);
+    }
+    Image16 { width: w as u32, height: y1 - y0, data, srgb: img.srgb }
+}
+
+/// The same crop after the page turns `quarters` × 90° clockwise (as [`rotate_quarters`]).
+pub fn turn_crop(f: CropRect, quarters: i32) -> CropRect {
+    let [l, t, r, b] = f;
+    match quarters.rem_euclid(4) {
+        1 => [1.0 - b, l, 1.0 - t, r],
+        2 => [1.0 - r, 1.0 - b, 1.0 - l, 1.0 - t],
+        3 => [t, 1.0 - r, b, 1.0 - l],
+        _ => f,
     }
 }
 
@@ -226,6 +269,7 @@ pub fn synthetic_negative(width: u32, height: u32) -> Image16 {
 
 /// Tone controls the user changes.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(serde::Serialize)]
 pub struct Tone {
     pub invert: bool,
     pub base: [f32; 3],
@@ -239,11 +283,17 @@ pub struct Tone {
     pub srgb_input: bool,
     /// Per-channel levels, set by the white/grey/black samplers (applied before the sliders).
     pub levels: Levels,
+    /// Red, green and blue curves, each on its own channel, before [`Self::curve`] (as
+    /// Photoshop's channel curves come before its RGB curve).
+    pub channel_curves: [Curve; 3],
+    /// The tone curve, applied last to all three channels.
+    pub curve: Curve,
 }
 
 /// Per-channel black point, white point and gamma, on display-encoded values (like
 /// Photoshop's Curves/Levels per channel). See [`sampler`].
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(serde::Serialize)]
 pub struct Levels {
     pub black: [f32; 3],
     pub white: [f32; 3],
@@ -274,6 +324,8 @@ impl Default for Tone {
             exposure: 0.0,
             srgb_input: false,
             levels: Levels::default(),
+            channel_curves: [Curve::default(); 3],
+            curve: Curve::default(),
         }
     }
 }
@@ -314,9 +366,10 @@ impl View {
     }
 }
 
-/// Uniform block shared by every shader. Six vec4s, 96 bytes; keep in sync with `COMMON`.
+/// Uniform block shared by every shader: nine vec4s and the 16-point curve, 400 bytes; keep in
+/// sync with `COMMON`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Params {
     /// Where to draw in the pass's target, in pixels: x, y, w, h.
     pub rect: [f32; 4],
@@ -333,7 +386,20 @@ pub struct Params {
     /// Per-channel levels: black rgb, white rgb, gamma rgb (w unused).
     pub lv_black: [f32; 4],
     pub lv_white: [f32; 4],
+    /// Gamma rgb, and the number of tone-curve points in w.
     pub lv_gamma: [f32; 4],
+    /// Tone-curve points: x, y, tangent, unused ([`Curve::packed`]).
+    pub curve: [[f32; 4]; CURVE_MAX],
+    /// Point counts of the red, green and blue curves (w unused).
+    pub curve_n: [f32; 4],
+    /// The red, green and blue curves' points, `CURVE_MAX` each, packed as `curve`.
+    pub curve_rgb: [[f32; 4]; CURVE_MAX * 3],
+}
+
+impl Default for Params {
+    fn default() -> Self {
+        bytemuck::Zeroable::zeroed()
+    }
 }
 
 pub const HIST_STRIDE: u32 = 4;
@@ -351,7 +417,19 @@ impl Params {
             misc: [tone.dmax, HIST_STRIDE as f32, if tone.srgb_input { 1.0 } else { 0.0 }, 0.0],
             lv_black: [tone.levels.black[0], tone.levels.black[1], tone.levels.black[2], 0.0],
             lv_white: [tone.levels.white[0], tone.levels.white[1], tone.levels.white[2], 0.0],
-            lv_gamma: [tone.levels.gamma[0], tone.levels.gamma[1], tone.levels.gamma[2], 0.0],
+            lv_gamma: [tone.levels.gamma[0], tone.levels.gamma[1], tone.levels.gamma[2], tone.curve.packed().1],
+            curve: tone.curve.packed().0,
+            curve_n: {
+                let n = |c: usize| tone.channel_curves[c].packed().1;
+                [n(0), n(1), n(2), 0.0]
+            },
+            curve_rgb: {
+                let mut all = [[0.0; 4]; CURVE_MAX * 3];
+                for c in 0..3 {
+                    all[c * CURVE_MAX..(c + 1) * CURVE_MAX].copy_from_slice(&tone.channel_curves[c].packed().0);
+                }
+                all
+            },
         }
     }
     /// The grey drawn around the image (display-encoded 0..1).
@@ -391,6 +469,32 @@ pub fn hist_draw_wgsl() -> String {
 /// Rows per upload chunk so one staging copy stays under ~64 MB.
 pub fn upload_rows(width: u32) -> u32 {
     ((64u64 << 20) / (width as u64 * 8)).max(1) as u32
+}
+
+/// Three small test prints on a white lid, turned a little as hands lay them (the test
+/// scanner's "photos" scene, for multi-crop): `width`×`height` pixels at `dpi`.
+pub fn synthetic_photos(width: u32, height: u32, dpi: f32) -> Image16 {
+    let mm = dpi / 25.4;
+    // Centre and size in mm, angle clockwise.
+    let placed = [([60.0f32, 55.0f32], [90.0f32, 60.0f32], 4.0f32), ([158.0, 70.0], [50.0, 75.0], -8.0), ([100.0, 190.0], [120.0, 80.0], 0.0)];
+    let prints: Vec<Image16> = placed.iter().map(|(_, s, _)| synthetic_print((s[0] * mm).max(1.0) as u32, (s[1] * mm).max(1.0) as u32)).collect();
+    let lid = (0.86f32 * 65535.0) as u16; // linear, as the print
+    let mut data = vec![0u16; width as usize * height as usize * 4];
+    data.par_chunks_mut(width as usize * 4).enumerate().for_each(|(y, row)| {
+        for x in 0..width as usize {
+            let o = &mut row[x * 4..x * 4 + 4];
+            o.copy_from_slice(&[lid, lid, lid, 65535]);
+            for ((c, s, a), p) in placed.iter().zip(&prints) {
+                let r = a.to_radians();
+                let (dx, dy) = (x as f32 + 0.5 - c[0] * mm, y as f32 + 0.5 - c[1] * mm);
+                let (u, v) = (dx * r.cos() + dy * r.sin() + s[0] * mm / 2.0, -dx * r.sin() + dy * r.cos() + s[1] * mm / 2.0);
+                if u >= 0.0 && v >= 0.0 && (u as u32) < p.width && (v as u32) < p.height {
+                    o.copy_from_slice(&p.data[(v as usize * p.width as usize + u as usize) * 4..][..4]);
+                }
+            }
+        }
+    });
+    Image16 { width, height, data, srgb: false }
 }
 
 /// A synthetic reflective print (positive): the same test scene, stored as linear values the

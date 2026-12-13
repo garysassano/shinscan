@@ -6,16 +6,34 @@
 //!
 //! `SHINSCAN_DEMO=1` opens with a preview from the built-in test scanner already loaded, so a
 //! headless `--snap` shows the whole window working; `SHINSCAN_DEMO=device` does the same with
-//! the first real scanner found (it really scans); `SHINSCAN_DEMO=live` shows the test
-//! scanner's page half read, as the live view draws it mid-scan.
+//! the first real scanner found (it really scans); `SHINSCAN_DEMO=preview` loads the test
+//! scan as the preview instead of a page; `SHINSCAN_DEMO=live` shows the test
+//! scanner's page half read, as the live view draws it mid-scan; `SHINSCAN_DEMO=glass` is `1`
+//! with the test scanner's glass (a printed page) instead of its film, so the paper settings
+//! show (used by `tools/ui-test.ps1`).
 
 mod doc;
 mod gpu;
 mod icons;
 mod jobs;
 mod options;
+mod page_state;
+mod brush;
+mod multi;
+mod area_hint;
+mod hidden;
+mod identify;
+mod levels;
+mod purposes;
+mod window_frame;
+mod crop;
+mod curves;
 mod panels;
+mod redact;
+mod pdf;
+mod prefs;
 mod ui;
+mod workspace;
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -32,8 +50,21 @@ use shinscan_settings::{Lens, SettingsPanel};
 use jobs::Event;
 
 static READY: OnceLock<Ready> = OnceLock::new();
+/// What was saved last run, read in `main` before the window opens.
+static STARTUP: OnceLock<prefs::Saved> = OnceLock::new();
 
 pub(crate) const LENS: Lens<State> = Lens { get: |s| &s.panel, get_mut: |s| &mut s.panel };
+pub(crate) const PAGE_LENS: Lens<State> = Lens { get: State::recipe, get_mut: State::recipe_mut };
+
+impl State {
+    fn recipe(&self) -> &SettingsPanel {
+        if doc::shown(self).is_some() { &self.edits } else { &self.panel }
+    }
+
+    fn recipe_mut(&mut self) -> &mut SettingsPanel {
+        if doc::shown(self).is_some() { &mut self.edits } else { &mut self.panel }
+    }
+}
 
 /// A colour picker waiting for a click on the image.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -42,6 +73,85 @@ pub enum Sampler {
     Grey,
     Black,
     FilmBase,
+}
+
+/// A toast in the bottom-right corner after an export (DESIGN §7a): what happened, and the file.
+#[derive(Clone, Debug)]
+pub(crate) struct Toast {
+    pub(crate) title: String,
+    pub(crate) detail: String,
+    pub(crate) error: bool,
+    /// The first file written (Open / Show in folder).
+    pub(crate) path: Option<PathBuf>,
+    /// When it goes (clock seconds); 0 until `poll` schedules it. Paused while hovered.
+    pub(crate) until: f64,
+    pub(crate) hovered: bool,
+}
+
+/// A folder for a one-line label: whole if short, else its start and its last folder
+/// (`C:\Users\…\Scans`).
+pub(crate) fn short_path(p: &std::path::Path) -> String {
+    let full = p.display().to_string();
+    if full.chars().count() <= 36 {
+        return full;
+    }
+    let parts: Vec<&str> = full.split(['\\', '/']).filter(|c| !c.is_empty()).collect();
+    let sep = std::path::MAIN_SEPARATOR;
+    match parts.as_slice() {
+        [first, second, .., last] => format!("{first}{sep}{second}{sep}…{sep}{last}"),
+        _ => full,
+    }
+}
+
+/// How long a toast stays.
+const TOAST_SECS: f64 = 6.0;
+
+/// A page thumbnail being dragged to a new place in the list.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PageDrag {
+    pub(crate) from: usize,
+    /// Where it would land if dropped now.
+    pub(crate) to: usize,
+    /// Pointer travel since the press, in points.
+    pub(crate) travel: f32,
+    /// Tile extent along the list, including the gap.
+    pub(crate) step: f32,
+}
+
+/// An unanswered sensor query gives us no reason to tell the user to load paper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaperSensor {
+    Pending,
+    Unavailable,
+    Empty,
+    Loaded,
+}
+
+impl PaperSensor {
+    fn reading(loaded: Option<bool>) -> Self {
+        match loaded {
+            Some(true) => Self::Loaded,
+            Some(false) => Self::Empty,
+            None => Self::Unavailable,
+        }
+    }
+
+    fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Pending => None,
+            Self::Unavailable => Some("Check paper"),
+            Self::Empty => Some("Load paper"),
+            Self::Loaded => Some("Paper loaded"),
+        }
+    }
+}
+
+#[test]
+fn the_feeder_says_nothing_until_the_first_reading() {
+    assert_eq!(PaperSensor::Pending.label(), None);
+    assert_eq!(PaperSensor::reading(None).label(), Some("Check paper"));
+    assert_eq!(PaperSensor::reading(Some(true)).label(), Some("Paper loaded"));
+    assert_eq!(PaperSensor::reading(Some(false)).label(), Some("Load paper"));
 }
 
 /// What the app is busy with.
@@ -57,7 +167,11 @@ pub(crate) enum Busy {
 }
 
 pub struct State {
+    /// Device and next-page defaults. Switching pages never writes these.
     panel: SettingsPanel,
+    /// Adjustment controls for the selected page, restored on selection.
+    edits: SettingsPanel,
+    edit_owner: Option<u64>,
     /// The document: pages in order, and the one shown.
     pub(crate) pages: Vec<doc::Page>,
     pub(crate) sel: Option<usize>,
@@ -73,21 +187,42 @@ pub struct State {
     pub(crate) purpose: usize,
     /// Test hook (SHINSCAN_AUTO): export here once every page is ready.
     auto_export: Option<PathBuf>,
+    /// What each opened PDF held besides its look (only those that held something).
+    pdf_hidden: std::collections::HashMap<PathBuf, Arc<pdf::Hidden>>,
+    /// The app's own text size, times the system's (`ui::TEXT_SIZES`).
+    pub(crate) text_size: f32,
+    /// The hidden-data dialog before an export, and the info chosen to keep.
+    export_check: Option<hidden::Check>,
+    export_keep: Vec<(String, String)>,
     auto_started: bool,
-    pub(crate) capture_open: bool,
+    /// Index of the active workspace.
+    pub(crate) panel_tab: usize,
     /// Blank feeder pages left out of the current batch.
     blanks_left_out: usize,
-    /// The feeder's paper sensor (`None`: no feeder chosen, or it can't tell).
-    pub(crate) feeder: Option<bool>,
+    feeder: PaperSensor,
     pub(crate) purpose_menu_open: bool,
-    /// The page size picked under "Other" (index into `options::PAPER_SIZES`), shown as the
-    /// size switch's fourth button once picked, and whether its list is open.
-    pub(crate) paper_other: Option<usize>,
-    pub(crate) paper_menu_open: bool,
+    /// The user's own purposes, and the name being typed while saving one.
+    pub(crate) own_purposes: Vec<prefs::OwnPurpose>,
+    pub(crate) purpose_name: Option<rune::TextEdit>,
+    /// The levels marker last dragged (arrows move it).
+    pub(crate) levels_marker: levels::Marker,
+    /// The listed redaction under the pointer (outlined on the page).
+    pub(crate) redaction_hover: Option<usize>,
+    /// The scan area suggested for the current preview.
+    pub(crate) area_hint: Option<area_hint::Hint>,
+    /// The window's frame to save at quit (as loaded, then as read at quit).
+    pub(crate) window_frame: Option<window_frame::Frame>,
+    pub(crate) picker: Option<identify::Picker>,
+    pub(crate) size_gallery: bool,
+    pub(crate) custom_size: Option<[rune::TextEdit; 2]>,
+    pub(crate) size_group: usize,
     pub(crate) settings_open: bool,
     /// Widths of the pages list and the recipe panel, in points (the user drags their edges;
     /// double-click resets), and a width when its drag began.
     pub(crate) pages_w: f32,
+    pub(crate) pages_left: bool,
+    pub(crate) theme_open: bool,
+    pub(crate) reveal_page: bool,
     pub(crate) recipe_w: f32,
     pub(crate) drag_w: f32,
     devices: Vec<Device>,
@@ -103,6 +238,9 @@ pub struct State {
     /// While scanning: the whole page's size in the live view, which is only as tall as the
     /// rows received so far (the view is fitted to the whole page so it fills in downwards).
     pub(crate) live_size: Option<(u32, u32)>,
+    /// How the scan coming in is developed while it shows (the default for its source: the
+    /// shown page's own tone may be a film negative's).
+    pub(crate) live_tone: Tone,
     tone: Tone,
     view: View,
     sampler: Option<Sampler>,
@@ -114,18 +252,45 @@ pub struct State {
     /// A failed scan, shown on the canvas with Try again.
     error: Option<String>,
     last_saved: Option<PathBuf>,
+    pub(crate) toast: Option<Toast>,
+    pub(crate) page_drag: Option<PageDrag>,
+    /// Files from another app are being dragged over the window.
+    pub(crate) drop_over: bool,
+    /// The crop tool, while open on the shown page.
+    pub(crate) crop_edit: Option<crop::CropEdit>,
+    /// The part of the glass to scan, drawn on the preview with the crop tool.
+    pub(crate) scan_area: Option<crop::ScanArea>,
+    /// Proposed regions and page types for the selected full scan.
+    pub(crate) multi_items: Option<(u64, Vec<multi::Candidate>)>,
+    /// The remove-marks brush, while out; its size is kept between uses.
+    pub(crate) brush: Option<brush::Brush>,
+    pub(crate) brush_size: f32,
+    /// The redaction tool, while out.
+    pub(crate) redact: Option<redact::Redact>,
+    pub(crate) curve_edit: curves::CurveEdit,
     /// Image slot size in target pixels, as last drawn.
     rect_px: (f32, f32),
+    fit_changed: bool,
     /// Target pixels per layout point.
     scale: f32,
     drag_center: [f32; 2],
     /// The GPU widgets' resources exist (placeholders until then, then a fade-in).
     gpu_ready: bool,
+    /// Remembered between runs (`prefs`): the last scanner, each scanner's capture options, the
+    /// saved page options still to re-apply once the first scanner opens (its purpose resets
+    /// them), and the snapshot last handed to the writer.
+    last_device: Option<String>,
+    capture: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    restore: Option<prefs::Saved>,
+    saved: Option<prefs::Saved>,
 }
 
-fn init() -> State {
-    let mut s = State {
+/// Construct the model without starting device discovery.
+fn initial_state() -> State {
+    State {
         panel: SettingsPanel::new(options::schema()),
+        edits: SettingsPanel::new(options::schema()),
+        edit_owner: None,
         pages: Vec::new(),
         sel: None,
         preview: None,
@@ -135,15 +300,30 @@ fn init() -> State {
         before: false,
         purpose: 0,
         auto_export: None,
+        pdf_hidden: std::collections::HashMap::new(),
+        text_size: 1.0,
+        export_check: None,
+        export_keep: Vec::new(),
         auto_started: false,
-        capture_open: false,
+        panel_tab: 0,
         blanks_left_out: 0,
-        feeder: None,
+        feeder: PaperSensor::Pending,
         purpose_menu_open: false,
-        paper_other: None,
-        paper_menu_open: false,
+        own_purposes: Vec::new(),
+        purpose_name: None,
+        levels_marker: levels::Marker::Black,
+        redaction_hover: None,
+        area_hint: None,
+        window_frame: None,
+        picker: None,
+        size_gallery: false,
+        custom_size: None,
+        size_group: 0,
         settings_open: false,
         pages_w: PAGES_W,
+        pages_left: false,
+        theme_open: false,
+        reveal_page: false,
         recipe_w: RECIPE_W,
         drag_w: 0.0,
         devices: Vec::new(),
@@ -156,6 +336,7 @@ fn init() -> State {
         image: None,
         image_rev: 0,
         live_size: None,
+        live_tone: Tone::default(),
         tone: Tone { invert: false, ..Tone::default() },
         view: View::default(),
         sampler: None,
@@ -163,11 +344,34 @@ fn init() -> State {
         scan_rate: std::collections::HashMap::new(),
         error: None,
         last_saved: None,
+        toast: None,
+        page_drag: None,
+        drop_over: false,
+        crop_edit: None,
+        scan_area: None,
+        multi_items: None,
+        brush: None,
+        brush_size: brush::SIZE,
+        redact: None,
+        curve_edit: curves::CurveEdit::default(),
         rect_px: (0.0, 0.0),
+        fit_changed: false,
         scale: 1.0,
         drag_center: [0.0; 2],
         gpu_ready: gw::starts_ready(),
-    };
+        last_device: None,
+        capture: Default::default(),
+        restore: None,
+        saved: None,
+    }
+}
+
+fn init() -> State {
+    let mut s = initial_state();
+    if let Some(saved) = STARTUP.get() {
+        prefs::apply_start(&mut s, saved);
+        s.restore = Some(saved.clone());
+    }
     if let Some(d) = std::env::var_os("SHINSCAN_DEMO") {
         if std::path::Path::new(&d).is_file() {
             s.busy = Busy::Idle;
@@ -176,7 +380,7 @@ fn init() -> State {
                 s.status = e;
             }
         } else {
-            demo(&mut s, d == "device");
+            demo(&mut s, d == "device", d == "glass");
             if d == "live" {
                 demo_live(&mut s);
             }
@@ -184,6 +388,11 @@ fn init() -> State {
     } else {
         jobs::discover();
     }
+    // Test hook: a demo run exports here once its page is ready (shows the export toast).
+    if std::env::var_os("SHINSCAN_DEMO").is_some() {
+        s.auto_export = std::env::var_os("SHINSCAN_AUTO_EXPORT").map(PathBuf::from);
+    }
+    s.saved = Some(prefs::snapshot(&s));
     s
 }
 
@@ -195,6 +404,7 @@ fn demo_live(s: &mut State) {
     let strip = Image16 { width: page.width, height: rows, data: page.data[..(page.width * rows * 4) as usize].to_vec(), srgb: page.srgb };
     v.add(0, &strip);
     s.busy = Busy::Scanning { preview: false, fraction: Some(0.6) };
+    s.live_tone = s.tone;
     s.live_size = Some(v.size());
     s.image = Some(Arc::new(v.snapshot()));
     s.image_rev += 1;
@@ -203,8 +413,8 @@ fn demo_live(s: &mut State) {
 }
 
 /// Synchronous, for headless checks: discover, open and preview. `real` uses the first real
-/// scanner (flatbed); otherwise the test scanner's film source.
-fn demo(s: &mut State, real: bool) {
+/// scanner (flatbed); otherwise the test scanner's film source, or its glass when `glass`.
+fn demo(s: &mut State, real: bool, glass: bool) {
     let all = jobs::registry().discover(std::time::Duration::from_secs(2));
     s.devices = all.into_iter().filter(|d| d.identity.starts_with("test:") != real).collect();
     let Some(dev) = s.devices.first().cloned() else {
@@ -220,7 +430,7 @@ fn demo(s: &mut State, real: bool) {
         }
     };
     options::apply_caps(&mut s.panel, &caps);
-    let source = if real { Source::Flatbed } else { Source::Film };
+    let source = if real || glass { Source::Flatbed } else { Source::Film };
     s.panel.set_choice_label(options::SOURCE, source.label());
     options::apply_source(&mut s.panel, &caps);
     s.panel.take_changes();
@@ -233,6 +443,13 @@ fn demo(s: &mut State, real: bool) {
             let original = out.pages.into_iter().next().unwrap();
             let page = doc::new_page(s, original, req, String::new());
             let id = page.id;
+            // SHINSCAN_DEMO=preview: the scan is the preview (for preview-only tools).
+            if std::env::var_os("SHINSCAN_DEMO").is_some_and(|d| d == "preview") {
+                s.preview = Some(page);
+                doc::render_now(s, id);
+                doc::show_preview(s);
+                return;
+            }
             s.pages.push(page);
             doc::render_now(s, id);
             doc::select(s, 0);
@@ -246,6 +463,9 @@ fn demo(s: &mut State, real: bool) {
 /// left alone.
 pub(crate) fn fit_note(r: &jobs::PageResult) -> Option<String> {
     let mut parts = Vec::new();
+    if r.matched_profile == Some(false) {
+        parts.push("Item outline uncertain, check the automatic crop".to_owned());
+    }
     if let Some(f) = &r.fit {
         if f.angle_deg.abs() >= 0.05 {
             parts.push(format!("straightened {:.1}°", f.angle_deg));
@@ -297,6 +517,7 @@ pub(crate) fn device(s: &State) -> Option<&Device> {
 pub(crate) fn select_device(s: &mut State, i: usize) {
     s.device = Some(i);
     s.caps = None;
+    s.scan_area = None;
     s.busy = Busy::Opening;
     s.status = format!("Opening {}…", s.devices[i].name());
     jobs::open(s.devices[i].clone());
@@ -310,21 +531,56 @@ pub(crate) fn stop_waiting(s: &mut State) {
 
 /// Whether the panel's source is a document feeder.
 fn feeder_chosen(s: &State) -> bool {
-    s.panel.choice_label(options::SOURCE).is_some_and(|l| l.to_lowercase().contains("feeder"))
+    matches!(current_source(s), Some(Source::Adf | Source::AdfDuplex))
+}
+
+/// A purpose sets capture defaults together. Preserve its resolution and the selected page.
+pub(crate) fn settle_settings(s: &mut State) {
+    let changes = s.panel.take_changes();
+    if changes.iter().any(|&i| s.panel.schema().settings[i].id == options::SOURCE) {
+        watch_feeder(s);
+    }
 }
 
 /// Watches the paper sensor while a feeder is the chosen source.
 fn watch_feeder(s: &mut State) {
-    s.feeder = None;
+    s.feeder = PaperSensor::Pending;
     jobs::watch_feeder(device(s).cloned().filter(|_| feeder_chosen(s)));
 }
 
+/// The scan the panel describes, limited to the scan area drawn on the preview.
+pub(crate) fn scan_request(s: &State, caps: &shinscan_devices::Capabilities) -> Option<shinscan_devices::ScanRequest> {
+    let mut req = options::request(&s.panel, caps)?;
+    if let Some(a) = crop::area_for(s, req.source) {
+        req.area_mm = Some(a.mm);
+    }
+    Some(req)
+}
+
+/// The resolution chosen for the next scan.
+pub(crate) fn chosen_dpi(s: &State) -> Option<u32> {
+    s.panel.choice_label(options::RES).and_then(|l| l.split_whitespace().next()?.parse().ok())
+}
+
+/// Whether a preview saves time, so the Preview button is offered: for film, and when the scan
+/// has at least 8 times the preview's pixels (about 600 dpi and up on a document). Below that,
+/// scanning and cropping the page afterwards is quicker: on the HP a 150 dpi preview of the glass
+/// takes 13 s and the 300 dpi scan itself 22 s. Never for the feeder (it would pull a sheet).
+pub(crate) fn preview_pays(s: &State) -> bool {
+    if feeder_chosen(s) {
+        return false;
+    }
+    let Some(caps) = &s.caps else { return false };
+    let (Some(scan), Some(pre)) = (options::request(&s.panel, caps), options::preview_request(&s.panel, caps)) else { return false };
+    scan.source == Source::Film || (scan.resolution as f32 / pre.resolution as f32).powi(2) >= 8.0
+}
+
 pub(crate) fn start_scan(s: &mut State, preview: bool) {
-    if s.busy != Busy::Idle {
+    if s.busy != Busy::Idle || (preview && !preview_pays(s)) {
         return;
     }
     s.blanks_left_out = 0;
-    if !preview && feeder_chosen(s) && s.feeder == Some(false) {
+    if !preview && feeder_chosen(s) && s.feeder == PaperSensor::Empty {
         s.busy = Busy::WaitingForPaper;
         s.error = None;
         s.status = "Waiting for paper: load the pages printed side up, first page on top. Scanning starts by itself.".into();
@@ -332,15 +588,16 @@ pub(crate) fn start_scan(s: &mut State, preview: bool) {
     }
     // The sensor is not read during a scan; its next reading is taken fresh, without
     // announcing "empty" over the scan's own result.
-    s.feeder = None;
+    s.feeder = PaperSensor::Pending;
     let (Some(dev), Some(caps)) = (device(s).cloned(), s.caps.as_ref()) else {
         s.status = "Choose a scanner first.".into();
         return;
     };
-    let req = if preview { options::preview_request(&s.panel, caps) } else { options::request(&s.panel, caps) };
+    let req = if preview { options::preview_request(&s.panel, caps) } else { scan_request(s, caps) };
     let Some(req) = req else { return };
     s.cancel = Arc::new(AtomicBool::new(false));
     s.error = None;
+    brush::end(s);
     s.busy = Busy::Scanning { preview, fraction: None };
     let feeder = req.source == Source::Adf || req.source == Source::AdfDuplex;
     if preview && feeder {
@@ -348,6 +605,7 @@ pub(crate) fn start_scan(s: &mut State, preview: bool) {
         s.status = "Preview uses the glass: the feeder would pull the page through. Scan directly.".into();
         return;
     }
+    s.live_tone = tone_for(Some(req.source));
     s.status = format!("{} at {} dpi…", if preview { "Previewing" } else if feeder { "Scanning the feeder" } else { "Scanning" }, req.resolution);
     jobs::scan(dev, req, preview, s.cancel.clone());
 }
@@ -359,11 +617,11 @@ pub(crate) const SCAN_SETUP_SECS: f32 = 1.5;
 /// Default and allowed widths of the side panels, in points.
 pub(crate) const PAGES_W: f32 = 190.0;
 pub(crate) const PAGES_W_RANGE: (f32, f32) = (130.0, 460.0);
-pub(crate) const RECIPE_W: f32 = 320.0;
+pub(crate) const RECIPE_W: f32 = 340.0;
 pub(crate) const RECIPE_W_RANGE: (f32, f32) = (270.0, 560.0);
 
 /// About how long a scan of `mp` megapixels takes on the current scanner, from its own
-/// measured speed (the first preview or scan measures it). `None` until measured: speeds differ
+/// measured speed (the first scan measures it; previews do not). `None` until measured: speeds differ
 /// too much between scanners and connections to guess.
 pub(crate) fn scan_estimate(s: &State, mp: f32) -> Option<f32> {
     let rate = device(s).and_then(|d| s.scan_rate.get(&d.identity)).copied()?;
@@ -417,6 +675,13 @@ pub(crate) fn auto_levels(s: &mut State) {
 }
 
 /// Film is inverted against its base; prints and documents are not.
+impl State {
+    /// The tone the canvas develops with: the live scan's while one shows, else the page's.
+    pub(crate) fn shown_tone(&self) -> Tone {
+        if self.live_size.is_some() { self.live_tone } else { self.tone }
+    }
+}
+
 pub(crate) fn tone_for(source: Option<Source>) -> Tone {
     match source {
         Some(Source::Film) => Tone { invert: true, base: SYNTH_BASE, dmax: SYNTH_DMAX, ..Tone::default() },
@@ -439,14 +704,24 @@ pub(crate) fn save_plan(s: &State) -> jobs::SavePlan {
 fn handle(s: &mut State, e: Event) {
     match e {
         Event::Devices(list) => {
+            let previous = device(s).map(|d| d.identity.clone());
             s.devices = list;
+            // A refresh may reorder devices or remove the selected scanner.
+            s.device = previous.as_ref().and_then(|id| s.devices.iter().position(|d| &d.identity == id));
+            if s.device.is_none() {
+                s.caps = None;
+                s.scan_area = None;
+                watch_feeder(s);
+            }
             s.busy = Busy::Idle;
             s.status = match s.devices.len() {
                 0 => "No scanners found.".into(),
                 n => format!("{n} scanner{} found.", if n == 1 { "" } else { "s" }),
             };
             if s.device.is_none() && !s.devices.is_empty() {
-                select_device(s, 0);
+                // The scanner used last time, if it is here.
+                let last = s.last_device.as_ref().and_then(|id| s.devices.iter().position(|d| &d.identity == id));
+                select_device(s, last.unwrap_or(0));
             }
         }
         Event::Caps { identity, result } => {
@@ -459,7 +734,14 @@ fn handle(s: &mut State, e: Event) {
                     options::apply_caps(&mut s.panel, &caps);
                     s.panel.take_changes();
                     s.caps = Some(caps);
-                    options::apply_purpose(&mut s.panel, s.caps.as_ref().unwrap(), s.purpose);
+                    purposes::apply(s, s.purpose);
+                    // Then what was saved: the page options once (the purpose just reset them), and
+                    // this scanner's own source, colour, resolution and depth every time it opens.
+                    if let Some(r) = s.restore.take() {
+                        prefs::apply_settings(&mut s.panel, &r);
+                    }
+                    prefs::apply_capture(s);
+                    prefs::opened(s, &identity);
                     s.panel.take_changes();
                     s.status = format!("{} ready.", device(s).map(Device::name).unwrap_or_default());
                     // Test hook: scan the whole feeder, then export (SHINSCAN_AUTO_EXPORT).
@@ -476,12 +758,12 @@ fn handle(s: &mut State, e: Event) {
                 Err(e) => s.status = format!("Couldn't open the scanner: {}", e.message),
             }
         }
-        Event::Feeder { identity, loaded } => {
-            if device(s).map(|d| &d.identity) != Some(&identity) || !feeder_chosen(s) {
+        Event::Feeder { identity, loaded, era } => {
+            if !jobs::current_watch(era) || device(s).map(|d| &d.identity) != Some(&identity) || !feeder_chosen(s) {
                 return;
             }
             let was = s.feeder;
-            s.feeder = loaded;
+            s.feeder = PaperSensor::reading(loaded);
             if s.busy == Busy::WaitingForPaper {
                 match loaded {
                     Some(true) => {
@@ -496,16 +778,16 @@ fn handle(s: &mut State, e: Event) {
                 }
                 return;
             }
-            if s.busy != Busy::Idle || was == loaded {
+            if s.busy != Busy::Idle || was == s.feeder {
                 return;
             }
             match loaded {
-                Some(true) if s.panel.get::<bool>(options::AUTO_FEED).unwrap_or(false) && was == Some(false) => {
+                Some(true) if s.panel.get::<bool>(options::AUTO_FEED).unwrap_or(false) && was == PaperSensor::Empty => {
                     s.status = "Paper loaded: scanning.".into();
                     start_scan(s, false);
                 }
-                Some(true) if was.is_some() => s.status = "Paper loaded in the feeder: ready to scan.".into(),
-                Some(false) if was == Some(true) => s.status = "The feeder is empty.".into(),
+                Some(true) if was == PaperSensor::Empty => s.status = "Paper loaded in the feeder: ready to scan.".into(),
+                Some(false) if was == PaperSensor::Loaded => s.status = "The feeder is empty.".into(),
                 _ => {}
             }
         }
@@ -531,8 +813,9 @@ fn handle(s: &mut State, e: Event) {
             s.image_rev += 1;
         }
         Event::Scanned { preview, result, secs } => {
-            s.feeder = None;
             s.busy = Busy::Idle;
+            // Even unchanged readings must be reported again after a scan.
+            if feeder_chosen(s) { watch_feeder(s); }
             if result.is_err() && s.live_size.take().is_some() {
                 // A cancelled or failed scan leaves a part page in view: back to the shown page.
                 doc::refresh_image(s, true);
@@ -542,7 +825,9 @@ fn handle(s: &mut State, e: Event) {
                     // Learn this scanner's speed (big scans say the most; previews are mostly setup).
                     if let Some(first) = out.pages.first() {
                         let mp = first.megapixels() as f32 * out.pages.len() as f32;
-                        if mp > 1.0 {
+                        // Previews are left out: at low resolutions the carriage, not the pixels,
+                        // sets the time (the HP: 13 s for 2.2 MP, 22 s for 8.9 MP).
+                        if mp > 1.0 && !preview {
                             if let Some(id) = device(s).map(|d| d.identity.clone()) {
                                 let rate = ((secs - SCAN_SETUP_SECS * out.pages.len() as f32) / mp).clamp(0.05, 30.0);
                                 let e = s.scan_rate.entry(id).or_insert(rate);
@@ -550,7 +835,7 @@ fn handle(s: &mut State, e: Event) {
                             }
                         }
                     }
-                    let Some(req) = s.caps.as_ref().and_then(|c| if preview { options::preview_request(&s.panel, c) } else { options::request(&s.panel, c) }) else { return };
+                    let Some(req) = s.caps.as_ref().and_then(|c| if preview { options::preview_request(&s.panel, c) } else { scan_request(s, c) }) else { return };
                     let mut failover = String::new();
                     for (route, e) in &out.failovers {
                         failover.push_str(&format!(" · {} failed ({}), used {}", route.transport.label(), e.message, out.route.transport.label()));
@@ -574,15 +859,15 @@ fn handle(s: &mut State, e: Event) {
                             page.failover = failover.clone();
                             let id = page.id;
                             if keep {
-                                jobs::save_original(id, page.original.clone(), req.bit_depth, save_plan(s));
+                                jobs::save_original(id, page.original.clone(), req.bit_depth, req.resolution as f32, save_plan(s));
                             }
                             s.pages.push(page);
                             doc::render(s, id);
                         }
-                        let last = s.pages.len() - 1;
-                        doc::select(s, last);
+                        doc::select(s, s.pages.len() - n);
+                        s.panel_tab = workspace::IDENTIFY;
                         if n > 1 {
-                            s.status = format!("{n} pages scanned; preparing them…");
+                            s.status = format!("{n} pages scanned. Choose a type for each page.");
                         }
                     }
                 }
@@ -603,7 +888,7 @@ fn handle(s: &mut State, e: Event) {
             }
         }
         Event::Processed { id, rev, image, small, result } => {
-            let skip = s.panel.get::<bool>(options::SKIP_BLANK).unwrap_or(true);
+            let skip = s.panel.get::<bool>(options::SKIP_BLANK).unwrap_or(false);
             let shown_id = doc::shown(s).map(|p| p.id);
             let Some(p) = doc::find_mut(s, id) else { return };
             if p.rev != rev {
@@ -612,8 +897,8 @@ fn handle(s: &mut State, e: Event) {
             let first = p.rendered.is_none();
             p.rendered = Some(image);
             p.small = Some(small);
-            p.note = fit_note(&result).unwrap_or_default();
-            p.auto_turns = result.upright;
+            p.update_measurements(&result);
+            doc::remark(p);
             // A blank sheet from the feeder (on a two-sided scan, also a back that only shows the
             // front through the paper) is left out; its original stays on disk.
             let blank = first
@@ -647,8 +932,42 @@ fn handle(s: &mut State, e: Event) {
             }
             Err(e) => s.status = format!("Couldn't keep the original: {e}"),
         },
+        Event::PdfPage { path, index, count, result } => {
+            let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            match result {
+                Ok((img, dpi)) => {
+                    let name = if count == 1 { file.clone() } else { format!("{file} · page {} of {count}", index + 1) };
+                    doc::add_opened(s, img, dpi.round() as u32, &path, name, false);
+                    s.status = if index + 1 == count { format!("Opened {file}: {count} page{}.", if count == 1 { "" } else { "s" }) } else { format!("Opening {file}: page {} of {count}…", index + 1) };
+                }
+                Err(e) => s.status = format!("{file}: {e}"),
+            }
+        }
+        Event::PdfHidden { path, hidden } => {
+            if hidden.any() {
+                s.pdf_hidden.insert(path, Arc::new(hidden));
+            } else {
+                s.pdf_hidden.remove(&path);
+            }
+        }
+        Event::PdfFailed { path, error } => {
+            s.status = format!("Couldn't open {}: {error}.", path.file_name().unwrap_or_default().to_string_lossy());
+        }
         Event::Saved(result) => {
             s.busy = Busy::Idle;
+            let toast = match &result {
+                Ok(paths) => {
+                    let name = |p: &PathBuf| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    let title = match paths.len() {
+                        1 => format!("Exported {}", name(&paths[0])),
+                        n => format!("Exported {n} files"),
+                    };
+                    let folder = paths.first().and_then(|p| p.parent()).map(short_path).unwrap_or_default();
+                    Toast { title, detail: format!("In {folder}"), error: false, path: paths.first().cloned(), until: 0.0, hovered: false }
+                }
+                Err(e) => Toast { title: "Couldn't export".into(), detail: e.to_string(), error: true, path: None, until: 0.0, hovered: false },
+            };
+            s.toast = Some(toast);
             s.status = match result {
                 Ok(paths) => {
                     s.last_saved = paths.first().cloned();
@@ -660,33 +979,27 @@ fn handle(s: &mut State, e: Event) {
     }
 }
 
-fn poll(s: &mut State, _t: f64, tx: &mut Tx) -> bool {
+fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
+    window_frame::track();
     let mut changed = READY.get().is_some_and(|r| r.sync(&mut s.gpu_ready, tx));
+    changed |= std::mem::take(&mut s.fit_changed);
+    // A worker event may select a new page. First commit to the page that was edited.
+    changed |= page_state::commit(s);
     for e in jobs::drain() {
         handle(s, e);
         changed = true;
     }
-    // The panels edit the shown page's recipe.
-    let tone = s.tone;
-    if let Some(p) = doc::shown_mut(s) {
-        if p.tone != tone {
-            p.tone = tone;
-            if s.before {
-                s.before = false;
-                doc::refresh_image(s, false);
-            }
+    // The toast's timer: scheduled when it appears or the pointer leaves it, ended when due.
+    if let Some(toast) = &mut s.toast {
+        if toast.until == 0.0 {
+            toast.until = t + TOAST_SECS;
+            tx.wake_at(toast.until);
+        } else if t >= toast.until && !toast.hovered {
+            s.toast = None;
+            changed = true;
         }
     }
     let changes = s.panel.take_changes();
-    // Page options re-render the shown page from its original (never from a copy).
-    if changes.iter().any(|&i| options::PAGE_IDS.contains(&s.panel.schema().settings[i].id.as_str())) {
-        let opts = doc::shown(s).map(|p| options::page_options(&s.panel, p.req.source));
-        if let (Some(opts), Some(p)) = (opts, doc::shown_mut(s)) {
-            p.opts = opts;
-            let id = p.id;
-            doc::render(s, id);
-        }
-    }
     // A new source changes the resolutions, modes and depths on offer.
     if let Some(caps) = s.caps.clone() {
         if changes.iter().any(|&i| s.panel.schema().settings[i].id == options::SOURCE) {
@@ -696,21 +1009,53 @@ fn poll(s: &mut State, _t: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
-    if s.auto_export.is_some() && s.busy == Busy::Idle && !s.pages.is_empty() && s.pages.iter().all(|p| p.rendered.is_some()) {
+    if s.auto_export.is_some() && s.busy == Busy::Idle && !s.pages.is_empty() && s.pages.iter().all(|p| !p.pending && p.rendered.is_some()) {
         let path = s.auto_export.take().unwrap();
-        doc::export_to(s, path, 0);
+        let format = jobs::EXPORTS.iter().position(|(_, e)| path.extension().is_some_and(|x| x.eq_ignore_ascii_case(e))).unwrap_or(0);
+        doc::export_to(s, path, format);
     }
     changed |= doc::update_thumbs(s);
+    if std::mem::take(&mut s.reveal_page) {
+        if s.on_preview {
+            tx.scroll_into_view("page-preview");
+        } else if let Some(page) = s.sel.and_then(|i| s.pages.get(i)) {
+            tx.scroll_into_view(format!("page-{}", page.id));
+        }
+    }
+    prefs::track(s);
+    #[cfg(feature = "dev-tools")]
+    page_state::record(s);
     changed || !changes.is_empty()
 }
 
 fn main() {
-    let app = App::new(AppSpec { poll: Some(poll), ..AppSpec::new("ShinScan", (1500.0, 950.0), init, ui::view) }).on_key_capture(ui::keys);
+    let saved = prefs::load();
+    let scheme = prefs::scheme(&saved);
+    let frame = saved.window.filter(|_| !window_frame::headless());
+    let failures = saved.clone();
+    STARTUP.set(saved).ok();
+    ui::set_icon();
+    let mut app = App::new(AppSpec { poll: Some(poll), ..AppSpec::new("ShinScan", (1500.0, 950.0), init, ui::view) })
+        .on_key_capture(ui::keys)
+        .color_scheme(scheme)
+        .on_quit(|s: &mut State, _: &mut Tx| {
+            if let Some(f) = window_frame::read() {
+                s.window_frame = Some(f);
+            }
+            prefs::flush(s)
+        });
+    let window = frame.as_ref().map(window_frame::options).unwrap_or_default();
+    app = app.window_options(window.min_size(ui::MIN_WINDOW));
+    if let Some(f) = frame {
+        app = app.maximized(f.maximized);
+    }
     let mut backends: Vec<Arc<dyn shinscan_devices::Backend>> = vec![Arc::new(EsclBackend::default()), Arc::new(SyntheticBackend::default())];
     #[cfg(windows)]
+    backends.push(Arc::new(shinscan_devices::twain::TwainBackend));
     backends.push(Arc::new(shinscan_devices::wia::WiaBackend));
     jobs::init(app.handle(), Registry::new(backends));
-    let host = GpuHost::new(gpu::build).widget(gpu::IMAGE_SLOT, gpu::ImageWidget).widget(gpu::HIST_SLOT, gpu::HistWidget).wake(app.handle());
+    prefs::remember_failures(&failures);
+    let host = GpuHost::new(gpu::build).widget(gpu::IMAGE_SLOT, gpu::ImageWidget).widget(gpu::HIST_SLOT, gpu::HistWidget(0)).widget(gpu::CURVE_SLOT, gpu::HistWidget(1)).wake(app.handle());
     READY.set(host.ready()).ok();
     app.gpu_limits(|adapter, limits| {
         limits.max_texture_dimension_2d = adapter.max_texture_dimension_2d;

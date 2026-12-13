@@ -593,6 +593,26 @@ mod tests {
         assert_eq!(values(Valid::List(vec![300, 75, 0, 150]), &STANDARD_DPI), [75, 150, 300]);
     }
 
+    /// Times full-glass scans at preview and scan resolutions (nothing kept or written):
+    /// `SHINSCAN_HW_TIMING=1 cargo test -p shinscan-devices -- --nocapture hardware_timing`.
+    #[test]
+    fn hardware_timing() {
+        if std::env::var_os("SHINSCAN_HW_TIMING").is_none() {
+            return;
+        }
+        let b = WiaBackend;
+        let found = b.discover(Duration::ZERO);
+        let Some(f) = found.first() else { panic!("no WIA scanner") };
+        let mut s = b.open(&f.route).unwrap();
+        for dpi in [75u32, 150, 300, 75] {
+            let req = ScanRequest { source: Source::Flatbed, resolution: dpi, color_mode: ColorMode::Color, bit_depth: 8, area_mm: None };
+            let t = std::time::Instant::now();
+            let mut first = None;
+            let pages = s.scan(&req, &AtomicBool::new(false), &mut |p| if matches!(p, Progress::Rows(_)) && first.is_none() { first = Some(t.elapsed().as_secs_f64()) }).unwrap();
+            eprintln!("{dpi} dpi: {}x{} in {:.1} s (first rows at {:.1} s)", pages[0].width, pages[0].height, t.elapsed().as_secs_f64(), first.unwrap_or(-1.0));
+        }
+    }
+
     /// Talks to the real scanner: `SHINSCAN_HW=1 cargo test -p shinscan-devices -- --nocapture hardware`.
     #[test]
     fn hardware_preview() {

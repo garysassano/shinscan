@@ -1,0 +1,63 @@
+[
+  {
+    "t": 0.1,
+    "key": "ws-crop",
+    "type": "click"
+  },
+  {
+    "t": 0.4,
+    "name": "Right",
+    "type": "key"
+  },
+  {
+    "x": 150,
+    "y": 820,
+    "t": 1.1,
+    "type": "click"
+  },
+  {
+    "x": 1370,
+    "y": 295,
+    "t": 1.7,
+    "type": "click"
+  },
+  {
+    "t": 2.5,
+    "key": "page-1",
+    "type": "click"
+  },
+  {
+    "t": 3.1,
+    "key": "page-2",
+    "type": "click"
+  },
+  {
+    "t": 3.9,
+    "dur": 0.4,
+    "to": "page-1",
+    "key": "page-2",
+    "type": "drag"
+  },
+  {
+    "t": 5.1,
+    "key": "ws-scan",
+    "type": "click"
+  },
+  {
+    "x": 1352,
+    "y": 310,
+    "t": 5.5,
+    "type": "click"
+  },
+  {
+    "t": 6.0,
+    "key": "ws-crop",
+    "type": "click"
+  },
+  {
+    "x": 4,
+    "y": 896,
+    "t": 6.2,
+    "type": "move"
+  }
+]

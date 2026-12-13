@@ -1,0 +1,13 @@
+[
+  {
+    "key": "purpose-trigger",
+    "type": "click",
+    "t": 0.35
+  },
+  {
+    "x": 3,
+    "y": 5,
+    "type": "move",
+    "t": 0.58
+  }
+]

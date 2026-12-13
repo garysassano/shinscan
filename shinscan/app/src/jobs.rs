@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use rune::AppHandle;
 use shinscan_devices::{Capabilities, Device, Error, Progress, Registry, ScanOutcome, ScanRequest};
-use shinscan_image::{Image16, PageFit, PageOptions, Tone, develop_rgb16, save_png8, save_tiff16};
+use shinscan_image::{Image16, PageFit, PageOptions, Tone, develop_rgb16};
 
 use crate::State;
 
@@ -16,7 +16,7 @@ pub enum Event {
     Devices(Vec<Device>),
     Caps { identity: String, result: Result<Capabilities, Error> },
     /// The feeder's paper sensor changed (`None`: the device can't tell).
-    Feeder { identity: String, loaded: Option<bool> },
+    Feeder { identity: String, loaded: Option<bool>, era: u64 },
     Progress(f32),
     /// The page so far while it is being scanned, reduced; `full` is the whole page's size at
     /// that reduction (rows below the image haven't arrived yet).
@@ -31,6 +31,24 @@ pub enum Event {
     /// Page `id`'s original was written.
     SavedOriginal { id: u64, result: Result<PathBuf, String> },
     Saved(Result<Vec<PathBuf>, String>),
+    /// Page `index` of `count` of an opened PDF, rendered (image and its dpi), or why not.
+    PdfPage { path: PathBuf, index: usize, count: usize, result: Result<(Image16, f32), String> },
+    /// What an opened PDF holds besides its pages' look (before its pages).
+    PdfHidden { path: PathBuf, hidden: crate::pdf::Hidden },
+    /// An opened PDF could not be read at all.
+    PdfFailed { path: PathBuf, error: String },
+}
+
+/// Renders a PDF's pages on a worker; each arrives as `Event::PdfPage`.
+pub fn open_pdf(path: PathBuf) {
+    std::thread::spawn(move || {
+        let outcome = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| {
+            crate::pdf::render_pages(bytes, |hidden| send(Event::PdfHidden { path: path.clone(), hidden }), |index, count, result| send(Event::PdfPage { path: path.clone(), index, count, result }))
+        });
+        if let Err(error) = outcome {
+            send(Event::PdfFailed { path, error });
+        }
+    });
 }
 
 static INBOX: Mutex<Vec<Event>> = Mutex::new(Vec::new());
@@ -44,6 +62,11 @@ pub fn init(handle: AppHandle<State>, registry: Registry) {
 
 pub fn registry() -> &'static Registry {
     REGISTRY.get().expect("jobs::init")
+}
+
+/// The registry once [`init`] has run (prefs snapshots can come before).
+pub fn registry_if_ready() -> Option<&'static Registry> {
+    REGISTRY.get()
 }
 
 fn send(e: Event) {
@@ -73,6 +96,11 @@ static FEEDER_WATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// No sensor reads while a scan talks to the device.
 static SCANNING: AtomicBool = AtomicBool::new(false);
 
+/// Events may already be queued when the user changes sources.
+pub fn current_watch(era: u64) -> bool {
+    FEEDER_WATCH.load(std::sync::atomic::Ordering::SeqCst) == era
+}
+
 /// Watches the feeder's paper sensor of `device` (every 1.5 s, reporting changes only) until
 /// called again; `None` just stops watching.
 pub fn watch_feeder(device: Option<Device>) {
@@ -80,12 +108,12 @@ pub fn watch_feeder(device: Option<Device>) {
     let Some(device) = device else { return };
     std::thread::spawn(move || {
         let mut last: Option<Option<bool>> = None;
-        while FEEDER_WATCH.load(std::sync::atomic::Ordering::SeqCst) == era {
+        while current_watch(era) {
             if !SCANNING.load(std::sync::atomic::Ordering::SeqCst) {
                 let now = registry().feeder_loaded(&device);
-                if last != Some(now) && FEEDER_WATCH.load(std::sync::atomic::Ordering::SeqCst) == era && !SCANNING.load(std::sync::atomic::Ordering::SeqCst) {
+                if last != Some(now) && current_watch(era) && !SCANNING.load(std::sync::atomic::Ordering::SeqCst) {
                     last = Some(now);
-                    send(Event::Feeder { identity: device.identity.clone(), loaded: now });
+                    send(Event::Feeder { identity: device.identity.clone(), loaded: now, era });
                 }
             }
             std::thread::sleep(Duration::from_millis(1500));
@@ -222,6 +250,8 @@ pub struct RenderJob {
     pub id: u64,
     pub rev: u64,
     pub original: Arc<Image16>,
+    /// One item cut from a scan of several (multi-crop), before everything else.
+    pub region: Option<shinscan_image::Item>,
     pub opts: Option<PageOptions>,
     /// Quarter turns clockwise, after the page step.
     pub turns: u8,
@@ -251,9 +281,15 @@ pub fn process(job: RenderJob) {
                         if q.is_empty() { None } else { Some(q.remove(0)) }
                     };
                     let Some(j) = next else { break };
-                    let (img, result) = render_page(&j.original, j.opts, j.turns, j.dpi);
+                    // A newly acquired page can share the raw buffer. Only build a thumbnail.
+                    let (img, result) = if j.opts.is_none() && j.region.is_none() && j.turns == 0 {
+                        (j.original.clone(), PageResult { ink: shinscan_image::ink(&j.original), ..Default::default() })
+                    } else {
+                        let (img, result) = render_page(&j.original, j.region, j.opts, j.turns, j.dpi);
+                        (Arc::new(img), result)
+                    };
                     let small = Arc::new(shinscan_image::reduce(&img, THUMB_MAX));
-                    send(Event::Processed { id: j.id, rev: j.rev, image: Arc::new(img), small, result });
+                    send(Event::Processed { id: j.id, rev: j.rev, image: img, small, result });
                 }
             }
         });
@@ -266,6 +302,8 @@ pub fn process(job: RenderJob) {
 #[derive(Clone, Debug, Default)]
 pub struct PageResult {
     pub fit: Option<PageFit>,
+    /// None for ordinary pages. False means the requested outline was uncertain.
+    pub matched_profile: Option<bool>,
     pub stains: usize,
     pub specks: usize,
     pub cleaned: bool,
@@ -281,12 +319,18 @@ pub struct PageResult {
 
 /// A page's recipe applied to its original: page options, then upright from the text
 /// (lossless quarter turns), then the user's own turns.
-pub fn render_page(original: &Image16, opts: Option<PageOptions>, turns: u8, dpi: f32) -> (Image16, PageResult) {
-    let mut img = original.clone();
-    let mut result = match opts {
-        Some(o) => fix_pages(std::slice::from_mut(&mut img), o, dpi).pop().unwrap_or_default(),
+pub fn render_page(original: &Image16, region: Option<shinscan_image::Item>, opts: Option<PageOptions>, turns: u8, dpi: f32) -> (Image16, PageResult) {
+    let mut img = match region {
+        Some(it) => shinscan_image::cut_item(original, &it),
+        None => original.clone(),
+    };
+    let mut result = match opts.filter(|o| o.fixes()) {
+        Some(o) => fix_images(std::slice::from_mut(&mut img), o, dpi, region.is_some()).pop().unwrap_or_default(),
         None => PageResult::default(),
     };
+    if let Some(o) = opts.filter(|o| o.filters.any()) {
+        shinscan_image::apply_filters(&mut img, o.filters, dpi);
+    }
     if opts.is_some_and(|o| o.upright) {
         result.upright = shinscan_image::upright(&img, dpi).map_or(0, |u| u.turns);
     }
@@ -299,26 +343,30 @@ pub fn render_page(original: &Image16, opts: Option<PageOptions>, turns: u8, dpi
 
 /// Straightens, crops, removes stains, cleans, removes specks and centres each page in place,
 /// in that order (stains need the original colours; specks need clean paper).
-pub fn fix_pages(pages: &mut [Image16], opts: PageOptions, dpi: f32) -> Vec<PageResult> {
+#[cfg(test)]
+fn fix_pages(pages: &mut [Image16], opts: PageOptions, dpi: f32) -> Vec<PageResult> {
+    fix_images(pages, opts, dpi, false)
+}
+
+fn fix_images(pages: &mut [Image16], opts: PageOptions, dpi: f32, separate_item: bool) -> Vec<PageResult> {
     pages
         .iter_mut()
         .map(|img| {
             let mut r = PageResult::default();
             r.ink = shinscan_image::ink(img);
-            if let Some((_, h_mm)) = opts.paper {
+            if let Some((_, h_mm)) = opts.paper.filter(|_| opts.fed) {
                 trim_padding(img, (h_mm / 25.4 * dpi).round() as u32);
             }
-            {
-                // Always measured (the tilt is reported even when not straightening).
-                let mut fit = shinscan_image::find_page_with(img, opts);
-                shinscan_image::keep_printing(&mut fit, img, dpi);
-                if !fit.is_noop(img) {
-                    *img = shinscan_image::straighten(img, &fit);
-                }
-                r.fit = Some(fit);
+            let (fit, outlined) = shinscan_image::fit_scan(img, dpi, opts);
+            let guided = opts.crop && !opts.fed && opts.profile != shinscan_image::ItemProfile::Automatic;
+            r.matched_profile = guided.then_some(outlined);
+            if !fit.is_noop(img) {
+                *img = shinscan_image::straighten(img, &fit);
             }
+            r.fit = Some(fit);
             // A small item's edges are measured before cleaning whitens their faint shadows.
-            let item = opts.paper.and_then(|_| shinscan_image::find_item(img, dpi)).map(|i| i.rect);
+            let fitted = separate_item || outlined;
+            let item = opts.paper.filter(|_| !fitted).and_then(|_| shinscan_image::find_item(img, dpi)).map(|i| i.rect);
             if opts.stains {
                 r.stains = shinscan_image::remove_stains(img, dpi);
             }
@@ -326,13 +374,26 @@ pub fn fix_pages(pages: &mut [Image16], opts: PageOptions, dpi: f32) -> Vec<Page
                 // Faint print on the glass is faded ink (a feeder's faint page is more likely
                 // the back of a sheet, which is warned about instead).
                 r.faded = r.ink == shinscan_image::Ink::FaintOnly && !opts.fed;
-                r.cleaned = shinscan_image::clean_document_with(img, r.faded).is_some();
+                r.cleaned = shinscan_image::clean_document_at(img, r.faded, opts.strength).is_some();
             }
             if opts.despeckle {
-                r.specks = shinscan_image::remove_specks(img, dpi);
+                r.specks = shinscan_image::remove_specks_at(img, dpi, opts.strength);
+            }
+            if opts.grayscale {
+                for pixel in img.data.chunks_exact_mut(4) {
+                    let gray = (54 * pixel[0] as u32 + 183 * pixel[1] as u32 + 19 * pixel[2] as u32 + 128) / 256;
+                    pixel[..3].fill(gray as u16);
+                }
+            }
+            if r.cleaned && opts.profile.receipt() {
+                shinscan_image::deepen_receipt(img, opts.strength);
             }
             if let Some(paper) = opts.paper {
-                r.placed = Some(shinscan_image::place_on_paper_fed(img, dpi, paper, item, opts.fed));
+                r.placed = Some(if fitted {
+                    shinscan_image::document::place_fitted(img, dpi, paper)
+                } else {
+                    shinscan_image::place_on_paper_fed(img, dpi, paper, item, opts.fed)
+                });
             } else if opts.center {
                 r.moved = shinscan_image::center_content(img, dpi);
             }
@@ -371,31 +432,31 @@ fn trim_padding(img: &mut Image16, paper_h: u32) {
 }
 
 /// Originals are written one at a time, in scan order, so each takes the next free name.
-pub fn save_original(id: u64, img: Arc<Image16>, bits: u8, plan: SavePlan) {
-    type Job = (u64, Arc<Image16>, u8, SavePlan);
+pub fn save_original(id: u64, img: Arc<Image16>, bits: u8, dpi: f32, plan: SavePlan) {
+    type Job = (u64, Arc<Image16>, u8, f32, SavePlan);
     static QUEUE: OnceLock<Mutex<std::sync::mpsc::Sender<Job>>> = OnceLock::new();
     let q = QUEUE.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<Job>();
         std::thread::spawn(move || {
-            for (id, img, bits, plan) in rx {
-                send(Event::SavedOriginal { id, result: write_original(&img, bits, &plan).map(|(p, _)| p) });
+            for (id, img, bits, dpi, plan) in rx {
+                send(Event::SavedOriginal { id, result: write_original(&img, bits, dpi, &plan).map(|(p, _)| p) });
             }
         });
         Mutex::new(tx)
     });
-    let _ = q.lock().unwrap().send((id, img, bits, plan));
+    let _ = q.lock().unwrap().send((id, img, bits, dpi, plan));
 }
 
-fn write_original(img: &Image16, bits: u8, plan: &SavePlan) -> Result<(PathBuf, String), String> {
+fn write_original(img: &Image16, bits: u8, dpi: f32, plan: &SavePlan) -> Result<(PathBuf, String), String> {
     std::fs::create_dir_all(&plan.folder).map_err(|e| format!("{}: {e}", plan.folder.display()))?;
     let stem = next_stem(&plan.folder, &plan.pattern);
     let rgb: Vec<u16> = img.data.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
     let eight = bits <= 8 && rgb.iter().all(|v| v % 257 == 0);
     let path = plan.folder.join(format!("{stem}-original.{}", if eight { "png" } else { "tif" }));
     if eight {
-        save_png8(&path, img.width, img.height, &rgb)?;
+        shinscan_image::save_png8_dpi(&path, img.width, img.height, &rgb, Some(dpi))?;
     } else {
-        save_tiff16(&path, img.width, img.height, &rgb)?;
+        shinscan_image::save_tiff16_dpi(&path, img.width, img.height, &rgb, Some(dpi))?;
     }
     Ok((path, stem))
 }
@@ -403,29 +464,39 @@ fn write_original(img: &Image16, bits: u8, plan: &SavePlan) -> Result<(PathBuf, 
 /// One page to export: the rendered page, its tone, and its resolution.
 pub struct ExportPage {
     pub image: Arc<Image16>,
+    /// Crop by hand, cut here on the worker.
+    pub crop: Option<shinscan_image::CropRect>,
     pub tone: Tone,
     pub dpi: f32,
 }
 
 /// Format of an export.
-pub const EXPORTS: [(&str, &str); 3] = [("PDF", "pdf"), ("TIFF, 16-bit", "tif"), ("PNG", "png")];
+pub const EXPORTS: [(&str, &str); 4] = [("PDF", "pdf"), ("TIFF, 16-bit", "tif"), ("PNG", "png"), ("JPEG", "jpg")];
 
-/// Writes the pages: one PDF with every page, or one TIFF / PNG per page (`name-1`, `name-2`…
+/// Writes the pages: one PDF with every page, or one TIFF / PNG / JPEG per page (`name-1`, `name-2`…
 /// when there is more than one).
-pub fn export(pages: Vec<ExportPage>, path: PathBuf, format: usize) {
-    std::thread::spawn(move || send(Event::Saved(write_export(&pages, &path, format))));
+/// `info`: document info the user chose to keep (PDF only).
+pub fn export(pages: Vec<ExportPage>, path: PathBuf, format: usize, info: Vec<(String, String)>) {
+    std::thread::spawn(move || send(Event::Saved(write_export(&pages, &path, format, &info))));
 }
 
-fn write_export(pages: &[ExportPage], path: &Path, format: usize) -> Result<Vec<PathBuf>, String> {
+fn write_export(pages: &[ExportPage], path: &Path, format: usize, info: &[(String, String)]) -> Result<Vec<PathBuf>, String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    let ext = EXPORTS[format.min(2)].1;
+    let format = format.min(EXPORTS.len() - 1);
+    let ext = EXPORTS[format].1;
     let path = path.with_extension(ext);
+    let cut: Vec<ExportPage> = pages
+        .iter()
+        .map(|p| ExportPage { image: p.crop.map_or_else(|| p.image.clone(), |c| Arc::new(shinscan_image::crop_fraction(&p.image, c))), crop: None, tone: p.tone, dpi: p.dpi })
+        .collect();
+    let pages = &cut[..];
     if format == 0 {
         let developed: Vec<Vec<u16>> = pages.iter().map(|p| develop_rgb16(&p.image, &p.tone)).collect();
         let pdf: Vec<shinscan_image::PdfPage> = pages.iter().zip(&developed).map(|(p, d)| shinscan_image::PdfPage { width: p.image.width, height: p.image.height, rgb16: d, dpi: p.dpi }).collect();
-        shinscan_image::save_pdf_pages(&path, &pdf)?;
+        let info: Vec<(&str, &str)> = info.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        shinscan_image::save_pdf_pages_with_info(&path, &pdf, &info)?;
         return Ok(vec![path]);
     }
     let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
@@ -433,10 +504,11 @@ fn write_export(pages: &[ExportPage], path: &Path, format: usize) -> Result<Vec<
     for (i, p) in pages.iter().enumerate() {
         let file = if pages.len() == 1 { path.clone() } else { path.with_file_name(format!("{stem}-{}.{ext}", i + 1)) };
         let d = develop_rgb16(&p.image, &p.tone);
-        if format == 1 {
-            save_tiff16(&file, p.image.width, p.image.height, &d)?;
-        } else {
-            save_png8(&file, p.image.width, p.image.height, &d)?;
+        let dpi = Some(p.dpi);
+        match format {
+            1 => shinscan_image::save_tiff16_dpi(&file, p.image.width, p.image.height, &d, dpi)?,
+            2 => shinscan_image::save_png8_dpi(&file, p.image.width, p.image.height, &d, dpi)?,
+            _ => shinscan_image::save_jpeg(&file, p.image.width, p.image.height, &d, dpi, shinscan_image::JPEG_QUALITY)?,
         }
         out.push(file);
     }
@@ -462,8 +534,45 @@ pub fn next_stem(folder: &Path, pattern: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn long_folders_are_shortened_in_the_middle() {
+        use std::path::Path;
+        assert_eq!(crate::short_path(Path::new(r"C:\Scans")), r"C:\Scans");
+        assert_eq!(crate::short_path(Path::new(r"C:\Users\Someone\AppData\Local\Temp\deep\Scans")), r"C:\Users\…\Scans");
+    }
     use super::{Image16, LiveView};
     use std::sync::Arc;
+
+    /// An export cuts the page's hand crop; the page itself is untouched.
+    #[test]
+    fn an_item_page_is_cut_before_the_page_step() {
+        let mut img = Image16 { width: 300, height: 200, data: vec![60000; 300 * 200 * 4], srgb: true };
+        for y in 50..110 {
+            for x in 40..160 {
+                img.data[(y * 300 + x) * 4..][..3].copy_from_slice(&[9000, 20000, 40000]);
+            }
+        }
+        let items = shinscan_image::find_items(&img, 75.0);
+        assert_eq!(items.len(), 1);
+        let (page, _) = super::render_page(&img, Some(items[0]), None, 1, 75.0);
+        // Cut to the item (120 × 60), then the quarter turn.
+        assert!((page.width as i32 - 60).abs() <= 1 && (page.height as i32 - 120).abs() <= 1, "{}×{}", page.width, page.height);
+        assert_eq!(&page.data[(30 * page.width as usize + 30) * 4..][..3], &[9000, 20000, 40000]);
+    }
+
+    #[test]
+    fn exports_cut_the_hand_crop() {
+        let img = Arc::new(Image16 { width: 200, height: 100, data: vec![40_000; 200 * 100 * 4], srgb: false });
+        let dir = std::env::temp_dir().join(format!("shinscan-crop-{}", std::process::id()));
+        let page = super::ExportPage { image: img.clone(), crop: Some([0.25, 0.1, 0.75, 0.9]), tone: shinscan_image::Tone::default(), dpi: 300.0 };
+        let files = super::write_export(&[page], &dir.join("cut.png"), 2, &[]).unwrap();
+        let d = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&files[0]).unwrap()));
+        let info = d.read_info().unwrap();
+        assert_eq!((info.info().width, info.info().height), (100, 80));
+        assert_eq!(img.size(), (200, 100));
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn keeps_the_original_and_writes_copies_beside_it() {
@@ -479,7 +588,7 @@ mod tests {
         let original = shinscan_image::Image16 { data, srgb: true, ..page };
         let dir = std::env::temp_dir().join(format!("shinscan-save-{}", std::process::id()));
         let plan = super::SavePlan { folder: dir.clone(), pattern: "doc##".into() };
-        let (path, stem) = super::write_original(&original, 8, &plan).unwrap();
+        let (path, stem) = super::write_original(&original, 8, 300.0, &plan).unwrap();
         assert_eq!((path.file_name().unwrap().to_str().unwrap(), stem.as_str()), ("doc01-original.png", "doc01"));
         // Lossless: reading it back gives the same samples.
         let back = shinscan_devices::decode(&std::fs::read(&path).unwrap()).unwrap();
@@ -488,16 +597,51 @@ mod tests {
         let tone = shinscan_image::Tone { invert: false, ..Default::default() };
         let mut copy = original.clone();
         shinscan_image::clean_document(&mut copy);
-        let pages = || vec![super::ExportPage { image: Arc::new(copy.clone()), tone, dpi: 150.0 }, super::ExportPage { image: Arc::new(original.clone()), tone, dpi: 150.0 }];
-        let pdf = super::write_export(&pages(), &dir.join(format!("{stem}.pdf")), 0).unwrap();
+        let pages = || vec![super::ExportPage { image: Arc::new(copy.clone()), crop: None, tone, dpi: 150.0 }, super::ExportPage { image: Arc::new(original.clone()), crop: None, tone, dpi: 150.0 }];
+        let pdf = super::write_export(&pages(), &dir.join(format!("{stem}.pdf")), 0, &[]).unwrap();
         let bytes = std::fs::read(&pdf[0]).unwrap();
         assert!(String::from_utf8_lossy(&bytes).contains("/Count 2"), "one PDF with both pages");
-        let pngs = super::write_export(&pages(), &dir.join(format!("{stem}.png")), 2).unwrap();
+        let pngs = super::write_export(&pages(), &dir.join(format!("{stem}.png")), 2, &[]).unwrap();
         assert_eq!(pngs.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>(), ["doc01-1.png", "doc01-2.png"]);
         assert_eq!(shinscan_devices::decode(&std::fs::read(&pngs[1]).unwrap()).unwrap().data, original.data, "untouched page exports exactly");
         assert_eq!(super::next_stem(&dir, "doc##"), "doc02", "doc01 is taken by its original and exports");
         assert_eq!(shinscan_devices::decode(&std::fs::read(&path).unwrap()).unwrap().data, original.data);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Optional local regression with a single 300 dpi flatbed receipt. No copies written.
+    #[test]
+    fn real_receipt_placement() {
+        let Some(path) = std::env::var_os("SHINSCAN_RECEIPT") else { return };
+        let img = shinscan_devices::decode(&std::fs::read(path).unwrap()).unwrap();
+        let opts = shinscan_image::PageOptions {
+            profile: shinscan_image::ItemProfile::Receipt, straighten: true, crop: true, grayscale: true,
+            clean: true, despeckle: true, upright: true, ..Default::default()
+        };
+        let (receipt, result) = super::render_page(&img, None, Some(opts), 0, 300.0);
+        eprintln!("Receipt {:?} {:?}", result.fit, receipt.size());
+        assert_eq!(result.matched_profile, Some(true));
+        assert!(receipt.data.chunks_exact(4).all(|p| p[0] == p[1] && p[1] == p[2]));
+        // The three switches in Crop and rotate must work without selecting a type.
+        let automatic = shinscan_image::PageOptions {
+            straighten: true, crop: true, upright: true, paper: Some((210., 297.)), ..Default::default()
+        };
+        let (sheet, automatic_result) = super::render_page(&img, None, Some(automatic), 0, 300.0);
+        let residual = shinscan_image::find_page_with(&sheet, automatic).measured_deg;
+        eprintln!("Automatic {:?}, residual {residual:.2}", automatic_result.fit);
+        assert_eq!(sheet.size(), (2480, 3508));
+        assert_eq!(automatic_result.fit, result.fit);
+        assert!(residual.abs() < 0.2);
+        let framed = shinscan_image::PageOptions { paper: Some((210., 297.)), ..opts };
+        let (a4, result) = super::render_page(&img, None, Some(framed), 0, 300.0);
+        assert_eq!(a4.size(), (2480, 3508));
+        assert!(matches!(result.placed, Some(shinscan_image::Placement::Placed { .. })));
+        let (w, h) = (receipt.width as usize, receipt.height as usize);
+        let (x, y) = ((2480 - w) / 2, (3508 - h) / 2);
+        for row in 0..h {
+            let start = ((row + y) * 2480 + x) * 4;
+            assert!(a4.data[start..start + w * 4] == receipt.data[row * w * 4..(row + 1) * w * 4]);
+        }
     }
 
     /// A real scan through the pipeline: `SHINSCAN_PAGE=file.png cargo test -p shinscan -- --nocapture real_page`.
@@ -506,7 +650,7 @@ mod tests {
         let Some(path) = std::env::var_os("SHINSCAN_PAGE") else { return };
         let bytes = std::fs::read(&path).unwrap();
         let img = shinscan_devices::decode(&bytes).unwrap();
-        let opts = shinscan_image::PageOptions { straighten: false, crop: true, paper: Some((210.0, 297.0)), stains: false, despeckle: true, clean: true, center: false, fed: true, upright: true };
+        let opts = shinscan_image::PageOptions { straighten: false, crop: true, paper: Some((210.0, 297.0)), stains: false, despeckle: true, clean: true, center: false, fed: true, upright: true, ..Default::default() };
         let mut trimmed = img.clone();
         super::trim_padding(&mut trimmed, 3508);
         eprintln!("size {}x{} trimmed to {}", img.width, img.height, trimmed.height);
@@ -529,7 +673,7 @@ mod tests {
         files.sort();
         // SHINSCAN_RERENDER_GLASS: as if laid on the glass (not fed).
         let fed = std::env::var_os("SHINSCAN_RERENDER_GLASS").is_none();
-        let opts = shinscan_image::PageOptions { straighten: false, crop: true, paper: Some((210.0, 297.0)), stains: false, despeckle: true, clean: true, center: false, fed, upright: true };
+        let opts = shinscan_image::PageOptions { straighten: false, crop: true, paper: Some((210.0, 297.0)), stains: false, despeckle: true, clean: true, center: false, fed, upright: true, ..Default::default() };
         let mut pages = Vec::new();
         for f in &files {
             let mut img = vec![shinscan_devices::decode(&std::fs::read(f).unwrap()).unwrap()];
@@ -542,9 +686,9 @@ mod tests {
                 let want: Vec<Option<u8>> = (1..4u8).map(|q| Some((b.turns + 4 - q) % 4)).collect();
                 eprintln!("    turned 1..3: got {got:?} want {want:?} {}", if got == want { "OK" } else { "MISMATCH" });
             }
-            pages.push(super::ExportPage { image: std::sync::Arc::new(img.pop().unwrap()), tone: shinscan_image::Tone { invert: false, ..Default::default() }, dpi: 300.0 });
+            pages.push(super::ExportPage { image: std::sync::Arc::new(img.pop().unwrap()), crop: None, tone: shinscan_image::Tone { invert: false, ..Default::default() }, dpi: 300.0 });
         }
-        let out = super::write_export(&pages, &dir.join("rerender.pdf"), 0).unwrap();
+        let out = super::write_export(&pages, &dir.join("rerender.pdf"), 0, &[]).unwrap();
         eprintln!("wrote {out:?}");
     }
 

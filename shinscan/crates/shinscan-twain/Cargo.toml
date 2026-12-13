@@ -1,0 +1,10 @@
+[package]
+name = "shinscan-twain"
+description = "ShinScan's TWAIN helper: one process per operation, built 64-bit (TWAINDSM.dll) and 32-bit (32-bit drivers, twain_32.dll), so a failing vendor driver never takes the app down"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[[bin]]
+name = "shinscan-twain"
+path = "src/main.rs"

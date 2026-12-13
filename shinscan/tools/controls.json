@@ -1,0 +1,88 @@
+[
+  {
+    "t": 0.3,
+    "type": "click",
+    "key": "segment1"
+  },
+  {
+    "t": 0.96,
+    "type": "click",
+    "key": "segment0"
+  },
+  {
+    "t": 1.6,
+    "type": "click",
+    "key": "ws-crop"
+  },
+  {
+    "t": 2.2,
+    "type": "click",
+    "key": "segment0"
+  },
+  {
+    "t": 2.85,
+    "type": "click",
+    "key": "segment1"
+  },
+  {
+    "t": 3.48,
+    "type": "click",
+    "key": "page.crop"
+  },
+  {
+    "t": 4.12,
+    "type": "click",
+    "key": "page.crop"
+  },
+  {
+    "t": 4.7,
+    "type": "click",
+    "key": "all-sizes"
+  },
+  {
+    "t": 5.4,
+    "type": "click",
+    "key": "formats-2"
+  },
+  {
+    "t": 6.1,
+    "type": "click",
+    "key": "formats-3"
+  },
+  {
+    "t": 6.76,
+    "type": "key",
+    "name": "Escape"
+  },
+  {
+    "t": 7.38,
+    "type": "click",
+    "key": "ws-clean"
+  },
+  {
+    "t": 7.95,
+    "type": "click",
+    "key": "tool-heal"
+  },
+  {
+    "t": 8.6,
+    "type": "click",
+    "key": "tool-erase"
+  },
+  {
+    "t": 9.25,
+    "type": "click",
+    "key": "tool-corners"
+  },
+  {
+    "t": 9.9,
+    "type": "click",
+    "key": "tool-box"
+  },
+  {
+    "t": 10.18,
+    "type": "move",
+    "x": 7,
+    "y": 8
+  }
+]

@@ -1,0 +1,26 @@
+[
+  {
+    "key": "ws-crop",
+    "t": 0.25,
+    "hold": 0.3,
+    "type": "click"
+  },
+  {
+    "key": "ws-clean",
+    "t": 1.25,
+    "hold": 0.3,
+    "type": "click"
+  },
+  {
+    "key": "ws-light",
+    "t": 2.25,
+    "hold": 0.3,
+    "type": "click"
+  },
+  {
+    "key": "ws-scan",
+    "t": 3.25,
+    "hold": 0.3,
+    "type": "click"
+  }
+]

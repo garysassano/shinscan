@@ -1,0 +1,748 @@
+//! Recipes belong to completed pages. Nothing here changes a device request.
+use crate::{
+    State, doc, multi, panels,
+    ui::{hint, label, sz},
+};
+use rune::{El, ScrollSpec, TextEdit, col, row, text};
+use rune_kit::{Button, ButtonVariant, Dialog, Kit, TextInput};
+use shinscan_image::{ItemProfile, PageOptions, Strength};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize)]
+pub(crate) enum Kind {
+    Raw,
+    Document,
+    Invoice(u16, u16),
+    Text,
+    Faded,
+    Notes,
+    Receipt,
+    Terminal,
+    Store,
+    Id,
+    Business,
+    Photo,
+    Postcard,
+    Magazine,
+}
+
+use Kind::*;
+
+const TYPES: &[Kind] = &[
+    Raw,
+    Document,
+    Invoice(1400, 2100),
+    Receipt,
+    Terminal,
+    Store,
+    Id,
+    Business,
+    Photo,
+    Postcard,
+    Magazine,
+    Text,
+    Faded,
+    Notes,
+];
+const GROUPS: &[&str] = &["All", "Paper", "Receipts", "Cards", "Photos"];
+
+impl Kind {
+    // Stable key, gallery heading, example and processing summary.
+    fn info(self) -> (&'static str, &'static str, &'static str, &'static str) {
+        match self {
+            Raw => ("raw", "Unspecified", "Choose settings manually", "No type defaults"),
+            Document => ("document", "Document", "Letters, forms and reports", "Clean paper · color"),
+            Invoice(..) => ("invoice", "Invoice", "Choose or enter a size", "Custom dimensions"),
+            Text => ("text", "Text page", "Books and contracts", "Grayscale · sharpen"),
+            Faded => ("faded", "Faded copy", "Light ink and old faxes", "Strong cleanup"),
+            Notes => ("notes", "Handwriting", "Pencil and colored notes", "Gentle cleanup"),
+            Receipt => ("receipt", "Receipt", "Detect either roll width", "57–58 or 80 mm"),
+            Terminal => ("terminal", "Payment slip", "Card terminal receipts", "57–58 mm roll"),
+            Store => ("store", "Shop receipt", "Checkout and grocery bills", "80 mm roll"),
+            Id => ("id", "ID or bank card", "Licenses and credit cards", "85.6 × 53.98 mm"),
+            Business => ("business", "Business card", "Printed contact cards", "85 × 55 mm"),
+            Photo => ("photo", "Photo print", "Camera and family prints", "Color · reduce grain"),
+            Postcard => ("postcard", "Postcard", "10 × 15 cm prints", "100 × 150 mm"),
+            Magazine => ("magazine", "Magazine", "Halftone prints and ads", "Remove printing dots"),
+        }
+    }
+    fn group(self) -> usize {
+        match self {
+            Receipt | Terminal | Store => 2,
+            Id | Business => 3,
+            Photo | Postcard | Magazine => 4,
+            _ => 1,
+        }
+    }
+    pub(crate) fn profile(self) -> ItemProfile {
+        match self {
+            Receipt => ItemProfile::Receipt,
+            Terminal => ItemProfile::NarrowReceipt,
+            Store => ItemProfile::WideReceipt,
+            Id => ItemProfile::Card,
+            Business => ItemProfile::Fixed(850, 550),
+            Postcard => ItemProfile::Fixed(1000, 1500),
+            Invoice(x, y) => ItemProfile::Fixed(x, y),
+            _ => ItemProfile::Automatic,
+        }
+    }
+    fn detail(self) -> String {
+        // The card describes the input. Preset effects in the gallery may have
+        // been overridden in a different workspace.
+        match self {
+            Invoice(w, h) => format!("{} × {} mm", w as f32 / 10., h as f32 / 10.),
+            Receipt | Terminal | Store | Id | Business | Postcard => self.info().3.into(),
+            _ => self.info().2.into(),
+        }
+    }
+
+    pub(crate) fn recipe(self, p: &doc::Page) -> Option<PageOptions> {
+        let paper = p.opts.and_then(|o| o.paper);
+        let fed = matches!(p.req.source, shinscan_devices::Source::Adf | shinscan_devices::Source::AdfDuplex);
+        let mut o = PageOptions {
+            paper,
+            fed,
+            ..Default::default()
+        };
+        o.profile = self.profile();
+        o.straighten = self != Raw && p.region.is_none();
+        o.crop = self != Raw && p.region.is_none();
+        o.clean = matches!(self, Document | Invoice(..) | Notes | Text | Faded | Receipt | Terminal | Store);
+        o.despeckle = o.clean && self != Notes;
+        o.grayscale = matches!(self, Text | Faded | Receipt | Terminal | Store);
+        o.upright = o.clean && self != Notes;
+        o.strength = match self {
+            Faded => Strength::Strong,
+            Notes => Strength::Gentle,
+            _ => Strength::Normal,
+        };
+        o.filters.descreen = self == Magazine;
+        o.filters.grain = u8::from(self == Photo);
+        o.filters.sharpen = u8::from(self == Text);
+        // Type defaults apply only to controls that the user hasn't edited.
+        crate::page_state::preserve_manual(p, &mut o);
+        (self != Raw || o.fixes() || o.filters.any() || !p.manual.is_empty()).then_some(o)
+    }
+}
+
+pub(crate) struct Picker {
+    group: usize,
+    item: Option<usize>,
+    // Edit a draft so Escape and Back do not touch the active page.
+    invoice: Option<[TextEdit; 2]>,
+}
+
+fn open(s: &mut State) {
+    s.picker = Some(Picker {
+        group: 0,
+        invoice: None,
+        item: None,
+    });
+}
+
+pub(crate) fn open_item(s: &mut State, n: usize) {
+    if multi::reviewing(s) {
+        s.picker = Some(Picker {
+            group: 0,
+            invoice: None,
+            item: Some(n),
+        });
+    }
+}
+
+fn current(s: &State) -> Option<Kind> {
+    if let Some(i) = s.picker.as_ref().and_then(|p| p.item) {
+        return s.multi_items.as_ref()?.1.get(i).map(|c| c.kind);
+    }
+    doc::shown(s).map(|p| p.kind)
+}
+
+fn apply(s: &mut State, kind: Kind) {
+    if let Some(i) = s.picker.as_ref().and_then(|p| p.item) {
+        if let Some(c) = s.multi_items.as_mut().and_then(|(_, cs)| cs.get_mut(i)) {
+            c.kind = kind;
+        }
+        s.picker = None;
+        return;
+    }
+    crate::page_state::commit(s);
+    let Some(p) = doc::shown_mut(s) else { return };
+    p.opts = kind.recipe(p);
+    p.kind = kind;
+    let id = p.id;
+    doc::load_recipe(s);
+    doc::render(s, id);
+}
+
+fn pick(s: &mut State, kind: Kind) {
+    if matches!(kind, Invoice(..)) {
+        let (w, h) = match current(s) {
+            Some(Invoice(w, h)) => (w as f32 / 10., h as f32 / 10.),
+            _ => (140., 210.),
+        };
+        set_dims(s, w, h);
+    } else {
+        apply(s, kind);
+    }
+}
+
+fn set_dims(s: &mut State, w: f32, h: f32) {
+    if let Some(picker) = s.picker.as_mut() {
+        picker.invoice = Some([w, h].map(|v| TextEdit::new(&v.to_string())));
+    }
+}
+
+fn dimensions(fields: &[TextEdit; 2]) -> Option<Kind> {
+    let mm = |e: &TextEdit| {
+        let n = e.text.trim().replace(',', ".").parse::<f32>().ok()?;
+        (30.0..=600.0).contains(&n).then(|| (n * 10.).round() as u16)
+    };
+    Some(Invoice(mm(&fields[0])?, mm(&fields[1])?))
+}
+fn accept_invoice(s: &mut State) {
+    if let Some(kind) = s.picker.as_ref().and_then(|p| p.invoice.as_ref()).and_then(dimensions) {
+        apply(s, kind);
+    }
+}
+
+fn invoice_dialog(fields: &[TextEdit; 2], k: &Kit, layer: &mut Vec<El>, width: f32, height: f32) {
+    let valid = dimensions(fields);
+    let mut fields_row = row().w_full().gap(12.);
+    for (i, title) in ["Width (mm)", "Height (mm)"].into_iter().enumerate() {
+        let field = TextInput::new(&fields[i])
+            .label(title)
+            .width(None)
+            .on_edit_opt(move |s: &mut State| s.picker.as_mut()?.invoice.as_mut()?.get_mut(i))
+            .on_submit(|s: &mut State, _: &mut rune::Tx| accept_invoice(s))
+            .build(k)
+            .key(format!("invoice-field-{i}"));
+        fields_row = fields_row.child(col().w(0.).grow(1.).gap(5.).child(label(k, title)).child(field));
+    }
+    let mut body = col().w_full().gap(10.).padding(18.);
+    for pair in [
+        [("14 × 21 cm", 140., 210.), ("A5", 148., 210.)],
+        [("A4", 210., 297.), ("Letter", 215.9, 279.4)],
+    ] {
+        let mut line = row().w_full().gap(8.);
+        for (title, w, h) in pair {
+            let chosen = valid == Some(Invoice((w * 10.) as u16, (h * 10.) as u16));
+            line = line.child(
+                Button::new(title)
+                    .variant(if chosen { ButtonVariant::Submit } else { ButtonVariant::Neutral })
+                    .on_press(move |s: &mut State| set_dims(s, w, h))
+                    .build(k)
+                    .key(format!("invoice-{}", w as u32))
+                    .w(0.)
+                    .grow(1.),
+            );
+        }
+        body = body.child(line);
+    }
+    body = body.child(fields_row).child(hint(
+        k,
+        if valid.is_some() {
+            "Enter the paper dimensions in either orientation. Output size stays unchanged."
+        } else {
+            "Enter a width and height between 30 and 600 mm."
+        },
+    ));
+    let footer = row()
+        .w_full()
+        .gap(8.)
+        .justify_end()
+        .child(
+            Button::new("Back")
+                .variant(ButtonVariant::Ghost)
+                .on_press(|s: &mut State| {
+                    if let Some(p) = s.picker.as_mut() {
+                        p.invoice = None;
+                    }
+                })
+                .build(k)
+                .key("invoice-back"),
+        )
+        .child(
+            Button::new("Use invoice")
+                .variant(ButtonVariant::Submit)
+                .disabled(valid.is_none())
+                .on_press(accept_invoice)
+                .build(k)
+                .key("invoice-apply"),
+        );
+    Dialog::new("invoice-dimensions", "Invoice size")
+        .width((width - 48.).min(sz(435.)))
+        .height((height - 48.).min(sz(342.)))
+        .open(true)
+        .child(col().w_full().grow(1.).min_h(0.).scroll(ScrollSpec::default()).child(body))
+        .footer(footer)
+        .on_close(|s: &mut State| s.picker = None)
+        .build(k, layer);
+}
+
+pub(crate) fn panel(s: &State, k: &Kit) -> El {
+    let Some(p) = doc::shown(s) else {
+        return hint(k, "Scan a page or open a file to identify its contents.");
+    };
+    if s.on_preview {
+        return hint(k, "Finish scanning to identify items on the page.");
+    }
+    if p.film() {
+        return hint(k, "Use Light and color to adjust the film scan.");
+    }
+    if !p.redactions.is_empty() || !p.marks.is_empty() {
+        return hint(
+            k,
+            "This page has manual marks. Changing its outline could move them. Undo the marks before changing document type.",
+        );
+    }
+    let mut body = col().w_full().gap(14.);
+    if multi::available(p) {
+        let several = multi::reviewing(s);
+        let control = shinscan_settings::segments(
+            k,
+            "Items on the page",
+            &["One item", "Several"],
+            Some(usize::from(several)),
+            &[],
+            |s: &mut State, i| {
+                if (i == 1) == multi::reviewing(s) {
+                    return;
+                }
+                if i == 1 {
+                    multi::find(s);
+                } else {
+                    s.multi_items = None;
+                    doc::refresh_image(s, true);
+                }
+            },
+        )
+        .key("item-count");
+        body = body.child(control);
+        if several {
+            let n = s.multi_items.as_ref().map_or(0, |(_, it)| it.len());
+            if n < 2 {
+                return body.child(hint(k, "No separate items found. Try One item, or leave more space between items."));
+            }
+            body = body
+                .child(label(k, &format!("{n} items found")))
+                .child(hint(k, "Click a number on the scan or choose a type below. Split to preview each page."));
+            if let Some((_, items)) = &s.multi_items {
+                for (n, c) in items.iter().enumerate() {
+                    let title = format!("{}    {}", n + 1, c.kind.info().1);
+                    body = body.child(
+                        Button::new(title)
+                            .variant(ButtonVariant::Neutral)
+                            .trailing_with(|c| rune::icon(&crate::icons::RIGHT, sz(12.)).color(c))
+                            .on_press(move |s: &mut State| open_item(s, n))
+                            .build(k)
+                            .w_full()
+                            .key(format!("set-item-{n}")),
+                    );
+                }
+            }
+            return body.child(
+                Button::new(format!("Split into {n} pages"))
+                    .variant(ButtonVariant::Submit)
+                    .on_press(multi::split)
+                    .build(k)
+                    .w_full()
+                    .key("split-items"),
+            );
+        }
+    }
+    let (key, title, _, _) = p.kind.info();
+    let choose = Button::new("All types")
+        .variant(ButtonVariant::Neutral)
+        .trailing_with(|c| rune::icon(&crate::icons::RIGHT, sz(12.)).color(c))
+        .on_press(open)
+        .build(k)
+        .key("all-types");
+    let mut kind = col()
+        .w_full()
+        .gap(9.)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(label(k, "Document type"))
+                .child(col().grow(1.))
+                .child(choose),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(12.)
+                .padding(12.)
+                .radius(9.)
+                .fill(k.c.bg_deep)
+                .border(1., k.c.border_muted)
+                .role("button")
+                .label(format!("Change type, {title}"))
+                .hover_fill(k.c.surface_raised)
+                .hover_border(k.c.border_strong)
+                .press_fill(k.c.layer_01)
+                .key("current-type")
+                .focusable(true)
+                .on_press(open)
+                .child(symbol(k, p.kind, true))
+                .child(col().w(0.).grow(1.).gap(2.).child(label(k, title)).child(hint(k, p.kind.detail()))),
+        );
+    if key == "raw" {
+        kind = kind.child(hint(k, "Choose a type to suggest settings. Your manual changes stay in place."));
+    } else {
+        if p.kind.profile().receipt() && p.opts.is_some_and(|o| o.grayscale && o.clean) {
+            kind = kind.child(hint(
+                k,
+                "Thermal print · darker ink and grayscale. Turn off Grayscale output in Clean up to keep color.",
+            ));
+        }
+        kind = kind.child(
+            Button::new("Clear type")
+                .variant(ButtonVariant::Ghost)
+                .on_press(|s: &mut State| apply(s, Raw))
+                .build(k)
+                .key("reset-type"),
+        );
+    }
+    if !p.manual.is_empty() {
+        kind = kind.child(Button::new("Restore type defaults").variant(ButtonVariant::Neutral)
+            .help("Reset manual switches and filters. Keep the output sheet and hand edits.")
+            .on_press(|s: &mut State| {
+                if let Some(page) = doc::shown_mut(s) {
+                    page.manual.clear();
+                    let kind = page.kind;
+                    apply(s, kind);
+                }
+            }).build(k).key("restore-defaults"));
+    }
+    if p.outline_uncertain && !p.pending {
+        kind = kind.child(hint(k, "Outline uncertain. Check the automatic crop."));
+    }
+    body.child(kind)
+}
+
+// Native strokes share one small coordinate system, including the roll's torn edge.
+fn symbol(k: &Kit, kind: Kind, active: bool) -> El {
+    use rune::{LineCap, Path, Shape, canvas_with};
+    let ink = if active { k.c.text_base } else { k.c.text_muted };
+    let blue = rune::color::hex("#428af5").unwrap();
+    let scale = sz(1.);
+    canvas_with(move |_, _| {
+        let point = |x: f32, y: f32| [x * scale, y * scale];
+        let path = |points: &[(f32, f32)]| {
+            let mut p = Path::new().move_to(point(points[0].0, points[0].1));
+            for &(x, y) in &points[1..] {
+                p = p.line_to(point(x, y));
+            }
+            p
+        };
+        let (outline, detail) = match kind {
+            Receipt | Terminal | Store => {
+                let x = match kind {
+                    Terminal => 10.,
+                    Store => 4.,
+                    _ => 7.,
+                };
+                let y = 42. - x;
+                (
+                    path(&[(x, 2.), (y, 2.), (y, 37.), (y - 4., 34.), (21., 38.), (x + 4., 34.), (x, 37.)]).close(),
+                    path(&[(x + 4., 9.), (y - 4., 9.)])
+                        .move_to(point(x + 4., 15.))
+                        .line_to(point(y - 4., 15.))
+                        .move_to(point(x + 4., 21.))
+                        .line_to(point(y - 4., 21.))
+                        .move_to(point(21., 28.))
+                        .line_to(point(y - 4., 28.)),
+                )
+            }
+            Id | Business | Photo | Postcard => {
+                let draw = match kind {
+                    Id => path(&[(6., 16.), (15., 16.), (15., 25.), (6., 25.)])
+                        .close()
+                        .move_to(point(21., 17.))
+                        .line_to(point(35., 17.))
+                        .move_to(point(21., 23.))
+                        .line_to(point(30., 23.)),
+                    Business => path(&[(7., 15.), (22., 15.)])
+                        .move_to(point(7., 21.))
+                        .line_to(point(34., 21.))
+                        .move_to(point(7., 25.))
+                        .line_to(point(27., 25.)),
+                    Postcard => path(&[(23., 11.), (23., 29.)])
+                        .move_to(point(28., 12.))
+                        .line_to(point(35., 12.))
+                        .line_to(point(35., 18.))
+                        .line_to(point(28., 18.))
+                        .close(),
+                    _ => path(&[(5., 28.), (14., 19.), (19., 24.), (28., 14.), (37., 26.)]),
+                };
+                (path(&[(2., 8.), (40., 8.), (40., 32.), (2., 32.)]).close(), draw)
+            }
+            _ => {
+                let mut marks = Path::new();
+                for i in 0..match kind {
+                    Raw => 0,
+                    Text => 5,
+                    _ => 4,
+                } {
+                    let y = 13. + i as f32 * 4.5;
+                    marks = marks.move_to(point(12., y)).line_to(point(if i == 3 { 22. } else { 29. }, y));
+                }
+                if kind == Notes {
+                    marks = path(&[(11., 23.), (16., 16.), (14., 25.), (20., 19.), (22., 24.), (29., 22.)]);
+                }
+                if kind == Magazine {
+                    marks = path(&[(12., 12.), (29., 12.), (29., 21.), (12., 21.)])
+                        .close()
+                        .move_to(point(12., 26.))
+                        .line_to(point(28., 26.));
+                }
+                if matches!(kind, Invoice(..)) {
+                    marks = marks
+                        .move_to(point(23., 12.))
+                        .line_to(point(23., 27.))
+                        .move_to(point(24., 32.))
+                        .line_to(point(29., 32.));
+                }
+                (path(&[(8., 2.), (26., 2.), (34., 10.), (34., 38.), (8., 38.)]).close(), marks)
+            }
+        };
+        Shape::new()
+            .fill_path(&outline, blue.alpha(0.09))
+            .stroke_path(&outline, 1.35 * scale, LineCap::Round, ink)
+            .stroke_path(&detail, 1.35 * scale, LineCap::Round, if kind == Faded { ink.alpha(0.5) } else { blue })
+    })
+    .w(sz(42.))
+    .h(sz(40.))
+    .a11y_hidden()
+}
+
+fn tile(k: &Kit, kind: Kind, current: Kind) -> El {
+    let (key, title, detail, settings) = kind.info();
+    let active = key == current.info().0;
+    let blue = rune::color::hex("#438fff").unwrap();
+    let tile = col()
+        .w(0.)
+        .grow(1.)
+        .h(sz(127.))
+        .gap(3.)
+        .center()
+        .radius(10.)
+        .key(format!("type-{key}"))
+        .fill(if active { blue.alpha(0.14) } else { k.c.bg_deep })
+        .border(1.5, if active { blue } else { k.c.border_muted })
+        .focusable(true)
+        .role("button")
+        .label(format!("{title}, {detail}, {settings}"))
+        .checked(active)
+        .on_press(move |s: &mut State| pick(s, kind))
+        .child(symbol(k, kind, active))
+        .child(text(title).font(k.ty.ui_medium).color(k.c.text_base).a11y_hidden())
+        .child(text(detail).font(k.caption()).color(k.c.text_muted).a11y_hidden())
+        .child(text(settings).font(k.caption()).color(k.c.text_base).a11y_hidden());
+    k.focus_ring(panels::card_feedback(k, tile, active), 2., 2.)
+}
+
+pub(crate) fn gallery(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height: f32) {
+    let (Some(picker), Some(selected)) = (&s.picker, current(s)) else {
+        return;
+    };
+    if let Some(fields) = &picker.invoice {
+        return invoice_dialog(fields, k, layer, width, height);
+    }
+    let w = (width - 40.).min(sz(890.));
+    let cols = (((w - 40.) / sz(190.)).floor() as usize).clamp(1, 4);
+    let tabs = panels::gallery_filters(k, "type-group", "Document category", GROUPS, picker.group, |s, i| {
+        if let Some(p) = s.picker.as_mut() {
+            p.group = i;
+        }
+    });
+    let kinds: Vec<_> = TYPES.iter().copied().filter(|t| picker.group == 0 || picker.group == t.group()).collect();
+    let mut grid = col().w_full().padding(18.).gap(10.);
+    for group in kinds.chunks(cols) {
+        let mut line = row().w_full().gap(10.);
+        for &kind in group {
+            line = line.child(tile(k, kind, selected));
+        }
+        for _ in group.len()..cols {
+            line = line.child(col().w(0.).grow(1.));
+        }
+        grid = grid.child(line);
+    }
+    Dialog::new("input-gallery", "Document type")
+        .open(true)
+        .width(w)
+        .height((height - 40.).min(sz(678.)))
+        .description(if let Some(i) = picker.item {
+            format!("Item {} · Choose the adjustments to apply when splitting.", i + 1)
+        } else {
+            format!(
+                "Page {} · Choose a type to update the preview from the original scan.",
+                s.sel.unwrap_or(0) + 1
+            )
+        })
+        .child(
+            col()
+                .w_full()
+                .min_h(0.)
+                .grow(1.)
+                .child(tabs)
+                .child(col().w_full().h(1.).fill(k.c.border_muted))
+                .child(panels::gallery_grid(
+                    col()
+                        .key(format!("types-grid-{}", picker.group))
+                        .w_full()
+                        .min_h(0.)
+                        .grow(1.)
+                        .scroll(ScrollSpec::default())
+                        .child(grid),
+                )),
+        )
+        .on_close(|s: &mut State| s.picker = None)
+        .build(k, layer);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shinscan_devices::{ColorMode, ScanRequest, Source};
+    use shinscan_image::Image16;
+    use std::sync::Arc;
+
+    fn two_items() -> State {
+        let mut s = crate::initial_state();
+        let req = ScanRequest {
+            source: Source::Flatbed,
+            resolution: 100,
+            color_mode: ColorMode::Color,
+            bit_depth: 8,
+            area_mm: None,
+        };
+        let mut img = Image16 {
+            width: 800,
+            height: 600,
+            srgb: true,
+            data: vec![65535; 800 * 600 * 4],
+        };
+        for y in 140..400 {
+            for x in (60..320).chain(450..760) {
+                img.data[(y * 800 + x) * 4..][..3].copy_from_slice(&[13000, 30000, 50000]);
+            }
+        }
+        let page = doc::new_page(&mut s, img, req, String::new());
+        let id = page.id;
+        s.pages.push(page);
+        doc::render_now(&mut s, id);
+        doc::select(&mut s, 0);
+        s.panel_tab = crate::workspace::IDENTIFY;
+        s
+    }
+
+    #[test]
+    fn pending_edits_follow_their_page_and_manual_switches_survive_a_type_change() {
+        use crate::{options, page_state};
+        use shinscan_settings::Value;
+        let mut s = two_items();
+        let raw = s.pages[0].original.clone();
+        apply(&mut s, Receipt);
+        s.edits.set(options::STRAIGHTEN, Value::Bool(false));
+        s.edits.set(options::GRAY, Value::Bool(false));
+        options::set_paper(&mut s.edits, Some((158.5, 245.)));
+        s.tone.exposure = 0.75;
+        s.before = true;
+        // Change page before the next poll. Duplicate must flush the current draft.
+        doc::duplicate_selected(&mut s);
+        assert_eq!(s.pages[1].capture_id, s.pages[0].capture_id);
+        assert_ne!(s.pages[1].id, s.pages[0].id);
+        assert_eq!(s.pages[0].opts, s.pages[1].opts);
+        assert_eq!(s.pages[0].tone.exposure, 0.75);
+        assert!(!s.before);
+        apply(&mut s, Text);
+        let copy = s.pages[1].opts.unwrap();
+        assert!(!copy.straighten && !copy.grayscale && copy.clean);
+        assert_eq!(copy.filters.sharpen, 1);
+        assert_eq!(copy.paper, Some((158.5, 245.)));
+        s.edits.set(options::STRAIGHTEN, Value::Bool(true));
+        s.tone.exposure = -0.5;
+        doc::select(&mut s, 0);
+        for i in [0, 1, 0, 1] {
+            doc::select(&mut s, i);
+            assert!(!page_state::commit(&mut s));
+            assert_eq!(s.edits.get::<bool>(options::STRAIGHTEN), Some(i == 1));
+            assert_eq!(s.tone.exposure, if i == 0 { 0.75 } else { -0.5 });
+            assert_eq!(options::paper(&s.edits), Some((158.5, 245.)));
+            assert_eq!(s.pages[i].kind, if i == 0 { Receipt } else { Text });
+            assert!(Arc::ptr_eq(&raw, &s.pages[i].original));
+        }
+    }
+
+    #[test]
+    fn capture_first_and_edit_without_changing_scanner_or_original() {
+        let mut s = two_items();
+        let p = &s.pages[0];
+        assert!(p.opts.is_none());
+        assert!(p.image().unwrap().data == p.original.data);
+        let raw = p.original.clone();
+        let req = p.req.clone();
+        let mut typed = Terminal.recipe(p).unwrap();
+        assert!(typed.grayscale && typed.clean && typed.crop && typed.straighten);
+        typed.paper = Some((210., 297.));
+        s.pages[0].opts = Some(typed);
+        let p = &s.pages[0];
+        let form = Invoice(1540, 2250).recipe(p).unwrap();
+        assert_eq!(form.profile, ItemProfile::Fixed(1540, 2250));
+        assert_eq!(form.paper, typed.paper);
+        assert_eq!(Raw.recipe(p).unwrap().paper, typed.paper);
+        assert!(!form.grayscale && !Id.recipe(p).unwrap().clean);
+        assert!(Arc::ptr_eq(&raw, &p.original));
+        assert_eq!(p.req.resolution, req.resolution);
+        assert_eq!(p.req.color_mode, req.color_mode);
+    }
+
+    #[test]
+    fn invoice_draft_accepts_decimal_comma_and_cancel_changes_nothing() {
+        let fields = |w: &str, h: &str| [TextEdit::new(w), TextEdit::new(h)];
+        assert_eq!(dimensions(&fields("155,5", "201.2")), Some(Invoice(1555, 2012)));
+        for w in ["", "0", "NaN", "-3", "850", "2e9999"] {
+            assert_eq!(dimensions(&fields(w, "210")), None);
+        }
+        let mut s = two_items();
+        open(&mut s);
+        pick(&mut s, Invoice(1400, 2100));
+        set_dims(&mut s, 148., 210.);
+        s.picker = None;
+        assert_eq!(s.pages[0].kind, Raw);
+        assert!(s.pages[0].opts.is_none());
+    }
+
+    #[test]
+    fn numbered_items_keep_independent_recipes_and_share_the_original() {
+        let mut s = two_items();
+        let original = s.pages[0].original.clone();
+        multi::find(&mut s);
+        assert_eq!(s.multi_items.as_ref().unwrap().1.len(), 2);
+        for (i, kind) in [(0, Terminal), (1, Photo)] {
+            open_item(&mut s, i);
+            pick(&mut s, kind);
+        }
+        assert_eq!(s.pages.len(), 1);
+        assert_eq!(s.pages[0].kind, Raw);
+        multi::split(&mut s);
+        assert_eq!(s.pages.len(), 2);
+        assert!(s.pages.iter().all(|p| p.region.is_some() && Arc::ptr_eq(&p.original, &original)));
+        assert_eq!(s.pages[0].kind, Terminal);
+        assert!(s.pages[0].opts.unwrap().grayscale);
+        assert_eq!(s.pages[1].kind, Photo);
+        assert!(!s.pages[1].opts.unwrap().grayscale);
+        assert_eq!(s.pages[1].opts.unwrap().filters.grain, 1);
+        assert!(s.multi_items.is_none());
+        let photo_rev = s.pages[1].rev;
+        apply(&mut s, Document);
+        assert_eq!(s.pages[0].kind, Document);
+        assert!(!s.pages[0].opts.unwrap().grayscale);
+        assert_eq!(s.pages[1].rev, photo_rev);
+        assert_eq!(s.pages[1].kind, Photo);
+        assert!(s.pages.iter().all(|p| Arc::ptr_eq(&p.original, &original)));
+    }
+}

@@ -10,8 +10,8 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use rune::{El, GrowthSpec, ScrollSpec, TextEdit, Tx, col, el, memo, row, text};
-use rune_kit::{Badge, Button, ButtonVariant, Checkbox, Collapsible, ControlSize, IconButton, IconButtonVariant, Kit, NumberField, NumberFieldState, SegmentedControl, Select, Slider, Switch, TextInput};
+use rune::{El, GrowthSpec, ScrollSpec, TextEdit, col, el, memo, row, text};
+use rune_kit::{Badge, Button, ButtonVariant, Checkbox, Collapsible, ControlSize, IconButton, IconButtonVariant, Kit, NumberField, NumberFieldState, Select, Slider, TextInput};
 
 // ---------------------------------------------------------------------------------------------
 // Schema
@@ -384,15 +384,11 @@ pub fn panel<S: 'static>(p: &SettingsPanel, lens: Lens<S>, k: &Kit, layer: &mut 
 /// One tab: its sections as collapsible groups; a folded group builds no rows.
 fn page_view<S: 'static>(p: &SettingsPanel, lens: Lens<S>, k: &Kit) -> El {
     let sch = &p.schema;
-    let tabs = SegmentedControl::new(&sch.pages, Some(p.page))
-        .label("Settings page")
-        .width(None)
-        .on_pick(move |s: &mut S, i, _| {
-            let p = (lens.get_mut)(s);
-            p.page = i;
-            p.open_select = None;
-        })
-        .build(k);
+    let tabs = segments(k, "Settings page", &sch.pages, Some(p.page), &[], move |s: &mut S, i| {
+        let p = (lens.get_mut)(s);
+        p.page = i;
+        p.open_select = None;
+    });
     let mut list = col().w_full().gap(2.0).padding(4.0);
     for (si, sec) in sch.sections.iter().enumerate().filter(|(_, x)| x.page == p.page) {
         let rows: Vec<usize> = sec.items.iter().copied().filter(|&i| p.visible(i)).collect();
@@ -475,6 +471,7 @@ fn select_for<S: 'static>(p: &SettingsPanel, lens: Lens<S>, i: usize) -> Select 
     let st = &p.schema.settings[i];
     let (Kind::Choice(names), Value::Choice(c)) = (&st.kind, &p.values[i]) else { unreachable!("select on a non-choice") };
     Select::new(st.id.clone(), names)
+        .label(st.label.clone()).appearance(rune_kit::SelectAppearance::Field)
         .current(names.get(*c).map(String::as_str))
         .open(p.open_select == Some(i))
         .on_toggle(move |s: &mut S| {
@@ -561,6 +558,48 @@ fn setting_row<S: 'static>(p: &SettingsPanel, lens: Lens<S>, k: &Kit, i: usize, 
     row().key(st.id.clone()).w_full().gap(8.0).center_y().child(dot).child(label).child(col().grow(1.0).min_w(0.0).child(control))
 }
 
+/// One decoration follows the selected cell without moving the focus or hit targets.
+pub fn selection(k: &Kit) -> El {
+    let tint = rune::color::hex("#438fff").unwrap();
+    el().key("indicator").radius(8.0)
+        .fill(k.c.bg_base.mix(tint, if k.dark { 0.18 } else { 0.11 }))
+        .border(1.0, k.c.border_strong.mix(tint, 0.45))
+        .lead(rune::Spring::new(0.19, 0.0), rune::Spring::new(0.23, 0.0))
+        .inert().a11y_hidden()
+}
+
+/// A single moving surface shares the grid with the fixed radio targets. Rune's
+/// built-in fill-width mode paints each target independently, so use its headless
+/// control to keep keyboard navigation, focus and selection semantics.
+pub fn segments<S: 'static>(
+    k: &Kit, title: &str, names: &[impl AsRef<str>], selected: Option<usize>,
+    help: &[Option<&str>], pick: impl Fn(&mut S, usize) + 'static,
+) -> El {
+    use rune_kit::headless::{Segmented, SegmentedItem};
+    let h = k.text_size(28.0);
+    let mut track = row().w_full().h(h).equal_columns(names.len().max(1))
+        .radius(8.0).fill(k.c.layer_01)
+        .box_shadow(rune::Shadow { spread: 0.5, color: k.c.border_base, ..Default::default() });
+    if let Some(i) = selected.filter(|i| *i < names.len()) {
+        track = track.child(selection(k).grid_cell(i).h(h));
+    }
+    let items = names.iter().enumerate().map(|(i, name)| {
+        let active = selected == Some(i);
+        let name = name.as_ref();
+        let id = format!("segment{i}");
+        let mut cell = row().key(id.clone()).grid_cell(i).min_w(0.0).h(h).px(3.0).center().radius(8.0).hover_group_pointer()
+            .child(text(name).key("label").font(k.ty.ui).truncate()
+                .color(if active { k.c.text_base } else { k.c.text_muted })
+                .group_color(k.c.text_base).a11y_hidden());
+        if let Some(Some(tip)) = help.get(i) {
+            cell = cell.help(*tip);
+        }
+        SegmentedItem::new(id, name).visual(k.focus_ring(cell, 2.0, -2.0))
+    });
+    Segmented::new("").label(title).selected_opt(selected).container(track).items(items)
+        .on_select(move |s: &mut S, i, _| pick(s, i)).build()
+}
+
 /// One setting's control on its own, for a hand-laid-out panel: choices as a segmented control
 /// when `segmented` (and there are at most four), otherwise a picker; switches for booleans;
 /// sliders, number fields and text inputs as in the panel. Every control carries its label for
@@ -569,19 +608,37 @@ pub fn control<S: 'static>(p: &SettingsPanel, lens: Lens<S>, id: &str, segmented
     let Some(i) = p.schema.index_of(id) else { return text(format!("unknown setting {id}")) };
     let st = &p.schema.settings[i];
     match (&st.kind, &p.values[i]) {
-        (Kind::Bool, Value::Bool(b)) => Switch::new(*b)
-            .label(st.label.clone())
-            .on_toggle(move |s: &mut S| {
-                let p = (lens.get_mut)(s);
-                let on = p.values[i] == Value::Bool(true);
-                p.write(i, Value::Bool(!on));
-            })
-            .build(k),
-        (Kind::Choice(names), Value::Choice(c)) if segmented && names.len() <= 4 => SegmentedControl::new(names, Some(*c))
-            .label(st.label.clone())
-            .on_pick(move |s: &mut S, x: usize, _: &mut Tx| (lens.get_mut)(s).write(i, Value::Choice(x)))
-            .build(k),
-        (Kind::Choice(_), Value::Choice(_)) => select_for(p, lens, i).build(k, layer),
+        (Kind::Bool, Value::Bool(b)) => {
+            // One keyboard and pointer target. A growing label pins the track to the trailing edge.
+            let (w, h) = (k.text_size(32.0), k.text_size(18.0));
+            let inset = k.text_size(2.0);
+            let d = h - 2.0 * inset;
+            let off = k.c.border_muted.mix(k.c.text_base, 0.13);
+            let fill = if *b { k.c.text_base } else { off };
+            let track = row().key("control").w(w).h(h).radius(h / 2.0).fill(fill)
+                .group_fill(fill.mix(if *b { k.c.bg_base } else { k.c.text_base }, 0.12))
+                .motion(k.motion.control);
+            let knob = el().key("thumb").w(d).h(d).absolute(if *b { w - inset - d } else { inset }, inset)
+                .radius(d / 2.0).fill(if *b { k.c.knob_on } else { k.c.knob })
+                .lead(rune::Spring::new(0.15, 0.0), rune::Spring::new(0.20, 0.0));
+            let content = row().w_full().min_h(k.text_size(26.0)).gap(10.0).center_y().radius(5.0).hover_group_pointer()
+                .child(text(st.label.clone()).font(k.ty.text_small_medium).color(k.c.text_base)
+                    .w(0.0).grow(1.0).wrap().a11y_hidden())
+                .child(track.child(knob).a11y_hidden());
+            let control = rune_kit::headless::Switch::new(*b, content)
+                .label(st.label.clone())
+                .on_toggle(move |s: &mut S| {
+                    let p = (lens.get_mut)(s);
+                    let on = p.values[i] == Value::Bool(true);
+                    p.write(i, Value::Bool(!on));
+                }).build();
+            k.focus_ring(control, 2.0, 2.0).key(st.id.clone())
+        }
+        (Kind::Choice(names), Value::Choice(c)) if segmented && names.len() <= 4 =>
+            segments(k, &st.label, names, Some(*c), &[], move |s: &mut S, x| {
+                (lens.get_mut)(s).write(i, Value::Choice(x));
+            }).key(st.id.clone()),
+        (Kind::Choice(_), Value::Choice(_)) => select_for(p, lens, i).fill().build(k, layer),
         (Kind::Text { placeholder }, Value::Text(t)) => {
             let fresh = TextEdit::new(t.as_str());
             TextInput::new(p.edits.get(&i).unwrap_or(&fresh))

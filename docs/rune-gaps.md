@@ -22,6 +22,8 @@ Rules for an investigation session:
 | G8 | Windows GPU backend choice (DX12 only) | parked (2026-12-10): no DX12 problem seen; resume if one appears |
 | G9 | Fork maintenance cost | partial: [G9-fork-workflow.md](rune-gaps/G9-fork-workflow.md) (upstream ~97 commits/day, no API break yet); finish when the fork carries its first change (G4's `draw_ui_with`) |
 | G10 | Flat, shadcn/ui-style look (sliders, button gloss) | **done**: [G10-shadcn-look.md](rune-gaps/G10-shadcn-look.md). Fork change (first one; uncommitted, [patch](rune-gaps/G10-shadcn-look.patch)): `Kit::metrics.slider` (`SliderMetrics`), `slider_look` (`SliderLook`) and `sheen` (gloss off for Contrast/Submit buttons and radios); defaults unchanged. ShinScan uses them in `shadcn_sizes`. Not done: kit-wide focus-ring width/offset, slider thumb hover halo |
+| G11 | A modal dialog opened from a `Select` pick doesn't focus its text field | open (2026-12-11): ShinScan's "Save as a purpose" dialog (rune-kit `Dialog`, `TextInput` marked `El::autofocus`) opens unfocused, even when opened on the next poll after the menu closed; typing needs a click in the field first. `modal_focus.rs` should send `FocusInitial`; to investigate in its own session |
+| G12 | No app-side getter for the window's screen frame | worked around (2026-12-11): `Tx` has `window_maximized` and `Cx` has `window_size`, but the screen origin is only on `Runtime::window_origin`, and at `on_quit` the native window is already gone. ShinScan reads it with Win32 on every `poll` (`app/src/window_frame.rs`). A fork change: `Tx::window_frame()` (normal frame, origin, size, maximized), Windows-only meanwhile |
 
 ## G1: Big-panel hitch and per-frame UI cost
 - **Evidence:**
@@ -113,3 +115,7 @@ Rules for an investigation session:
   - Slider metrics and colours in `k.metrics` (`SliderMetrics`: track height, thumb size, thumb fill, ring) instead of the hard-coded table?
   - What else from shadcn's components ShinScan uses has no equivalent: Select, Popover, Tooltip, focus rings, shadows?
 - **Done when:** sliders and buttons can be styled like shadcn's from the app's kit, without forking the controls; side-by-side snaps of ShinScan's panels against shadcn's reference components.
+
+## G11: Dialog autofocus after a menu pick
+
+Seen 2026-12-11 in `shinscan/app/src/purposes.rs`. The Purpose menu's last entry opens a modal `Dialog` whose body holds a `TextInput` built with `.autofocus()`. In headless runs (`--script`: tap the menu, tap the entry, type) the typed text is lost until the field is tapped; then typing, Enter (`on_submit`) and the footer buttons all work. Opening the dialog one poll after the pick (so the menu's focus return to its trigger is done first) didn't help. `runtime/input/modal_focus.rs` sends `FocusOutside` → `FocusInitial` for a newly opened modal unless focus is already inside; `modal_initial_focus` takes the `autofocus` node only if `can_focus` holds, so a dialog still animating in (not laid out in its first commit) may fall back to focusing itself. To check: whether the same happens when the dialog opens from a plain button, and whether a later commit refocuses once the field can take focus.

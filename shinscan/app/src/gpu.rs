@@ -10,6 +10,8 @@ use crate::State;
 
 pub const IMAGE_SLOT: u32 = 1;
 pub const HIST_SLOT: u32 = 2;
+/// The histogram again, faint, under the tone curve.
+pub const CURVE_SLOT: u32 = 3;
 
 pub struct Res {
     view: RenderProgram,
@@ -17,9 +19,10 @@ pub struct Res {
     hist: ComputeProgram,
     view_params: Uniform<Params>,
     hist_params: Uniform<Params>,
-    hist_draw_params: Uniform<Params>,
+    /// One per histogram drawing (the panel's, the curve's backdrop): same bins, own size.
+    hist_draw_params: [Uniform<Params>; 2],
     bins: wgpu::Buffer,
-    hist_draw_group: wgpu::BindGroup,
+    hist_draw_group: [wgpu::BindGroup; 2],
     tex: Option<Tex>,
     /// Tone the histogram was last built for.
     hist_tone: Option<Tone>,
@@ -40,14 +43,14 @@ pub fn build(b: &Build<'_>) -> Res {
     let hist = ComputeProgram::new(device, "hist", &hist_wgsl(), "accumulate");
     view.warm(device, b.format);
     hist_draw.warm(device, b.format);
-    let hist_draw_params = Uniform::new(device, "hist draw");
+    let hist_draw_params = [Uniform::new(device, "hist draw"), Uniform::new(device, "curve backdrop")];
     let bins = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("bins"),
         size: HIST_BYTES,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let hist_draw_group = hist_draw.bind(device, 0, &[hist_draw_params.binding(), bins.as_entire_binding()]);
+    let hist_draw_group = [0, 1].map(|i| hist_draw.bind(device, 0, &[hist_draw_params[i].binding(), bins.as_entire_binding()]));
     Res {
         view,
         hist_draw,
@@ -97,13 +100,20 @@ impl GpuWidget<State, Res> for ImageWidget {
         let (size, scale, srgb) = (cx.slot.size(), cx.slot.scale, cx.srgb_blend());
         let s = cx.state();
         s.scale = scale;
+        let previous = s.rect_px;
         s.rect_px = size;
         let Some(img) = s.image.clone() else { return };
         let rev = s.image_rev;
-        if s.view.zoom == 0.0 {
-            s.view = View::fit(s.live_size.unwrap_or(img.size()), size);
+        let extent = s.live_size.unwrap_or(img.size());
+        // Keep Fit active when the strip moves or a panel is resized. Preserve manual zoom.
+        let refit = previous != size && s.view.zoom == View::fit(extent, previous).zoom;
+        if s.view.zoom == 0.0 || refit {
+            let fit = View::fit(extent, size);
+            // Refresh the status percentage once layout has measured the image slot.
+            s.fit_changed |= fit.zoom != s.view.zoom;
+            s.view = fit;
         }
-        let (view, tone) = (s.view, Tone { srgb_input: s.image.as_ref().is_some_and(|i| i.srgb), ..s.tone });
+        let (view, tone) = (s.view, Tone { srgb_input: s.image.as_ref().is_some_and(|i| i.srgb), ..s.shown_tone() });
         if res.tex.as_ref().map(|t| t.rev) != Some(rev) {
             let tex = new_tex(res, cx, &img, rev);
             res.tex = Some(tex);
@@ -112,9 +122,12 @@ impl GpuWidget<State, Res> for ImageWidget {
         let Some(tex) = &res.tex else { return };
         let img_size = tex.size;
         cx.write(&res.view_params, &Params::new([0.0, 0.0, size.0, size.1], size, img_size, view, srgb, &tone).backdrop(crate::ui::backdrop()));
-        if res.hist_tone != Some(tone) {
-            res.hist_tone = Some(tone);
-            cx.write(&res.hist_params, &Params::new([0.0; 4], (1.0, 1.0), img_size, View { center: [0.0; 2], zoom: 1.0 }, true, &tone));
+        // The histogram is of the levels' input: before black/white/midtones and the curves,
+        // so the markers under it sit on the tones they move (see `levels.rs`).
+        let input = Tone { black: 0.0, white: 1.0, gamma: 1.0, curve: Default::default(), channel_curves: Default::default(), ..tone };
+        if res.hist_tone != Some(input) {
+            res.hist_tone = Some(input);
+            cx.write(&res.hist_params, &Params::new([0.0; 4], (1.0, 1.0), img_size, View { center: [0.0; 2], zoom: 1.0 }, true, &input));
             cx.encoder().clear_buffer(&res.bins, 0, None);
             let (gx, gy) = Params::hist_groups(img_size);
             let group = &res.tex.as_ref().unwrap().hist_group;
@@ -141,7 +154,8 @@ fn new_tex(res: &Res, cx: &Prepare<'_, '_, State>, img: &Arc<Image16>, rev: u64)
     }
 }
 
-pub struct HistWidget;
+/// `0`: the panel's histogram; `1`: the faint one under the tone curve.
+pub struct HistWidget(pub usize);
 
 impl GpuWidget<State, Res> for HistWidget {
     fn prepare(&mut self, res: &mut Res, cx: &mut Prepare<'_, '_, State>) {
@@ -149,13 +163,14 @@ impl GpuWidget<State, Res> for HistWidget {
         // From state, not the texture: the image widget may upload it later in this frame.
         let s = cx.state();
         let Some(img_size) = s.image.as_ref().map(|i| i.size()) else { return };
-        let (view, tone) = (s.view, Tone { srgb_input: s.image.as_ref().is_some_and(|i| i.srgb), ..s.tone });
-        cx.write(&res.hist_draw_params, &Params::new([0.0, 0.0, size.0, size.1], size, img_size, view, srgb, &tone));
+        let (view, tone) = (s.view, Tone { srgb_input: s.image.as_ref().is_some_and(|i| i.srgb), ..s.shown_tone() });
+        let p = Params::new([0.0, 0.0, size.0, size.1], size, img_size, view, srgb, &tone);
+        cx.write(&res.hist_draw_params[self.0], &if self.0 == 1 { p.backdrop(0.35) } else { p });
     }
 
     fn draw(&self, res: &Res, cx: &mut Draw<'_, '_>) {
         if res.tex.is_some() {
-            cx.quad(&res.hist_draw, &[&res.hist_draw_group]);
+            cx.quad(&res.hist_draw, &[&res.hist_draw_group[self.0]]);
         }
     }
 }

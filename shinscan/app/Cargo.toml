@@ -7,7 +7,7 @@ publish = false
 
 [features]
 # rune's agent/dev flags (--snap, --tree, --script) in optimised builds; debug builds always have them.
-dev-tools = ["rune/tooling"]
+dev-tools = ["rune/tooling", "dep:serde_json"]
 default = ["dev-tools"]
 
 [dependencies]
@@ -19,3 +19,10 @@ rune = { workspace = true }
 rune-kit = { workspace = true }
 wgpu = { workspace = true }
 bytemuck = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", optional = true }
+hayro = "0.10"
+png = { workspace = true }
+
+[dev-dependencies]
+png = { workspace = true }

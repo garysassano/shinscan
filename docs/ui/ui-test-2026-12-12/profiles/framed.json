@@ -1,0 +1,28 @@
+[
+  {
+    "key": "purpose-trigger",
+    "type": "click",
+    "t": 0.35
+  },
+  {
+    "key": "option4",
+    "type": "click",
+    "t": 0.9
+  },
+  {
+    "key": "all-sizes",
+    "type": "click",
+    "t": 1.5
+  },
+  {
+    "key": "sheet-1",
+    "type": "click",
+    "t": 2.1
+  },
+  {
+    "x": 3,
+    "y": 5,
+    "type": "move",
+    "t": 2.33
+  }
+]

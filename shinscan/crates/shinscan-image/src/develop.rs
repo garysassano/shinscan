@@ -13,7 +13,8 @@ pub fn develop_px(raw: [f32; 3], t: &Tone) -> [f32; 3] {
         let l = &t.levels;
         let v = ((pre[c] - l.black[c]) / (l.white[c] - l.black[c]).max(1e-4)).clamp(0.0, 1.0).powf(1.0 / l.gamma[c].max(1e-3));
         let v = ((v - t.black) / (t.white - t.black).max(1e-4)).clamp(0.0, 1.0);
-        out[c] = v.powf(1.0 / t.gamma.max(1e-3));
+        let v = t.channel_curves[c].eval(v.powf(1.0 / t.gamma.max(1e-3))).clamp(0.0, 1.0);
+        out[c] = t.curve.eval(v).clamp(0.0, 1.0);
     }
     out
 }

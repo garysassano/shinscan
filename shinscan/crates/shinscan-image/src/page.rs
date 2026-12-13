@@ -94,6 +94,7 @@ fn score(pts: &[(f32, f32, bool)], deg: f32, (cx, cy): (f32, f32), n: usize) -> 
 }
 
 fn skew(pts: &[(f32, f32, bool)], wk: &Work) -> f32 {
+    if pts.len() < 30 { return 0.0; }
     let centre = (wk.w as f32 / 2.0, wk.h as f32 / 2.0);
     let n = ((wk.w * wk.w + wk.h * wk.h) as f32).sqrt() as usize + 2;
     let best = |from: f32, to: f32, step: f32| {
@@ -103,6 +104,17 @@ fn skew(pts: &[(f32, f32, bool)], wk: &Work) -> f32 {
     let coarse = best(-MAX_SKEW, MAX_SKEW, 0.2);
     let fine = best(coarse - 0.25, coarse + 0.25, 0.01);
     if fine.abs() < 0.02 { 0.0 } else { fine }
+}
+
+/// The scanner frame can outvote the tilt of a small piece of paper.
+pub(crate) fn item_skew(img: &Image16, [l, t, r, b]: [usize; 4]) -> f32 {
+    let wk = work(img);
+    let mut pts = edges(&wk);
+    pts.retain(|&(x, y, _)| {
+        let (x, y) = (x as usize * wk.f, y as usize * wk.f);
+        (l..r).contains(&x) && (t..b).contains(&y)
+    });
+    skew(&pts, &wk)
 }
 
 /// Longest run of set cells along a line, bridging gaps up to `gap`.
@@ -126,7 +138,11 @@ fn longest_run(cells: impl Iterator<Item = bool>, gap: usize) -> usize {
 
 /// What to fix: either part can be turned off.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(serde::Serialize)]
 pub struct PageOptions {
+    /// A physical item on the glass, independent of the output sheet.
+    pub profile: crate::ItemProfile,
+    pub grayscale: bool,
     pub straighten: bool,
     pub crop: bool,
     /// Place the page at actual size, centred on paper of this size in mm (e.g. a receipt on
@@ -138,6 +154,10 @@ pub struct PageOptions {
     pub despeckle: bool,
     /// Paper to white and ink to black ([`crate::clean_document`]).
     pub clean: bool,
+    /// How hard paper/ink clean-up and dust removal work.
+    pub strength: crate::Strength,
+    /// Descreen, grain reduction and sharpening, after every page fix ([`crate::apply_filters`]).
+    pub filters: crate::Filters,
     /// Move the content to the middle of the page ([`crate::center_content`]).
     pub center: bool,
     /// The sheet was fed through a feeder that centres it across the scan width, rather than
@@ -147,18 +167,31 @@ pub struct PageOptions {
     pub upright: bool,
 }
 
+impl PageOptions {
+    /// Whether any page fix (not counting filters) is asked for.
+    pub fn fixes(&self) -> bool {
+        self.grayscale || self.straighten || self.upright || self.crop || self.stains || self.despeckle || self.clean || self.center || self.paper.is_some()
+    }
+}
+
 pub fn find_page(img: &Image16) -> PageFit {
-    find_page_with(img, PageOptions { straighten: true, crop: true, paper: None, stains: false, despeckle: false, clean: false, center: false, fed: false, upright: false })
+    find_page_with(img, PageOptions { straighten: true, crop: true, paper: None, stains: false, despeckle: false, clean: false, center: false, fed: false, upright: false, ..Default::default() })
 }
 
 pub fn find_page_with(img: &Image16, opts: PageOptions) -> PageFit {
+    find_page_at(img, opts, None)
+}
+
+/// Keep a reliable local angle even if the item's faint outline was incomplete.
+/// The edge maps and crop must be built in the same rotated coordinate system.
+pub(crate) fn find_page_at(img: &Image16, opts: PageOptions, local_angle: Option<f32>) -> PageFit {
     let full = [0.0, 0.0, img.width as f32, img.height as f32];
     let wk = work(img);
     if wk.w < 32 || wk.h < 32 {
         return PageFit { measured_deg: 0.0, angle_deg: 0.0, crop: full, edges: [false; 4] };
     }
     let pts = edges(&wk);
-    let measured = skew(&pts, &wk);
+    let measured = local_angle.unwrap_or_else(|| skew(&pts, &wk));
     let angle = if opts.straighten { measured } else { 0.0 };
     if !opts.crop {
         return PageFit { measured_deg: measured, angle_deg: angle, crop: full, edges: [false; 4] };

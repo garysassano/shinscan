@@ -1,0 +1,50 @@
+[
+  {
+    "key": "ws-crop",
+    "t": 0.15,
+    "type": "click"
+  },
+  {
+    "dur": 1.0,
+    "dh": -440,
+    "dw": -880,
+    "t": 0.4,
+    "type": "resize"
+  },
+  {
+    "key": "ws-clean",
+    "t": 1.65,
+    "type": "click"
+  },
+  {
+    "key": "ws-light",
+    "t": 2.0,
+    "type": "click"
+  },
+  {
+    "dur": 0.7,
+    "dh": 0,
+    "dw": 600,
+    "t": 2.3,
+    "type": "resize"
+  },
+  {
+    "key": "ws-scan",
+    "t": 3.15,
+    "type": "click"
+  },
+  {
+    "dur": 0.8,
+    "dh": 450,
+    "dw": -550,
+    "t": 3.5,
+    "type": "resize"
+  },
+  {
+    "dur": 0.8,
+    "dh": -10,
+    "dw": 830,
+    "t": 4.5,
+    "type": "resize"
+  }
+]

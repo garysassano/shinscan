@@ -1,83 +1,146 @@
 # G9: Fork maintenance cost — workflow and dry run
 
-Status: **partial** (usage limit hit mid-task, 2026-12-10). The workflow and the upstream measurements are done. The spike build against the new rev has **not** produced a verified result, and the helper script is not written yet. See "Left to do".
+Status: **done** (2026-12-10/11). There's a workflow, a helper script (`spikes/tools/rune_fork.py`) and a full dry run: our one fork change (G10) was rebased onto 411 newer upstream commits, then ShinScan and the rune-viewer spike were built against the result. Everything happened in scratch. `third_party/rune` and the private fork weren't touched, and nothing was pushed.
 
-## 1. Upstream velocity (measured 2026-12-10)
+## 1. Where things stand
 
-- Our pin `afd6ec0` (2026-12-10 12:01 +10:00). Upstream `dev` at fetch time: `b00a90a` (13:33 the same day).
-- **30 commits behind after ~90 minutes**: 340 files, +48,215 / −2,418 lines, all linear (0 merges).
-- Over 2026-11-01 → 2026-12-10: ~3,880 commits, **~97 commits/day** on average, peaks of 267–306/day. 2,887 of them by one author (Luke Parker), then Kit Langton (689) and a bot (164).
-- Of the 30 new commits, the areas touched were `crates/rune` (184 files), `rune-media` (46), `rune-kit` (14), `vendor/winit` (4), `vendor/wgpu-hal` (3).
-- **The `[patch.crates-io]` key set did not change** (same 9 vendored crates). Their *contents* did change (winit, wgpu-hal). With path patches that's automatic (see §3).
-- One breaking change landed in that window: #5277 made 7 `Runtime` fields `pub(crate)` (`env`, `viewport`, `time_scale`, `reduced_motion`, `transparent`, `scene`, `wall_start`). Our spike already uses `f.rt.env()` and only the still-public `state`, `text`, `instances`, so by reading the code it shouldn't break.
-- `crates/rune/src/compose*` (Compositor, Frame, DeviceKey, `effect`) and rune-kit's Table/Select/NumberField/Menubar files are **untouched** in this range. rune-kit changes are additive (media_viewer, DiffView hooks).
-- **Upstream documents breaking changes:** every PR adds `changelog/unreleased/<date>-<slug>.md` (1,052 files), and 25 of them contain "**Breaking** … **Migration:** …". That makes them the cheapest upgrade signal to grep.
-- Upstream already ships `scripts/check_rune_pins.py`. It checks an app's git-pinned rune deps and patch list against rune's root `Cargo.toml`. It's useful if we ever switch apps to git deps (§3).
-- Note: `third_party/rune` is a **shallow clone (depth 1)**. Fine for building; for a fork, deepen it (`git fetch --shallow-since=<date>`), or rebasing and range-diff get awkward.
+- **Superproject:** `SCAN-LAB` is the git repo `dysasm/shinscan` (private).
+- **Submodule `third_party/rune`:** points at the private fork `dysasm/shinscan-rune`, branch `shinscan`:
+  - `97a719d` "rune upstream dev at afd6ec0 (snapshot …)": a root commit with no parent. Its tree is **byte-identical to upstream `afd6ec0`** (verified: both trees are `ab4dd658`).
+  - `95b2035`: G10 (rune-kit slider look and sheen switch). This is our only patch.
+- **The local clone is shallow** (one commit). GitHub refused it as a push, which is why the fork starts from a snapshot instead of real upstream history.
+- **Remotes in `third_party/rune`:**
+  - `origin` = anomalyco/rune. Upstream, but its push URL is still live.
+  - `fork` = dysasm/shinscan-rune.
 
-## 2. Proposed workflow
+## 2. Upstream velocity (measured)
 
-**Where the fork lives:** turn `third_party/rune` itself into the fork repo (it's already a git checkout), with these remotes:
-- `upstream` = `https://github.com/anomalyco/rune.git`, with its push URL set to `DISABLED`;
-- optionally `origin` = the user's own GitHub fork. **This is a proposal; nothing was pushed.** Pushing gives a URL to link from upstream issues, plus a backup.
+| Window | Upstream commits | What it meant for us |
+|---|---|---|
+| afd6ec0 → +90 min | 30 (+48k / −2.4k lines) | Nothing that touched our APIs |
+| afd6ec0 → +17 h (`3fbc2fd0`, 2026-12-11 04:57 +10:00) | **411** | rune-kit split into `rune-kit-core` (#5485); slider code refactored (#5376); rune's `[patch.crates-io]` list dropped 4 accesskit crates; 1 "Breaking" changelog note |
+| Nov 1 → Dec 10 | ~3,880 (≈97/day, peaks of ~300/day) | Single main author (Luke Parker 2,887; Kit Langton 689; a bot 164) |
 
-**Branches and tags:**
-- `scanlab/main`: our patches as a linear series of small commits on top of one upstream commit (the "base"). One topic per commit. Each commit gets trailers `Scanlab-Gap: G1` and, once filed, `Upstream-Issue: anomalyco/rune#NNNN`.
-- `scanlab/base`: a lightweight tag (or branch) at the upstream commit we're on.
-- A tag `scanlab/YYYY-MM-DD` on each accepted upgrade, so apps and docs can name the exact fork rev.
+Upstream records breaking changes as `changelog/unreleased/*.md` notes with "**Breaking** … **Migration:** …". There are 25 of them in the tree today. The kit split wasn't flagged as one, because `rune-kit` re-exports `rune-kit-core` and so doesn't break apps. It only breaks *forks*. So the changelog alone isn't enough: `rune_fork.py status` also lists the files we patch that upstream moved.
 
-**Carrying the patches: rebase the branch, not a quilt/stgit queue.**
-- Enable `git config rerere.enabled true` so repeated conflict resolutions are replayed.
-- After each rebase, `git range-diff old-base..old-tip new-base..new-tip` shows exactly how each of our patches changed.
-- Export `git format-patch scanlab/base..scanlab/main -o docs/rune-gaps/G9/patches/` at each tag, as a readable record outside the repo.
-- Merging upstream into our branch is rejected: it buries our patches, so they can't be linked cleanly from issues.
-- Patches to vendored crates follow upstream's own convention: edit `vendor/<crate>` and its `vendor/<crate>.patch` together, so `scripts/vendor-*.sh` still reproduces them.
+## 3. The workflow
 
-**Keeping `[patch.crates-io]` in sync in app workspaces:**
-- Keep apps on **path deps** into `third_party/rune` (as the spikes do now). Then "same rev" holds automatically: the app always builds whatever is checked out, vendored crates included.
-- The only drift is the **key set**: rune adding or dropping a vendored crate. A helper script (not written yet, see Left to do) should regenerate the app's block from rune's root `Cargo.toml`, rewriting the paths relative to the app, and offer a `--check` mode for gating.
-- If we ever move apps to `git = <our fork>, rev = …`, use upstream's `scripts/check_rune_pins.py` instead.
+### 3.1 Repos, remotes, branches
+In `third_party/rune`:
+- **Remotes:**
+  - Rename `origin` to `upstream` and disable pushing to it: `git remote set-url --push upstream DISABLED`. Upstream takes no PRs; this makes an accidental push impossible.
+  - `fork` stays as it is (dysasm/shinscan-rune).
+- **`shinscan`:** our patches as a linear series, one topic per commit, on top of exactly one upstream commit. Each commit message ends with these trailers:
+  ```
+  ShinScan-Gap: G10
+  Upstream-Issue: anomalyco/rune#NNNN   (once filed)
+  ```
+- **Tag `shinscan/base`:** the upstream commit the series sits on. `rune_fork.py status` reads it.
+- **Tag `shinscan/<YYYY-MM-DD>`:** each accepted upgrade's tip, pushed to `fork`.
+  - This matters because **the superproject records submodule commits**, and an upgrade rewrites `shinscan`.
+  - Without a tag, the old tips become unreachable on GitHub, and older ShinScan commits can't check out their rune any more.
+  - So every tip that was ever committed in the superproject gets a tag before it's rewritten.
+- `git config rerere.enabled true`: conflict resolutions are recorded once and replayed at the next rebase.
 
-**Upgrade gates**, in order, stopping at the first failure. Each runs in a worktree of the candidate, with its own `CARGO_TARGET_DIR`:
-1. `git rebase` with no unresolved conflicts, and the range-diff reviewed.
-2. Read the new `changelog/unreleased/*` files that contain "Breaking", and apply their migrations.
-3. Patch-block key check: the key set is unchanged, or the app blocks are regenerated.
-4. `cargo check` / `cargo build --release` of every app and spike that uses rune (`spikes/rune-viewer`, `spikes/rune-g1`, later `scan-app`).
-5. rune's own tests for the crates we touch: `cargo test -p rune -p rune-kit` (plus a crate we patch).
-6. Headless smoke: `rune-viewer --snap out.png` and `--tree`, compared with the previous tag's output.
-7. Optional, manual: one restored-window run via `spikes/tools/run_top.ps1`. No timed benchmarks are needed to gate.
+### 3.2 Leaving the snapshot (first upgrade only)
+- The snapshot root has no shared history with upstream. The dry run shows that doesn't matter for rebasing:
+  ```
+  git rebase --onto <upstream-rev> 97a719d shinscan
+  ```
+  This replays our patches onto real upstream history. Afterwards `shinscan` has true upstream ancestry, and `merge-base`, `range-diff` and `status` work without hints.
+- **Pushing that branch needs the full upstream history**, because GitHub won't take a push from a shallow clone. So before the first push run:
+  ```
+  git fetch --unshallow upstream
+  ```
+  Measured in the dry run: **37 s, and the pack grows from 115 to 266 MiB** (5,682 commits back to 2026-10-22). That's cheap, so take the full history.
+- Alternative if the full history is unwanted: keep a snapshot chain, one squashed "upstream at X" commit per upgrade, each the parent of the next. It works, but you lose upstream `log`/`blame` inside the fork. It's not recommended unless the history proves too big.
 
-**Fork improvement → upstream issue:**
-- When a `Scanlab-Gap` commit is proven (measured before/after in its `docs/rune-gaps/<ID>-*.md`), write an issue with:
-  - the problem and our measurement;
-  - a link to the commit on the user's GitHub fork (or an attached patch, if it isn't pushed);
-  - a note on whether the change rebases cleanly.
-- Record the issue number in the commit's trailer.
-- When upstream lands its own fix, drop our commit at the next rebase (range-diff shows it emptying).
-- Filing is always done by the user, never by an agent.
+### 3.3 Carrying patches: rebase, not a patch queue
+- A rebased branch with `rerere` and `range-diff` gives everything a quilt/stgit queue would. It also keeps each change as a clean commit that an upstream issue can point to.
+- Merging upstream into `shinscan` is rejected: it buries our patches in merge commits.
+- Patches to rune's **vendored crates** follow upstream's own convention: change `vendor/<crate>` and `vendor/<crate>.patch` together, so `scripts/vendor-*.sh` can rebuild them.
+- After each accepted upgrade, `git format-patch shinscan/base..shinscan` gives a readable copy of the series (as in `docs/rune-gaps/G9/`).
 
-## 3. Recommended cadence
+### 3.4 Keeping `[patch.crates-io]` in sync
+- Apps keep **path dependencies** into `third_party/rune`. The rev is then automatically the checked-out one, vendored crates included.
+- What can drift is the **list** of patched crates. It just did: upstream stopped patching `accesskit_{windows,atspi_common,unix,macos}`, and every app failed with "patch location … does not contain packages matching `accesskit_atspi_common`".
+- `python spikes/tools/rune_fork.py patch-sync` rewrites the block in every app manifest that builds rune, using rune's root `Cargo.toml`. It finds those manifests itself (8 today: `shinscan/` and 7 spikes); `--check` changes nothing and fails if any block is stale.
+- Tested two ways:
+  - on the scratch copies: stale → rewritten → clean build;
+  - on the real repo: all 8 are in sync with the current pin, and nothing was written.
+- If apps ever move to `git = …, rev = …` dependencies, use upstream's own `scripts/check_rune_pins.py` instead.
 
-- At ~100 commits/day, following every commit is pointless, and waiting months is dangerous: breaking notes pile up, ~25 in the open changelog right now.
-- **Recommend: upgrade weekly while the fork is small** (pick the latest `dev` commit that passes the gates), plus an ad-hoc upgrade when upstream lands something we want.
-- **Never upgrade in the middle of a gap investigation.** Every session must agree on one pin. The main session owns the bump and updates DESIGN §6.
+### 3.5 Upgrade procedure and gates
+Work in a separate worktree of `third_party/rune` and a copy of the apps (or a branch of the superproject), with their own `CARGO_TARGET_DIR`. Use `-j 6`, one build at a time.
+1. `git fetch upstream dev`, then `python spikes/tools/rune_fork.py status`. It shows:
+   - how many commits we're behind and our patch list;
+   - files both sides changed, and files we patch that upstream moved or deleted;
+   - "Breaking" notes and commits;
+   - changes to the patch list.
+2. `git tag shinscan/<date-of-old-tip> shinscan`, then `git rebase --onto upstream/dev shinscan/base shinscan`. Resolve conflicts, then review `git range-diff`.
+3. `python spikes/tools/rune_fork.py patch-sync`.
+4. **Build gate:** `cargo build -j 6` for the `shinscan` workspace (required) and `spikes/rune-viewer` (the GPU-compositor reference). Other spikes are allowed to rot; build them only when their gap is reopened.
+5. **Test gate:** `python spikes/tools/rune_fork.py tests`. It runs the `rune-kit-core` and `rune-kit` lib tests and fails only on failures that aren't in `docs/rune-gaps/G9/known-test-failures.txt`.
+   - Upstream's own Windows failures drift: 5 at afd6ec0, 22 at 3fbc2fd0. So when NEW failures appear, run the same command on pristine upstream (`git checkout --detach upstream/dev`; it's an incremental rebuild) before blaming our patches, then refresh the baseline from that run.
+   - Plus each of our patches' own tests, e.g. `cargo test -p rune-kit --test integration slider_look`.
+6. **Look gate:** `SHINSCAN_DEMO=1 shinscan --snap new.png` from a debug build (or `--features dev-tools`), compared by eye with the previous one. G10's shadcn sliders are the thing most likely to regress.
+7. Commit in the superproject: the submodule pointer, the synced manifests and `Cargo.lock`. Move `shinscan/base`, push the branch with `--force-with-lease` plus the tags to `fork`, and push the superproject. Pushing is the user's step, or an agent's with the user's explicit go-ahead.
+8. Record the upgrade in DESIGN §11: old → new rev, commits taken, conflicts, time spent.
 
-## 4. Dry run
+### 3.6 Fork improvement → upstream issue
+- When a fork patch is proven (measured before and after in its `docs/rune-gaps/<ID>-*.md`), the user files an issue on anomalyco/rune:
+  - the problem and our numbers;
+  - the patch;
+  - whether it rebases cleanly.
+- **The fork is private**, so a link to `dysasm/shinscan-rune` won't open for upstream. Either attach the patch (`git format-patch -1 <commit>`) or a public gist, or make `shinscan-rune` public on its own (it holds only rune plus our patches; the app repo stays private). That's the user's call.
+- Record the issue number in the commit's `Upstream-Issue:` trailer.
+- When upstream ships its own version, `range-diff` shows our commit emptying or conflicting at the next rebase. Drop ours then, and move the app to upstream's API.
+- Agents never file issues.
 
-Everything happened in scratch, outside the repo: `C:\Users\Gary\AppData\Local\Temp\claude\s\503528216617\scratchpad\g9\`. `third_party/rune` was not touched; nothing was pushed.
-- `rune-fork/`: a clone of `third_party/rune` with remote `upstream` (push disabled) and branch `scanlab/main` at `afd6ec0`.
-- `third_party/rune/`: a worktree at `upstream/dev` (`b00a90a`), on branch `dryrun/upstream`.
-- `spikes/{rune-viewer,scan-core}`: copies, so the relative `../../third_party/rune` paths point at the worktree.
-- A release build with `CARGO_TARGET_DIR=…/g9/target-new` ran for 1 min 19 s:
-  - It re-resolved the lockfile against the new rev. That added symphonia, spellbook, sctk-adwaita, tiny-skia 0.11 and others, so new default-feature dependencies arrived (relevant to G2).
-  - My log filter hid the compiler output. **No exe was produced and the result is unverified.** Re-run without the filter to get the breakage list.
-- **Rebase effort today: zero.** `scanlab/main` has no patches yet, so the rebase is a fast-forward.
-- Expected app breakage, from reading the diff: none in the APIs the spike uses. **This must be confirmed by the build.**
+## 4. Dry run (2026-12-11)
 
-## 5. Left to do
+All work was in `C:\Users\Gary\AppData\Local\Temp\claude\s\503528216617\scratchpad\g9\`.
+- `fork/`: a clone of `third_party/rune`, with upstream fetched (`--shallow-since=2026-12-09`, push disabled).
+- `third_party/rune/`: a worktree on `dryrun/shinscan`.
+- `shinscan/` and `spikes/{rune-viewer,scan-core}`: copies of the apps, laid out so their relative paths resolve the same way.
+- Build output went to `target-apps/` and `target-rune/`.
 
-1. Re-run the build of the copied spike at `b00a90a` with full output, and list the errors (or confirm a clean build).
-2. Write `spikes/tools/rune_fork.py`:
-   - `patch-sync [--check]`: regenerate or check the app patch blocks from rune's `Cargo.toml`;
-   - `status`: commits behind, new "Breaking" changelog notes, patch-key diff, touched files under the APIs we import.
-3. Once the user agrees: deepen `third_party/rune`, add the `upstream` remote and `scanlab/main`, and decide whether to push to their GitHub.
+**Result: 411 commits behind. One patch had to be ported by hand (~15 min). One build breakage hit every app: the stale `[patch.crates-io]` list, fixed by `patch-sync`. App source code needed no change.**
+
+| Step | What happened | Effort |
+|---|---|---|
+| `status` | Flagged exactly the trouble: all 5 rune-kit files G10 touches were moved into `rune-kit-core`; `lib.rs` conflicts; patch list −4 accesskit crates; 1 breaking note (Runtime fields, not used by us) | seconds |
+| Rebase of G10 | git's rename detection carried `radio.rs`, `metrics.rs`, the new `metrics/slider.rs` and the tests over by itself. Hand work: `slider.rs`/`range_slider.rs` (upstream deleted and rewrote them in `rune-kit-core`, with a shared `slider_track` and `SliderChrome`), `actions.rs` (Contrast/Submit now go through a `solid()` helper, so the sheen switch moved into it: 1 line), exports moved from `rune-kit/lib.rs` (now a facade) to `rune-kit-core/lib.rs`. Result: +272/−25 instead of +276/−34. The ported patch is `docs/rune-gaps/G9/G10-ported-to-3fbc2fd0.patch` | ~15 min |
+| `cargo check -p rune-kit-core -p rune-kit` | Clean | 1 min 46 s |
+| App build, before `patch-sync` | **Both apps failed**: "patch location … does not contain packages matching `accesskit_atspi_common`" | — |
+| `patch-sync` | Rewrote both blocks (9 → 5 entries) | seconds |
+| App build, after `patch-sync` | **Both apps build with no source changes.** `shinscan` workspace (app + 5 crates) and `spikes/rune-viewer`, debug, `-j 6`. No new warnings in our code, no deprecations | cargo reported 2 min 41 s + 2 min 36 s |
+| Tests | `rune_fork.py tests`: rune-kit-core + rune-kit lib tests, 998 passed and 22 failed. **The same 22 fail on pristine upstream `3fbc2fd0`** (upstream's Windows failures, up from 5 at afd6ec0), so G10 adds none. G10's own `slider_look` integration tests: 4/4 pass | ~10 min (mostly compiling) |
+| Look gate | `SHINSCAN_DEMO=1 shinscan --snap`: G10's sliders render as in `docs/ui/g10-shadcn-sliders.png`. That's a white range, zinc-800 track and ringed thumb; checked by pixel sampling: range (250,250,250), track (39,39,42). Flat buttons too. The whole window draws normally | 1 min |
+
+**Total hands-on effort for this upgrade: ~30 min.** That's the patch port, one `patch-sync`, and reading the status output. Machine time on top: ~20 min of builds and tests at `-j 6`.
+
+API changes the spike and app use, read from the diff:
+- `compose` (Compositor, Frame, DeviceKey) and `effect`: unchanged.
+- rune-kit Table, Select, NumberField and Menubar: moved into `rune-kit-core` but re-exported unchanged. NumberField was internally re-composed (#5376).
+- `Runtime` fields `env`, `viewport` and others became `pub(crate)`. Our code already uses `f.rt.env()`.
+
+## 5. Recommended cadence
+
+- **Upgrade weekly**, and also right before starting any new fork patch, so new patches are written against fresh code.
+- In 17 hours upstream moved every file our one patch touches and changed the patch list. After a month (~3,000 commits) the port would be a rewrite, not a rebase. A week (~700 commits) keeps each upgrade to an hour or less while we carry a handful of patches.
+- **One session owns each upgrade.** Never upgrade while gap or feature sessions are building against the pin. Announce the new pin in DESIGN §6 and §11.
+- **Keep the series short:** prefer app-side crates (as G4–G6 did) over fork patches. File upstream issues early, so patches can be dropped. Each patch carried costs roughly 15 min per upgrade when upstream refactors the area under it.
+
+## 6. Files
+- `spikes/tools/rune_fork.py`: `status`, `patch-sync [--check]` and `tests` (Python 3.11+, no dependencies; never fetches or pushes).
+- `docs/rune-gaps/G9/known-test-failures.txt`: the test baseline the `tests` gate compares against.
+- `docs/rune-gaps/G9/G10-ported-to-3fbc2fd0.patch`: G10 rebased onto upstream `3fbc2fd0`, ready for the real upgrade.
+
+## 7. For the main session (not done here)
+1. Rename `origin` to `upstream` and disable its push URL.
+2. Tag `shinscan/2026-12-10` at `95b2035` and push the tag.
+3. `git fetch --unshallow upstream`.
+4. Run the first real upgrade with the procedure in §3.5, reusing the ported G10 patch.
+5. Decide whether `shinscan-rune` becomes public (for upstream issues).
+6. Update the G9 row and DESIGN §6/§11.

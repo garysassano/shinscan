@@ -1,0 +1,1 @@
+[{"t":0.2,"type":"click","key":"ws-crop","wait_s":5},{"t":0.4,"type":"move","x":4,"y":896},{"t":0.6,"type":"key","name":"Tab"},{"t":0.8,"type":"key","name":"Enter"}]

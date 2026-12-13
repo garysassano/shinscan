@@ -12,7 +12,7 @@ shinscan-image = { path = "crates/shinscan-image" }
 shinscan-gpu = { path = "crates/shinscan-gpu" }
 shinscan-settings = { path = "crates/shinscan-settings" }
 shinscan-devices = { path = "crates/shinscan-devices" }
-rune = { path = "../third_party/rune/crates/rune" }
+rune = { path = "../third_party/rune/crates/rune", features = ["native-file-dialog"] }
 rune-kit = { path = "../third_party/rune/crates/rune-kit" }
 wgpu = { version = "~30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl", "dx12"] }
 naga = { version = "30.0.1", features = ["wgsl-in"] }

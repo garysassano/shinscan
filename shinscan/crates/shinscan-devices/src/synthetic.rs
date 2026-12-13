@@ -86,7 +86,13 @@ impl Scanner for Synthetic {
             return Err(Error::new(ErrorKind::Rejected, "area too large for the test scanner"));
         }
         progress(Progress::Started);
-        let mut img = if req.source == Source::Film { synthetic_negative(w, h) } else { synthetic_print(w, h) };
+        // SHINSCAN_TEST_GLASS=photos: three small prints on the glass (for multi-crop).
+        let photos = std::env::var_os("SHINSCAN_TEST_GLASS").is_some_and(|v| v == "photos");
+        let mut img = match req.source {
+            Source::Film => synthetic_negative(w, h),
+            _ if photos => shinscan_image::synthetic_photos(w, h, req.resolution as f32),
+            _ => synthetic_print(w, h),
+        };
         if req.color_mode == ColorMode::Gray {
             for px in img.data.chunks_mut(4) {
                 let g = ((px[0] as u32 * 2126 + px[1] as u32 * 7152 + px[2] as u32 * 722) / 10000) as u16;

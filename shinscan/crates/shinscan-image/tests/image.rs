@@ -15,8 +15,40 @@ fn shaders_validate() {
 }
 
 #[test]
-fn params_is_144_bytes() {
-    assert_eq!(std::mem::size_of::<si::Params>(), 144);
+fn params_is_1184_bytes() {
+    // 9 vec4s (144) + the 16-point tone curve (256) + channel-curve counts (16) + three 16-point
+    // channel curves (768), matching `Params` in common.wgsl.
+    assert_eq!(std::mem::size_of::<si::Params>(), 1184);
+}
+
+/// A channel's own curve changes that channel only, and comes before the RGB curve.
+#[test]
+fn channel_curves_apply_to_their_channel_before_the_rgb_curve() {
+    let lift = si::Curve::new(&[[0.0, 0.0], [0.5, 0.75], [1.0, 1.0]]);
+    let mut t = si::Tone { invert: false, srgb_input: true, ..si::Tone::default() };
+    t.channel_curves[0] = lift;
+    let out = si::develop_px([0.5, 0.5, 0.5], &t);
+    assert!((out[0] - 0.75).abs() < 1e-5 && (out[1] - 0.5).abs() < 1e-5 && (out[2] - 0.5).abs() < 1e-5, "{out:?}");
+    // Then the RGB curve: red goes through both.
+    t.curve = lift;
+    let out = si::develop_px([0.5, 0.5, 0.5], &t);
+    assert!((out[0] - lift.eval(0.75)).abs() < 1e-5 && (out[1] - 0.75).abs() < 1e-5, "{out:?}");
+    // The GPU gets each channel's points in its own block.
+    let p = si::Params::new([0.0; 4], (1.0, 1.0), (1, 1), si::View::default(), true, &t);
+    assert_eq!(p.curve_n, [3.0, 0.0, 0.0, 0.0]);
+    assert_eq!(p.curve_rgb[1][..2], [0.5, 0.75]);
+    assert_eq!(p.curve_rgb[si::CURVE_MAX], [0.0; 4]);
+}
+
+/// The tone curve applies last, to every channel, the same way the shader does.
+#[test]
+fn the_tone_curve_applies_last() {
+    let curve = si::Curve::new(&[[0.0, 0.0], [0.5, 0.75], [1.0, 1.0]]);
+    let t = si::Tone { invert: false, srgb_input: true, curve, ..si::Tone::default() };
+    let out = si::develop_px([0.5, 0.25, 1.0], &t);
+    assert!((out[0] - 0.75).abs() < 1e-5, "{out:?}");
+    assert!((out[1] - curve.eval(0.25)).abs() < 1e-6 && out[1] > 0.25);
+    assert_eq!(out[2], 1.0);
 }
 
 #[test]
@@ -53,6 +85,75 @@ fn samples_and_files_round_trip() {
     let back = si::load_tiff(&tif).unwrap();
     assert_eq!(back.data, img.data);
     si::save_png8(&dir.join("t.png"), 2, 2, &rgb).unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn lossless_gray_and_color_can_share_a_document() {
+    let dir = std::env::temp_dir().join(format!("shinscan-gray-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gray = [0, 0, 0, 128, 128, 128, 255, 255, 255].map(|n| n * 257u16);
+    let mut stamp = gray;
+    stamp[4] += 257;
+    let png = dir.join("gray.png");
+    si::save_png8_dpi(&png, 3, 1, &gray, Some(300.0)).unwrap();
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(png).unwrap())).read_info().unwrap();
+    assert_eq!(decoder.info().color_type, png::ColorType::Grayscale);
+    let mut values = [0; 3];
+    decoder.next_frame(&mut values).unwrap();
+    assert_eq!(values, [0, 128, 255]);
+    drop(decoder);
+    let pdf = dir.join("mixed.pdf");
+    let pages = [&gray, &stamp].map(|rgb16| si::PdfPage { width: 3, height: 1, dpi: 300.0, rgb16 });
+    si::save_pdf_pages(&pdf, &pages).unwrap();
+    let data = std::fs::read(&pdf).unwrap();
+    let objects = String::from_utf8_lossy(&data);
+    assert_eq!(objects.matches("/ColorSpace /DeviceGray").count(), 1);
+    assert_eq!(objects.matches("/ColorSpace /DeviceRGB").count(), 1);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn exports_record_their_resolution_and_jpeg_stays_close() {
+    let dir = std::env::temp_dir().join(format!("shinscan-dpi-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // A 64 × 48 page: paper with a dark bar and a red stamp, as display-encoded RGB16.
+    let (w, h) = (64u32, 48u32);
+    let rgb: Vec<u16> = (0..w * h)
+        .flat_map(|i| {
+            let (x, y) = (i % w, i / w);
+            let px: [u8; 3] = if (10..14).contains(&y) { [20, 20, 20] } else if (40..56).contains(&x) && (25..40).contains(&y) { [200, 30, 40] } else { [250, 250, 248] };
+            px.map(|v| v as u16 * 257)
+        })
+        .collect();
+    let (tif, png, jpg) = (dir.join("p.tif"), dir.join("p.png"), dir.join("p.jpg"));
+    si::save_tiff16_dpi(&tif, w, h, &rgb, Some(300.0)).unwrap();
+    si::save_png8_dpi(&png, w, h, &rgb, Some(300.0)).unwrap();
+    si::save_jpeg(&jpg, w, h, &rgb, Some(300.0), si::JPEG_QUALITY).unwrap();
+
+    // TIFF: XResolution 300/1 per inch, pixels unchanged.
+    let mut dec = tiff::decoder::Decoder::new(std::fs::File::open(&tif).unwrap()).unwrap();
+    let xres = match dec.get_tag(tiff::tags::Tag::XResolution).unwrap() {
+        tiff::decoder::ifd::Value::Rational(n, d) => n as f32 / d as f32,
+        other => panic!("XResolution {other:?}"),
+    };
+    assert!((xres - 300.0).abs() < 0.01, "TIFF {xres} dpi");
+    assert_eq!(si::load_tiff(&tif).unwrap().data.chunks(4).flat_map(|p| [p[0], p[1], p[2]]).collect::<Vec<_>>(), rgb);
+    // PNG: pHYs 11811 px/m (300 dpi).
+    let info = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&png).unwrap())).read_info().unwrap().info().pixel_dims.unwrap();
+    assert_eq!((info.xppu, info.unit), (11811, png::Unit::Meter));
+    // JPEG: JFIF density 300 per inch; 4:4:4 keeps the stamp red and the bar dark.
+    let mut d = jpeg_decoder::Decoder::new(std::fs::File::open(&jpg).unwrap());
+    let px = d.decode().unwrap();
+    let bytes = std::fs::read(&jpg).unwrap();
+    let jfif = bytes.windows(5).position(|b| b == b"JFIF\0").unwrap();
+    assert_eq!((bytes[jfif + 7], u16::from_be_bytes([bytes[jfif + 8], bytes[jfif + 9]])), (1, 300), "JFIF units and x density");
+    let at = |x: u32, y: u32| { let i = ((y * w + x) * 3) as usize; [px[i], px[i + 1], px[i + 2]] };
+    let close = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(p, q)| (*p as i32 - q as i32).abs() <= 6);
+    assert!(close(at(5, 12), [20, 20, 20]), "bar {:?}", at(5, 12));
+    assert!(close(at(48, 32), [200, 30, 40]), "stamp {:?}", at(48, 32));
+    assert!(close(at(5, 40), [250, 250, 248]), "paper {:?}", at(5, 40));
+    assert!(si::save_jpeg(&dir.join("big.jpg"), 70_000, 1, &[], None, 90).unwrap_err().contains("too large"));
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -395,4 +496,63 @@ fn faded_ink_is_restored_to_black() {
     let mut restored = page.clone();
     si::clean_document_with(&mut restored, true);
     assert!(stroke(&restored) < 0.1 && paper(&restored) > 0.99, "restored ink {} paper {}", stroke(&restored), paper(&restored));
+}
+
+/// A crop turned with its page keeps the same pixels: crop-then-turn equals turn-then-turned-crop.
+#[test]
+fn a_hand_crop_turns_with_its_page() {
+    use shinscan_image::{crop_fraction, rotate_quarters, turn_crop};
+    let (w, h) = (40u32, 30u32);
+    let data: Vec<u16> = (0..w * h).flat_map(|i| [(i % w) as u16 * 1000, (i / w) as u16 * 1000, 7, 65535]).collect();
+    let img = si::Image16 { width: w, height: h, data, srgb: false };
+    let crop = [0.25, 0.1, 0.75, 0.6];
+    let c = crop_fraction(&img, crop);
+    assert_eq!((c.width, c.height), (20, 15));
+    assert_eq!(&c.data[..2], &[10_000, 3_000]); // the first kept pixel is (10, 3)
+    for q in 1..4 {
+        let a = rotate_quarters(&c, q as u8);
+        let b = crop_fraction(&rotate_quarters(&img, q as u8), turn_crop(crop, q));
+        assert_eq!((a.width, a.height), (b.width, b.height), "turn {q}");
+        assert!(a.data == b.data, "turn {q}");
+        assert!(turn_crop(turn_crop(crop, q), -q).iter().zip(crop).all(|(a, b)| (a - b).abs() < 1e-6));
+    }
+}
+
+/// Clean-up strength: Gentle keeps light greys and leaves ink short of black, Normal makes
+/// paper white and ink black, Strong also whitens light greys and removes larger marks.
+#[test]
+fn cleanup_strength_orders_its_effects() {
+    let (w, h, dpi) = (600usize, 800usize, 150.0);
+    let mut px = vec![230u8; w * h * 3];
+    let mut fill = |x0: usize, y0: usize, x1: usize, y1: usize, v: u8| {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                px[(y * w + x) * 3..][..3].copy_from_slice(&[v; 3]);
+            }
+        }
+    };
+    for line in 0..10 {
+        for x in (60..540).step_by(12) {
+            fill(x, 100 + line * 30, x + 6, 112 + line * 30, 60); // text-like strokes
+        }
+    }
+    fill(300, 500, 310, 510, 200); // a light grey mark (pencil)
+    fill(300, 650, 305, 655, 60); // a dark 5 × 5 px mark: 0.72 mm² at 150 dpi, far from text
+    let page = si::Image16::from_samples(w as u32, h as u32, 3, si::Samples::U8(&px)).unwrap();
+    let at = |img: &si::Image16, x: usize, y: usize| img.data[(y * w + x) * 4] as f32 / 65535.0;
+    let run = |s: si::Strength| {
+        let mut img = page.clone();
+        si::clean_document_at(&mut img, false, s).unwrap();
+        let specks = si::remove_specks_at(&mut img, dpi, s);
+        (at(&img, 63, 105), at(&img, 305, 505), at(&img, 302, 652), at(&img, 20, 20), specks)
+    };
+    let (g, n, s) = (run(si::Strength::Gentle), run(si::Strength::Normal), run(si::Strength::Strong));
+    // Paper is white at every strength.
+    assert!(g.3 > 0.99 && n.3 > 0.99 && s.3 > 0.99, "paper {g:?} {n:?} {s:?}");
+    // Ink: black from Normal up, still grey at Gentle.
+    assert!(g.0 > 0.08 && n.0 < 0.02 && s.0 < 0.02, "ink {} {} {}", g.0, n.0, s.0);
+    // The light grey mark: kept at Gentle and Normal, white at Strong.
+    assert!(g.1 < 0.95 && n.1 < 0.97 && s.1 > 0.99, "grey {} {} {}", g.1, n.1, s.1);
+    // The 0.72 mm² mark: only Strong takes it for dust.
+    assert!(g.2 <= g.0 + 0.01 && n.2 < 0.1 && s.2 > 0.99, "mark {} {} {} ({} {} {} removed)", g.2, n.2, s.2, g.4, n.4, s.4);
 }

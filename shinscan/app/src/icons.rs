@@ -8,6 +8,28 @@ macro_rules! icon {
     };
 }
 
+icon!(SUN, "ss-sun", r#"<circle cx="8" cy="8" r="3" stroke="currentColor" fill="none"/><path d="M8 1V2.5M8 13.5V15M1 8H2.5M13.5 8H15M3 3L4 4M12 12L13 13M3 13L4 12M12 4L13 3" stroke="currentColor" stroke-linecap="round"/>"#);
+icon!(MOON, "ss-moon", r#"<path d="M14 9A6.2 6.2 0 0 1 7 2A6.1 6.1 0 1 0 14 9Z" stroke="currentColor" stroke-linejoin="round" fill="none"/>"#);
+icon!(DISPLAY, "ss-display", r#"<rect x="1.5" y="2" width="13" height="9.5" rx="1.5" stroke="currentColor" fill="none"/><path d="M8 12V14M5 14H11" stroke="currentColor" stroke-linecap="round"/>"#);
+icon!(LEFT, "ss-left", r#"<path d="M13.5 8H2.5M7 3.5L2.5 8L7 12.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#);
+icon!(RIGHT, "ss-right", r#"<path d="M2.5 8H13.5M9 3.5L13.5 8L9 12.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#);
+
+// Two clockwise arcs and arrowheads, distinct from the single-arrow page turns.
+icon!(REFRESH, "ss-refresh", r#"<path d="M14 2.5V6H10.5M14 6A6.2 6.2 0 0 0 2.2 6M2 13.5V10H5.5M2 10A6.2 6.2 0 0 0 13.8 10" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#);
+
+// A brush: handle, ferrule and a bristle tip.
+icon!(BRUSH, "ss-brush", r#"<path d="M14.5 1.5L8 8M9.5 9.5L6.5 6.5M6.5 6.5C4.5 6.5 3.5 7.5 3.5 9.5C3.5 11.5 2.5 12.5 1.5 13.5C3.5 14.5 7.5 14.5 8.5 12.5C9.2 11.2 9.5 10.5 9.5 9.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#);
+
+icon!(ERASER, "ss-eraser", r#"<path d="M1.5 10L10 1.5L14.5 6L6.5 14H5.5ZM5 6.5L9.5 11M6 14H14.5" stroke="currentColor" stroke-linejoin="round" fill="none"/>"#);
+icon!(RECTANGLE, "ss-box", r#"<rect x="1.5" y="3" width="13" height="10" rx="1" stroke="currentColor" fill="none"/>"#);
+icon!(CORNERS, "ss-four", r#"<path d="M4 3L12 3L14 13H2Z" stroke="currentColor" fill="none"/><g fill="currentColor"><circle cx="4" cy="3" r="1.6"/><circle cx="12" cy="3" r="1.6"/><circle cx="14" cy="13" r="1.6"/><circle cx="2" cy="13" r="1.6"/></g>"#);
+
+// A page with a blacked-out line.
+icon!(REDACT, "ss-redact", r#"<path d="M3.5 1.5H10L12.5 4V14.5H3.5Z" stroke="currentColor" stroke-linejoin="round" fill="none"/><rect x="5" y="7" width="6" height="2.5" fill="currentColor"/><path d="M5.5 11.5H10.5M5.5 4.5H8" stroke="currentColor" stroke-linecap="round"/>"#);
+
+// Two crossing corner brackets.
+icon!(CROP, "ss-crop", r#"<path d="M4 1.5V12H14.5M1.5 4H12V14.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#);
+
 // A quarter-circle arrow turning left / right.
 icon!(ROTATE_LEFT, "ss-rotate-left", r#"<path d="M5.5 4.5H2.5V1.5" "#, r#"stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M2.8 4.3A6 6 0 1 1 2 8.5" stroke="currentColor" stroke-linecap="round" fill="none"/>"#);
 icon!(ROTATE_RIGHT, "ss-rotate-right", r#"<path d="M10.5 4.5H13.5V1.5" "#, r#"stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M13.2 4.3A6 6 0 1 0 14 8.5" stroke="currentColor" stroke-linecap="round" fill="none"/>"#);

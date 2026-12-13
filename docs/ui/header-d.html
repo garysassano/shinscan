@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ShinScan header D: reference implementation</title>
+<!--
+  ShinScan header D, a standalone reference in plain HTML, CSS and JS (no build, no dependencies).
+  Spec: header-d.md. Tokens: header-d.tokens.json. Real app: shinscan/app/src/ui.rs (top_bar).
+  Everything below the header is a placeholder that only names the workspace's contents.
+-->
+<style>
+  :root {
+    --bg-base: #0b0b0c; --bg-deep: #121214; --canvas: #1c1c1f;
+    --border-muted: #232327; --divider: #2a2a2e;
+    --text: #fafafa; --text-muted: #a1a1aa;
+    --accent: #3b82f6;
+    --scan-fill: #192438; --scan-fill-hover: #1d2f4f; --scan-text: #bfdbfe;
+    --scan-fill-selected: #2563eb; --scan-fill-selected-hover: #1d4ed8;
+    --tab-fill-selected: var(--scan-fill-selected); --export-fill: #fafafa; --export-text: #09090b;
+    --font: Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg-base); color: var(--text); font: 14px/1.4 var(--font); -webkit-font-smoothing: antialiased; }
+  button { font: inherit; color: inherit; cursor: pointer; }
+
+  /* Top bar: three zones; the sides grow equally so the workspace bar stays centred. */
+  .topbar { height: 56px; padding: 0 14px; display: flex; align-items: center; background: var(--bg-base); border-bottom: 1px solid var(--border-muted); }
+  .side { flex: 1 1 0; width: 0; display: flex; align-items: center; }
+  .side.right { justify-content: flex-end; }
+  .brand { display: flex; align-items: center; gap: 10px; font-size: 16px; font-weight: 600; }
+  .brand img { width: 26px; height: 26px; display: block; }
+
+  .wsbar { display: flex; align-items: center; gap: 2px; padding: 4px; border-radius: 20px; background: var(--bg-deep); border: 1px solid var(--border-muted); }
+  .divider { width: 1px; height: 18px; margin: 0 6px; background: var(--divider); }
+
+  .ctl { height: 32px; border: 0; border-radius: 16px; display: inline-flex; align-items: center; white-space: nowrap; font-weight: 500; }
+  .ctl:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  .scan { gap: 7px; padding: 0 14px 0 12px; background: var(--scan-fill); color: var(--scan-text); }
+  .scan:hover { background: var(--scan-fill-hover); }
+  .scan[aria-selected="true"] { background: var(--scan-fill-selected); color: #fff; }
+  .scan[aria-selected="true"]:hover { background: var(--scan-fill-selected-hover); }
+
+  .tab { padding: 0 14px; background: transparent; color: var(--text-muted); }
+  .tab:hover { background: rgba(255,255,255,.05); color: var(--text); }
+  .tab[aria-selected="true"] { background: var(--tab-fill-selected); color: #fff; }
+  .tab[aria-selected="true"]:hover { background: var(--scan-fill-selected-hover); }
+
+  .export { gap: 8px; padding: 0 16px; background: var(--export-fill); color: var(--export-text); font-weight: 600; }
+  .export:hover { filter: brightness(.92); }
+  .export[aria-disabled="true"] { opacity: .5; cursor: default; filter: none; }
+
+  .iconbtn { width: 32px; height: 32px; border: 0; border-radius: 8px; background: transparent; color: var(--text-muted); display: inline-flex; align-items: center; justify-content: center; }
+  .iconbtn:hover { background: rgba(255,255,255,.06); color: var(--text); }
+  .iconbtn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  /* Placeholder body. */
+  main { display: flex; height: calc(100vh - 57px); min-height: 420px; }
+  .page { flex: 1; background: var(--canvas); display: flex; align-items: center; justify-content: center; color: var(--text-muted); }
+  .panel { width: 340px; border-left: 1px solid var(--border-muted); padding: 18px 16px; display: flex; flex-direction: column; gap: 10px; }
+  .panel h2 { margin: 0 0 6px; font-size: 15px; font-weight: 600; }
+  .panel li { color: var(--text-muted); margin: 4px 0; }
+  .panel ul { margin: 0; padding-left: 18px; }
+  .panel .grow { flex: 1; }
+  .primary { height: 40px; border: 0; border-radius: 9px; background: var(--export-fill); color: var(--export-text); font-weight: 600; }
+  .controls { display: flex; gap: 8px; align-items: center; color: var(--text-muted); font-size: 13px; }
+  .toast { position: fixed; right: 20px; bottom: 20px; background: #17171a; border: 1px solid var(--divider); border-radius: 10px; padding: 12px 14px; box-shadow: 0 12px 32px rgba(0,0,0,.5); display: none; }
+  .toast.show { display: block; }
+</style>
+</head>
+<body>
+<header class="topbar" role="toolbar" aria-label="Workspaces">
+  <div class="side"><div class="brand"><img alt="ShinScan logo" src="data:image/png;base64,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">ShinScan</div></div>
+
+  <div class="wsbar" role="tablist" aria-label="Workspaces">
+    <button class="ctl scan" role="tab" id="ws-0" aria-label="Scan" aria-controls="panel" title="Next scan: Flatbed · 300 dpi · Color. Ctrl+Enter scans from any workspace">
+      <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5V3C2 2.4 2.4 2 3 2H5M11 2H13C13.6 2 14 2.4 14 3V5M14 11V13C14 13.6 13.6 14 13 14H11M5 14H3C2.4 14 2 13.6 2 13V11M2 8H14"/></svg>
+      <span id="scan-label">Scan</span>
+    </button>
+    <span class="divider" aria-hidden="true"></span>
+    <button class="ctl tab" role="tab" id="ws-1" aria-controls="panel" title="Page size, turning, straightening and cropping">Crop and rotate</button>
+    <button class="ctl tab" role="tab" id="ws-2" aria-controls="panel" title="Whiter paper, specks, stains, grain and sharpening">Clean up</button>
+    <button class="ctl tab" role="tab" id="ws-3" aria-controls="panel" title="Levels, color, tone and curve of the shown page">Light and color</button>
+    <span class="divider" aria-hidden="true"></span>
+    <button class="ctl export" id="export" title="Save the document: one PDF with every page, or a TIFF or PNG per page (Ctrl+E)">
+      Export
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 10V1.5M5 4.5L8 1.5L11 4.5M3.5 7.5H2.5V14.5H13.5V7.5H12.5"/></svg>
+    </button>
+  </div>
+
+  <div class="side right">
+    <button class="iconbtn" aria-label="Settings" title="Appearance, folders and file names">
+      <svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="2"/><path d="M8 1.5V3M8 13V14.5M1.5 8H3M13 8H14.5M3.4 3.4L4.5 4.5M11.5 11.5L12.6 12.6M3.4 12.6L4.5 11.5M11.5 4.5L12.6 3.4"/><circle cx="8" cy="8" r="4.5"/></svg>
+    </button>
+  </div>
+</header>
+
+<main>
+  <div class="page" id="page">The shown page</div>
+  <section class="panel" id="panel" role="tabpanel" aria-live="polite"></section>
+</main>
+<div class="toast" id="toast" role="status"></div>
+
+<script>
+  // Workspace contents, as in spec section 7.
+  const WS = [
+    { name: 'Scan', items: ['Scanner and search', 'Purpose', 'Source: Flatbed or ADF', 'Color mode, resolution, bit depth', 'Feeder options', 'Size and time estimate'], scanActions: true },
+    { name: 'Crop and rotate', items: ['Page size: As is, A4, Letter, other', 'Turn upright', 'Crop to the item', 'Center', 'Straighten'] },
+    { name: 'Clean up', items: ['Whiter paper', 'Remove specks, strength', 'Remove stains', 'Descreen', 'Grain and noise', 'Sharpen'] },
+    { name: 'Light and color', items: ['Histogram and levels', 'Color', 'Tone', 'Curve', 'Film (negative)', 'Redactions'] },
+  ];
+  const state = { ws: 1, pages: 2, scanning: false };
+  const tabs = [0, 1, 2, 3].map(i => document.getElementById('ws-' + i));
+  const exportBtn = document.getElementById('export');
+  const panel = document.getElementById('panel');
+  const toast = document.getElementById('toast');
+
+  function say(t) { toast.textContent = t; toast.classList.add('show'); clearTimeout(say.t); say.t = setTimeout(() => toast.classList.remove('show'), 2600); }
+
+  function scan() {
+    if (state.scanning) return;
+    state.scanning = true; render();
+    setTimeout(() => { state.scanning = false; state.pages++; state.ws = 1; render(); say('Page ' + state.pages + ' scanned. Opened Crop and rotate to check it.'); }, 1400);
+  }
+  function doExport() {
+    if (!state.pages) return;
+    say('Save dialog: one PDF with ' + state.pages + ' pages, or a TIFF or PNG per page.');
+  }
+
+  function render() {
+    tabs.forEach((t, i) => { t.setAttribute('aria-selected', String(i === state.ws)); t.tabIndex = i === state.ws ? 0 : -1; });
+    exportBtn.setAttribute('aria-disabled', String(state.pages === 0));
+    panel.setAttribute('aria-labelledby', 'ws-' + state.ws);
+    const w = WS[state.ws];
+    panel.innerHTML = '<h2>' + w.name + '</h2><ul>' + w.items.map(x => '<li>' + x + '</li>').join('') + '</ul><div class="grow"></div>'
+      + (w.scanActions ? '<button class="primary" id="scan-page">' + (state.scanning ? 'Cancel' : 'Scan page') + '</button>' : '')
+      + '<div class="controls"><span>Pages in document: ' + state.pages + '</span><button class="iconbtn" id="clear" title="Remove all pages">×</button></div>';
+    const sp = document.getElementById('scan-page'); if (sp) sp.onclick = () => state.scanning ? (state.scanning = false, render()) : scan();
+    document.getElementById('clear').onclick = () => { state.pages = 0; render(); };
+  }
+
+  tabs.forEach((t, i) => t.addEventListener('click', () => { state.ws = i; render(); }));
+  // Arrow keys move between tabs (WAI-ARIA tabs pattern, automatic activation).
+  document.querySelector('[role=tablist]').addEventListener('keydown', e => {
+    const i = tabs.indexOf(document.activeElement); if (i < 0) return;
+    let j = null;
+    if (e.key === 'ArrowRight') j = (i + 1) % 4; else if (e.key === 'ArrowLeft') j = (i + 3) % 4; else if (e.key === 'Home') j = 0; else if (e.key === 'End') j = 3;
+    if (j !== null) { e.preventDefault(); state.ws = j; render(); tabs[j].focus(); }
+  });
+  exportBtn.addEventListener('click', doExport);
+  document.addEventListener('keydown', e => {
+    const ctrl = e.ctrlKey || e.metaKey;
+    if (ctrl && e.key === 'Enter') { e.preventDefault(); scan(); }
+    else if (ctrl && e.key.toLowerCase() === 'e') { e.preventDefault(); doExport(); }
+    else if (e.key === 'Escape' && state.scanning) { state.scanning = false; render(); say('Scan canceled.'); }
+  });
+  render();
+</script>
+</body>
+</html>

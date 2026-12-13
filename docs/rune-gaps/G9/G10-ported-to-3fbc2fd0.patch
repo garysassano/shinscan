@@ -1,0 +1,485 @@
+From cbbdad0bcc2acfbe4c534d42536ed23b0e1ec7ad Mon Sep 17 00:00:00 2001
+From: dysasm <164845020+dysasm@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 19:42:54 +0100
+Subject: [PATCH] rune-kit: themeable slider look and sheen switch (ShinScan
+ G10)
+
+Kit::metrics.slider (SliderMetrics), slider_look (SliderLook) and sheen,
+so apps can style sliders and drop button/radio gloss (a flat,
+shadcn/ui-like look). Defaults unchanged.
+---
+ .../2026-12-10-slider-look-and-sheen.md       |   1 +
+ crates/rune-kit-core/src/controls/actions.rs  |   2 +-
+ crates/rune-kit-core/src/controls/radio.rs    |  16 +--
+ .../src/controls/range_slider.rs              |   4 +-
+ crates/rune-kit-core/src/controls/slider.rs   |  29 ++--
+ crates/rune-kit-core/src/lib.rs               |   2 +
+ crates/rune-kit-core/src/tokens/metrics.rs    |  17 +++
+ .../src/tokens/metrics/slider.rs              | 101 ++++++++++++++
+ crates/rune-kit/tests/integration/main.rs     |   1 +
+ .../rune-kit/tests/integration/slider_look.rs | 124 ++++++++++++++++++
+ 10 files changed, 272 insertions(+), 25 deletions(-)
+ create mode 100644 changelog/unreleased/2026-12-10-slider-look-and-sheen.md
+ create mode 100644 crates/rune-kit-core/src/tokens/metrics/slider.rs
+ create mode 100644 crates/rune-kit/tests/integration/slider_look.rs
+
+diff --git a/changelog/unreleased/2026-12-10-slider-look-and-sheen.md b/changelog/unreleased/2026-12-10-slider-look-and-sheen.md
+new file mode 100644
+index 00000000..8623ab0e
+--- /dev/null
++++ b/changelog/unreleased/2026-12-10-slider-look-and-sheen.md
+@@ -0,0 +1 @@
++- **rune-kit `Kit::metrics` styles sliders and turns gloss off.** `Metrics` adds `slider` (`SliderMetrics` per `ControlSize`: target height, track height, thumb diameter) and `slider_look` (`SliderLook`: track, range and thumb fills, thumb border width and colour, thumb shadow), read by `Slider` and `RangeSlider` instead of their fixed size table, `c.layer_03` track, `c.bg_accent` range and `c.knob` thumb. `Metrics::sheen = Some(false)` drops the top-light gradient on `Contrast` and `Submit` buttons (and the icon buttons and number-pad keys that share their skins) and on a checked `Radio` and its dot. Defaults are unchanged.
+diff --git a/crates/rune-kit-core/src/controls/actions.rs b/crates/rune-kit-core/src/controls/actions.rs
+index 7ee4a51d..b5819f3a 100644
+--- a/crates/rune-kit-core/src/controls/actions.rs
++++ b/crates/rune-kit-core/src/controls/actions.rs
+@@ -64,7 +64,7 @@ impl ButtonSkin {
+             hover: c.hover, pressed: c.pressed, ink, icon, disabled_opacity: 0.5,
+         };
+         let solid = |fill: Color, sheen_top: Color, hover: Color, ink: Color| ButtonSkin {
+-            fill, sheen: Some([sheen_top, k.light(0.0)]), shadows: e.button_contrast.clone(), ring: None,
++            fill, sheen: k.sheen().then(|| [sheen_top, k.light(0.0)]), shadows: e.button_contrast.clone(), ring: None,
+             hover, pressed: k.on(c.contrast_pressed, fill), ink, icon: ink, disabled_opacity: 0.4,
+         };
+         match variant {
+diff --git a/crates/rune-kit-core/src/controls/radio.rs b/crates/rune-kit-core/src/controls/radio.rs
+index 9d1d31a4..9af4c61c 100644
+--- a/crates/rune-kit-core/src/controls/radio.rs
++++ b/crates/rune-kit-core/src/controls/radio.rs
+@@ -63,8 +63,10 @@ impl RadioItem {
+         let hover = self.state == State::Hover;
+         // radio.css: only a selected control has the top light; one that is not is flat, on its
+         // surface (or the danger background when invalid, with a ring in the danger foreground).
+-        let (base, sheen) = if self.checked {
++        let (base, sheen) = if self.checked && k.sheen() {
+             (c.bg_accent, k.light_on(0.2, c.bg_accent))
++        } else if self.checked {
++            (c.bg_accent, k.light(0.0))
+         } else if self.invalid {
+             (c.danger.bg, k.light(0.0))
+         } else {
+@@ -94,13 +96,11 @@ impl RadioItem {
+             // The dot: the depth gradient over its grey, a ring in the contrast icon colour and
+             // the small elements' drop (radio.css, `radio-v2-item-indicator`).
+             let dot = c.knob_on;
+-            let indicator = el()
+-                .key("dot")
+-                .size(6.0, 6.0)
+-                .absolute(5.0, 5.0)
+-                .radius(3.0)
+-                .fill(dot)
+-                .gradient(k.on(c.depth_top, dot), k.on(c.depth_bottom, dot))
++            let mut indicator = el().key("dot").size(6.0, 6.0).absolute(5.0, 5.0).radius(3.0).fill(dot);
++            if k.sheen() {
++                indicator = indicator.gradient(k.on(c.depth_top, dot), k.on(c.depth_bottom, dot));
++            }
++            let indicator = indicator
+                 .box_shadow(Shadow { spread: 0.5, color: c.icon_contrast, inset: true, ..Shadow::default() });
+             control = control.child(k.elevate(indicator, &k.elevation.elements));
+         }
+diff --git a/crates/rune-kit-core/src/controls/range_slider.rs b/crates/rune-kit-core/src/controls/range_slider.rs
+index 54a38413..9e29d987 100644
+--- a/crates/rune-kit-core/src/controls/range_slider.rs
++++ b/crates/rune-kit-core/src/controls/range_slider.rs
+@@ -115,7 +115,7 @@ impl RangeSlider {
+     /// Builds the range slider element using semantic tokens from `k`.
+     pub fn build(self, k: &Kit) -> El {
+         let disabled = self.chrome.is_disabled();
+-        let (hit_h, knob_d, bar_h) = slider_metrics(self.chrome.size);
++        let (hit_h, knob_d, bar_h) = slider_metrics(self.chrome.size, k);
+         let half_knob = knob_d * 0.5;
+         let w = self.chrome.resolved_width(knob_d);
+         let key = self.inner.key().to_owned();
+@@ -157,7 +157,7 @@ impl RangeSlider {
+                     .h(bar_h)
+                     .mt(track_y)
+                     .radius(bar_h * 0.5)
+-                    .fill(k.c.bg_accent)
++                    .fill(k.slider_look().range)
+                     .a11y_hidden(),
+             );
+ 
+diff --git a/crates/rune-kit-core/src/controls/slider.rs b/crates/rune-kit-core/src/controls/slider.rs
+index b0dbe942..8e9b43f6 100644
+--- a/crates/rune-kit-core/src/controls/slider.rs
++++ b/crates/rune-kit-core/src/controls/slider.rs
+@@ -13,14 +13,11 @@ use crate::{ControlSize, Kit, State, headless};
+ 
+ pub(super) const DEFAULT_WIDTH: f32 = 180.0;
+ 
+-pub(super) fn slider_metrics(size: ControlSize) -> (f32, f32, f32) {
+-    match size {
+-        ControlSize::Mini => (16.0, 12.0, 3.0),
+-        ControlSize::Small => (20.0, 14.0, 4.0),
+-        ControlSize::Regular => (24.0, 18.0, 4.0),
+-        ControlSize::Large => (28.0, 20.0, 5.0),
+-        ControlSize::ExtraLarge => (36.0, 24.0, 6.0),
+-    }
++/// The hit height, thumb diameter and track height of a slider at `size`, from the kit's
++/// [`SliderMetrics`](crate::SliderMetrics).
++pub(super) fn slider_metrics(size: ControlSize, k: &Kit) -> (f32, f32, f32) {
++    let m = k.slider_metrics(size);
++    (m.hit_height, m.thumb, m.track_height)
+ }
+ 
+ pub(super) fn slider_track(col_span: usize, bar_h: f32, track_y: f32, k: &Kit) -> El {
+@@ -29,16 +26,20 @@ pub(super) fn slider_track(col_span: usize, bar_h: f32, track_y: f32, k: &Kit) -
+         .h(bar_h)
+         .mt(track_y)
+         .radius(bar_h * 0.5)
+-        .fill(k.c.layer_03)
++        .fill(k.slider_look().track)
+         .a11y_hidden()
+ }
+ 
+ pub(super) fn knob_visual(key: &'static str, knob_d: f32, knob_y: f32, state: State, k: &Kit) -> El {
+     let c = &k.c;
++    let look = k.slider_look();
+     let disabled = state == State::Disabled;
+-    let knob = el().key(key).size(knob_d, knob_d).mt(knob_y).radius(knob_d * 0.5).border(1.0, c.border_base);
+-    let knob = k.surface_state(knob, state, c.knob, c.hover, c.pressed, !disabled);
+-    let knob = k.elevate(knob, &k.elevation.knob);
++    let mut knob = el().key(key).size(knob_d, knob_d).mt(knob_y).radius(knob_d * 0.5);
++    if look.thumb_border > 0.0 {
++        knob = knob.border(look.thumb_border, look.thumb_border_color);
++    }
++    let knob = k.surface_state(knob, state, look.thumb, c.hover, c.pressed, !disabled);
++    let knob = if look.thumb_shadow { k.elevate(knob, &k.elevation.knob) } else { knob };
+     k.focus_ring_state(knob, 2.0, 2.0, state == State::Focus).a11y_hidden()
+ }
+ 
+@@ -293,7 +294,7 @@ impl Slider {
+         let disabled = self.chrome.is_disabled();
+         let knobless = self.inner.is_knobless();
+         let mixed = self.inner.is_mixed();
+-        let (hit_h, raw_knob_d, bar_h) = slider_metrics(self.chrome.size);
++        let (hit_h, raw_knob_d, bar_h) = slider_metrics(self.chrome.size, k);
+         let knob_d = if knobless { 0.0 } else { raw_knob_d };
+         let w = self.chrome.resolved_width(knob_d);
+         let key = self.inner.key().to_owned();
+@@ -331,7 +332,7 @@ impl Slider {
+                 .h(bar_h)
+                 .mt(track_y)
+                 .radius(bar_h * 0.5)
+-                .fill(k.c.bg_accent)
++                .fill(k.slider_look().range)
+                 .a11y_hidden();
+             if !knobless {
+                 fill = fill.mr(knob_d * 0.5);
+diff --git a/crates/rune-kit-core/src/lib.rs b/crates/rune-kit-core/src/lib.rs
+index 6cfe7462..b03dfd0e 100644
+--- a/crates/rune-kit-core/src/lib.rs
++++ b/crates/rune-kit-core/src/lib.rs
+@@ -389,6 +389,8 @@ pub use tokens::metrics::PopupRowMetrics;
+ pub use tokens::metrics::ProgressMetrics;
+ pub use tokens::metrics::SegmentedMetrics;
+ pub use tokens::metrics::SelectMetrics;
++pub use tokens::metrics::SliderLook;
++pub use tokens::metrics::SliderMetrics;
+ pub use tokens::metrics::StandardSwitchMetrics;
+ pub use tokens::metrics::SwitchLook;
+ pub use tokens::metrics::SwitchMetrics;
+diff --git a/crates/rune-kit-core/src/tokens/metrics.rs b/crates/rune-kit-core/src/tokens/metrics.rs
+index 396f7472..df7813ce 100644
+--- a/crates/rune-kit-core/src/tokens/metrics.rs
++++ b/crates/rune-kit-core/src/tokens/metrics.rs
+@@ -8,8 +8,10 @@ use rune::{Color, TextStyle};
+ use crate::{ControlSize, Kit};
+ 
+ mod overlays;
++mod slider;
+ 
+ pub use overlays::{DialogMetrics, MenuMetrics, PopoverMetrics, PopupBackdrop, PopupRowMetrics, SelectMetrics};
++pub use slider::{SliderLook, SliderMetrics};
+ 
+ pub(crate) fn non_neg(v: f32) -> f32 {
+     if v.is_finite() && v > 0.0 { v } else { 0.0 }
+@@ -418,6 +420,7 @@ impl StandardSwitchMetrics {
+ /// k.metrics.keybind = Some(KeybindMetrics { height: 16.0, ..KeybindMetrics::kit(&k) });
+ /// k.metrics.text_area_min_height = Some(60.0);
+ /// k.metrics.switch_look = Some(SwitchLook { track_border: 1.0, ..SwitchLook::flat(&k) });
++/// k.metrics.sheen = Some(false);
+ /// k.metrics.dialog = Some(DialogMetrics { padding: 12.0, ..DialogMetrics::kit(&k) });
+ /// k.metrics.popup_row = Some(PopupRowMetrics { height: 24.0, ..PopupRowMetrics::kit(&k) });
+ /// k.metrics.menu = Some(MenuMetrics { standard_inner_border: 0.0, ..MenuMetrics::kit(&k) });
+@@ -442,6 +445,17 @@ pub struct Metrics {
+     pub text_area: Option<TextAreaMetrics>,
+     /// Checked [`Checkbox`](crate::Checkbox) colours; else [`CheckboxColors::kit`].
+     pub checkbox: Option<CheckboxColors>,
++    /// [`Slider`](crate::Slider) and [`RangeSlider`](crate::RangeSlider) track, thumb and
++    /// target heights per [`ControlSize`]; else [`SliderMetrics::kit`].
++    pub slider: Option<BySize<SliderMetrics>>,
++    /// [`Slider`](crate::Slider) and [`RangeSlider`](crate::RangeSlider) track, range and thumb
++    /// paint; else [`SliderLook::kit`].
++    pub slider_look: Option<SliderLook>,
++    /// Gloss gradients: the top light on [`ButtonVariant::Contrast`](crate::ButtonVariant) and
++    /// `Submit` buttons (and the icon buttons and number-pad keys that share their skins), and on
++    /// a checked [`Radio`](crate::Radio) with its dot's depth gradient. `Some(false)` paints them
++    /// as plain fills; else `true`. Switches follow [`Self::switch_look`] instead.
++    pub sheen: Option<bool>,
+ 
+     // Controls and containers (#2362).
+     /// [`SegmentedControl`](crate::SegmentedControl) height, side padding and corner radius; else
+@@ -508,6 +522,9 @@ impl Kit {
+     pub(crate) fn text_area_metrics(&self) -> TextAreaMetrics {
+         self.metrics.text_area.unwrap_or_else(|| TextAreaMetrics::kit(self))
+     }
++    pub(crate) fn sheen(&self) -> bool {
++        self.metrics.sheen.unwrap_or(true)
++    }
+     pub(crate) fn checkbox_colors(&self) -> CheckboxColors {
+         self.metrics.checkbox.unwrap_or_else(|| CheckboxColors::kit(self))
+     }
+diff --git a/crates/rune-kit-core/src/tokens/metrics/slider.rs b/crates/rune-kit-core/src/tokens/metrics/slider.rs
+new file mode 100644
+index 00000000..dd039152
+--- /dev/null
++++ b/crates/rune-kit-core/src/tokens/metrics/slider.rs
+@@ -0,0 +1,101 @@
++//! [`Slider`](crate::Slider) and [`RangeSlider`](crate::RangeSlider) geometry
++//! (`SliderMetrics`) and paint (`SliderLook`), and their [`Kit`] accessors.
++
++use super::*;
++
++/// A [`Slider`](crate::Slider)'s and [`RangeSlider`](crate::RangeSlider)'s geometry at one
++/// size: the track and thumb are centred in a `hit_height` tall pointer target.
++///
++/// ```
++/// # use rune_kit::{BySize, Kit, Slider, SliderMetrics};
++/// let mut k = Kit::neutral(true);
++/// // shadcn/ui's slider: a 6 point track and a 16 point thumb at every size.
++/// let m = SliderMetrics { hit_height: 20.0, track_height: 6.0, thumb: 16.0 };
++/// k.metrics.slider = Some(BySize { mini: m, small: m, regular: m, large: m, extra_large: m });
++/// let _ = Slider::new("volume", 0.5).build(&k);
++/// ```
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct SliderMetrics {
++    /// Height of the pointer target; at least the thumb's diameter.
++    pub hit_height: f32,
++    /// Height of the track (and the filled range); its ends are round.
++    pub track_height: f32,
++    /// The thumb's diameter. A knobless slider draws none.
++    pub thumb: f32,
++}
++
++impl SliderMetrics {
++    /// The built-in table: 16, 20, 24, 28 and 36 point targets with 12, 14, 18, 20 and 24
++    /// point thumbs on 3, 4, 4, 5 and 6 point tracks.
++    pub fn kit(_k: &Kit) -> BySize<SliderMetrics> {
++        let m = |hit_height, thumb, track_height| SliderMetrics { hit_height, track_height, thumb };
++        BySize {
++            mini: m(16.0, 12.0, 3.0),
++            small: m(20.0, 14.0, 4.0),
++            regular: m(24.0, 18.0, 4.0),
++            large: m(28.0, 20.0, 5.0),
++            extra_large: m(36.0, 24.0, 6.0),
++        }
++    }
++}
++
++/// How a [`Slider`](crate::Slider) and [`RangeSlider`](crate::RangeSlider) paint their track,
++/// filled range and thumb. Hover and press tint the thumb with `c.hover` and `c.pressed`; focus
++/// draws `c.border_focus`'s ring as on other controls.
++///
++/// ```
++/// # use rune_kit::{Kit, Slider, SliderLook};
++/// let mut k = Kit::neutral(true);
++/// // shadcn/ui: a muted track, a primary range, and a background-filled thumb in a 1 point
++/// // primary ring with a small shadow.
++/// k.metrics.slider_look = Some(SliderLook {
++///     track: k.c.layer_02,
++///     range: k.c.text_base,
++///     thumb: k.c.bg_base,
++///     thumb_border_color: k.c.text_base,
++///     ..SliderLook::kit(&k)
++/// });
++/// let _ = Slider::new("volume", 0.5).build(&k);
++/// ```
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct SliderLook {
++    /// The track's fill.
++    pub track: Color,
++    /// The filled range's fill: from the start to the thumb, or between a range's two thumbs.
++    pub range: Color,
++    /// The thumb's fill.
++    pub thumb: Color,
++    /// The thumb's border width; 0 draws none.
++    pub thumb_border: f32,
++    /// The thumb border's colour.
++    pub thumb_border_color: Color,
++    /// The thumb's drop shadow, `Kit::elevation.knob`.
++    pub thumb_shadow: bool,
++}
++
++impl SliderLook {
++    /// The built-in look: a `c.layer_03` track, a `c.bg_accent` range, and a `c.knob` thumb in a
++    /// 1 point `c.border_base` border with the knob shadow.
++    pub fn kit(k: &Kit) -> SliderLook {
++        SliderLook {
++            track: k.c.layer_03,
++            range: k.c.bg_accent,
++            thumb: k.c.knob,
++            thumb_border: 1.0,
++            thumb_border_color: k.c.border_base,
++            thumb_shadow: true,
++        }
++    }
++}
++
++impl Kit {
++    pub(crate) fn slider_metrics(&self, size: ControlSize) -> SliderMetrics {
++        let m = self.metrics.slider.unwrap_or_else(|| SliderMetrics::kit(self)).get(size);
++        let thumb = non_neg(m.thumb);
++        SliderMetrics { hit_height: non_neg(m.hit_height).max(thumb), track_height: non_neg(m.track_height), thumb }
++    }
++    pub(crate) fn slider_look(&self) -> SliderLook {
++        let look = self.metrics.slider_look.unwrap_or_else(|| SliderLook::kit(self));
++        SliderLook { thumb_border: non_neg(look.thumb_border), ..look }
++    }
++}
+diff --git a/crates/rune-kit/tests/integration/main.rs b/crates/rune-kit/tests/integration/main.rs
+index 911cf07f..e26d7ba5 100644
+--- a/crates/rune-kit/tests/integration/main.rs
++++ b/crates/rune-kit/tests/integration/main.rs
+@@ -65,6 +65,7 @@ mod shell_split;
+ mod shell_split_pane;
+ mod shortcut_recorder;
+ mod skeleton;
++mod slider_look;
+ mod spinner_rate;
+ mod srgb_default;
+ mod support;
+diff --git a/crates/rune-kit/tests/integration/slider_look.rs b/crates/rune-kit/tests/integration/slider_look.rs
+new file mode 100644
+index 00000000..933ce5da
+--- /dev/null
++++ b/crates/rune-kit/tests/integration/slider_look.rs
+@@ -0,0 +1,124 @@
++use rune::{Color, Cx, El, Env, Runtime, col};
++
++fn hex(s: &str) -> Color {
++    rune::color::hex(s).unwrap()
++}
++use rune_kit::*;
++
++/// shadcn/ui's slider: a 6 point track on a muted fill, a primary range, and a 16 point thumb
++/// with a background fill in a 1 point primary ring.
++fn shadcn(base: &Kit) -> Kit {
++    let mut k = base.clone();
++    let m = SliderMetrics { hit_height: 20.0, track_height: 6.0, thumb: 16.0 };
++    k.metrics.slider = Some(BySize { mini: m, small: m, regular: m, large: m, extra_large: m });
++    k.metrics.slider_look = Some(SliderLook {
++        track: hex("#27272a"),
++        range: hex("#fafafa"),
++        thumb: hex("#09090b"),
++        thumb_border: 1.0,
++        thumb_border_color: hex("#fafafa"),
++        thumb_shadow: true,
++    });
++    k
++}
++
++fn view(_: &(), _: &mut Cx<()>) -> El {
++    let base = Kit::neutral(true);
++    let k = shadcn(&base);
++    let mut borderless = k.clone();
++    borderless.metrics.slider_look = Some(SliderLook { thumb_border: -3.0, ..k.metrics.slider_look.unwrap() });
++    col()
++        .gap(8.0)
++        .items_start()
++        .child(Slider::new("default", 0.5).width(200.0).build(&base).key("default-root"))
++        .child(Slider::new("shadcn", 0.5).width(200.0).build(&k).key("shadcn-root"))
++        .child(Slider::new("borderless", 0.5).width(200.0).build(&borderless).key("borderless-root"))
++        .child(RangeSlider::new("range", 0.2, 0.8).width(200.0).build(&k).key("range-root"))
++}
++
++fn mount() -> Runtime<()> {
++    let mut rt = Runtime::new((), view, (400.0, 400.0), Env { system_dark: true, scale: 2.0 });
++    rt.frame(0.0);
++    rt.settle_all();
++    rt.frame(0.0);
++    rt
++}
++
++fn under<'a>(els: &'a [rune::ElementInfo], root: &str, key: &str) -> &'a rune::ElementInfo {
++    let root = els.iter().find(|e| e.key.as_deref() == Some(root)).unwrap_or_else(|| panic!("{root}"));
++    els.iter()
++        .find(|e| e.key.as_deref() == Some(key) && e.path.strip_prefix(root.path.as_str()).is_some_and(|r| r.starts_with('/')))
++        .unwrap_or_else(|| panic!("{key} in {}", root.path))
++}
++
++#[test]
++fn slider_defaults_keep_the_built_in_table_and_colours() {
++    let k = Kit::neutral(true);
++    assert_eq!(k.metrics.slider, None);
++    assert_eq!(k.metrics.slider_look, None);
++    assert_eq!(SliderMetrics::kit(&k).regular, SliderMetrics { hit_height: 24.0, track_height: 4.0, thumb: 18.0 });
++    let rt = mount();
++    let els = rt.elements();
++    let (track, fill, knob) =
++        (under(&els, "default-root", "track"), under(&els, "default-root", "fill"), under(&els, "default-root", "knob"));
++    assert_eq!(track.rect[3], 4.0);
++    assert_eq!((knob.rect[2], knob.rect[3]), (18.0, 18.0));
++    assert_eq!(track.fill, k.c.layer_03);
++    assert_eq!(fill.fill, k.c.bg_accent);
++    assert_eq!(knob.fill, k.c.knob);
++    assert_eq!(knob.border_color, Some(k.c.border_base));
++}
++
++#[test]
++fn slider_takes_its_geometry_and_paint_from_the_kit() {
++    let k = shadcn(&Kit::neutral(true));
++    let look = k.metrics.slider_look.unwrap();
++    let rt = mount();
++    let els = rt.elements();
++    let (track, fill, knob) =
++        (under(&els, "shadcn-root", "track"), under(&els, "shadcn-root", "fill"), under(&els, "shadcn-root", "knob"));
++    assert_eq!((track.rect[3], track.radius), (6.0, 3.0));
++    assert_eq!((knob.rect[2], knob.rect[3], knob.radius), (16.0, 16.0, 8.0));
++    // Both centred in the 20 point target.
++    assert_eq!(track.rect[1] + 3.0, knob.rect[1] + 8.0);
++    assert_eq!(track.fill, look.track);
++    assert_eq!(fill.fill, look.range);
++    assert_eq!(knob.fill, look.thumb);
++    assert_eq!(knob.border_color, Some(look.thumb_border_color));
++    // A negative border width draws no border.
++    assert_eq!(under(&els, "borderless-root", "knob").border_color, None);
++}
++
++#[test]
++fn range_slider_follows_the_slider_tokens() {
++    let k = shadcn(&Kit::neutral(true));
++    let look = k.metrics.slider_look.unwrap();
++    let rt = mount();
++    let els = rt.elements();
++    let (track, fill) = (under(&els, "range-root", "track"), under(&els, "range-root", "fill"));
++    assert_eq!((track.rect[3], track.fill), (6.0, look.track));
++    assert_eq!((fill.rect[3], fill.fill), (6.0, look.range));
++    for key in ["low-knob", "high-knob"] {
++        let knob = under(&els, "range-root", key);
++        assert_eq!((knob.rect[2], knob.fill, knob.border_color), (16.0, look.thumb, Some(look.thumb_border_color)));
++    }
++}
++
++#[test]
++fn sheen_off_flattens_contrast_and_submit_buttons() {
++    let mut k = Kit::neutral(true);
++    assert_eq!(k.metrics.sheen, None);
++    for v in [ButtonVariant::Contrast, ButtonVariant::Submit] {
++        assert!(ButtonSkin::for_variant(&k, v).sheen.is_some(), "{v:?} keeps its gloss by default");
++    }
++    k.metrics.sheen = Some(false);
++    for v in [ButtonVariant::Contrast, ButtonVariant::Submit] {
++        let s = ButtonSkin::for_variant(&k, v);
++        assert!(s.sheen.is_none(), "{v:?} is flat");
++        assert_eq!(s.fill, ButtonSkin::for_variant(&Kit::neutral(true), v).fill, "{v:?} keeps its fill");
++    }
++    // Buttons, icon buttons and a checked radio still build.
++    let _ = Button::new("Go").variant(ButtonVariant::Contrast).build(&k);
++    let _ = IconButton::new(k.glyph.close).variant(IconButtonVariant::Submit).build(&k);
++    let _ = RadioGroup::new().item(RadioItem::new("A", true)).build(&k);
++}
+-- 
+2.55.0.windows.3
+

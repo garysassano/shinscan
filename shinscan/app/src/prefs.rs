@@ -1,0 +1,415 @@
+//! What the app remembers between runs (DESIGN §7c): appearance, purpose, panel widths, the last
+//! scanner and its measured speed, and every scan and page option as last left.
+//!
+//! Kept with `rune::prefs` as `prefs.json` in `%APPDATA%\ShinScan` (`RUNE_PREFS_DIR` moves it, for
+//! tests and headless runs). Read once before the window opens. Changes are noticed in `poll` and
+//! written on a worker thread a moment after the last one (a panel drag writes once, at its end),
+//! and once more, synchronously, when the app quits. Nothing is written on the UI thread while it
+//! runs.
+//!
+//! Each scanner keeps its own source, colour, resolution and depth, by label rather than index:
+//! the lists come from the device, so "600 dpi" is found again in whatever the scanner offers, or
+//! skipped if it isn't there. The test scanner is never remembered as the last scanner unless
+//! nothing else was, so a run with the real one switched off doesn't make it the default.
+
+use std::collections::BTreeMap;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+use rune::prefs::Prefs;
+use serde::{Deserialize, Serialize};
+use shinscan_settings::{Kind, OrdF32, SettingsPanel, Value};
+
+use crate::{State, options};
+
+/// The key the whole snapshot is stored under.
+const KEY: &str = "state";
+/// How long the writer waits for changes to settle before writing.
+const SETTLE: Duration = Duration::from_millis(400);
+
+static STORE: OnceLock<Mutex<Prefs>> = OnceLock::new();
+static WRITER: OnceLock<Mutex<Sender<Saved>>> = OnceLock::new();
+
+/// One option's value as saved: choices as their label.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Saved1 {
+    Bool(bool),
+    Num(f64),
+    Text(String),
+}
+
+/// A purpose of the user's own: a name and the settings it sets (choices by label).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OwnPurpose {
+    pub name: String,
+    pub settings: BTreeMap<String, Saved1>,
+}
+
+/// Everything remembered, as one JSON object. Fields missing from an older file take defaults.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Saved {
+    /// "system", "light" or "dark".
+    pub appearance: String,
+    pub purpose: String,
+    pub pages_w: Option<f32>,
+    pub pages_left: bool,
+    pub recipe_w: Option<f32>,
+    /// The scanner last used (its identity).
+    pub device: Option<String>,
+    /// Option id → value (all but the capture options).
+    pub settings: BTreeMap<String, Saved1>,
+    /// Per scanner identity: capture option id → label.
+    pub capture: BTreeMap<String, BTreeMap<String, String>>,
+    /// Seconds per megapixel per scanner identity.
+    pub scan_rate: BTreeMap<String, f32>,
+    /// The user's own purposes, in menu order.
+    pub own_purposes: Vec<OwnPurpose>,
+    /// The main window's size and place at the last quit.
+    pub window: Option<crate::window_frame::Frame>,
+    /// Routes that failed, so the next run tries them last (DESIGN §5; kept two weeks).
+    pub failed_routes: Vec<FailedRoute>,
+    /// The app's own text size factor (`None`: Normal).
+    pub text_size: Option<f32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct FailedRoute {
+    pub device: String,
+    /// `Transport::key`.
+    pub transport: String,
+    pub address: String,
+    /// Unix seconds.
+    pub at: u64,
+}
+
+impl FailedRoute {
+    fn from(f: &shinscan_devices::RouteFailure) -> FailedRoute {
+        FailedRoute { device: f.identity.clone(), transport: f.route.transport.key().into(), address: f.route.address.clone(), at: f.at }
+    }
+
+    fn to(&self) -> Option<shinscan_devices::RouteFailure> {
+        let transport = shinscan_devices::Transport::from_key(&self.transport)?;
+        Some(shinscan_devices::RouteFailure { identity: self.device.clone(), route: shinscan_devices::Route { transport, address: self.address.clone() }, at: self.at })
+    }
+}
+
+/// Hands the saved route failures to the registry (once it exists).
+pub fn remember_failures(saved: &Saved) {
+    if let Some(r) = crate::jobs::registry_if_ready() {
+        r.remember(saved.failed_routes.iter().filter_map(FailedRoute::to));
+    }
+}
+
+/// Reads the saved state (before the window opens) and starts the writer.
+pub fn load() -> Saved {
+    // Demo and snapshot runs keep the user's settings out unless a folder is given for them.
+    let demo = std::env::var_os("SHINSCAN_DEMO").is_some() && std::env::var_os("RUNE_PREFS_DIR").is_none();
+    let prefs = if demo { Prefs::memory() } else { Prefs::open("ShinScan") };
+    let saved = prefs.get::<Saved>(KEY).unwrap_or_default();
+    STORE.set(Mutex::new(prefs)).ok();
+    let (tx, rx) = channel();
+    WRITER.set(Mutex::new(tx)).ok();
+    std::thread::Builder::new().name("prefs".into()).spawn(move || writer(rx)).ok();
+    saved
+}
+
+/// Writes the newest snapshot once changes have settled for `SETTLE`.
+fn writer(rx: Receiver<Saved>) {
+    while let Ok(mut latest) = rx.recv() {
+        loop {
+            match rx.recv_timeout(SETTLE) {
+                Ok(newer) => latest = newer,
+                Err(_) => break,
+            }
+        }
+        write(&latest);
+    }
+}
+
+fn write(saved: &Saved) {
+    if let Some(store) = STORE.get() {
+        if let Err(e) = store.lock().unwrap_or_else(|p| p.into_inner()).set(KEY, saved) {
+            eprintln!("ShinScan: {e}");
+        }
+    }
+}
+
+pub fn scheme(saved: &Saved) -> rune::ColorScheme {
+    match saved.appearance.as_str() {
+        "light" => rune::ColorScheme::Light,
+        "dark" => rune::ColorScheme::Dark,
+        _ => rune::ColorScheme::System,
+    }
+}
+
+fn scheme_name(c: rune::ColorScheme) -> &'static str {
+    match c {
+        rune::ColorScheme::Light => "light",
+        rune::ColorScheme::Dark => "dark",
+        _ => "system",
+    }
+}
+
+/// The capture options, whose labels come from the scanner: restored once its list is known.
+const CAPTURE: [&str; 4] = [options::SOURCE, options::MODE, options::RES, options::BITS];
+
+/// What the app would save now.
+/// One option's value as saved (choices by label); `None` when unset.
+fn saved_value(p: &SettingsPanel, st: &shinscan_settings::Setting) -> Option<Saved1> {
+    Some(match (p.value(&st.id), &st.kind) {
+        (Some(Value::Bool(b)), _) => Saved1::Bool(*b),
+        (Some(Value::Int(i)), _) => Saved1::Num(*i as f64),
+        (Some(Value::Float(f)), _) => Saved1::Num(f.0 as f64),
+        (Some(Value::Text(t)), _) => Saved1::Text(t.clone()),
+        (Some(Value::Choice(_)), Kind::Choice(_)) => Saved1::Text(p.choice_label(&st.id)?.to_string()),
+        _ => return None,
+    })
+}
+
+/// A capture preset only records scanner settings.
+pub fn purpose_settings(s: &State) -> BTreeMap<String, Saved1> {
+    let p = &s.panel;
+    // The Scan panel always describes the next capture, even with an edited page open.
+    p.schema()
+        .settings
+        .iter()
+        .filter(|st| st.id.starts_with("input."))
+        .filter_map(|st| {
+            Some((st.id.clone(), saved_value(p, st)?))
+        })
+        .collect()
+}
+
+/// Sets an own purpose's options: the source first (it decides what else is on offer).
+pub fn apply_purpose(s: &mut State, settings: &BTreeMap<String, Saved1>) {
+    let Some(caps) = s.caps.clone() else { return };
+    if let Some(Saved1::Text(src)) = settings.get(options::SOURCE) {
+        if s.panel.set_choice_label(options::SOURCE, src) {
+            options::apply_source(&mut s.panel, &caps);
+        }
+    }
+    for (id, v) in settings {
+        if id.starts_with("input.") && id != options::SOURCE {
+            set_one(&mut s.panel, id, v);
+        }
+    }
+}
+
+pub fn snapshot(s: &State) -> Saved {
+    let p = &s.panel;
+    let mut settings = BTreeMap::new();
+    for st in &p.schema().settings {
+        // Capture options are kept per scanner; the test hook's folder is not the user's choice.
+        if st.id.starts_with("page.") || CAPTURE.contains(&st.id.as_str()) || (st.id == options::FOLDER && std::env::var_os("SHINSCAN_FOLDER").is_some()) {
+            continue;
+        }
+        let Some(v) = saved_value(p, st) else { continue };
+        settings.insert(st.id.clone(), v);
+    }
+    let mut capture = s.capture.clone();
+    if let (Some(d), Some(_)) = (crate::device(s), s.caps.as_ref()) {
+        let labels: BTreeMap<String, String> = CAPTURE.iter().filter_map(|id| p.choice_label(id).map(|l| (id.to_string(), l.to_string()))).collect();
+        capture.insert(d.identity.clone(), labels);
+    }
+    Saved {
+        appearance: scheme_name(s.appearance).into(),
+        purpose: crate::purposes::current_name(s),
+        pages_w: Some(s.pages_w),
+        pages_left: s.pages_left,
+        recipe_w: Some(s.recipe_w),
+        device: s.last_device.clone(),
+        settings,
+        capture,
+        scan_rate: s.scan_rate.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+        own_purposes: s.own_purposes.clone(),
+        window: s.window_frame,
+        text_size: (s.text_size != 1.0).then_some(s.text_size),
+        failed_routes: match crate::jobs::registry_if_ready() {
+            Some(r) => r.failures().iter().map(FailedRoute::from).collect(),
+            None => s.saved.as_ref().map_or(Vec::new(), |p| p.failed_routes.clone()),
+        },
+    }
+}
+
+/// Applies the parts that need no scanner, before the first frame.
+pub fn apply_start(s: &mut State, saved: &Saved) {
+    s.appearance = scheme(saved);
+    s.pages_left = saved.pages_left;
+    s.own_purposes = saved.own_purposes.clone();
+    s.window_frame = saved.window;
+    if let Some(f) = saved.text_size.filter(|f| crate::ui::TEXT_SIZES.iter().any(|(_, g)| (f - g).abs() < 0.01)) {
+        s.text_size = f;
+    }
+    if let Some(i) = crate::purposes::index_of(s, &saved.purpose) {
+        s.purpose = i;
+    }
+    if let Some(w) = saved.pages_w {
+        s.pages_w = w.clamp(crate::PAGES_W_RANGE.0, crate::PAGES_W_RANGE.1);
+    }
+    if let Some(w) = saved.recipe_w {
+        s.recipe_w = w.clamp(crate::RECIPE_W_RANGE.0, crate::RECIPE_W_RANGE.1);
+    }
+    s.scan_rate = saved.scan_rate.iter().map(|(k, v)| (k.clone(), *v)).collect();
+    s.capture = saved.capture.clone();
+    s.last_device = saved.device.clone();
+    apply_settings(&mut s.panel, saved);
+    s.panel.take_changes();
+}
+
+/// Sets saved option values (not the capture options) on the panel. Unknown ids, labels no longer
+/// offered and values of the wrong kind are skipped.
+pub fn apply_settings(p: &mut SettingsPanel, saved: &Saved) {
+    for (id, v) in &saved.settings {
+        // Framing and adjustments belong to a completed page.
+        if id.starts_with("page.") {
+            continue;
+        }
+        if !CAPTURE.contains(&id.as_str()) {
+            set_one(p, id, v);
+        }
+    }
+}
+
+/// Once a scanner's options are known: sets the source, colour, resolution and depth it was last
+/// used with (source first, since it decides which of the others are on offer).
+pub fn apply_capture(s: &mut State) {
+    let (Some(id), Some(caps)) = (crate::device(s).map(|d| d.identity.clone()), s.caps.clone()) else { return };
+    let Some(labels) = s.capture.get(&id).cloned() else { return };
+    if let Some(src) = labels.get(options::SOURCE) {
+        if s.panel.set_choice_label(options::SOURCE, src) {
+            options::apply_source(&mut s.panel, &caps);
+        }
+    }
+    for id in &CAPTURE[1..] {
+        if let Some(l) = labels.get(*id) {
+            s.panel.set_choice_label(id, l);
+        }
+    }
+}
+
+/// Remembers the scanner just opened as the last one, unless it is the built-in test scanner
+/// and a real one was remembered.
+pub fn opened(s: &mut State, identity: &str) {
+    if !identity.starts_with("test:") || s.last_device.is_none() {
+        s.last_device = Some(identity.to_string());
+    }
+}
+
+fn set_one(p: &mut SettingsPanel, id: &str, v: &Saved1) {
+    if id == options::FOLDER && std::env::var_os("SHINSCAN_FOLDER").is_some() {
+        return;
+    }
+    let Some(i) = p.schema().index_of(id) else { return };
+    let kind = p.schema().settings[i].kind.clone();
+    match (&kind, v) {
+        (Kind::Bool, Saved1::Bool(b)) => p.set(id, Value::Bool(*b)),
+        (Kind::Int { min, max }, Saved1::Num(n)) => p.set(id, Value::Int((*n as i64).clamp(*min, *max))),
+        (Kind::Float { min, max, .. }, Saved1::Num(n)) => p.set(id, Value::Float(OrdF32((*n as f32).clamp(*min, *max)))),
+        (Kind::Text { .. }, Saved1::Text(t)) => p.set(id, Value::Text(t.clone())),
+        (Kind::Choice(_), Saved1::Text(l)) => {
+            p.set_choice_label(id, l);
+        }
+        _ => {}
+    }
+}
+
+/// Called every poll: hands a changed snapshot to the writer.
+pub fn track(s: &mut State) {
+    let now = snapshot(s);
+    if s.saved.as_ref() != Some(&now) {
+        if let Some(w) = WRITER.get() {
+            w.lock().unwrap_or_else(|p| p.into_inner()).send(now.clone()).ok();
+        }
+        s.capture = now.capture.clone();
+        s.saved = Some(now);
+    }
+}
+
+/// On quit: writes the final state at once (the process may end right after).
+pub fn flush(s: &State) {
+    write(&snapshot(s));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_failures_survive_a_round_trip() {
+        let f = shinscan_devices::RouteFailure { identity: "uuid:1".into(), route: shinscan_devices::Route { transport: shinscan_devices::Transport::EsclNetwork, address: "http://10.0.0.5/eSCL".into() }, at: 1_700_000_000 };
+        let saved = Saved { failed_routes: vec![FailedRoute::from(&f)], ..Default::default() };
+        let dir = std::env::temp_dir().join(format!("shinscan-routes-{}", std::process::id()));
+        let file = dir.join("prefs.json");
+        Prefs::at(&file).set(KEY, &saved).unwrap();
+        let back: Saved = Prefs::at(&file).get(KEY).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(back.failed_routes[0].to(), Some(f));
+        // A transport this build doesn't know is skipped, not misread.
+        assert_eq!(FailedRoute { transport: "carrier-pigeon".into(), ..back.failed_routes[0].clone() }.to(), None);
+    }
+
+    #[test]
+    fn capture_presets_exclude_framing() {
+        let mut s = crate::initial_state();
+        let mut saved = Saved::default();
+        saved.settings.insert(options::PAPER.into(), Saved1::Text("A4".into()));
+        apply_start(&mut s, &saved);
+        assert_eq!(s.panel.choice_label(options::PAPER), Some("No frame"));
+        s.panel.set_choice_label(options::PAPER, "Letter");
+        for purpose in [0, 1] {
+            s.purpose = purpose;
+            assert!(!snapshot(&s).settings.keys().any(|k| k.starts_with("page.")));
+            assert!(purpose_settings(&s).keys().all(|k| k.starts_with("input.")));
+        }
+    }
+
+    #[test]
+    fn options_survive_a_round_trip_through_the_file() {
+        let dir = std::env::temp_dir().join(format!("shinscan-prefs-{}", std::process::id()));
+        let file = dir.join("prefs.json");
+        let mut p = SettingsPanel::new(options::schema());
+        p.set(options::SKIP_BLANK, Value::Bool(true));
+        p.set(options::NAME, Value::Text("receipt####".into()));
+        let mut saved = Saved { appearance: "dark".into(), pages_w: Some(300.0), pages_left: true, ..Saved::default() };
+        for id in [options::SKIP_BLANK, options::NAME] {
+            let v = match p.value(id).unwrap() {
+                Value::Bool(b) => Saved1::Bool(*b),
+                Value::Text(t) => Saved1::Text(t.clone()),
+                _ => unreachable!(),
+            };
+            saved.settings.insert(id.into(), v);
+        }
+        saved.settings.insert(options::PAPER.into(), Saved1::Text("A5".into()));
+        saved.settings.insert("input.gone".into(), Saved1::Bool(true));
+        saved.settings.insert(options::AUTO_FEED.into(), Saved1::Text("yes".into()));
+        Prefs::at(&file).set(KEY, &saved).unwrap();
+
+        let back: Saved = Prefs::at(&file).get(KEY).unwrap();
+        assert_eq!(back, saved);
+        assert_eq!(scheme(&back), rune::ColorScheme::Dark);
+        let mut fresh = SettingsPanel::new(options::schema());
+        apply_settings(&mut fresh, &back);
+        assert_eq!(fresh.get::<bool>(options::SKIP_BLANK), Some(true));
+        assert_eq!(fresh.get::<bool>(options::AUTO_FEED), Some(false), "wrong kind: default kept");
+        assert_eq!(fresh.get::<String>(options::NAME).as_deref(), Some("receipt####"));
+        assert_eq!(fresh.choice_label(options::PAPER), Some("No frame"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_file_from_an_older_version_loads_with_defaults() {
+        let dir = std::env::temp_dir().join(format!("shinscan-prefs-old-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("prefs.json");
+        std::fs::write(&file, r#"{"state":{"appearance":"light","future_field":3}}"#).unwrap();
+        let back: Saved = Prefs::at(&file).get(KEY).unwrap();
+        assert_eq!(back.appearance, "light");
+        assert!(back.settings.is_empty() && back.pages_w.is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

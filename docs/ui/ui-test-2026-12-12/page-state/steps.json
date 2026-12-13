@@ -1,0 +1,107 @@
+[
+  {
+    "type": "click",
+    "t": 0.3,
+    "key": "ws-identify"
+  },
+  {
+    "type": "click",
+    "t": 0.8500000000000001,
+    "key": "all-types"
+  },
+  {
+    "type": "click",
+    "t": 1.4000000000000001,
+    "key": "type-receipt"
+  },
+  {
+    "type": "click",
+    "t": 1.9500000000000002,
+    "key": "ws-crop"
+  },
+  {
+    "type": "click",
+    "t": 2.5,
+    "key": "segment0"
+  },
+  {
+    "type": "click",
+    "t": 3.05,
+    "key": "page.straighten"
+  },
+  {
+    "type": "click",
+    "t": 3.6,
+    "key": "ws-clean"
+  },
+  {
+    "type": "click",
+    "t": 4.15,
+    "key": "ws-light"
+  },
+  {
+    "type": "click",
+    "t": 4.7,
+    "key": "ws-scan"
+  },
+  {
+    "type": "click",
+    "t": 5.25,
+    "key": "ws-identify"
+  },
+  {
+    "type": "click",
+    "t": 5.8,
+    "key": "ws-crop"
+  },
+  {
+    "type": "click",
+    "t": 6.3500000000000005,
+    "key": "duplicate-page"
+  },
+  {
+    "type": "click",
+    "t": 6.9,
+    "key": "segment1"
+  },
+  {
+    "type": "click",
+    "t": 7.45,
+    "key": "page.straighten"
+  },
+  {
+    "type": "click",
+    "t": 8.000000000000002,
+    "key": "ws-clean"
+  },
+  {
+    "type": "click",
+    "t": 8.55,
+    "key": "ws-crop"
+  },
+  {
+    "type": "click",
+    "t": 9.100000000000001,
+    "key": "page-1"
+  },
+  {
+    "type": "click",
+    "t": 9.650000000000002,
+    "key": "page-2"
+  },
+  {
+    "type": "click",
+    "t": 10.200000000000001,
+    "key": "page-1"
+  },
+  {
+    "type": "click",
+    "t": 10.750000000000002,
+    "key": "custom-size"
+  },
+  {
+    "type": "key",
+    "t": 11.3,
+    "name": "Escape"
+  }
+]

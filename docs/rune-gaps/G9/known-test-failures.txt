@@ -1,0 +1,27 @@
+# rune-kit-core + rune-kit lib tests that fail on Windows on PRISTINE upstream (no ShinScan patches).
+# Read by: python spikes/tools/rune_fork.py tests   (one test path per line; '#' starts a comment).
+# Measured 2026-12-11 on upstream dev 3fbc2fd0 (RTX 5080, Windows 11): 998 passed, these 22 failed, same with G10 on top.
+# At afd6ec0 (the current pin) only 5 of these failed (G10 session): the ghost_muted test and 4 number_pad runtime tests.
+# On each upgrade: re-measure on pristine upstream, replace this list, keep the rev in the header.
+code_editor::fold_anchor_tests::code_view_folds_hide_body_keep_source_numbers_align_wrapped_buttons_and_toggle
+controls::actions::ghost_hover_tests::ghost_muted_lights_icon_on_hover_and_press_with_zero_view_commits
+number_pad::tests::runtime_action_placements_and_equal_column_widths
+number_pad::tests::runtime_disabled_keys_and_whole_pad_ignore_input
+number_pad::tests::runtime_focus_routed_preserves_date_field_focus_and_disabled_digits
+number_pad::tests::runtime_hover_and_press_stateless_zero_view_commits
+overlays::combobox::tests::combobox_hover_and_wheel_scroll_zero_commits_and_decoupled_from_keyboard_active
+overlays::menu::hover_tests::submenu_row_hover_uses_live_only_when_no_submenu_changes
+overlays::menu::press_tests::pointer_click_opens_submenu_in_same_frame_and_keeps_focus_on_row
+overlays::popover_widget::split_tests::optional_arrow_renders_flips_clamps_uses_surface_colors_and_hides_when_disabled
+overlays::popup_list::hover_tests::default_popup_list_hover_and_wheel_scroll_cause_zero_view_commits
+overlays::popup_list::hover_tests::stationary_pointer_wheel_scroll_suppresses_hover_callbacks_and_commits
+scroll_bar::pose_chrome_tests::fail_closed_rejection_for_hidden_overlay_custom_observer_and_non_native_styles
+scroll_bar::pose_chrome_tests::gpu_parity::native_inside_scrollbar_pose_only_gpu_pixels_and_thumb_match_plain_reference_across_dpis
+scroll_bar::pose_chrome_tests::pose_only_scroll_updates_same_frame_thumb_press_track_page_and_thumb_only_hit_targets
+sortable::description_tests::sortable_item_description_populates_slot_and_omits_blanks
+timeline::tests::runtime_end_to_end_virtualized_surface_zoom_snap_alt_and_ripple_commit
+tokens::legible::tests::impossible_floor_maximises_worst_case_contrast_and_reports_shortfalls
+tokens::text_scale::tests::compact_unslotted_active_tab_keeps_title_room
+tree::tests::tree_scroll_bar_renders_drags_wheels_pages_reveals_with_zero_commits
+wheel_picker::tests::runtime_accesskit_spinbutton_and_listbox_roles
+wheel_picker::tests::runtime_keyboard_typeahead_click_wheel_and_haptics
