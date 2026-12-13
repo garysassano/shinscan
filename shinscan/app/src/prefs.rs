@@ -62,6 +62,8 @@ pub struct DefaultRecipe {
     pub clean: bool,
     pub despeckle: bool,
     pub stains: bool,
+    /// "color", "gray", or "bw" (falls back to `grayscale` for older configs).
+    pub color_mode: String,
     pub grayscale: bool,
     /// "gentle", "normal", or "strong".
     pub strength: String,
@@ -95,7 +97,13 @@ impl DefaultRecipe {
             clean: o.clean,
             despeckle: o.despeckle,
             stains: o.stains,
-            grayscale: o.grayscale,
+            color_mode: match o.color {
+                shinscan_image::OutputColor::Color => "color",
+                shinscan_image::OutputColor::Gray => "gray",
+                shinscan_image::OutputColor::BlackAndWhite => "bw",
+            }
+            .into(),
+            grayscale: o.color == shinscan_image::OutputColor::Gray,
             strength: match o.strength {
                 Strength::Gentle => "gentle",
                 Strength::Normal => "normal",
@@ -140,7 +148,13 @@ impl DefaultRecipe {
             clean: self.clean,
             despeckle: self.despeckle,
             stains: self.stains,
-            grayscale: self.grayscale,
+            color: match self.color_mode.as_str() {
+                "gray" => shinscan_image::OutputColor::Gray,
+                "bw" => shinscan_image::OutputColor::BlackAndWhite,
+                "color" => shinscan_image::OutputColor::Color,
+                _ if self.grayscale => shinscan_image::OutputColor::Gray,
+                _ => shinscan_image::OutputColor::Color,
+            },
             strength: match self.strength.as_str() {
                 "gentle" => Strength::Gentle,
                 "strong" => Strength::Strong,
@@ -189,8 +203,11 @@ impl DefaultRecipe {
         if self.clean {
             parts.push("Clean paper".into());
         }
-        if self.grayscale {
-            parts.push("Grayscale".into());
+        match self.color_mode.as_str() {
+            "gray" => parts.push("Grayscale".into()),
+            "bw" => parts.push("B&W".into()),
+            "" if self.grayscale => parts.push("Grayscale".into()),
+            _ => {}
         }
         if self.descreen || self.grain > 0 || self.sharpen > 0 {
             parts.push("Filters".into());
@@ -621,7 +638,7 @@ mod tests {
             straighten: true,
             clean: true,
             despeckle: true,
-            grayscale: true,
+            color: shinscan_image::OutputColor::BlackAndWhite,
             strength: Strength::Strong,
             filters: Filters { descreen: true, grain: 2, sharpen: 1, negative: false },
             paper: Some((210.0, 297.0)),
@@ -650,7 +667,7 @@ mod tests {
         assert_eq!(crate::layouts::CapturePlacement::from_name(&back.capture_place), crate::layouts::CapturePlacement::LeftDock);
         let rec = back.default_recipe.unwrap();
         let restored = rec.to_page_options().unwrap();
-        assert!(restored.crop && restored.straighten && restored.clean && restored.grayscale);
+        assert!(restored.crop && restored.straighten && restored.clean && restored.color == shinscan_image::OutputColor::BlackAndWhite);
         assert_eq!(restored.strength, Strength::Strong);
         assert!(restored.filters.descreen && restored.filters.grain == 2 && restored.filters.sharpen == 1);
         assert_eq!(restored.paper, Some((210.0, 297.0)));

@@ -24,7 +24,7 @@ pub use filters::{Filters, apply_filters};
 pub use items::{Item, cut_item, find_items, item_corners, suggest_area};
 pub use marks::{Mark, apply_marks, burn_boxes};
 pub use orient::{Upright, upright};
-pub use page::{PageFit, PageOptions, SheetAlign, SheetMode, SheetOrientation, find_page, find_page_with, resolve_sheet_mm, sheet_offset_mm, straighten};
+pub use page::{OutputColor, PageFit, PageOptions, SheetAlign, SheetMode, SheetOrientation, find_page, find_page_with, resolve_sheet_mm, sheet_offset_mm, straighten, to_black_and_white};
 
 use rayon::prelude::*;
 use std::path::Path;

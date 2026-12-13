@@ -479,7 +479,13 @@ fn unified_accordion_panel(
         if p.effective_opts().crop { "Auto-crop".into() } else { "Full glass".into() }
     });
     let clean_sum = p.map_or("—".into(), |p| {
-        if p.effective_opts().clean { "Paper clean".into() } else { "Raw".into() }
+        let o = p.effective_opts();
+        let mode = match o.color {
+            shinscan_image::OutputColor::Color => "Color",
+            shinscan_image::OutputColor::Gray => "Gray",
+            shinscan_image::OutputColor::BlackAndWhite => "B&W",
+        };
+        if o.clean { format!("{mode} · Clean") } else { mode.into() }
     });
     let light_sum = p.map_or("—".into(), |p| {
         if p.tone.levels.is_identity() && p.tone.exposure.abs() < 0.05 { "Default".into() } else { "Adjusted".into() }

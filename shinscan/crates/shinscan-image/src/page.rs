@@ -194,13 +194,104 @@ pub fn sheet_offset_mm(sheet_mm: (f32, f32), item_mm: (f32, f32), align: SheetAl
     }
 }
 
+/// Per-page output color mode applied non-destructively from the raw original scan.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub enum OutputColor {
+    /// Keep full RGB color (default whenever meaningful color is present).
+    #[default]
+    Color,
+    /// Neutral 256-level grayscale (preserves anti-aliased text and shaded tones).
+    Gray,
+    /// High-contrast crisp black-and-white document mode (pure white paper, solid black ink).
+    BlackAndWhite,
+}
+
+/// Converts `img` in place to crisp high-contrast black & white, normalizing against local
+/// illumination so folded or slightly shaded paper stays clean white while text stays sharp.
+pub fn to_black_and_white(img: &mut Image16, dpi: f32) {
+    let (w, h) = (img.width as usize, img.height as usize);
+    if w == 0 || h == 0 {
+        return;
+    }
+    // Downsample luminance by ~4x (min 1) to estimate smooth local paper background quickly.
+    let stride = ((dpi / 75.0).round() as usize).clamp(1, 8);
+    let (sw, sh) = (w.div_ceil(stride), h.div_ceil(stride));
+    let mut bg = vec![1.0f32; sw * sh];
+    for sy in 0..sh {
+        let y0 = sy * stride;
+        let y1 = (y0 + stride).min(h);
+        for sx in 0..sw {
+            let x0 = sx * stride;
+            let x1 = (x0 + stride).min(w);
+            let mut max_l = 0.0f32;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let p = &img.data[(y * w + x) * 4..];
+                    let l = (54.0 * p[0] as f32 + 183.0 * p[1] as f32 + 19.0 * p[2] as f32) / (256.0 * 65535.0);
+                    if l > max_l {
+                        max_l = l;
+                    }
+                }
+            }
+            bg[sy * sw + sx] = max_l;
+        }
+    }
+    // Separable ~10 mm window max/mean blur on downsampled background to bridge thick black text.
+    let rad = (((10.0 * dpi / 25.4) / stride as f32).round() as usize).clamp(2, 24);
+    let mut tmp = vec![1.0f32; sw * sh];
+    for y in 0..sh {
+        let row = &bg[y * sw..(y + 1) * sw];
+        let out = &mut tmp[y * sw..(y + 1) * sw];
+        for x in 0..sw {
+            let (a, b) = (x.saturating_sub(rad), (x + rad).min(sw - 1));
+            let mut sum = 0.0f32;
+            let mut cnt = 0usize;
+            for &v in &row[a..=b] {
+                if v > 0.35 {
+                    sum += v;
+                    cnt += 1;
+                }
+            }
+            out[x] = if cnt > 0 { sum / cnt as f32 } else { 0.85 };
+        }
+    }
+    let mut smooth = vec![1.0f32; sw * sh];
+    for y in 0..sh {
+        let (a, b) = (y.saturating_sub(rad), (y + rad).min(sh - 1));
+        for x in 0..sw {
+            let mut sum = 0.0f32;
+            for yy in a..=b {
+                sum += tmp[yy * sw + x];
+            }
+            smooth[y * sw + x] = (sum / (b - a + 1) as f32).clamp(0.45, 1.0);
+        }
+    }
+    // Crisp soft-knee threshold: ink below 0.56 of local paper -> pure black, above 0.72 -> pure white.
+    for y in 0..h {
+        let sy = (y / stride).min(sh - 1);
+        for x in 0..w {
+            let sx = (x / stride).min(sw - 1);
+            let local_paper = smooth[sy * sw + sx];
+            let p = &mut img.data[(y * w + x) * 4..];
+            let l = (54.0 * p[0] as f32 + 183.0 * p[1] as f32 + 19.0 * p[2] as f32) / (256.0 * 65535.0);
+            let rel = l / local_paper;
+            let out = ((rel - 0.56) / (0.72 - 0.56)).clamp(0.0, 1.0);
+            let v = (out * 65535.0).round() as u16;
+            p[0] = v;
+            p[1] = v;
+            p[2] = v;
+        }
+    }
+}
+
 /// What to fix: either part can be turned off.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[derive(serde::Serialize)]
 pub struct PageOptions {
     /// A physical item on the glass, independent of the output sheet.
     pub profile: crate::ItemProfile,
-    pub grayscale: bool,
+    /// Per-page output color mode (`Color`, `Gray`, or `BlackAndWhite`).
+    pub color: OutputColor,
     pub straighten: bool,
     pub crop: bool,
     /// Place the page at actual size on paper of this size in mm (e.g. a receipt on A4).
@@ -233,7 +324,7 @@ pub struct PageOptions {
 impl PageOptions {
     /// Whether any page fix (not counting filters) is asked for.
     pub fn fixes(&self) -> bool {
-        self.grayscale || self.straighten || self.upright || self.crop || self.stains || self.despeckle || self.clean || self.center || self.paper.is_some()
+        self.color != OutputColor::Color || self.straighten || self.upright || self.crop || self.stains || self.despeckle || self.clean || self.center || self.paper.is_some()
     }
 }
 

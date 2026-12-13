@@ -539,7 +539,7 @@ mod tests {
         let mut copy = sheet(&mut s);
         let defaults = original.opts;
         copy.opts = Some(PageOptions {
-            grayscale: true, clean: true, upright: false, paper: Some((215.9, 279.4)), strength: Strength::Strong,
+            color: shinscan_image::OutputColor::Gray, clean: true, upright: false, paper: Some((215.9, 279.4)), strength: Strength::Strong,
             filters: Filters { descreen: true, sharpen: 2, grain: 3, negative: false },
             ..Default::default()
         });

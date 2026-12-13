@@ -125,7 +125,7 @@ pub(crate) enum PageField {
     Stains,
     Despeckle,
     Strength,
-    Grayscale,
+    ColorMode,
     Descreen,
     Grain,
     Sharpen,
@@ -142,7 +142,7 @@ impl PageField {
             Self::Stains => "page.stains",
             Self::Despeckle => "page.specks",
             Self::Strength => "page.strength",
-            Self::Grayscale => "page.gray",
+            Self::ColorMode => "page.color",
             Self::Descreen => "page.descreen",
             Self::Grain => "page.grain",
             Self::Sharpen => "page.sharpen",
@@ -171,7 +171,7 @@ pub(crate) enum PageEdit {
     ToggleStains,
     ToggleDespeckle,
     SetStrength(Strength),
-    ToggleGrayscale,
+    SetColor(shinscan_image::OutputColor),
     ToggleDescreen,
     SetGrain(u8),
     SetSharpen(u8),
@@ -199,7 +199,7 @@ pub(crate) enum ToneEdit {
 pub(crate) fn blank_options(source: Source, profile: ItemProfile) -> PageOptions {
     PageOptions {
         profile,
-        grayscale: false,
+        color: shinscan_image::OutputColor::Color,
         straighten: false,
         upright: false,
         crop: false,
@@ -234,7 +234,7 @@ pub(crate) fn preserve_manual(p: &doc::Page, next: &mut PageOptions) {
             PageField::Stains => next.stains = old.stains,
             PageField::Despeckle => next.despeckle = old.despeckle,
             PageField::Strength => next.strength = old.strength,
-            PageField::Grayscale => next.grayscale = old.grayscale,
+            PageField::ColorMode => next.color = old.color,
             PageField::Grain => next.filters.grain = old.filters.grain,
             PageField::Sharpen => next.filters.sharpen = old.filters.sharpen,
             PageField::Descreen => next.filters.descreen = old.filters.descreen,
@@ -391,9 +391,9 @@ pub(crate) fn edit_page(s: &mut State, edit: PageEdit) -> bool {
                     o.strength = st;
                     Some(PageField::Strength)
                 }
-                PageEdit::ToggleGrayscale => {
-                    o.grayscale = !o.grayscale;
-                    Some(PageField::Grayscale)
+                PageEdit::SetColor(color) => {
+                    o.color = color;
+                    Some(PageField::ColorMode)
                 }
                 PageEdit::ToggleDescreen => {
                     o.filters.descreen = !o.filters.descreen;
@@ -659,7 +659,11 @@ mod state_machine_tests {
                         6 => PageEdit::ToggleStains,
                         7 => PageEdit::ToggleDespeckle,
                         8 => PageEdit::SetStrength([Strength::Gentle, Strength::Normal, Strength::Strong][rng.range(3)]),
-                        9 => PageEdit::ToggleGrayscale,
+                        9 => PageEdit::SetColor([
+                            shinscan_image::OutputColor::Color,
+                            shinscan_image::OutputColor::Gray,
+                            shinscan_image::OutputColor::BlackAndWhite,
+                        ][rng.range(3)]),
                         10 => PageEdit::ToggleDescreen,
                         11 => PageEdit::SetGrain(rng.range(4) as u8),
                         12 => PageEdit::SetSharpen(rng.range(4) as u8),

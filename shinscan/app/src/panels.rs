@@ -804,12 +804,44 @@ pub(crate) fn layout_tab(s: &State, k: &Kit) -> El {
         .child(sheet_section)
 }
 
-/// The Clean up workspace's primary paper settings: clean paper/ink, strength, and dust/specks.
-/// Advanced switches (stains, grayscale, descreen, grain, sharpen) live in the collapsible Advanced group.
+/// The Clean up workspace's primary settings: per-page output Color / Gray / B&W mode,
+/// paper/ink clean-up, strength, and dust/specks.
+/// Specialist switches (stains, descreen, grain, sharpen) live in the collapsible Advanced group.
 fn clean_group(s: &State, k: &Kit) -> El {
     let Some(page) = doc::shown(s) else { return col() };
     let o = page.effective_opts();
+    let color_idx = match o.color {
+        shinscan_image::OutputColor::Color => 0,
+        shinscan_image::OutputColor::Gray => 1,
+        shinscan_image::OutputColor::BlackAndWhite => 2,
+    };
+    let color_ctl = settings::segments(
+        k,
+        "Color mode",
+        &["Color", "Gray", "B&W"],
+        Some(color_idx),
+        &[
+            Some("Full color output (preserves logos, stamps, signatures and photos)"),
+            Some("Neutral grayscale output (smooth anti-aliased text and shading)"),
+            Some("Crisp high-contrast black & white document output"),
+        ],
+        |s: &mut State, x| {
+            let c = match x {
+                1 => shinscan_image::OutputColor::Gray,
+                2 => shinscan_image::OutputColor::BlackAndWhite,
+                _ => shinscan_image::OutputColor::Color,
+            };
+            edit_page(s, PageEdit::SetColor(c));
+        },
+    )
+    .key(PageField::ColorMode.key());
+    let mut color_block = col().w_full().gap(6.0).child(label(k, "Color mode")).child(color_ctl);
+    if page.req.color_mode != shinscan_devices::ColorMode::Color {
+        color_block = color_block.child(hint(k, "This page was captured in monochrome. Scan in Color to keep full color."));
+    }
     let mut body = col().clip_y().w_full().gap(10.0)
+        .child(color_block)
+        .child(col().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
         .child(page_switch(k, PageField::Clean, "Clean up paper and ink", o.clean, PageEdit::ToggleClean))
         .child(page_switch(k, PageField::Despeckle, "Remove dust and specks", o.despeckle, PageEdit::ToggleDespeckle));
     if o.clean || o.despeckle {
@@ -1024,7 +1056,7 @@ pub(crate) fn clean_tab(s: &State, k: &Kit) -> El {
     c.child(advanced_clean_group(s, k, film))
 }
 
-/// Collapsible Advanced section holding niche/pro switches (stains, grayscale, descreen,
+/// Collapsible Advanced section holding niche/pro switches (stains, descreen,
 /// grain reduction, sharpen) so everyday document cleanup stays calm and uncluttered.
 fn advanced_clean_group(s: &State, k: &Kit, film: bool) -> El {
     let Some(page) = doc::shown(s) else { return col() };
@@ -1032,7 +1064,6 @@ fn advanced_clean_group(s: &State, k: &Kit, film: bool) -> El {
     let filters = o.filters;
     let mut active_tags = Vec::new();
     if !film && o.stains { active_tags.push("Stains"); }
-    if !film && o.grayscale { active_tags.push("Grayscale"); }
     if !film && filters.descreen { active_tags.push("Descreen"); }
     if filters.grain > 0 { active_tags.push("Grain"); }
     if filters.sharpen > 0 { active_tags.push("Sharpen"); }
@@ -1066,7 +1097,6 @@ fn advanced_clean_group(s: &State, k: &Kit, film: bool) -> El {
     if !film {
         body = body
             .child(page_switch(k, PageField::Stains, "Remove rust and stains", o.stains, PageEdit::ToggleStains))
-            .child(page_switch(k, PageField::Grayscale, "Grayscale output", o.grayscale, PageEdit::ToggleGrayscale))
             .child(page_switch(k, PageField::Descreen, "Remove printing dots", filters.descreen, PageEdit::ToggleDescreen))
             .child(hint(k, "Smooths halftone dots in magazines and newspapers while keeping sharp text crisp."));
     }

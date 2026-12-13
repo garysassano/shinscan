@@ -116,7 +116,22 @@ impl Kind {
         o.crop = self != Raw && p.region.is_none();
         o.clean = matches!(self, Document | Invoice(..) | Notes | Text | Faded | Receipt | Terminal | Store);
         o.despeckle = o.clean && self != Notes;
-        o.grayscale = matches!(self, Text | Faded | Receipt | Terminal | Store);
+        let prefers_gray = matches!(self, Text | Faded | Receipt | Terminal | Store);
+        let region_rect = p.region.as_ref().map(|it| {
+            let (w, h) = (p.original.width.max(1) as f32, p.original.height.max(1) as f32);
+            [
+                ((it.center[0] - it.size[0] * 0.5) / w).clamp(0.0, 1.0),
+                ((it.center[1] - it.size[1] * 0.5) / h).clamp(0.0, 1.0),
+                ((it.center[0] + it.size[0] * 0.5) / w).clamp(0.0, 1.0),
+                ((it.center[1] + it.size[1] * 0.5) / h).clamp(0.0, 1.0),
+            ]
+        });
+        let has_color = has_meaningful_color(&p.original, region_rect.or(p.detected_rect));
+        o.color = if prefers_gray && !has_color {
+            shinscan_image::OutputColor::Gray
+        } else {
+            shinscan_image::OutputColor::Color
+        };
         o.upright = o.clean && self != Notes;
         o.strength = match self {
             Faded => Strength::Strong,
@@ -130,6 +145,90 @@ impl Kind {
         crate::page_state::preserve_manual(p, &mut o);
         (self != Raw || o.fixes() || o.filters.any() || !p.manual.is_empty()).then_some(o)
     }
+}
+
+/// Estimates whether a scanned image (or its detected item region) contains meaningful
+/// color (logos, colored headings, stamps, signatures, charts, photos) rather than pure
+/// monochrome ink on neutral or slightly tinted paper.
+///
+/// White-balances pixels against the sampled paper color first so warm-cream or cool-blue
+/// thermal paper never produces false color, then checks color pixels relative to ink area
+/// so even a small colored logo/signature on a mostly white A4 page preserves Color mode.
+pub(crate) fn has_meaningful_color(img: &shinscan_image::Image16, detected_rect: Option<[f32; 4]>) -> bool {
+    if img.width < 16 || img.height < 16 {
+        return false;
+    }
+    let [x0, y0, x1, y1] = match detected_rect {
+        Some([l, t, r, b]) => [
+            (l * img.width as f32).round().clamp(0.0, img.width as f32) as usize,
+            (t * img.height as f32).round().clamp(0.0, img.height as f32) as usize,
+            (r * img.width as f32).round().clamp(0.0, img.width as f32) as usize,
+            (b * img.height as f32).round().clamp(0.0, img.height as f32) as usize,
+        ],
+        None => [0, 0, img.width as usize, img.height as usize],
+    };
+    let (rw, rh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+    if rw < 8 || rh < 8 {
+        return false;
+    }
+    let step = ((rw * rh) / 10_000).isqrt().max(1);
+    let (mut pr, mut pg, mut pb, mut pcnt) = (0.0f64, 0.0f64, 0.0f64, 0usize);
+    let mut y = y0;
+    while y < y1 {
+        let mut x = x0;
+        while x < x1 {
+            let p = &img.data[(y * img.width as usize + x) * 4..];
+            let (r, g, b) = (p[0] as f32 / 65535.0, p[1] as f32 / 65535.0, p[2] as f32 / 65535.0);
+            let maxc = r.max(g).max(b);
+            let minc = r.min(g).min(b);
+            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            if lum >= 0.72 && (maxc - minc) < 0.16 {
+                pr += r as f64;
+                pg += g as f64;
+                pb += b as f64;
+                pcnt += 1;
+            }
+            x += step;
+        }
+        y += step;
+    }
+    let (pr, pg, pb) = if pcnt >= 16 {
+        ((pr / pcnt as f64) as f32, (pg / pcnt as f64) as f32, (pb / pcnt as f64) as f32)
+    } else {
+        (1.0, 1.0, 1.0)
+    };
+    let (pr, pg, pb) = (pr.max(0.5), pg.max(0.5), pb.max(0.5));
+
+    let (mut total, mut color_px, mut ink_px) = (0usize, 0usize, 0usize);
+    y = y0;
+    while y < y1 {
+        let mut x = x0;
+        while x < x1 {
+            let p = &img.data[(y * img.width as usize + x) * 4..];
+            let nr = (p[0] as f32 / 65535.0 / pr).min(1.15);
+            let ng = (p[1] as f32 / 65535.0 / pg).min(1.15);
+            let nb = (p[2] as f32 / 65535.0 / pb).min(1.15);
+            let maxc = nr.max(ng).max(nb);
+            let minc = nr.min(ng).min(nb);
+            let sat = maxc - minc;
+            let lum = 0.2126 * nr + 0.7152 * ng + 0.0722 * nb;
+            total += 1;
+            if sat >= 0.14 && maxc >= 0.15 {
+                color_px += 1;
+                ink_px += 1;
+            } else if lum < 0.78 {
+                ink_px += 1;
+            }
+            x += step;
+        }
+        y += step;
+    }
+    if total == 0 {
+        return false;
+    }
+    let color_frac = color_px as f32 / total as f32;
+    let color_of_ink = color_px as f32 / ink_px.max(1) as f32;
+    (color_px >= 12 && color_of_ink >= 0.03) || color_frac >= 0.0025
 }
 
 /// Fast physical-size + color/ink classifier run on the worker thread right after capture.
@@ -192,11 +291,12 @@ pub(crate) fn classify(
     let paper_frac = paper as f32 / total as f32;
     let color_frac = color as f32 / total as f32;
     let ink_frac = dark_ink as f32 / total as f32;
+    let has_color = has_meaningful_color(img, detected_rect);
 
-    if (51.0..=63.0).contains(&short_mm) && long_mm >= 65.0 && paper_frac >= 0.40 && color_frac < 0.14 {
+    if (51.0..=63.0).contains(&short_mm) && long_mm >= 65.0 && paper_frac >= 0.40 && color_frac < 0.25 {
         return Some(Terminal);
     }
-    if (74.0..=86.0).contains(&short_mm) && long_mm >= 85.0 && paper_frac >= 0.40 && color_frac < 0.14 {
+    if (74.0..=86.0).contains(&short_mm) && long_mm >= 85.0 && paper_frac >= 0.40 && color_frac < 0.25 {
         return Some(Store);
     }
     if (50.0..=58.0).contains(&short_mm) && (80.0..=91.0).contains(&long_mm) {
@@ -208,13 +308,13 @@ pub(crate) fn classify(
     if detected_rect.is_some() && paper_frac < 0.30 && color_frac >= 0.25 {
         return Some(Photo);
     }
-    if ink == shinscan_image::Ink::FaintOnly && paper_frac >= 0.50 {
+    if ink == shinscan_image::Ink::FaintOnly && paper_frac >= 0.50 && !has_color {
         return Some(Faded);
     }
-    if short_mm >= 120.0 && paper_frac >= 0.62 && color_frac < 0.03 && ink_frac >= 0.005 {
+    if short_mm >= 120.0 && paper_frac >= 0.62 && !has_color && ink_frac >= 0.005 {
         return Some(Text);
     }
-    if short_mm >= 120.0 && paper_frac >= 0.55 && ink_frac >= 0.005 {
+    if short_mm >= 120.0 && paper_frac >= 0.55 && (ink_frac >= 0.005 || has_color) {
         return Some(Document);
     }
     None
@@ -519,10 +619,10 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
         }
         kind = kind.child(hint(k, "Choose a type to suggest settings. Your manual changes stay in place."));
     } else {
-        if p.kind.profile().receipt() && p.opts.is_some_and(|o| o.grayscale && o.clean) {
+        if p.kind.profile().receipt() && p.opts.is_some_and(|o| o.color != shinscan_image::OutputColor::Color && o.clean) {
             kind = kind.child(hint(
                 k,
-                "Thermal print · darker ink and grayscale. Turn off Grayscale output in Clean up to keep color.",
+                "Thermal print · darker ink and monochrome. Switch Color mode to Color in Clean up to keep color.",
             ));
         }
         kind = kind.child(
@@ -750,7 +850,12 @@ mod tests {
             data: vec![65535; 800 * 600 * 4],
         };
         for y in 140..400 {
-            for x in (60..320).chain(450..760) {
+            for x in 60..320 {
+                // Item 0: monochrome receipt on white lid.
+                img.data[(y * 800 + x) * 4..][..3].copy_from_slice(&[14000, 14000, 14000]);
+            }
+            for x in 450..760 {
+                // Item 1: vivid blue color photo on white lid.
                 img.data[(y * 800 + x) * 4..][..3].copy_from_slice(&[13000, 30000, 50000]);
             }
         }
@@ -770,7 +875,7 @@ mod tests {
         let raw = s.pages[0].original.clone();
         apply(&mut s, Receipt);
         edit_page(&mut s, PageEdit::ToggleStraighten); // Receipt turned it on; now off
-        edit_page(&mut s, PageEdit::ToggleGrayscale);  // Receipt turned it on; now off
+        edit_page(&mut s, PageEdit::SetColor(shinscan_image::OutputColor::Color)); // Receipt turned Gray on; now Color
         edit_page(&mut s, PageEdit::SetPaper(Some((158.5, 245.))));
         s.compare = crate::page_state::CompareMode::Flip;
         edit_tone(&mut s, ToneEdit::Exposure(0.75));
@@ -782,7 +887,7 @@ mod tests {
         assert_eq!(s.pages[0].tone.exposure, 0.75);
         apply(&mut s, Text);
         let copy = s.pages[1].opts.unwrap();
-        assert!(!copy.straighten && !copy.grayscale && copy.clean);
+        assert!(!copy.straighten && copy.color == shinscan_image::OutputColor::Color && copy.clean);
         assert_eq!(copy.filters.sharpen, 1);
         assert_eq!(copy.paper, Some((158.5, 245.)));
         edit_page(&mut s, PageEdit::ToggleStraighten); // on for page 1 only
@@ -808,7 +913,8 @@ mod tests {
         let raw = p.original.clone();
         let req = p.req.clone();
         let mut typed = Terminal.recipe(p).unwrap();
-        assert!(typed.grayscale && typed.clean && typed.crop && typed.straighten);
+        // Full glass contains the vivid blue photo (item 1), so smart color detection preserves Color.
+        assert!(typed.color == shinscan_image::OutputColor::Color && typed.clean && typed.crop && typed.straighten);
         typed.paper = Some((210., 297.));
         s.pages[0].opts = Some(typed);
         let p = &s.pages[0];
@@ -816,7 +922,7 @@ mod tests {
         assert_eq!(form.profile, ItemProfile::Fixed(1540, 2250));
         assert_eq!(form.paper, typed.paper);
         assert_eq!(Raw.recipe(p).unwrap().paper, typed.paper);
-        assert!(!form.grayscale && !Id.recipe(p).unwrap().clean);
+        assert!(form.color == shinscan_image::OutputColor::Color && !Id.recipe(p).unwrap().clean);
         assert!(Arc::ptr_eq(&raw, &p.original));
         assert_eq!(p.req.resolution, req.resolution);
         assert_eq!(p.req.color_mode, req.color_mode);
@@ -854,15 +960,15 @@ mod tests {
         assert_eq!(s.pages.len(), 2);
         assert!(s.pages.iter().all(|p| p.region.is_some() && Arc::ptr_eq(&p.original, &original)));
         assert_eq!(s.pages[0].kind, Terminal);
-        assert!(s.pages[0].opts.unwrap().grayscale);
+        assert_eq!(s.pages[0].opts.unwrap().color, shinscan_image::OutputColor::Gray);
         assert_eq!(s.pages[1].kind, Photo);
-        assert!(!s.pages[1].opts.unwrap().grayscale);
+        assert_eq!(s.pages[1].opts.unwrap().color, shinscan_image::OutputColor::Color);
         assert_eq!(s.pages[1].opts.unwrap().filters.grain, 1);
         assert!(s.multi_items.is_none());
         let photo_rev = s.pages[1].rev;
         apply(&mut s, Document);
         assert_eq!(s.pages[0].kind, Document);
-        assert!(!s.pages[0].opts.unwrap().grayscale);
+        assert_eq!(s.pages[0].opts.unwrap().color, shinscan_image::OutputColor::Color);
         assert_eq!(s.pages[1].rev, photo_rev);
         assert_eq!(s.pages[1].kind, Photo);
         assert!(s.pages.iter().all(|p| Arc::ptr_eq(&p.original, &original)));
@@ -954,12 +1060,106 @@ mod tests {
             upright: true,
             clean: true,
             despeckle: true,
-            grayscale: true,
+            color: shinscan_image::OutputColor::Gray,
             profile: ItemProfile::NarrowReceipt,
             ..Default::default()
         };
         let (final_img, final_report) = crate::jobs::render_page(&raw, None, Some(opts), 0, dpi);
         assert_eq!(final_report.upright, 0, "upright all-caps receipt must never be rotated sideways (upright={})", final_report.upright);
         assert!(final_img.height > final_img.width, "receipt output must remain portrait ({}×{})", final_img.width, final_img.height);
+    }
+
+    #[test]
+    fn document_with_small_color_logo_keeps_color_and_switches_modes_nondestructively() {
+        use crate::page_state::{PageEdit, edit_page};
+        use shinscan_image::OutputColor;
+        // 150 dpi A4 white document with black text + a small red/blue company logo (~0.5% of total area).
+        let dpi = 150.0f32;
+        let (w, h) = (1240usize, 1754usize);
+        let mut data = vec![63500u16; w * h * 4];
+        for p in data.chunks_exact_mut(4) {
+            p[3] = 65535;
+        }
+        // Small colored header badge (140 × 80 px = ~0.5% of page).
+        for y in 90..170 {
+            for x in 100..240 {
+                let idx = (y * w + x) * 4;
+                data[idx..idx + 4].copy_from_slice(&[54000, 12000, 14000, 65535]);
+            }
+        }
+        // Horizontal black text rows across the page.
+        for row_i in 0..24 {
+            let y0 = 260 + row_i * 55;
+            for y in y0..y0 + 10 {
+                for x in 120..1080 {
+                    if (x / 18) % 5 != 0 {
+                        let idx = (y * w + x) * 4;
+                        data[idx..idx + 4].copy_from_slice(&[8000, 8000, 8000, 65535]);
+                    }
+                }
+            }
+        }
+        let img = shinscan_image::Image16 { width: w as u32, height: h as u32, data, srgb: true };
+        assert!(has_meaningful_color(&img, None), "small colored logo on A4 must be detected as meaningful color");
+        assert_eq!(classify(&img, dpi, None, shinscan_image::ink(&img)), Some(Document), "color document must NOT be classified as monochrome Text");
+
+        // Switching Color -> Gray -> B&W -> Color must work non-destructively per page from raw original.
+        let mut s = crate::initial_state();
+        let req = shinscan_devices::ScanRequest {
+            source: shinscan_devices::Source::Flatbed,
+            resolution: 150,
+            color_mode: shinscan_devices::ColorMode::Color,
+            bit_depth: 8,
+            area_mm: None,
+        };
+        let p = doc::new_page(&mut s, img.clone(), req, "color-doc".into());
+        let id = p.id;
+        s.pages.push(p);
+        s.selection = crate::page_state::Selection::Page(id);
+        doc::duplicate_selected(&mut s);
+
+        edit_page(&mut s, PageEdit::SetColor(OutputColor::Gray));
+        let (gray_img, _) = crate::jobs::render_page(&s.pages[1].original, None, s.pages[1].opts, 0, dpi);
+        let gp = &gray_img.data[(130 * w + 170) * 4..];
+        assert_eq!(gp[0], gp[1], "Gray mode must produce neutral RGB channels");
+        assert_eq!(gp[1], gp[2]);
+
+        edit_page(&mut s, PageEdit::SetColor(OutputColor::BlackAndWhite));
+        let (bw_img, _) = crate::jobs::render_page(&s.pages[1].original, None, s.pages[1].opts, 0, dpi);
+        let bp = &bw_img.data[(130 * w + 170) * 4..];
+        assert_eq!(bp[0], bp[1]);
+        assert!(bp[0] < 15000 || bp[0] > 55000, "B&W mode must push pixels strongly toward black or white");
+
+        // Switching back to Color restores the vivid red logo from the untouched original!
+        edit_page(&mut s, PageEdit::SetColor(OutputColor::Color));
+        let (col_img, _) = crate::jobs::render_page(&s.pages[1].original, None, s.pages[1].opts, 0, dpi);
+        let cp = &col_img.data[(130 * w + 170) * 4..];
+        assert!(cp[0] > cp[1] + 25000, "switching back to Color must restore original red logo ({:?})", &cp[..3]);
+        assert_eq!(s.pages[0].effective_opts().color, OutputColor::Color);
+    }
+
+    #[test]
+    fn monochrome_text_on_warm_tinted_paper_has_no_false_color() {
+        let dpi = 150.0f32;
+        let (w, h) = (1240usize, 1754usize);
+        // Slightly warm cream paper (R > G > B) with pure dark grey text.
+        let mut data = vec![0u16; w * h * 4];
+        for p in data.chunks_exact_mut(4) {
+            p.copy_from_slice(&[63800, 62200, 58800, 65535]);
+        }
+        for row_i in 0..24 {
+            let y0 = 200 + row_i * 55;
+            for y in y0..y0 + 10 {
+                for x in 120..1080 {
+                    if (x / 18) % 5 != 0 {
+                        let idx = (y * w + x) * 4;
+                        data[idx..idx + 4].copy_from_slice(&[9500, 9300, 9000, 65535]);
+                    }
+                }
+            }
+        }
+        let img = shinscan_image::Image16 { width: w as u32, height: h as u32, data, srgb: true };
+        assert!(!has_meaningful_color(&img, None), "warm cream paper with black ink must NOT trigger false color");
+        assert_eq!(classify(&img, dpi, None, shinscan_image::ink(&img)), Some(Text));
     }
 }

@@ -496,10 +496,16 @@ fn fix_item(img: &mut Image16, opts: PageOptions, dpi: f32, separate_item: bool)
     if opts.despeckle {
         r.specks = shinscan_image::remove_specks_at(img, dpi, opts.strength);
     }
-    if opts.grayscale {
-        for pixel in img.data.chunks_exact_mut(4) {
-            let gray = (54 * pixel[0] as u32 + 183 * pixel[1] as u32 + 19 * pixel[2] as u32 + 128) / 256;
-            pixel[..3].fill(gray as u16);
+    match opts.color {
+        shinscan_image::OutputColor::Color => {}
+        shinscan_image::OutputColor::Gray => {
+            for pixel in img.data.chunks_exact_mut(4) {
+                let gray = (54 * pixel[0] as u32 + 183 * pixel[1] as u32 + 19 * pixel[2] as u32 + 128) / 256;
+                pixel[..3].fill(gray as u16);
+            }
+        }
+        shinscan_image::OutputColor::BlackAndWhite => {
+            shinscan_image::to_black_and_white(img, dpi);
         }
     }
     if r.cleaned && opts.profile.receipt() {
@@ -728,7 +734,7 @@ mod tests {
         let Some(path) = std::env::var_os("SHINSCAN_RECEIPT") else { return };
         let img = shinscan_devices::decode(&std::fs::read(path).unwrap()).unwrap();
         let opts = shinscan_image::PageOptions {
-            profile: shinscan_image::ItemProfile::Receipt, straighten: true, crop: true, grayscale: true,
+            profile: shinscan_image::ItemProfile::Receipt, straighten: true, crop: true, color: shinscan_image::OutputColor::Gray,
             clean: true, despeckle: true, upright: true, ..Default::default()
         };
         let (receipt, result) = super::render_page(&img, None, Some(opts), 0, 300.0);
