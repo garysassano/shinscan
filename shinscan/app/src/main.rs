@@ -48,23 +48,13 @@ use shinscan_image::{Image16, SYNTH_BASE, SYNTH_DMAX, Tone, View};
 use shinscan_settings::{Lens, SettingsPanel};
 
 use jobs::Event;
+use page_state::{ActiveModal, CanvasTool, CompareMode, EmbedSheetPx, OpenMenu, Selection};
 
 static READY: OnceLock<Ready> = OnceLock::new();
 /// What was saved last run, read in `main` before the window opens.
 static STARTUP: OnceLock<prefs::Saved> = OnceLock::new();
 
 pub(crate) const LENS: Lens<State> = Lens { get: |s| &s.panel, get_mut: |s| &mut s.panel };
-pub(crate) const PAGE_LENS: Lens<State> = Lens { get: State::recipe, get_mut: State::recipe_mut };
-
-impl State {
-    fn recipe(&self) -> &SettingsPanel {
-        if doc::shown(self).is_some() { &self.edits } else { &self.panel }
-    }
-
-    fn recipe_mut(&mut self) -> &mut SettingsPanel {
-        if doc::shown(self).is_some() { &mut self.edits } else { &mut self.panel }
-    }
-}
 
 /// A colour picker waiting for a click on the image.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -167,23 +157,32 @@ pub(crate) enum Busy {
 }
 
 pub struct State {
-    /// Device and next-page defaults. Switching pages never writes these.
+    /// Scanner capture and output preferences only. Never holds per-page edits.
     panel: SettingsPanel,
-    /// Adjustment controls for the selected page, restored on selection.
-    edits: SettingsPanel,
-    edit_owner: Option<u64>,
-    /// The document: pages in order, and the one shown.
+    /// The document: pages in order, optional preview, and stable-ID selection.
     pub(crate) pages: Vec<doc::Page>,
-    pub(crate) sel: Option<usize>,
-    /// The last preview, shown instead of a page while `on_preview`.
     pub(crate) preview: Option<doc::Page>,
-    pub(crate) on_preview: bool,
+    pub(crate) selection: Selection,
     next_id: u64,
     /// Bumped per render request; older results are dropped.
     render_rev: u64,
-    /// Show the shown page's original without its recipe (Before / after).
-    pub(crate) before: bool,
-    /// Index into `options::PURPOSES`.
+    /// Canvas A/B comparison mode (Off, Flip, Split, SideBySide) + remembered mode and split fraction.
+    pub(crate) compare: CompareMode,
+    pub(crate) last_compare: CompareMode,
+    pub(crate) compare_split: f32,
+    /// Show red outline of the embedded raster image bounds inside the PDF/sheet.
+    pub(crate) show_bounds: bool,
+    /// Show the detected document boundary rectangle on uncropped flatbed scans.
+    pub(crate) show_detected: bool,
+    /// When switching from auto-crop to "Adjust boundary on full glass", open the Crop tool
+    /// with this rectangle as soon as the uncropped render arrives.
+    pub(crate) pending_crop_edit: Option<(u64, shinscan_image::CropRect)>,
+    /// Live Embed-sheet geometry when the shown page uses `SheetMode::Embed`.
+    pub(crate) embed_sheet: Option<EmbedSheetPx>,
+    /// Original scan for Split / Side-by-side GPU comparison.
+    pub(crate) before_image: Option<Arc<Image16>>,
+    pub(crate) before_rev: u64,
+    /// Index into `options::PURPOSES` + `own_purposes`.
     pub(crate) purpose: usize,
     /// Test hook (SHINSCAN_AUTO): export here once every page is ready.
     auto_export: Option<PathBuf>,
@@ -191,8 +190,7 @@ pub struct State {
     pdf_hidden: std::collections::HashMap<PathBuf, Arc<pdf::Hidden>>,
     /// The app's own text size, times the system's (`ui::TEXT_SIZES`).
     pub(crate) text_size: f32,
-    /// The hidden-data dialog before an export, and the info chosen to keep.
-    export_check: Option<hidden::Check>,
+    /// Info fields chosen to keep in the exported PDF.
     export_keep: Vec<(String, String)>,
     auto_started: bool,
     /// Index of the active workspace.
@@ -200,10 +198,8 @@ pub struct State {
     /// Blank feeder pages left out of the current batch.
     blanks_left_out: usize,
     feeder: PaperSensor,
-    pub(crate) purpose_menu_open: bool,
-    /// The user's own purposes, and the name being typed while saving one.
+    /// The user's own capture presets.
     pub(crate) own_purposes: Vec<prefs::OwnPurpose>,
-    pub(crate) purpose_name: Option<rune::TextEdit>,
     /// The levels marker last dragged (arrows move it).
     pub(crate) levels_marker: levels::Marker,
     /// The listed redaction under the pointer (outlined on the page).
@@ -212,43 +208,34 @@ pub struct State {
     pub(crate) area_hint: Option<area_hint::Hint>,
     /// The window's frame to save at quit (as loaded, then as read at quit).
     pub(crate) window_frame: Option<window_frame::Frame>,
-    pub(crate) picker: Option<identify::Picker>,
-    pub(crate) size_gallery: bool,
-    pub(crate) custom_size: Option<[rune::TextEdit; 2]>,
-    pub(crate) size_group: usize,
-    pub(crate) settings_open: bool,
-    /// Widths of the pages list and the recipe panel, in points (the user drags their edges;
-    /// double-click resets), and a width when its drag began.
+    /// Exclusive active canvas tool, modal dialog, and dropdown menu.
+    pub(crate) tool: CanvasTool,
+    pub(crate) modal: ActiveModal,
+    pub(crate) menu: OpenMenu,
+    /// Widths of the pages list and the recipe panel, in points.
     pub(crate) pages_w: f32,
     pub(crate) pages_left: bool,
-    pub(crate) theme_open: bool,
     pub(crate) reveal_page: bool,
     pub(crate) recipe_w: f32,
     pub(crate) drag_w: f32,
     devices: Vec<Device>,
     device: Option<usize>,
     caps: Option<Capabilities>,
-    device_menu_open: bool,
     busy: Busy,
     status: String,
     cancel: Arc<AtomicBool>,
     /// The scan on screen, and a counter bumped whenever it changes (the GPU re-uploads).
     image: Option<Arc<Image16>>,
     image_rev: u64,
-    /// While scanning: the whole page's size in the live view, which is only as tall as the
-    /// rows received so far (the view is fitted to the whole page so it fills in downwards).
+    /// While scanning: the whole page's size in the live view.
     pub(crate) live_size: Option<(u32, u32)>,
-    /// How the scan coming in is developed while it shows (the default for its source: the
-    /// shown page's own tone may be a film negative's).
+    /// How the scan coming in is developed while it shows.
     pub(crate) live_tone: Tone,
-    tone: Tone,
     view: View,
-    sampler: Option<Sampler>,
     /// Light, dark, or following the system (also drives the native title bar).
     appearance: rune::ColorScheme,
     /// Seconds per megapixel measured per scanner (identity), refined by every scan.
     scan_rate: std::collections::HashMap<String, f32>,
-
     /// A failed scan, shown on the canvas with Try again.
     error: Option<String>,
     last_saved: Option<PathBuf>,
@@ -256,17 +243,12 @@ pub struct State {
     pub(crate) page_drag: Option<PageDrag>,
     /// Files from another app are being dragged over the window.
     pub(crate) drop_over: bool,
-    /// The crop tool, while open on the shown page.
-    pub(crate) crop_edit: Option<crop::CropEdit>,
     /// The part of the glass to scan, drawn on the preview with the crop tool.
     pub(crate) scan_area: Option<crop::ScanArea>,
     /// Proposed regions and page types for the selected full scan.
     pub(crate) multi_items: Option<(u64, Vec<multi::Candidate>)>,
-    /// The remove-marks brush, while out; its size is kept between uses.
-    pub(crate) brush: Option<brush::Brush>,
+    /// Remembered brush size between uses.
     pub(crate) brush_size: f32,
-    /// The redaction tool, while out.
-    pub(crate) redact: Option<redact::Redact>,
     pub(crate) curve_edit: curves::CurveEdit,
     /// Image slot size in target pixels, as last drawn.
     rect_px: (f32, f32),
@@ -276,9 +258,7 @@ pub struct State {
     drag_center: [f32; 2],
     /// The GPU widgets' resources exist (placeholders until then, then a fade-in).
     gpu_ready: bool,
-    /// Remembered between runs (`prefs`): the last scanner, each scanner's capture options, the
-    /// saved page options still to re-apply once the first scanner opens (its purpose resets
-    /// them), and the snapshot last handed to the writer.
+    /// Remembered between runs (`prefs`).
     last_device: Option<String>,
     capture: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     restore: Option<prefs::Saved>,
@@ -289,47 +269,45 @@ pub struct State {
 fn initial_state() -> State {
     State {
         panel: SettingsPanel::new(options::schema()),
-        edits: SettingsPanel::new(options::schema()),
-        edit_owner: None,
         pages: Vec::new(),
-        sel: None,
         preview: None,
-        on_preview: false,
+        selection: Selection::None,
         next_id: 0,
         render_rev: 0,
-        before: false,
+        compare: CompareMode::Off,
+        last_compare: CompareMode::Split,
+        compare_split: 0.5,
+        show_bounds: true,
+        show_detected: true,
+        pending_crop_edit: None,
+        embed_sheet: None,
+        before_image: None,
+        before_rev: 0,
         purpose: 0,
         auto_export: None,
         pdf_hidden: std::collections::HashMap::new(),
         text_size: 1.0,
-        export_check: None,
         export_keep: Vec::new(),
         auto_started: false,
         panel_tab: 0,
         blanks_left_out: 0,
         feeder: PaperSensor::Pending,
-        purpose_menu_open: false,
         own_purposes: Vec::new(),
-        purpose_name: None,
         levels_marker: levels::Marker::Black,
         redaction_hover: None,
         area_hint: None,
         window_frame: None,
-        picker: None,
-        size_gallery: false,
-        custom_size: None,
-        size_group: 0,
-        settings_open: false,
+        tool: CanvasTool::Move,
+        modal: ActiveModal::None,
+        menu: OpenMenu::None,
         pages_w: PAGES_W,
         pages_left: false,
-        theme_open: false,
         reveal_page: false,
         recipe_w: RECIPE_W,
         drag_w: 0.0,
         devices: Vec::new(),
         device: None,
         caps: None,
-        device_menu_open: false,
         busy: Busy::Discovering,
         status: "Looking for scanners…".into(),
         cancel: Arc::new(AtomicBool::new(false)),
@@ -337,9 +315,7 @@ fn initial_state() -> State {
         image_rev: 0,
         live_size: None,
         live_tone: Tone::default(),
-        tone: Tone { invert: false, ..Tone::default() },
         view: View::default(),
-        sampler: None,
         appearance: rune::ColorScheme::System,
         scan_rate: std::collections::HashMap::new(),
         error: None,
@@ -347,12 +323,9 @@ fn initial_state() -> State {
         toast: None,
         page_drag: None,
         drop_over: false,
-        crop_edit: None,
         scan_area: None,
         multi_items: None,
-        brush: None,
         brush_size: brush::SIZE,
-        redact: None,
         curve_edit: curves::CurveEdit::default(),
         rect_px: (0.0, 0.0),
         fit_changed: false,
@@ -404,7 +377,7 @@ fn demo_live(s: &mut State) {
     let strip = Image16 { width: page.width, height: rows, data: page.data[..(page.width * rows * 4) as usize].to_vec(), srgb: page.srgb };
     v.add(0, &strip);
     s.busy = Busy::Scanning { preview: false, fraction: Some(0.6) };
-    s.live_tone = s.tone;
+    s.live_tone = s.shown_tone();
     s.live_size = Some(v.size());
     s.image = Some(Arc::new(v.snapshot()));
     s.image_rev += 1;
@@ -435,7 +408,6 @@ fn demo(s: &mut State, real: bool, glass: bool) {
     options::apply_source(&mut s.panel, &caps);
     s.panel.take_changes();
     s.caps = Some(caps.clone());
-    s.tone = tone_for(Some(source));
     s.busy = Busy::Idle;
     let req = options::preview_request(&s.panel, &caps).unwrap();
     match jobs::registry().scan(&dev, &req, &AtomicBool::new(false), &mut |_| {}) {
@@ -597,7 +569,7 @@ pub(crate) fn start_scan(s: &mut State, preview: bool) {
     let Some(req) = req else { return };
     s.cancel = Arc::new(AtomicBool::new(false));
     s.error = None;
-    brush::end(s);
+    page_state::set_tool(s, CanvasTool::Move);
     s.busy = Busy::Scanning { preview, fraction: None };
     let feeder = req.source == Source::Adf || req.source == Source::AdfDuplex;
     if preview && feeder {
@@ -630,55 +602,75 @@ pub(crate) fn scan_estimate(s: &State, mp: f32) -> Option<f32> {
 
 /// Applies the armed sampler at image point `p` (only the recipe changes, never the pixels).
 pub(crate) fn sample_at(s: &mut State, p: [f32; 2]) {
-    if s.before {
-        s.before = false;
+    if s.compare == CompareMode::Flip {
+        s.compare = CompareMode::Off;
         doc::refresh_image(s, false);
     }
-    let (Some(img), Some(which)) = (s.image.clone(), s.sampler) else { return };
+    let CanvasTool::Sample(which) = s.tool else { return };
+    let Some(img) = s.image.clone() else { return };
+    let off = s.embed_sheet.map_or([0.0, 0.0], |sh| [sh.offset_px.0, sh.offset_px.1]);
+    let p = [p[0] - off[0], p[1] - off[1]];
     if p[0] < 0.0 || p[1] < 0.0 || p[0] >= img.width as f32 || p[1] >= img.height as f32 {
         return;
     }
     let (x, y) = (p[0] as u32, p[1] as u32);
-    let c = shinscan_image::sampler::pick(&img, &s.tone, x, y, 2);
+    let Some(page) = doc::shown_mut(s) else { return };
+    let c = shinscan_image::sampler::pick(&img, &page.tone, x, y, 2);
     let rgb = |c: [f32; 3]| format!("{:.0}, {:.0}, {:.0}", c[0] * 255.0, c[1] * 255.0, c[2] * 255.0);
-    s.status = match which {
+    let msg = match which {
         Sampler::White => {
-            shinscan_image::sampler::set_white(&mut s.tone.levels, c);
-            format!("White set from {} (that colour is now pure white).", rgb(c))
+            shinscan_image::sampler::set_white(&mut page.tone.levels, c);
+            format!("White set from {} — click another spot to refine, or press Esc when done.", rgb(c))
         }
         Sampler::Grey => {
-            shinscan_image::sampler::set_grey(&mut s.tone.levels, c);
-            format!("Grey set from {} (its tint is removed).", rgb(c))
+            shinscan_image::sampler::set_grey(&mut page.tone.levels, c);
+            format!("Grey set from {} — click another spot to refine, or press Esc when done.", rgb(c))
         }
         Sampler::Black => {
-            shinscan_image::sampler::set_black(&mut s.tone.levels, c);
-            format!("Black set from {} (that colour is now pure black).", rgb(c))
+            shinscan_image::sampler::set_black(&mut page.tone.levels, c);
+            format!("Black set from {} — click another spot to refine, or press Esc when done.", rgb(c))
         }
         Sampler::FilmBase => {
-            s.tone.base = img.sample(x as i64, y as i64, 4);
-            "Film base set.".into()
+            page.tone.base = img.sample(x as i64, y as i64, 4);
+            "Film base set — click another spot to refine, or press Esc when done.".into()
         }
     };
-    s.sampler = None;
+    page.thumb = None;
+    s.status = msg;
+    // Stay in Sampler tool across multiple clicks (like Photoshop Levels/Curves eyedroppers)
+    // until the user presses Esc, clicks Done, or toggles the sampler button off.
 }
 
 /// Auto white and black, from the paper and the darkest text.
 pub(crate) fn auto_levels(s: &mut State) {
     let Some(img) = s.image.clone() else { return };
-    match shinscan_image::auto_levels(&img, &s.tone) {
+    let Some(page) = doc::shown_mut(s) else { return };
+    let msg = match shinscan_image::auto_levels(&img, &page.tone) {
         Some(l) => {
-            s.tone.levels = l;
-            s.status = "Auto: paper set to white, darkest text to black.".into();
+            page.tone.levels = l;
+            "Auto: paper set to white, darkest text to black.".into()
         }
-        None => s.status = "Auto found no clear paper and text here; use the samplers instead.".into(),
+        None => "Auto found no clear paper and text here; use the samplers instead.".into(),
+    };
+    if s.compare == CompareMode::Flip {
+        s.compare = CompareMode::Off;
+        doc::refresh_image(s, false);
     }
+    s.status = msg;
 }
 
 /// Film is inverted against its base; prints and documents are not.
 impl State {
-    /// The tone the canvas develops with: the live scan's while one shows, else the page's.
+    /// The tone the canvas develops with: the live scan's while one shows, raw tone in Flip
+    /// before mode, else the shown page's tone.
     pub(crate) fn shown_tone(&self) -> Tone {
-        if self.live_size.is_some() { self.live_tone } else { self.tone }
+        if self.live_size.is_some() {
+            self.live_tone
+        } else if self.compare == CompareMode::Flip {
+            tone_for(doc::shown(self).map(|p| p.req.source))
+        } else {
+            doc::shown(self).map_or_else(Tone::default, |p| p.tone)
+        }
     }
 }
 
@@ -857,6 +849,7 @@ fn handle(s: &mut State, e: Event) {
                         for img in out.pages {
                             let mut page = doc::new_page(s, img, req.clone(), String::new());
                             page.failover = failover.clone();
+                            page.auto_identify = req.source != Source::Film;
                             let id = page.id;
                             if keep {
                                 jobs::save_original(id, page.original.clone(), req.bit_depth, req.resolution as f32, save_plan(s));
@@ -916,8 +909,27 @@ fn handle(s: &mut State, e: Event) {
                 s.status = format!("Left out {n} blank page{} (originals kept). Turn this off under Scan settings.", if n == 1 { "" } else { "s" });
                 return;
             }
+            if first && p.auto_identify {
+                p.auto_identify = false;
+                if let Some(kind) = result.suggested_kind {
+                    p.kind = kind;
+                    p.auto_detected = true;
+                    p.opts = kind.recipe(p);
+                    doc::render(s, id);
+                    if shown_id == Some(id) {
+                        doc::refresh_image(s, true);
+                    }
+                    return;
+                }
+            }
             if shown_id == Some(id) {
-                doc::refresh_image(s, first);
+                if let Some((_, rect)) = s.pending_crop_edit.filter(|(pid, _)| *pid == id) {
+                    s.pending_crop_edit = None;
+                    doc::refresh_image(s, true);
+                    crate::crop::begin_with(s, rect);
+                } else {
+                    doc::refresh_image(s, first);
+                }
             }
             if back {
                 let n = s.pages.iter().position(|q| q.id == id).map_or(0, |i| i + 1);
@@ -983,8 +995,6 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     window_frame::track();
     let mut changed = READY.get().is_some_and(|r| r.sync(&mut s.gpu_ready, tx));
     changed |= std::mem::take(&mut s.fit_changed);
-    // A worker event may select a new page. First commit to the page that was edited.
-    changed |= page_state::commit(s);
     for e in jobs::drain() {
         handle(s, e);
         changed = true;
@@ -1016,10 +1026,10 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     }
     changed |= doc::update_thumbs(s);
     if std::mem::take(&mut s.reveal_page) {
-        if s.on_preview {
-            tx.scroll_into_view("page-preview");
-        } else if let Some(page) = s.sel.and_then(|i| s.pages.get(i)) {
-            tx.scroll_into_view(format!("page-{}", page.id));
+        match s.selection {
+            Selection::Preview => tx.scroll_into_view("page-preview"),
+            Selection::Page(id) => tx.scroll_into_view(format!("page-{id}")),
+            Selection::None => {}
         }
     }
     prefs::track(s);
@@ -1055,7 +1065,12 @@ fn main() {
     backends.push(Arc::new(shinscan_devices::wia::WiaBackend));
     jobs::init(app.handle(), Registry::new(backends));
     prefs::remember_failures(&failures);
-    let host = GpuHost::new(gpu::build).widget(gpu::IMAGE_SLOT, gpu::ImageWidget).widget(gpu::HIST_SLOT, gpu::HistWidget(0)).widget(gpu::CURVE_SLOT, gpu::HistWidget(1)).wake(app.handle());
+    let host = GpuHost::new(gpu::build)
+        .widget(gpu::IMAGE_SLOT, gpu::ImageWidget)
+        .widget(gpu::HIST_SLOT, gpu::HistWidget(0))
+        .widget(gpu::CURVE_SLOT, gpu::HistWidget(1))
+        .widget(gpu::BEFORE_SLOT, gpu::BeforeWidget)
+        .wake(app.handle());
     READY.set(host.ready()).ok();
     app.gpu_limits(|adapter, limits| {
         limits.max_texture_dimension_2d = adapter.max_texture_dimension_2d;

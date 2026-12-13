@@ -4,6 +4,7 @@
 use rune::{Tx, col, row};
 use rune_kit::{Button, ButtonVariant, Dialog, Kit, TextInput};
 
+use crate::page_state::{ActiveModal, OpenMenu};
 use crate::{State, options, prefs};
 
 const BUILT_IN: usize = options::PURPOSES.len();
@@ -38,7 +39,7 @@ pub(crate) fn apply(s: &mut State, i: usize) {
 
 /// The menu's choice.
 pub(crate) fn choose(s: &mut State, picked: &str) {
-    s.purpose_menu_open = false;
+    s.menu = OpenMenu::None;
     if let Some(i) = index_of(s, picked) {
         s.purpose = i;
         apply(s, i);
@@ -48,7 +49,8 @@ pub(crate) fn choose(s: &mut State, picked: &str) {
 
 /// Saves the current settings under the dialog's name (replacing an own purpose of that name).
 fn save(s: &mut State) {
-    let Some(name) = s.purpose_name.as_ref().map(|e| e.text.trim().to_string()) else { return };
+    let ActiveModal::SavePreset(edit) = &s.modal else { return };
+    let name = edit.text.trim().to_string();
     if name.is_empty() || reserved(&name) {
         return;
     }
@@ -58,7 +60,7 @@ fn save(s: &mut State) {
         None => s.own_purposes.push(own),
     }
     s.purpose = index_of(s, &name).unwrap_or(0);
-    s.purpose_name = None;
+    s.modal = ActiveModal::None;
     s.status = format!("Saved preset “{name}”.");
 }
 
@@ -96,7 +98,7 @@ pub(crate) fn own_actions(s: &State, k: &Kit) -> Option<rune::El> {
 
 /// The name dialog, while saving.
 pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<rune::El>) {
-    let Some(edit) = &s.purpose_name else { return };
+    let ActiveModal::SavePreset(edit) = &s.modal else { return };
     let name = edit.text.trim();
     let clash = reserved(name);
     let replaces = s.own_purposes.iter().any(|p| p.name == name);
@@ -113,7 +115,10 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<rune::El>) {
         .placeholder("Office feeder, High resolution…")
         .width(None)
         .invalid(clash)
-        .on_edit_opt(|s: &mut State| s.purpose_name.as_mut())
+        .on_edit_opt(|s: &mut State| match &mut s.modal {
+            ActiveModal::SavePreset(e) => Some(e),
+            _ => None,
+        })
         .on_submit(|s: &mut State, _: &mut Tx| save(s))
         .build(k)
         .autofocus();
@@ -121,7 +126,7 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<rune::El>) {
         .w_full()
         .gap(8.0)
         .justify_end()
-        .child(Button::new("Cancel").variant(ButtonVariant::Ghost).shortcut("Esc").on_press(|s: &mut State| s.purpose_name = None).build(k))
+        .child(Button::new("Cancel").variant(ButtonVariant::Ghost).shortcut("Esc").on_press(|s: &mut State| s.modal = ActiveModal::None).build(k))
         .child(Button::new(if replaces { "Replace" } else { "Save" }).variant(ButtonVariant::Submit).shortcut("Enter").disabled(!ok).on_press(|s: &mut State| save(s)).build(k));
     Dialog::new("save-preset", "Save scan preset")
         .open(true)
@@ -130,7 +135,7 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<rune::El>) {
         .body_padded(true)
         .child(col().w_full().gap(8.0).child(field).child(crate::ui::hint(k, note)))
         .footer(footer)
-        .on_close(|s: &mut State| s.purpose_name = None)
+        .on_close(|s: &mut State| s.modal = ActiveModal::None)
         .build(k, layer);
 }
 
@@ -150,15 +155,12 @@ mod tests {
         };
         options::apply_caps(&mut s.panel, &caps);
         s.caps = Some(caps.clone());
-        s.panel.set_choice_label(options::PAPER, "A5");
         s.panel.set_choice_label(options::SOURCE, Source::Adf.label());
-        s.purpose_name = Some(rune::TextEdit::new("Feeder"));
+        s.modal = ActiveModal::SavePreset(rune::TextEdit::new("Feeder"));
         save(&mut s);
         assert_eq!(names(&s), ["Manual", "Feeder"]);
         s.panel.set_choice_label(options::SOURCE, Source::Flatbed.label());
-        s.panel.set_choice_label(options::PAPER, "A4");
         choose(&mut s, "Feeder");
-        assert_eq!(s.panel.choice_label(options::PAPER), Some("A4"));
         assert_eq!(crate::scan_request(&s, &caps).unwrap().area_mm, None);
         assert_eq!(crate::current_source(&s), Some(Source::Adf));
     }

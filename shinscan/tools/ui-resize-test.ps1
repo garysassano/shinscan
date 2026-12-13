@@ -14,6 +14,7 @@ $events = @(
   @{t=0.4; type='resize'; dw=-880; dh=-440; dur=1.0}
   @{t=1.65; type='click'; key='ws-clean'}
   @{t=2.0; type='click'; key='ws-light'}
+  @{t=2.25; type='click'; key='ws-layout'}
   @{t=2.3; type='resize'; dw=600; dh=0; dur=0.7}
   @{t=3.15; type='click'; key='ws-scan'}
   @{t=3.5; type='resize'; dw=-550; dh=450; dur=0.8}
@@ -76,7 +77,7 @@ try {
       }
       $tools = Get-Box 'tools-scroll'
       $edge = 0
-      foreach ($key in 'ws-scan','ws-identify','ws-crop','ws-clean','ws-light','export','settings-trigger') {
+      foreach ($key in 'ws-scan','ws-identify','ws-crop','ws-clean','ws-light','ws-layout','export','settings-trigger') {
         $tab = Get-Box $key
         Assert-Layout ((Test-Inside $tab $window) -and $tab[0] -ge $edge-1 -and $tab[1]+$tab[3] -le $panel[1]+1) "Header collision at $key"
         $edge = $tab[0]+$tab[2]
@@ -106,8 +107,8 @@ try {
         if (!$i) { $initial = $bounds } else { Assert-Layout ($bounds -eq $initial) 'Panel widths failed to recover' }
       }
     }
-    Assert-Layout ($minimum -and $seen.Count -eq 5) 'Missing minimum size or workspace'
-    Write-Host "$case passed 56 frames across all five workspaces"
+    Assert-Layout ($minimum -and $seen.Count -eq 6) 'Missing minimum size or workspace'
+    Write-Host "$case passed 56 frames across all six workspaces"
   }
 } finally {
   foreach ($name in $save.Keys) { [Environment]::SetEnvironmentVariable($name,$save[$name]) }

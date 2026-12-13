@@ -41,3 +41,9 @@ icon!(ARROW_UP, "ss-arrow-up", r#"<path d="M8 13.5V2.5M3.5 7L8 2.5L12.5 7" strok
 icon!(ARROW_DOWN, "ss-arrow-down", r#"<path d="M8 2.5V13.5M3.5 9L8 13.5L12.5 9" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#);
 icon!(SCAN, "ss-scan", r#"<path d="M2 5V3C2 2.4 2.4 2 3 2H5M11 2H13C13.6 2 14 2.4 14 3V5M14 11V13C14 13.6 13.6 14 13 14H11M5 14H3C2.4 14 2 13.6 2 13V11M2 8H14" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#);
 icon!(EXPORT, "ss-export", r#"<path d="M8 10V1.5M5 4.5L8 1.5L11 4.5M3.5 7.5H2.5V14.5H13.5V7.5H12.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#);
+
+// Photoshop-style black / grey / white point eyedropper pipettes:
+// solid bulb + collar + diagonal glass tube tapering to bottom-left tip, with barrel fill indicating tone.
+icon!(EYEDROPPER_BLACK, "ss-drop-black", r#"<path d="M13.8 2.2a1.7 1.7 0 0 1 0 2.4L11.7 6.7l.8.8-1 1-4-4 1-1 .8.8 2.1-2.1a1.7 1.7 0 0 1 2.4 0Z" fill="currentColor"/><path d="M8.5 5.5l2 2-5.3 5.3-2.5.7.7-2.5Z" fill="currentColor" stroke="currentColor" stroke-linejoin="round"/>"#);
+icon!(EYEDROPPER_GREY, "ss-drop-grey", r#"<path d="M13.8 2.2a1.7 1.7 0 0 1 0 2.4L11.7 6.7l.8.8-1 1-4-4 1-1 .8.8 2.1-2.1a1.7 1.7 0 0 1 2.4 0Z" fill="currentColor"/><path d="M8.5 5.5l2 2-5.3 5.3-2.5.7.7-2.5Z" fill="currentColor" opacity="0.42"/><path d="M8.5 5.5l2 2-5.3 5.3-2.5.7.7-2.5Z" fill="none" stroke="currentColor" stroke-linejoin="round"/>"#);
+icon!(EYEDROPPER_WHITE, "ss-drop-white", r#"<path d="M13.8 2.2a1.7 1.7 0 0 1 0 2.4L11.7 6.7l.8.8-1 1-4-4 1-1 .8.8 2.1-2.1a1.7 1.7 0 0 1 2.4 0Z" fill="currentColor"/><path d="M8.5 5.5l2 2-5.3 5.3-2.5.7.7-2.5Z" fill="none" stroke="currentColor" stroke-linejoin="round"/>"#);

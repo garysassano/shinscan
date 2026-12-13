@@ -10,6 +10,7 @@
 use rune::{Drag, El, Phase, col, el::el, row, text};
 use rune_kit::{Button, ButtonVariant, IconButton, Kit, glyphs};
 
+use crate::page_state::CanvasTool;
 use crate::{State, doc};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -22,26 +23,21 @@ pub fn begin(s: &mut State) {
     if doc::shown(s).is_none_or(|p| p.rendered.is_none()) {
         return;
     }
-    crate::crop::commit(s);
-    crate::brush::end(s);
-    s.sampler = None;
-    if s.before {
-        s.before = false;
-        doc::refresh_image(s, false);
-    }
-    s.redact = Some(Redact { drawing: None });
+    crate::page_state::set_tool(s, CanvasTool::Redact(Redact { drawing: None }));
 }
 
 pub fn end(s: &mut State) {
-    s.redact = None;
+    if matches!(s.tool, CanvasTool::Redact(_)) {
+        crate::page_state::set_tool(s, CanvasTool::Move);
+    }
 }
 
 pub fn toggle(s: &mut State) {
-    if s.redact.is_some() { end(s) } else { begin(s) }
+    if matches!(s.tool, CanvasTool::Redact(_)) { end(s) } else { begin(s) }
 }
 
 pub fn drag(s: &mut State, d: &Drag) {
-    let Some(r) = &mut s.redact else { return };
+    let CanvasTool::Redact(r) = &mut s.tool else { return };
     let p = [d.x, d.y];
     match d.phase {
         Phase::Down => r.drawing = Some((p, p)),
@@ -112,7 +108,7 @@ fn remove(s: &mut State, i: usize) {
 pub fn overlay(s: &State) -> Option<El> {
     let red = rune::color::hex("#ff4050").unwrap_or(rune::Color::WHITE);
     let frame = || el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).inert().clip_x().clip_y();
-    if let Some((a, b)) = s.redact.and_then(|r| r.drawing) {
+    if let CanvasTool::Redact(Redact { drawing: Some((a, b)) }) = s.tool {
         let (x, y) = (a[0].min(b[0]), a[1].min(b[1]));
         let (w, h) = ((a[0] - b[0]).abs(), (a[1] - b[1]).abs());
         return Some(frame().child(el().absolute(x, y).w(w).h(h).fill(rune::Color::BLACK.alpha(0.85)).border(1.5, red)));
@@ -173,7 +169,7 @@ pub fn list(s: &State, k: &Kit) -> Option<El> {
 /// Undo, Clear all and Done, with what redaction does and doesn't cover.
 pub fn bar(s: &State, k: &Kit, available: f32) -> Option<El> {
     let narrow = available < crate::ui::sz(215.0);
-    s.redact?;
+    if !matches!(s.tool, CanvasTool::Redact(_)) { return None; }
     let n = doc::shown(s).map_or(0, |p| p.redactions.len());
     Some(
         row().pin(None, Some(12.0), None, None).w_full().justify_center().child(

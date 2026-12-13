@@ -17,14 +17,14 @@ pub mod sampler;
 
 pub use sampler::auto as auto_levels;
 pub use develop::{develop_pre_levels, develop_px, develop_rgb16, histogram};
-pub use io::{JPEG_QUALITY, PdfPage, save_jpeg, save_pdf, save_pdf_pages, save_pdf_pages_with_info, save_png8, save_png8_dpi, save_tiff16, save_tiff16_dpi};
-pub use document::{Cleanup, Ink, ItemEdges, Placement, Strength, center_content, clean_document, clean_document_at, clean_document_with, remove_specks_at, place_on_paper_fed, content_bounds, find_item, place_on_paper, ink, keep_printing, remove_specks, remove_stains};
+pub use io::{JPEG_QUALITY, PdfPage, PdfSheet, save_jpeg, save_pdf, save_pdf_pages, save_pdf_pages_with_info, save_png8, save_png8_dpi, save_tiff16, save_tiff16_dpi};
+pub use document::{Cleanup, Ink, ItemEdges, Placement, Strength, center_content, clean_borders, clean_document, clean_document_at, clean_document_with, remove_specks_at, remove_staple_marks, place_on_paper_fed, place_on_sheet_aligned, content_bounds, find_item, place_on_paper, ink, keep_printing, remove_specks, remove_stains};
 pub use curve::{CURVE_MAX, Curve};
 pub use filters::{Filters, apply_filters};
 pub use items::{Item, cut_item, find_items, item_corners, suggest_area};
 pub use marks::{Mark, apply_marks, burn_boxes};
 pub use orient::{Upright, upright};
-pub use page::{PageFit, PageOptions, find_page, find_page_with, straighten};
+pub use page::{PageFit, PageOptions, SheetAlign, SheetMode, SheetOrientation, find_page, find_page_with, resolve_sheet_mm, sheet_offset_mm, straighten};
 
 use rayon::prelude::*;
 use std::path::Path;

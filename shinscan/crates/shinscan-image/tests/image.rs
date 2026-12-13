@@ -104,12 +104,36 @@ fn lossless_gray_and_color_can_share_a_document() {
     assert_eq!(values, [0, 128, 255]);
     drop(decoder);
     let pdf = dir.join("mixed.pdf");
-    let pages = [&gray, &stamp].map(|rgb16| si::PdfPage { width: 3, height: 1, dpi: 300.0, rgb16 });
+    let pages = [&gray, &stamp].map(|rgb16| si::PdfPage { width: 3, height: 1, dpi: 300.0, rgb16, sheet: None });
     si::save_pdf_pages(&pdf, &pages).unwrap();
     let data = std::fs::read(&pdf).unwrap();
     let objects = String::from_utf8_lossy(&data);
     assert_eq!(objects.matches("/ColorSpace /DeviceGray").count(), 1);
     assert_eq!(objects.matches("/ColorSpace /DeviceRGB").count(), 1);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn pdf_embed_sheet_preserves_item_pixel_bounds_inside_a4_mediabox() {
+    let dir = std::env::temp_dir().join(format!("shinscan-embed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pdf = dir.join("receipt-on-a4.pdf");
+    let rgb = vec![32_000u16; 60 * 120 * 3];
+    let item_mm = (60.0 / 72.0 * 25.4, 120.0 / 72.0 * 25.4);
+    let sheet_mm = si::resolve_sheet_mm((210.0, 297.0), si::SheetOrientation::Portrait, item_mm);
+    let offset_mm = si::sheet_offset_mm(sheet_mm, item_mm, si::SheetAlign::Center);
+    let page = si::PdfPage {
+        width: 60,
+        height: 120,
+        rgb16: &rgb,
+        dpi: 72.0,
+        sheet: Some(si::PdfSheet { size_mm: sheet_mm, offset_mm }),
+    };
+    si::save_pdf_pages(&pdf, &[page]).unwrap();
+    let text = String::from_utf8_lossy(&std::fs::read(&pdf).unwrap()).into_owned();
+    assert!(text.contains("/MediaBox [0 0 595.276 841.890]"), "expected A4 MediaBox: {text}");
+    assert!(text.contains("/Width 60 /Height 120"), "embedded image must preserve receipt pixel size: {text}");
+    assert!(text.contains("q 60.000 0 0 120.000 "), "CTM must place image at physical size: {text}");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -555,4 +579,87 @@ fn cleanup_strength_orders_its_effects() {
     assert!(g.1 < 0.95 && n.1 < 0.97 && s.1 > 0.99, "grey {} {} {}", g.1, n.1, s.1);
     // The 0.72 mm² mark: only Strong takes it for dust.
     assert!(g.2 <= g.0 + 0.01 && n.2 < 0.1 && s.2 > 0.99, "mark {} {} {} ({} {} {} removed)", g.2, n.2, s.2, g.4, n.4, s.4);
+}
+
+#[test]
+fn straighten_fills_empty_rotated_corners_with_paper_color() {
+    // A white paper scan with a dark 2 px scanner border along the very outside rim:
+    // rotating by 4° must fill the empty corner wedges with clean paper color, NOT smear the dark rim.
+    let (w, h) = (300u32, 400u32);
+    let mut img = si::Image16 { width: w, height: h, data: vec![61000; (w * h * 4) as usize], srgb: true };
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            if x == 0 || y == 0 || x + 1 == w as usize || y + 1 == h as usize {
+                let p = &mut img.data[(y * w as usize + x) * 4..];
+                p[..3].fill(4000); // dark scanner border
+            }
+        }
+    }
+    let fit = si::PageFit { measured_deg: 4.0, angle_deg: 4.0, crop: [0.0, 0.0, w as f32, h as f32], edges: [false; 4] };
+    let out = si::straighten(&img, &fit);
+    // All four rotated corners must be filled with clean paper (~61000), not dark rim (~4000).
+    for (cx, cy) in [(0, 0), (w as usize - 1, 0), (0, h as usize - 1), (w as usize - 1, h as usize - 1)] {
+        let v = out.data[(cy * w as usize + cx) * 4];
+        assert!(v > 58000, "corner ({cx},{cy}) should be paper-filled, got {v}");
+    }
+}
+
+#[test]
+fn clean_borders_removes_scan_edge_defects_while_preserving_content() {
+    let (w, h, dpi) = (600usize, 800usize, 150.0); // ~100×135 mm, max_depth ~24 px (4 mm)
+    let mut img = si::Image16 { width: w as u32, height: h as u32, data: vec![62000; w * h * 4], srgb: true };
+    let mut paint = |x0: usize, y0: usize, x1: usize, y1: usize, v: u16| {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                img.data[(y * w + x) * 4..][..3].fill(v);
+            }
+        }
+    };
+    // Narrow 8 px (1.3 mm) dark scanner border defect along left and top edges -> MUST be cleaned.
+    paint(0, 0, 8, h, 8000);
+    paint(0, 0, w, 6, 10000);
+    // Real document text at 15 mm inside (x = 90..250, y = 90..110) -> MUST be preserved.
+    paint(90, 90, 250, 110, 5000);
+    // A printed rule / graphic touching the right edge and extending 15 mm inward -> MUST be preserved.
+    paint(w - 90, 350, w, 390, 6000);
+
+    let cleaned = si::clean_borders(&mut img, dpi);
+    assert!(cleaned > 4000, "expected border defects cleaned, got {cleaned}");
+    // Left and top scanner shadow strips are gone (filled to clean paper ~62000).
+    assert!(img.data[(400 * w + 2) * 4] > 58000, "left scanner rim should be cleaned");
+    assert!(img.data[(2 * w + 300) * 4] > 58000, "top scanner rim should be cleaned");
+    // Interior text is 100% untouched.
+    assert!(img.data[(100 * w + 150) * 4] < 8000, "document text must stay untouched");
+    // Right-edge graphic extending deeper than 4 mm into the page is 100% untouched.
+    assert!(img.data[(370 * w + w - 4) * 4] < 8000, "content crossing 4 mm border must stay untouched");
+}
+
+#[test]
+fn remove_staple_marks_cleans_unrusted_corner_pinhole_pair_and_keeps_corner_text() {
+    let (w, h, dpi) = (1200usize, 1600usize, 150.0); // ~203×271 mm A4-ish sheet, ~5.9 px/mm
+    let mut img = si::Image16 { width: w as u32, height: h as u32, data: vec![64000; w * h * 4], srgb: true };
+    let mut paint = |x0: usize, y0: usize, x1: usize, y1: usize, v: u16| {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                img.data[(y * w + x) * 4..][..3].fill(v);
+            }
+        }
+    };
+    // Top-left corner: two unrusted grey staple pinholes ~11 mm (65 px) apart diagonally,
+    // each with a tiny lifted-paper shadow fragment 1 mm below it (matching real pulled staples!).
+    paint(70, 60, 82, 68, 28000);
+    paint(72, 74, 80, 79, 46000);
+    paint(116, 106, 128, 114, 28000);
+    paint(118, 120, 126, 125, 46000);
+
+    // Top-right corner: a 2-digit page number "12" (two strokes 2 mm apart, NOT a staple!).
+    paint(w - 110, 60, w - 102, 82, 8000);
+    paint(w - 94, 60, w - 82, 82, 8000);
+
+    let removed = si::remove_staple_marks(&mut img, dpi);
+    assert_eq!(removed, 2, "expected the 2 corner staple pinholes to be removed");
+    assert!(img.data[(64 * w + 76) * 4] > 60000, "first staple pinhole must be whitened");
+    assert!(img.data[(110 * w + 122) * 4] > 60000, "second staple pinhole must be whitened");
+    assert!(img.data[(70 * w + w - 106) * 4] < 12000, "corner page number '1' must stay untouched");
+    assert!(img.data[(70 * w + w - 88) * 4] < 12000, "corner page number '2' must stay untouched");
 }

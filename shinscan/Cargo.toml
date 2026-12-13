@@ -42,7 +42,3 @@ naga = { path = "../third_party/rune/vendor/naga" }
 winit = { path = "../third_party/rune/vendor/winit" }
 sctk-adwaita = { path = "../third_party/rune/vendor/sctk-adwaita" }
 parley_engine = { path = "../third_party/rune/vendor/parley_engine" }
-accesskit_windows = { path = "../third_party/rune/vendor/accesskit_windows" }
-accesskit_atspi_common = { path = "../third_party/rune/vendor/accesskit_atspi_common" }
-accesskit_unix = { path = "../third_party/rune/vendor/accesskit_unix" }
-accesskit_macos = { path = "../third_party/rune/vendor/accesskit_macos" }

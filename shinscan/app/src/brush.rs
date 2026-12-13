@@ -5,6 +5,7 @@ use rune::{Drag, El, Phase, PointerEvent, Tx, LineCap, Shape, canvas_with, col, 
 use rune_kit::{Button, ButtonVariant, Kit, Slider};
 use shinscan_image::{Mark, View, crop_pixels};
 
+use crate::page_state::CanvasTool;
 use crate::{State, doc};
 
 /// Brush radius in points: default and range.
@@ -26,60 +27,74 @@ pub(crate) struct Brush {
     hover: Option<[f32; 2]>,
 }
 
+fn active_brush(s: &State) -> Option<&Brush> {
+    match &s.tool {
+        CanvasTool::Brush(b) => Some(b),
+        _ => None,
+    }
+}
+
+fn active_brush_mut(s: &mut State) -> Option<&mut Brush> {
+    match &mut s.tool {
+        CanvasTool::Brush(b) => Some(b),
+        _ => None,
+    }
+}
+
 pub fn available(s: &State) -> bool {
-    !s.on_preview && s.live_size.is_none() && !matches!(s.busy, crate::Busy::Scanning { .. })
+    !doc::on_preview(s) && s.live_size.is_none() && !matches!(s.busy, crate::Busy::Scanning { .. })
         && doc::shown(s).is_some_and(|p| p.rendered.is_some())
 }
 
 fn choose(s: &mut State, tool: Tool) {
-    let same = s.brush.as_ref().is_some_and(|b| b.tool == tool);
+    let same = active_brush(s).is_some_and(|b| b.tool == tool);
     end(s);
     if same || !available(s) {
         return;
     }
-    crate::crop::commit(s);
-    s.redact = None;
-    s.sampler = None;
-    if s.before {
-        s.before = false;
-        doc::refresh_image(s, false);
-    }
     s.panel_tab = crate::workspace::CLEAN;
-    s.brush = Some(Brush { tool, corners: Vec::new(), size: s.brush_size, stroke: Vec::new(), hover: None });
+    crate::page_state::set_tool(
+        s,
+        CanvasTool::Brush(Brush { tool, corners: Vec::new(), size: s.brush_size, stroke: Vec::new(), hover: None }),
+    );
 }
 
 pub fn end(s: &mut State) {
-    if let Some(b) = s.brush.take() {
-        s.brush_size = b.size;
+    if matches!(s.tool, CanvasTool::Brush(_)) {
+        crate::page_state::set_tool(s, CanvasTool::Move);
     }
 }
 
 pub fn toggle(s: &mut State) {
-    if s.brush.is_some() { end(s) } else { choose(s, Tool::Heal) }
+    if matches!(s.tool, CanvasTool::Brush(_)) { end(s) } else { choose(s, Tool::Heal) }
 }
 
 pub fn resize(s: &mut State, factor: f32) {
-    if let Some(b) = &mut s.brush {
+    if let Some(b) = active_brush_mut(s) {
         b.size = (b.size * factor).clamp(*SIZES.start(), *SIZES.end()).round();
     }
 }
 
 /// The view as drawn (before the first frame places it, the fit it will get).
 fn view(s: &State) -> Option<View> {
-    let size = s.image.as_ref()?.size();
-    let v = if s.view.zoom > 0.0 { s.view } else { View::fit(size, s.rect_px) };
+    let extent = match s.embed_sheet {
+        Some(sh) => (sh.sheet_px.0.max(1.0) as u32, sh.sheet_px.1.max(1.0) as u32),
+        None => s.image.as_ref()?.size(),
+    };
+    let v = if s.view.zoom > 0.0 { s.view } else { View::fit(extent, s.rect_px) };
     (v.zoom > 0.0 && s.scale > 0.0).then_some(v)
 }
 
-/// Canvas points → a point on the page as fractions of the rendered page (undoing the crop that
-/// the shown image has).
+/// Canvas points → a point on the page as fractions of the rendered page (undoing the crop and
+/// any Embed-sheet offset).
 pub(crate) fn to_page(s: &State, p: [f32; 2]) -> Option<[f32; 2]> {
     let v = view(s)?;
     let page = doc::shown(s)?;
     let r = page.rendered.as_ref()?;
     let [ox, oy, _, _] = page.crop.map_or([0, 0, r.width, r.height], |c| crop_pixels(c, r.width, r.height));
+    let off = s.embed_sheet.map_or([0.0, 0.0], |sh| [sh.offset_px.0, sh.offset_px.1]);
     let i = v.to_image([p[0] * s.scale, p[1] * s.scale], s.rect_px);
-    Some([(i[0] + ox as f32) / r.width as f32, (i[1] + oy as f32) / r.height as f32])
+    Some([(i[0] - off[0] + ox as f32) / r.width as f32, (i[1] - off[1] + oy as f32) / r.height as f32])
 }
 
 /// A point on the page (fractions of the rendered page) → canvas points: `to_page` undone.
@@ -88,36 +103,37 @@ pub(crate) fn to_screen(s: &State, f: [f32; 2]) -> Option<[f32; 2]> {
     let page = doc::shown(s)?;
     let r = page.rendered.as_ref()?;
     let [ox, oy, _, _] = page.crop.map_or([0, 0, r.width, r.height], |c| crop_pixels(c, r.width, r.height));
-    let i = [f[0] * r.width as f32 - ox as f32, f[1] * r.height as f32 - oy as f32];
+    let off = s.embed_sheet.map_or([0.0, 0.0], |sh| [sh.offset_px.0, sh.offset_px.1]);
+    let i = [f[0] * r.width as f32 - ox as f32 + off[0], f[1] * r.height as f32 - oy as f32 + off[1]];
     let px = |k: usize, rect: f32| ((i[k] - v.center[k]) * v.zoom + rect / 2.0) / s.scale;
     Some([px(0, s.rect_px.0), px(1, s.rect_px.1)])
 }
 
 pub fn leave(s: &mut State) {
-    if let Some(b) = s.brush.as_mut().filter(|b| b.stroke.is_empty()) {
+    if let Some(b) = active_brush_mut(s).filter(|b| b.stroke.is_empty()) {
         b.hover = None;
     }
 }
 
 pub fn hover(s: &mut State, p: PointerEvent, _: &mut Tx) {
-    if let Some(b) = &mut s.brush {
+    if let Some(b) = active_brush_mut(s) {
         b.hover = Some([p.x, p.y]);
     }
 }
 
 pub fn drag(s: &mut State, d: &Drag) {
-    let Some(b) = s.brush.as_mut() else { return };
+    let Some(b) = active_brush_mut(s) else { return };
     let p = [d.x, d.y];
     b.hover = Some(p);
     let tool = b.tool;
     if tool == Tool::Corners {
         if d.phase == Phase::Up && !d.cancelled() {
             let Some(point) = to_page(s, p) else { return };
-            let b = s.brush.as_mut().unwrap();
+            let b = active_brush_mut(s).unwrap();
             b.corners.push(point);
             if let [a, b, c, d] = b.corners.as_slice() {
                 let area = [*a, *b, *c, *d];
-                s.brush.as_mut().unwrap().corners.clear();
+                active_brush_mut(s).unwrap().corners.clear();
                 commit_area(s, area);
             }
         }
@@ -184,7 +200,7 @@ fn commit(s: &mut State, mark: Mark) {
 
 /// Takes the last stroke back (Ctrl+Z). Whether there was one.
 pub fn undo(s: &mut State) -> bool {
-    if s.brush.as_mut().is_some_and(|b| b.corners.pop().is_some()) { return true; }
+    if active_brush_mut(s).is_some_and(|b| b.corners.pop().is_some()) { return true; }
     let Some(p) = doc::shown_mut(s) else { return false };
     if p.marks.pop().is_none() {
         return false;
@@ -195,7 +211,7 @@ pub fn undo(s: &mut State) -> bool {
 }
 
 pub fn clear(s: &mut State) {
-    if let Some(b) = &mut s.brush { b.corners.clear(); }
+    if let Some(b) = active_brush_mut(s) { b.corners.clear(); }
     let Some(p) = doc::shown_mut(s) else { return };
     p.marks.clear();
     doc::remark(p);
@@ -204,7 +220,7 @@ pub fn clear(s: &mut State) {
 
 /// The ring under the pointer and the stroke being painted.
 pub fn overlay(s: &State) -> Option<El> {
-    let b = s.brush.as_ref()?;
+    let b = active_brush(s)?;
     let r = b.size;
     let mut o = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).inert().clip_x().clip_y();
     if matches!(b.tool, Tool::Corners | Tool::Box) {
@@ -257,7 +273,7 @@ fn shape_preview(s: &State, brush: &Brush, mut overlay: El) -> El {
 pub fn controls(s: &State, k: &Kit) -> El {
     use crate::{icons, ui::hint};
     let marks = doc::shown(s).map_or(0, |p| p.marks.len());
-    let active = s.brush.as_ref().map(|b| b.tool);
+    let active = active_brush(s).map(|b| b.tool);
     let tools = [
         (Tool::Heal, "Heal", "tool-heal", &icons::BRUSH),
         (Tool::Erase, "Eraser", "tool-erase", &icons::ERASER),
@@ -278,7 +294,7 @@ pub fn controls(s: &State, k: &Kit) -> El {
     // Reveal the new controls inside the space being opened for them. Stable
     // keys keep the action row alive when the radius slider comes and goes.
     let mut body = col().w_full().gap(8.0).clip_y().child(grid);
-    if let Some(b) = &s.brush {
+    if let Some(b) = active_brush(s) {
         let help = match b.tool {
             Tool::Heal => "Brush over a mark to fill it from nearby paper.".to_owned(),
             Tool::Erase => "Brush over unwanted marks to paint them white.".to_owned(),
@@ -290,7 +306,7 @@ pub fn controls(s: &State, k: &Kit) -> El {
             let size = Slider::new("brush-size", b.size).range(SIZES)
                 .label("Brush radius".to_owned()).hide_label().value_text(format!("{:.0} pt", b.size)).fill()
                 .on_change(|s: &mut State, v, _| {
-                    if let Some(b) = &mut s.brush { b.size = v.round(); }
+                    if let Some(b) = active_brush_mut(s) { b.size = v.round(); }
                 }).build(k);
             body = body.child(crate::ui::reveal_form(row().key("brush-radius").w_full().center_y().gap(8.0)
                 .child(text(format!("Radius  {:.0}", b.size)).font(k.ty.text_small).color(k.c.text_base))
@@ -300,7 +316,7 @@ pub fn controls(s: &State, k: &Kit) -> El {
         let help = if film { "Brush away small marks on the frame." } else { "Remove marks or erase a dark page edge." };
         return body.child(crate::ui::reveal_form(hint(k, help).key("brush-idle")));
     }
-    let pending = s.brush.as_ref().is_some_and(|b| !b.corners.is_empty());
+    let pending = active_brush(s).is_some_and(|b| !b.corners.is_empty());
     let mut actions = row().key("brush-actions").w_full().center_y().gap(4.0)
         .child(Button::new("Undo").variant(ButtonVariant::Ghost).disabled(!pending && marks == 0)
             .help("Undo a corner or the last edit (Ctrl+Z)").on_press(|s: &mut State| { undo(s); }).build(k).key("undo-mark"))

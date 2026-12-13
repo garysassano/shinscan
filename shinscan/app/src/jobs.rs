@@ -281,9 +281,13 @@ pub fn process(job: RenderJob) {
                         if q.is_empty() { None } else { Some(q.remove(0)) }
                     };
                     let Some(j) = next else { break };
-                    // A newly acquired page can share the raw buffer. Only build a thumbnail.
+                    // A newly acquired page can share the raw buffer. Only build a thumbnail and
+                    // probe the document boundary on flatbed glass so the user sees it immediately.
                     let (img, result) = if j.opts.is_none() && j.region.is_none() && j.turns == 0 {
-                        (j.original.clone(), PageResult { ink: shinscan_image::ink(&j.original), ..Default::default() })
+                        let ink = shinscan_image::ink(&j.original);
+                        let detected_rect = detect_glass_rect(&j.original, j.dpi, shinscan_image::ItemProfile::Automatic);
+                        let suggested_kind = crate::identify::classify(&j.original, j.dpi, detected_rect, ink);
+                        (j.original.clone(), PageResult { ink, detected_rect, suggested_kind, ..Default::default() })
                     } else {
                         let (img, result) = render_page(&j.original, j.region, j.opts, j.turns, j.dpi);
                         (Arc::new(img), result)
@@ -315,18 +319,78 @@ pub struct PageResult {
     pub upright: u8,
     /// Faint print was darkened (see `clean_document_with`).
     pub faded: bool,
+    /// Detected document boundary as fractions `[l, t, r, b]` of the full flatbed glass
+    /// (in the page's rotated frame), when smaller than the full glass.
+    pub detected_rect: Option<[f32; 4]>,
+    /// Auto-detected document type from physical size, paper/color balance, and ink.
+    pub(crate) suggested_kind: Option<crate::identify::Kind>,
+}
+
+fn normalize_fit_rect(crop: [f32; 4], (w, h): (u32, u32)) -> Option<[f32; 4]> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let r = [
+        (crop[0] / w as f32).clamp(0.0, 1.0),
+        (crop[1] / h as f32).clamp(0.0, 1.0),
+        (crop[2] / w as f32).clamp(0.0, 1.0),
+        (crop[3] / h as f32).clamp(0.0, 1.0),
+    ];
+    let area = (r[2] - r[0]).max(0.0) * (r[3] - r[1]).max(0.0);
+    (area > 0.005 && area < 0.94).then_some(r)
+}
+
+fn detect_glass_rect(img: &Image16, dpi: f32, profile: shinscan_image::ItemProfile) -> Option<[f32; 4]> {
+    let probe = PageOptions { crop: true, straighten: false, profile, ..Default::default() };
+    let (fit, outlined) = shinscan_image::fit_scan(img, dpi, probe);
+    if outlined || fit.edges.iter().any(|&e| e) {
+        if let Some(r) = normalize_fit_rect(fit.crop, img.size()) {
+            return Some(r);
+        }
+    }
+    shinscan_image::suggest_area(img, dpi).and_then(|r| {
+        let area = (r[2] - r[0]).max(0.0) * (r[3] - r[1]).max(0.0);
+        (area > 0.005 && area < 0.94).then_some(r)
+    })
+}
+
+fn rotate_frac_rect([l, t, r, b]: [f32; 4], quarters: u8) -> [f32; 4] {
+    match quarters % 4 {
+        1 => [1.0 - b, l, 1.0 - t, r],
+        2 => [1.0 - r, 1.0 - b, 1.0 - l, 1.0 - t],
+        3 => [t, 1.0 - r, b, 1.0 - l],
+        _ => [l, t, r, b],
+    }
 }
 
 /// A page's recipe applied to its original: page options, then upright from the text
 /// (lossless quarter turns), then the user's own turns.
+/// Straightens, crops, cleans, filters, turns upright, and optionally places onto a sheet.
+/// Turning happens BEFORE sheet placement so a rotated receipt lands upright on a portrait sheet.
 pub fn render_page(original: &Image16, region: Option<shinscan_image::Item>, opts: Option<PageOptions>, turns: u8, dpi: f32) -> (Image16, PageResult) {
     let mut img = match region {
         Some(it) => shinscan_image::cut_item(original, &it),
         None => original.clone(),
     };
+    let mut fitted = region.is_some();
+    let mut item_hint: Option<[usize; 4]> = None;
     let mut result = match opts.filter(|o| o.fixes()) {
-        Some(o) => fix_images(std::slice::from_mut(&mut img), o, dpi, region.is_some()).pop().unwrap_or_default(),
+        Some(o) => {
+            let (r, was_fitted, hint) = fix_item(&mut img, o, dpi, region.is_some());
+            fitted = was_fitted;
+            item_hint = hint;
+            r
+        }
         None => PageResult::default(),
+    };
+    let mut detected_rect = if region.is_none() && !opts.is_some_and(|o| o.fed) {
+        if opts.is_some_and(|o| o.crop) {
+            result.fit.and_then(|f| normalize_fit_rect(f.crop, original.size()))
+        } else {
+            detect_glass_rect(&img, dpi, opts.map_or(shinscan_image::ItemProfile::Automatic, |o| o.profile))
+        }
+    } else {
+        None
     };
     if let Some(o) = opts.filter(|o| o.filters.any()) {
         shinscan_image::apply_filters(&mut img, o.filters, dpi);
@@ -334,72 +398,114 @@ pub fn render_page(original: &Image16, region: Option<shinscan_image::Item>, opt
     if opts.is_some_and(|o| o.upright) {
         result.upright = shinscan_image::upright(&img, dpi).map_or(0, |u| u.turns);
     }
-    let turns = (result.upright + turns) % 4;
-    if turns != 0 {
-        img = shinscan_image::rotate_quarters(&img, turns);
+    let total_turns = (result.upright + turns) % 4;
+    if total_turns != 0 {
+        let (ow, oh) = (img.width as usize, img.height as usize);
+        img = shinscan_image::rotate_quarters(&img, total_turns);
+        item_hint = item_hint.map(|r| rotate_rect(r, ow, oh, total_turns));
+        detected_rect = detected_rect.map(|r| rotate_frac_rect(r, total_turns));
+    }
+    result.detected_rect = detected_rect;
+    result.suggested_kind = crate::identify::classify(original, dpi, detected_rect, result.ink);
+    if let Some(o) = opts {
+        if let Some(paper) = o.paper {
+            let ppmm = dpi / 25.4;
+            // For an unfitted flatbed scan in Embed mode, trim to the detected item before embedding.
+            if !fitted && !o.fed && o.sheet_mode == shinscan_image::SheetMode::Embed {
+                if let Some([x0, y0, x1, y1]) = item_hint.filter(|r| r[2] > r[0] && r[3] > r[1]) {
+                    let (w, h) = (img.width as f32, img.height as f32);
+                    img = shinscan_image::crop_fraction(&img, [x0 as f32 / w, y0 as f32 / h, x1 as f32 / w, y1 as f32 / h]);
+                    fitted = true;
+                }
+            }
+            let item_mm = (img.width as f32 / ppmm, img.height as f32 / ppmm);
+            let sheet_mm = shinscan_image::resolve_sheet_mm(paper, o.sheet_orientation, item_mm);
+            result.placed = Some(match o.sheet_mode {
+                shinscan_image::SheetMode::Embed => {
+                    if item_mm.0 <= sheet_mm.0 + 0.5 && item_mm.1 <= sheet_mm.1 + 0.5 {
+                        shinscan_image::Placement::Placed { item_mm }
+                    } else {
+                        shinscan_image::Placement::TooLarge { item_mm }
+                    }
+                }
+                shinscan_image::SheetMode::Blend => {
+                    if fitted {
+                        shinscan_image::place_on_sheet_aligned(&mut img, dpi, sheet_mm, o.sheet_align)
+                    } else {
+                        shinscan_image::place_on_paper_fed(&mut img, dpi, sheet_mm, item_hint, o.fed)
+                    }
+                }
+            });
+        } else if o.center {
+            result.moved = shinscan_image::center_content(&mut img, dpi);
+        }
     }
     (img, result)
 }
 
-/// Straightens, crops, removes stains, cleans, removes specks and centres each page in place,
-/// in that order (stains need the original colours; specks need clean paper).
-#[cfg(test)]
-fn fix_pages(pages: &mut [Image16], opts: PageOptions, dpi: f32) -> Vec<PageResult> {
-    fix_images(pages, opts, dpi, false)
+fn rotate_rect([l, t, r, b]: [usize; 4], w: usize, h: usize, quarters: u8) -> [usize; 4] {
+    match quarters % 4 {
+        1 => [h.saturating_sub(b), l, h.saturating_sub(t), r],
+        2 => [w.saturating_sub(r), h.saturating_sub(b), w.saturating_sub(l), h.saturating_sub(t)],
+        3 => [t, w.saturating_sub(r), b, w.saturating_sub(l)],
+        _ => [l, t, r, b],
+    }
 }
 
-fn fix_images(pages: &mut [Image16], opts: PageOptions, dpi: f32, separate_item: bool) -> Vec<PageResult> {
+/// Straightens, crops, removes stains, cleans and removes specks on the item (before rotation & sheet).
+#[cfg(test)]
+fn fix_pages(pages: &mut [Image16], opts: PageOptions, dpi: f32) -> Vec<PageResult> {
     pages
         .iter_mut()
         .map(|img| {
-            let mut r = PageResult::default();
-            r.ink = shinscan_image::ink(img);
-            if let Some((_, h_mm)) = opts.paper.filter(|_| opts.fed) {
-                trim_padding(img, (h_mm / 25.4 * dpi).round() as u32);
-            }
-            let (fit, outlined) = shinscan_image::fit_scan(img, dpi, opts);
-            let guided = opts.crop && !opts.fed && opts.profile != shinscan_image::ItemProfile::Automatic;
-            r.matched_profile = guided.then_some(outlined);
-            if !fit.is_noop(img) {
-                *img = shinscan_image::straighten(img, &fit);
-            }
-            r.fit = Some(fit);
-            // A small item's edges are measured before cleaning whitens their faint shadows.
-            let fitted = separate_item || outlined;
-            let item = opts.paper.filter(|_| !fitted).and_then(|_| shinscan_image::find_item(img, dpi)).map(|i| i.rect);
-            if opts.stains {
-                r.stains = shinscan_image::remove_stains(img, dpi);
-            }
-            if opts.clean {
-                // Faint print on the glass is faded ink (a feeder's faint page is more likely
-                // the back of a sheet, which is warned about instead).
-                r.faded = r.ink == shinscan_image::Ink::FaintOnly && !opts.fed;
-                r.cleaned = shinscan_image::clean_document_at(img, r.faded, opts.strength).is_some();
-            }
-            if opts.despeckle {
-                r.specks = shinscan_image::remove_specks_at(img, dpi, opts.strength);
-            }
-            if opts.grayscale {
-                for pixel in img.data.chunks_exact_mut(4) {
-                    let gray = (54 * pixel[0] as u32 + 183 * pixel[1] as u32 + 19 * pixel[2] as u32 + 128) / 256;
-                    pixel[..3].fill(gray as u16);
-                }
-            }
-            if r.cleaned && opts.profile.receipt() {
-                shinscan_image::deepen_receipt(img, opts.strength);
-            }
-            if let Some(paper) = opts.paper {
-                r.placed = Some(if fitted {
-                    shinscan_image::document::place_fitted(img, dpi, paper)
-                } else {
-                    shinscan_image::place_on_paper_fed(img, dpi, paper, item, opts.fed)
-                });
-            } else if opts.center {
-                r.moved = shinscan_image::center_content(img, dpi);
-            }
+            let (out, r) = render_page(img, None, Some(opts), 0, dpi);
+            *img = out;
             r
         })
         .collect()
+}
+
+fn fix_item(img: &mut Image16, opts: PageOptions, dpi: f32, separate_item: bool) -> (PageResult, bool, Option<[usize; 4]>) {
+    let mut r = PageResult::default();
+    r.ink = shinscan_image::ink(img);
+    if let Some((_, h_mm)) = opts.paper.filter(|_| opts.fed) {
+        trim_padding(img, (h_mm / 25.4 * dpi).round() as u32);
+    }
+    let (fit, outlined) = shinscan_image::fit_scan(img, dpi, opts);
+    let guided = opts.crop && !opts.fed && opts.profile != shinscan_image::ItemProfile::Automatic;
+    r.matched_profile = guided.then_some(outlined);
+    if !fit.is_noop(img) {
+        *img = shinscan_image::straighten(img, &fit);
+    }
+    r.fit = Some(fit);
+    // A small item's edges are measured before cleaning whitens their faint shadows.
+    let fitted = separate_item || outlined;
+    let item = opts.paper.filter(|_| !fitted).and_then(|_| shinscan_image::find_item(img, dpi)).map(|i| i.rect);
+    if opts.stains {
+        r.stains = shinscan_image::remove_stains(img, dpi);
+    }
+    if opts.clean && opts.profile != shinscan_image::ItemProfile::Card {
+        shinscan_image::clean_borders(img, dpi);
+    }
+    if opts.clean {
+        // Faint print on the glass is faded ink (a feeder's faint page is more likely
+        // the back of a sheet, which is warned about instead).
+        r.faded = r.ink == shinscan_image::Ink::FaintOnly && !opts.fed;
+        r.cleaned = shinscan_image::clean_document_at(img, r.faded, opts.strength).is_some();
+    }
+    if opts.despeckle {
+        r.specks = shinscan_image::remove_specks_at(img, dpi, opts.strength);
+    }
+    if opts.grayscale {
+        for pixel in img.data.chunks_exact_mut(4) {
+            let gray = (54 * pixel[0] as u32 + 183 * pixel[1] as u32 + 19 * pixel[2] as u32 + 128) / 256;
+            pixel[..3].fill(gray as u16);
+        }
+    }
+    if r.cleaned && opts.profile.receipt() {
+        shinscan_image::deepen_receipt(img, opts.strength);
+    }
+    (r, fitted, item)
 }
 
 /// Where and how scans are written.
@@ -461,13 +567,16 @@ fn write_original(img: &Image16, bits: u8, dpi: f32, plan: &SavePlan) -> Result<
     Ok((path, stem))
 }
 
-/// One page to export: the rendered page, its tone, and its resolution.
+/// One page to export: the rendered page, its tone, resolution, and optional PDF sheet frame.
 pub struct ExportPage {
     pub image: Arc<Image16>,
     /// Crop by hand, cut here on the worker.
     pub crop: Option<shinscan_image::CropRect>,
     pub tone: Tone,
     pub dpi: f32,
+    /// When `SheetMode::Embed` is active, places the cropped image inside a PDF `/MediaBox`
+    /// without baking white border pixels into the image XObject.
+    pub sheet: Option<shinscan_image::PdfSheet>,
 }
 
 /// Format of an export.
@@ -489,12 +598,16 @@ fn write_export(pages: &[ExportPage], path: &Path, format: usize, info: &[(Strin
     let path = path.with_extension(ext);
     let cut: Vec<ExportPage> = pages
         .iter()
-        .map(|p| ExportPage { image: p.crop.map_or_else(|| p.image.clone(), |c| Arc::new(shinscan_image::crop_fraction(&p.image, c))), crop: None, tone: p.tone, dpi: p.dpi })
+        .map(|p| ExportPage { image: p.crop.map_or_else(|| p.image.clone(), |c| Arc::new(shinscan_image::crop_fraction(&p.image, c))), crop: None, tone: p.tone, dpi: p.dpi, sheet: p.sheet })
         .collect();
     let pages = &cut[..];
     if format == 0 {
         let developed: Vec<Vec<u16>> = pages.iter().map(|p| develop_rgb16(&p.image, &p.tone)).collect();
-        let pdf: Vec<shinscan_image::PdfPage> = pages.iter().zip(&developed).map(|(p, d)| shinscan_image::PdfPage { width: p.image.width, height: p.image.height, rgb16: d, dpi: p.dpi }).collect();
+        let pdf: Vec<shinscan_image::PdfPage> = pages
+            .iter()
+            .zip(&developed)
+            .map(|(p, d)| shinscan_image::PdfPage { width: p.image.width, height: p.image.height, rgb16: d, dpi: p.dpi, sheet: p.sheet })
+            .collect();
         let info: Vec<(&str, &str)> = info.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         shinscan_image::save_pdf_pages_with_info(&path, &pdf, &info)?;
         return Ok(vec![path]);
@@ -565,7 +678,7 @@ mod tests {
     fn exports_cut_the_hand_crop() {
         let img = Arc::new(Image16 { width: 200, height: 100, data: vec![40_000; 200 * 100 * 4], srgb: false });
         let dir = std::env::temp_dir().join(format!("shinscan-crop-{}", std::process::id()));
-        let page = super::ExportPage { image: img.clone(), crop: Some([0.25, 0.1, 0.75, 0.9]), tone: shinscan_image::Tone::default(), dpi: 300.0 };
+        let page = super::ExportPage { image: img.clone(), crop: Some([0.25, 0.1, 0.75, 0.9]), tone: shinscan_image::Tone::default(), dpi: 300.0, sheet: None };
         let files = super::write_export(&[page], &dir.join("cut.png"), 2, &[]).unwrap();
         let d = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&files[0]).unwrap()));
         let info = d.read_info().unwrap();
@@ -597,7 +710,7 @@ mod tests {
         let tone = shinscan_image::Tone { invert: false, ..Default::default() };
         let mut copy = original.clone();
         shinscan_image::clean_document(&mut copy);
-        let pages = || vec![super::ExportPage { image: Arc::new(copy.clone()), crop: None, tone, dpi: 150.0 }, super::ExportPage { image: Arc::new(original.clone()), crop: None, tone, dpi: 150.0 }];
+        let pages = || vec![super::ExportPage { image: Arc::new(copy.clone()), crop: None, tone, dpi: 150.0, sheet: None }, super::ExportPage { image: Arc::new(original.clone()), crop: None, tone, dpi: 150.0, sheet: None }];
         let pdf = super::write_export(&pages(), &dir.join(format!("{stem}.pdf")), 0, &[]).unwrap();
         let bytes = std::fs::read(&pdf[0]).unwrap();
         assert!(String::from_utf8_lossy(&bytes).contains("/Count 2"), "one PDF with both pages");
@@ -622,9 +735,10 @@ mod tests {
         eprintln!("Receipt {:?} {:?}", result.fit, receipt.size());
         assert_eq!(result.matched_profile, Some(true));
         assert!(receipt.data.chunks_exact(4).all(|p| p[0] == p[1] && p[1] == p[2]));
-        // The three switches in Crop and rotate must work without selecting a type.
+        // Blended sheet mode bakes the receipt into a 2480 × 3508 A4 raster.
         let automatic = shinscan_image::PageOptions {
-            straighten: true, crop: true, upright: true, paper: Some((210., 297.)), ..Default::default()
+            straighten: true, crop: true, upright: true, paper: Some((210., 297.)),
+            sheet_mode: shinscan_image::SheetMode::Blend, ..Default::default()
         };
         let (sheet, automatic_result) = super::render_page(&img, None, Some(automatic), 0, 300.0);
         let residual = shinscan_image::find_page_with(&sheet, automatic).measured_deg;
@@ -632,7 +746,7 @@ mod tests {
         assert_eq!(sheet.size(), (2480, 3508));
         assert_eq!(automatic_result.fit, result.fit);
         assert!(residual.abs() < 0.2);
-        let framed = shinscan_image::PageOptions { paper: Some((210., 297.)), ..opts };
+        let framed = shinscan_image::PageOptions { paper: Some((210., 297.)), sheet_mode: shinscan_image::SheetMode::Blend, ..opts };
         let (a4, result) = super::render_page(&img, None, Some(framed), 0, 300.0);
         assert_eq!(a4.size(), (2480, 3508));
         assert!(matches!(result.placed, Some(shinscan_image::Placement::Placed { .. })));
@@ -686,7 +800,7 @@ mod tests {
                 let want: Vec<Option<u8>> = (1..4u8).map(|q| Some((b.turns + 4 - q) % 4)).collect();
                 eprintln!("    turned 1..3: got {got:?} want {want:?} {}", if got == want { "OK" } else { "MISMATCH" });
             }
-            pages.push(super::ExportPage { image: std::sync::Arc::new(img.pop().unwrap()), crop: None, tone: shinscan_image::Tone { invert: false, ..Default::default() }, dpi: 300.0 });
+            pages.push(super::ExportPage { image: std::sync::Arc::new(img.pop().unwrap()), crop: None, tone: shinscan_image::Tone { invert: false, ..Default::default() }, dpi: 300.0, sheet: None });
         }
         let out = super::write_export(&pages, &dir.join("rerender.pdf"), 0, &[]).unwrap();
         eprintln!("wrote {out:?}");
@@ -748,5 +862,43 @@ mod tests {
         std::fs::write(dir.join("photo.tif"), b"").unwrap();
         assert_eq!(super::next_stem(&dir, "photo"), "photo-2");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn turned_receipt_lands_upright_on_portrait_a4_in_blend_mode() {
+        // A sideways 100×60 mm receipt at 100 dpi (394×236 px) turned 90° clockwise becomes 236×394 px (60×100 mm).
+        // When placed on A4 with Blend mode, rotation must happen BEFORE placement so the sheet stays portrait A4.
+        let dpi = 100.0;
+        let receipt = Image16 { width: 394, height: 236, data: vec![40000; (394 * 236 * 4) as usize], srgb: true };
+        let opts = shinscan_image::PageOptions {
+            paper: Some((210.0, 297.0)),
+            sheet_mode: shinscan_image::SheetMode::Blend,
+            sheet_orientation: shinscan_image::SheetOrientation::Auto,
+            sheet_align: shinscan_image::SheetAlign::Center,
+            ..shinscan_image::PageOptions::default()
+        };
+        let region = shinscan_image::Item { center: [197.0, 118.0], size: [394.0, 236.0], angle_deg: 0.0 };
+        let (out, res) = super::render_page(&receipt, Some(region), Some(opts), 1, dpi);
+        let a4_w = (210.0 / 25.4 * dpi).round() as u32;
+        let a4_h = (297.0 / 25.4 * dpi).round() as u32;
+        assert_eq!((out.width, out.height), (a4_w, a4_h), "turned receipt must sit upright on portrait A4, not rotate A4 into landscape");
+        assert!(matches!(res.placed, Some(shinscan_image::Placement::Placed { .. })));
+    }
+
+    #[test]
+    fn embed_mode_preserves_item_pixel_bounds_inside_a4_sheet() {
+        let dpi = 100.0;
+        let receipt = Image16 { width: 236, height: 394, data: vec![40000; (236 * 394 * 4) as usize], srgb: true };
+        let opts = shinscan_image::PageOptions {
+            paper: Some((210.0, 297.0)),
+            sheet_mode: shinscan_image::SheetMode::Embed,
+            sheet_orientation: shinscan_image::SheetOrientation::Portrait,
+            sheet_align: shinscan_image::SheetAlign::Center,
+            ..shinscan_image::PageOptions::default()
+        };
+        let region = shinscan_image::Item { center: [118.0, 197.0], size: [236.0, 394.0], angle_deg: 0.0 };
+        let (out, res) = super::render_page(&receipt, Some(region), Some(opts), 0, dpi);
+        assert_eq!((out.width, out.height), (236, 394), "Embed mode must preserve exact item pixel dimensions");
+        assert!(matches!(res.placed, Some(shinscan_image::Placement::Placed { .. })));
     }
 }

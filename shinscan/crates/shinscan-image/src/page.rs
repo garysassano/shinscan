@@ -136,6 +136,64 @@ fn longest_run(cells: impl Iterator<Item = bool>, gap: usize) -> usize {
     best
 }
 
+/// How an item placed on a sheet (e.g. a receipt on A4) is stored and exported.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub enum SheetMode {
+    /// PDF page MediaBox is the chosen sheet while the embedded image keeps the
+    /// item's exact cropped pixel boundaries at 1:1 physical size.
+    #[default]
+    Embed,
+    /// Rasterizes and blends the item seamlessly onto a solid white sheet buffer.
+    Blend,
+}
+
+/// Orientation of the output sheet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub enum SheetOrientation {
+    #[default]
+    Auto,
+    Portrait,
+    Landscape,
+}
+
+/// Where a smaller item sits on the output sheet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub enum SheetAlign {
+    #[default]
+    Center,
+    TopCenter,
+    TopLeft,
+}
+
+/// Resolves the output sheet dimensions (width, height in mm) for `orientation` and `item_mm`.
+pub fn resolve_sheet_mm(paper: (f32, f32), orientation: SheetOrientation, item_mm: (f32, f32)) -> (f32, f32) {
+    let (short, long) = (paper.0.min(paper.1), paper.0.max(paper.1));
+    match orientation {
+        SheetOrientation::Portrait => (short, long),
+        SheetOrientation::Landscape => (long, short),
+        SheetOrientation::Auto => {
+            // Portrait unless the item cannot fit in portrait and fits in landscape.
+            if item_mm.0 > short + 0.5 && item_mm.0 <= long + 0.5 && item_mm.1 <= short + 0.5 {
+                (long, short)
+            } else {
+                (short, long)
+            }
+        }
+    }
+}
+
+/// Top-left offset (in mm) of an `item_mm` rectangle placed inside `sheet_mm` according to `align`.
+pub fn sheet_offset_mm(sheet_mm: (f32, f32), item_mm: (f32, f32), align: SheetAlign) -> (f32, f32) {
+    let rem_x = (sheet_mm.0 - item_mm.0).max(0.0);
+    let rem_y = (sheet_mm.1 - item_mm.1).max(0.0);
+    let margin = 10.0_f32;
+    match align {
+        SheetAlign::Center => (rem_x * 0.5, rem_y * 0.5),
+        SheetAlign::TopCenter => (rem_x * 0.5, margin.min(rem_y * 0.5)),
+        SheetAlign::TopLeft => (margin.min(rem_x * 0.5), margin.min(rem_y * 0.5)),
+    }
+}
+
 /// What to fix: either part can be turned off.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[derive(serde::Serialize)]
@@ -145,9 +203,14 @@ pub struct PageOptions {
     pub grayscale: bool,
     pub straighten: bool,
     pub crop: bool,
-    /// Place the page at actual size, centred on paper of this size in mm (e.g. a receipt on
-    /// A4); see [`crate::place_on_paper`].
+    /// Place the page at actual size on paper of this size in mm (e.g. a receipt on A4).
     pub paper: Option<(f32, f32)>,
+    /// Embed the cropped item inside the PDF sheet or blend it onto a white sheet buffer.
+    pub sheet_mode: SheetMode,
+    /// Auto, Portrait, or Landscape sheet orientation.
+    pub sheet_orientation: SheetOrientation,
+    /// Where a smaller item sits on the sheet.
+    pub sheet_align: SheetAlign,
     /// Remove muted warm stains: staple rust, foxing ([`crate::remove_stains`]).
     pub stains: bool,
     /// Whiten small isolated marks (dust, specks) ([`crate::remove_specks`]).
@@ -310,7 +373,9 @@ pub(crate) fn find_page_at(img: &Image16, opts: PageOptions, local_angle: Option
 
 /// Rotates by `-angle` about the image centre and cuts out `crop`. Without rotation it is an
 /// exact pixel copy (lossless). With rotation it resamples with Catmull-Rom, which keeps text
-/// edges much crisper than bilinear; beyond the scan the nearest edge pixel is repeated.
+/// edges much crisper than bilinear, and fills empty corner wedges beyond the source bounds
+/// seamlessly with the page's clean paper color (or edge-clamped pixels on dark photos/film)
+/// instead of smearing dark scanner borders into the corners.
 pub fn straighten(img: &Image16, fit: &PageFit) -> Image16 {
     let (fw, fh) = (img.width as usize, img.height as usize);
     let [x0, y0, x1, y1] = fit.crop.map(|v| v.round());
@@ -324,6 +389,7 @@ pub fn straighten(img: &Image16, fit: &PageFit) -> Image16 {
         });
         return Image16 { width: w as u32, height: h as u32, data, srgb: img.srgb };
     }
+    let fill_paper = (crate::document::paper_level(img) >= 0.55).then(|| crate::document::paper_rgb(img));
     let (cx, cy) = (fw as f32 / 2.0, fh as f32 / 2.0);
     let (s, c) = fit.angle_deg.to_radians().sin_cos();
     // Catmull-Rom weights for the four taps around a fractional position.
@@ -331,11 +397,23 @@ pub fn straighten(img: &Image16, fit: &PageFit) -> Image16 {
         let (t2, t3) = (t * t, t * t * t);
         [(-t3 + 2.0 * t2 - t) / 2.0, (3.0 * t3 - 5.0 * t2 + 2.0) / 2.0, (-3.0 * t3 + 4.0 * t2 + t) / 2.0, (t3 - t2) / 2.0]
     };
+    let (fw_f, fh_f) = (fw as f32 - 1.0, fh as f32 - 1.0);
     data.par_chunks_mut(w * 4).enumerate().for_each(|(v, row)| {
         for u in 0..w {
             // Straightened-frame point → scan point (inverse of the forward rotation).
             let (du, dv) = (x0 + u as f32 + 0.5 - cx, y0 + v as f32 + 0.5 - cy);
             let (x, y) = (cx + du * c - dv * s - 0.5, cy + du * s + dv * c - 0.5);
+            // Distance inside the valid source scan (negative when in a rotated empty corner wedge).
+            let inset = x.min(y).min(fw_f - x).min(fh_f - y);
+            if let Some(fill) = fill_paper {
+                if inset <= 0.0 {
+                    row[u * 4] = fill[0];
+                    row[u * 4 + 1] = fill[1];
+                    row[u * 4 + 2] = fill[2];
+                    row[u * 4 + 3] = 65535;
+                    continue;
+                }
+            }
             let (xi, yi) = (x.floor() as isize, y.floor() as isize);
             let (wx, wy) = (weights(x - xi as f32), weights(y - yi as f32));
             let mut acc = [0f32; 4];
@@ -347,6 +425,15 @@ pub fn straighten(img: &Image16, fit: &PageFit) -> Image16 {
                     let k = wxi * wyj;
                     for ch in 0..4 {
                         acc[ch] += p[ch] as f32 * k;
+                    }
+                }
+            }
+            if let Some(fill) = fill_paper {
+                if inset < 1.5 {
+                    let t = (inset / 1.5).clamp(0.0, 1.0);
+                    let smooth = t * t * (3.0 - 2.0 * t);
+                    for ch in 0..3 {
+                        acc[ch] = acc[ch] * smooth + fill[ch] as f32 * (1.0 - smooth);
                     }
                 }
             }

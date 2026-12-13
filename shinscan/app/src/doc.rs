@@ -8,9 +8,9 @@ use std::sync::Arc;
 use rune::Tx;
 use shinscan_devices::{ScanRequest, Source};
 use shinscan_image::{Image16, PageOptions, Tone, View};
-use shinscan_settings::Value;
 
-use crate::{Busy, State, jobs, options, tone_for};
+use crate::page_state::{CanvasTool, CompareMode, PageField, Selection};
+use crate::{Busy, State, jobs, tone_for};
 
 /// One page of the document (or the preview, which is shown like a page but never exported).
 pub struct Page {
@@ -27,7 +27,7 @@ pub struct Page {
     pub(crate) opts: Option<PageOptions>,
     pub(crate) kind: crate::identify::Kind,
     /// Settings deliberately changed by the user, independent of type defaults.
-    pub(crate) manual: std::collections::BTreeSet<String>,
+    pub(crate) manual: std::collections::BTreeSet<PageField>,
     pub(crate) pending: bool,
     pub(crate) outline_uncertain: bool,
     /// Quarter turns clockwise.
@@ -52,6 +52,14 @@ pub struct Page {
     /// Measurements belong to the displayed render until its replacement arrives.
     pub(crate) placement: Option<((f32, f32), shinscan_image::Placement)>,
     pub(crate) angle: Option<f32>,
+    /// Detected document boundary on the full flatbed glass (fractions `[l, t, r, b]`).
+    pub(crate) detected_rect: Option<[f32; 4]>,
+    /// Fast heuristic suggestion for document type (shown in Identify / auto-applied on live scans).
+    pub(crate) suggested_kind: Option<crate::identify::Kind>,
+    /// Live scanner captures auto-apply `suggested_kind` once on first render.
+    pub(crate) auto_identify: bool,
+    /// True when the active `kind` was chosen automatically (cleared on any manual type choice).
+    pub(crate) auto_detected: bool,
     /// Which connection failed over, if any.
     pub(crate) failover: String,
     /// The saved original, when kept.
@@ -68,6 +76,8 @@ impl Page {
         self.pending = false;
         self.placement = self.opts.and_then(|o| o.paper).zip(result.placed);
         self.angle = result.fit.map(|fit| fit.angle_deg);
+        self.detected_rect = result.detected_rect;
+        self.suggested_kind = result.suggested_kind;
         self.outline_uncertain = result.matched_profile == Some(false);
         self.note = crate::fit_note(result).unwrap_or_default();
         self.auto_turns = result.upright;
@@ -75,6 +85,11 @@ impl Page {
 
     pub fn film(&self) -> bool {
         self.req.source == Source::Film
+    }
+
+    /// The page's active processing options, or an all-off baseline for its source/type.
+    pub fn effective_opts(&self) -> PageOptions {
+        self.opts.unwrap_or_else(|| crate::page_state::blank_options(self.req.source, self.kind.profile()))
     }
 }
 
@@ -151,18 +166,41 @@ pub fn new_page_shared(s: &mut State, original: Arc<Image16>, req: ScanRequest, 
         auto_turns: 0,
         placement: None,
         angle: None,
+        detected_rect: None,
+        suggested_kind: None,
+        auto_identify: false,
+        auto_detected: false,
         failover: String::new(),
         original_file: None,
         rev: 0,
     }
 }
 
+pub fn on_preview(s: &State) -> bool {
+    s.selection == Selection::Preview && s.preview.is_some()
+}
+
+pub fn selected_index(s: &State) -> Option<usize> {
+    match s.selection {
+        Selection::Page(id) => s.pages.iter().position(|p| p.id == id),
+        Selection::None | Selection::Preview => None,
+    }
+}
+
 pub fn shown(s: &State) -> Option<&Page> {
-    if s.on_preview { s.preview.as_ref() } else { s.sel.and_then(|i| s.pages.get(i)) }
+    match s.selection {
+        Selection::Preview => s.preview.as_ref(),
+        Selection::Page(id) => s.pages.iter().find(|p| p.id == id),
+        Selection::None => None,
+    }
 }
 
 pub fn shown_mut(s: &mut State) -> Option<&mut Page> {
-    if s.on_preview { s.preview.as_mut() } else { s.sel.and_then(|i| s.pages.get_mut(i)) }
+    match s.selection {
+        Selection::Preview => s.preview.as_mut(),
+        Selection::Page(id) => s.pages.iter_mut().find(|p| p.id == id),
+        Selection::None => None,
+    }
 }
 
 pub fn find_mut(s: &mut State, id: u64) -> Option<&mut Page> {
@@ -194,63 +232,36 @@ pub fn render_now(s: &mut State, id: u64) {
 
 /// Shows page `i` of the document.
 pub fn select(s: &mut State, i: usize) {
-    crate::page_state::commit(s);
-    if i >= s.pages.len() {
+    let Some(id) = s.pages.get(i).map(|p| p.id) else {
+        return;
+    };
+    select_id(s, id);
+}
+
+/// Shows page `id` of the document.
+pub fn select_id(s: &mut State, id: u64) {
+    if !s.pages.iter().any(|p| p.id == id) {
         return;
     }
-    crate::crop::commit(s);
-    s.sel = Some(i);
-    s.on_preview = false;
-    load_recipe(s);
+    crate::page_state::set_tool(s, CanvasTool::Move);
+    crate::page_state::close_page_overlays(s);
+    s.selection = Selection::Page(id);
+    s.compare = CompareMode::Off;
+    s.reveal_page = true;
     refresh_image(s, true);
 }
 
 /// Shows the preview.
 pub fn show_preview(s: &mut State) {
-    crate::page_state::commit(s);
     if s.preview.is_none() {
         return;
     }
-    s.on_preview = true;
-    load_recipe(s);
-    refresh_image(s, true);
-}
-
-/// The panels show the shown page's recipe.
-pub(crate) fn load_recipe(s: &mut State) {
-    s.picker = None;
-    s.multi_items = None;
-    crate::brush::end(s);
-    s.size_gallery = false;
-    s.custom_size = None;
-    s.edit_owner = shown(s).map(|p| p.id);
-    let Some(p) = shown(s) else { return };
-    let (tone, opts, film) = (p.tone, p.opts, p.film());
+    crate::page_state::set_tool(s, CanvasTool::Move);
+    crate::page_state::close_page_overlays(s);
+    s.selection = Selection::Preview;
+    s.compare = CompareMode::Off;
     s.reveal_page = true;
-    s.tone = tone;
-    s.before = false;
-    let filters = opts.map(|o| o.filters).unwrap_or_default();
-    s.edits.set(options::GRAIN, Value::Choice(filters.grain as usize));
-    s.edits.set(options::SHARPEN, Value::Choice(filters.sharpen as usize));
-    if !film {
-        let o = opts.unwrap_or(PageOptions { straighten: false, crop: false, stains: false, despeckle: false, clean: false, center: false, paper: None, fed: false, upright: false, ..Default::default() });
-        let panel = &mut s.edits;
-        for (id, v) in [(options::STRAIGHTEN, o.straighten), (options::CROP, o.crop), (options::STAINS, o.stains), (options::SPECKS, o.despeckle), (options::CLEAN, o.clean), (options::CENTER, o.center)] {
-            panel.set(id, Value::Bool(v));
-        }
-        panel.set(options::GRAY, Value::Bool(o.grayscale));
-        options::set_paper(panel, o.paper);
-        panel.set(options::UPRIGHT, Value::Bool(o.upright));
-        panel.set(options::DESCREEN, Value::Bool(filters.descreen));
-        let strength = match o.strength {
-            shinscan_image::Strength::Gentle => 0,
-            shinscan_image::Strength::Normal => 1,
-            shinscan_image::Strength::Strong => 2,
-        };
-        panel.set(options::STRENGTH, Value::Choice(strength));
-    }
-    // Loading a recipe is not an edit.
-    s.edits.take_changes();
+    refresh_image(s, true);
 }
 
 /// Puts the shown page on the canvas (its rendered copy, or the original for Before);
@@ -258,33 +269,39 @@ pub(crate) fn load_recipe(s: &mut State) {
 pub fn refresh_image(s: &mut State, refit: bool) {
     crate::area_hint::prepare(s);
     let count = s.pages.len();
-    let index = s.sel;
-    let on_preview = s.on_preview;
-    let before = s.before;
+    let index = selected_index(s);
+    let on_preview = on_preview(s);
+    let compare = s.compare;
+    let flip_before = compare == CompareMode::Flip;
+    let cropping = matches!(s.tool, CanvasTool::Crop(_));
     let Some(p) = shown(s) else {
-        crate::brush::end(s);
-        s.edit_owner = None;
-        s.custom_size = None;
-        s.size_gallery = false;
-        s.picker = None;
-        s.before = false;
+        crate::page_state::set_tool(s, CanvasTool::Move);
+        crate::page_state::close_page_overlays(s);
+        s.selection = Selection::None;
+        s.compare = CompareMode::Off;
         s.image = None;
         s.image_rev += 1;
+        s.before_image = None;
+        s.before_rev += 1;
+        s.embed_sheet = None;
         return;
     };
-    // While cropping, the whole page shows under the box. On the preview, the glass as scanned
-    // shows while the scan area is drawn, and the area alone once set.
     let area = if on_preview { crate::crop::area_for(s, p.req.source) } else { None };
     let items = crate::multi::reviewing(s);
     let hinted = on_preview && area.is_none() && s.area_hint.is_some_and(|(id, h)| id == p.id && h.is_some());
     let glass = items || hinted;
-    let img = if before && p.region.is_some() {
-        Some(Arc::new(shinscan_image::cut_item(&p.original, p.region.as_ref().unwrap())))
-    } else if before || glass || (on_preview && s.crop_edit.is_some()) {
+    let raw_img = if p.region.is_some() {
+        Arc::new(shinscan_image::cut_item(&p.original, p.region.as_ref().unwrap()))
+    } else {
+        p.original.clone()
+    };
+    let img = if flip_before {
+        Some(raw_img.clone())
+    } else if glass || (on_preview && cropping) {
         Some(p.original.clone())
     } else if let Some(a) = area {
         Some(Arc::new(shinscan_image::crop_fraction(&p.original, a.frac)))
-    } else if let (Some(c), None, Some(r)) = (p.crop, &s.crop_edit, p.image()) {
+    } else if let (Some(c), false, Some(r)) = (p.crop, cropping, p.image()) {
         Some(Arc::new(shinscan_image::crop_fraction(&r, c)))
     } else {
         p.image()
@@ -303,31 +320,64 @@ pub fn refresh_image(s: &mut State, refit: bool) {
     };
     let what = if on_preview { "Preview".to_owned() } else { format!("Page {} of {count}", index.map_or(0, |i| i + 1)) };
     let src = if p.name.is_empty() { String::new() } else { format!(" · {}", p.name) };
-    s.status = match &img {
-        Some(i) => format!("{what} · {}×{} at {} dpi ({:.1} MP){src}{}{}", i.width, i.height, p.req.resolution, i.megapixels(), p.failover, if before { " · before adjustments" } else if glass { "" } else { &p.note }) + &cropped,
+    let compare_note = match compare {
+        CompareMode::Flip => " · original (before adjustments)",
+        CompareMode::Split => " · split comparison",
+        CompareMode::SideBySide => " · side-by-side comparison",
+        CompareMode::Off => "",
+    };
+    // Embed-sheet live canvas layout is active whenever not flipping to raw, cropping, or reviewing items.
+    let next_embed = if !flip_before && !cropping && !glass && !on_preview {
+        crate::page_state::embed_sheet_px(p)
+    } else {
+        None
+    };
+    let status = match &img {
+        Some(i) => format!("{what} · {}×{} at {} dpi ({:.1} MP){src}{}{}", i.width, i.height, p.req.resolution, i.megapixels(), p.failover, if !compare_note.is_empty() { compare_note } else if glass { "" } else { &p.note }) + &cropped,
         None => format!("{what} · preparing…"),
     };
-    let same = s.image.as_ref().zip(img.as_ref()).is_some_and(|(a, b)| a.size() == b.size());
+    s.status = status;
+    let same_extent = s.image.as_ref().zip(img.as_ref()).is_some_and(|(a, b)| a.size() == b.size()) && s.embed_sheet == next_embed;
+    s.embed_sheet = next_embed;
     s.live_size = None;
     s.image = img;
     s.image_rev += 1;
-    if refit || !same {
+    if matches!(compare, CompareMode::Split | CompareMode::SideBySide) {
+        let same_before = s.before_image.as_ref().is_some_and(|b| Arc::ptr_eq(b, &raw_img));
+        if !same_before {
+            s.before_image = Some(raw_img);
+            s.before_rev += 1;
+        }
+    } else if s.before_image.is_some() {
+        s.before_image = None;
+        s.before_rev += 1;
+    }
+    if refit || !same_extent {
         s.view = View::default();
     }
 }
 
 pub fn delete_selected(s: &mut State) {
-    crate::page_state::commit(s);
-    if s.on_preview {
-        s.preview = None;
-        s.on_preview = false;
-    } else if let Some(i) = s.sel {
-        if i < s.pages.len() {
-            s.pages.remove(i);
+    crate::page_state::set_tool(s, CanvasTool::Move);
+    let fallback_index = match s.selection {
+        Selection::Preview => {
+            s.preview = None;
+            s.selection = Selection::None;
+            (!s.pages.is_empty()).then_some(0)
         }
-    }
-    s.sel = if s.pages.is_empty() { None } else { Some(s.sel.unwrap_or(0).min(s.pages.len() - 1)) };
-    match (s.sel, s.preview.is_some()) {
+        Selection::Page(id) => {
+            if let Some(i) = s.pages.iter().position(|p| p.id == id) {
+                s.pages.remove(i);
+                s.selection = Selection::None;
+                (!s.pages.is_empty()).then_some(i.min(s.pages.len() - 1))
+            } else {
+                s.selection = Selection::None;
+                (!s.pages.is_empty()).then_some(0)
+            }
+        }
+        Selection::None => return,
+    };
+    match (fallback_index, s.preview.is_some()) {
         (Some(i), _) => select(s, i),
         (None, true) => show_preview(s),
         (None, false) => refresh_image(s, true),
@@ -338,16 +388,11 @@ pub fn delete_selected(s: &mut State) {
 /// the shown page shown where it can.
 pub fn remove_page(s: &mut State, id: u64) {
     let Some(i) = s.pages.iter().position(|p| p.id == id) else { return };
-    let shown = !s.on_preview && s.sel == Some(i);
+    let was_shown = s.selection == Selection::Page(id);
     s.pages.remove(i);
-    s.sel = match s.sel {
-        _ if s.pages.is_empty() => None,
-        Some(j) if j > i => Some(j - 1),
-        Some(j) => Some(j.min(s.pages.len() - 1)),
-        None => None,
-    };
-    if shown {
-        match (s.sel, s.preview.is_some()) {
+    if was_shown {
+        s.selection = Selection::None;
+        match ((!s.pages.is_empty()).then_some(i.min(s.pages.len().saturating_sub(1))), s.preview.is_some()) {
             (Some(j), _) => select(s, j),
             (None, true) => show_preview(s),
             (None, false) => refresh_image(s, true),
@@ -357,13 +402,12 @@ pub fn remove_page(s: &mut State, id: u64) {
 
 /// Moves the selected page `delta` places (−1 up, +1 down).
 pub fn move_selected(s: &mut State, delta: i32) {
-    let Some(i) = s.sel.filter(|_| !s.on_preview) else { return };
+    let Some(i) = selected_index(s) else { return };
     let j = i as i32 + delta;
     if j < 0 || j as usize >= s.pages.len() {
         return;
     }
     s.pages.swap(i, j as usize);
-    s.sel = Some(j as usize);
     s.reveal_page = true;
     refresh_image(s, false);
 }
@@ -372,8 +416,8 @@ pub fn move_selected(s: &mut State, delta: i32) {
 /// original scan (never duplicated in memory or on disk) and starts with the same recipe, which
 /// is then its own: e.g. one copy in colour, one in black and white, or a page twice in a PDF.
 pub fn duplicate_selected(s: &mut State) {
-    crate::page_state::commit(s);
-    let Some(i) = s.sel.filter(|&i| !s.on_preview && i < s.pages.len()) else { return };
+    crate::page_state::set_tool(s, CanvasTool::Move);
+    let Some(i) = selected_index(s) else { return };
     s.next_id += 1;
     let p = &s.pages[i];
     let copy = Page {
@@ -401,6 +445,10 @@ pub fn duplicate_selected(s: &mut State) {
         auto_turns: p.auto_turns,
         placement: p.placement,
         angle: p.angle,
+        detected_rect: p.detected_rect,
+        suggested_kind: p.suggested_kind,
+        auto_identify: false,
+        auto_detected: p.auto_detected,
         failover: p.failover.clone(),
         original_file: p.original_file.clone(),
         rev: 0,
@@ -411,7 +459,7 @@ pub fn duplicate_selected(s: &mut State) {
     if !ready {
         render(s, id);
     }
-    select(s, i + 1);
+    select_id(s, id);
     s.status = format!("Page {} copied as page {}.", i + 1, i + 2);
 }
 
@@ -423,13 +471,7 @@ pub fn move_page(s: &mut State, from: usize, to: usize) {
     let p = s.pages.remove(from);
     s.pages.insert(to, p);
     s.reveal_page = true;
-    s.sel = s.sel.map(|j| match j {
-        j if j == from => to,
-        j if from < j && j <= to => j - 1,
-        j if to <= j && j < from => j + 1,
-        j => j,
-    });
-    if !s.on_preview {
+    if !on_preview(s) {
         refresh_image(s, false);
     }
     s.status = format!("Page {} moved to place {}.", from + 1, to + 1);
@@ -450,7 +492,7 @@ mod tests {
     }
 
     #[test]
-    fn page_selection_restores_all_paper_and_filter_controls_without_changing_capture_defaults() {
+    fn page_selection_preserves_independent_recipes_without_touching_capture_defaults() {
         let mut s = crate::initial_state();
         let original = sheet(&mut s);
         let mut copy = sheet(&mut s);
@@ -462,11 +504,9 @@ mod tests {
         });
         s.pages = vec![original, copy];
         for i in [0, 1, 0, 1] {
-            s.sel = Some(i);
-            load_recipe(&mut s);
-            assert_eq!(options::page_options(s.recipe(), Source::Flatbed), s.pages[i].opts);
+            select(&mut s, i);
+            assert_eq!(shown(&s).unwrap().opts, s.pages[i].opts);
             assert_eq!(sheet(&mut s).opts, defaults);
-            assert!(s.edits.take_changes().is_empty());
         }
     }
 
@@ -517,21 +557,17 @@ mod tests {
         let original = sheet(&mut s);
         let opts = original.opts;
         s.pages.push(original);
-        s.sel = Some(0);
-        load_recipe(&mut s);
-        s.panel.set(options::PAPER, Value::Choice(0));
-        s.panel.set(options::STRENGTH, Value::Choice(2));
+        select(&mut s, 0);
+        s.panel.set(crate::options::SKIP_BLANK, shinscan_settings::Value::Bool(true));
         crate::settle_settings(&mut s);
         assert_eq!(shown(&s).unwrap().opts, opts);
-        assert_eq!(options::page_options(s.recipe(), Source::Flatbed), opts);
         assert!(sheet(&mut s).opts.is_none());
     }
 }
 
 /// Turns the shown page by `quarters` × 90° (lossless; part of its recipe).
 pub fn rotate(s: &mut State, quarters: i32) {
-    crate::brush::end(s);
-    crate::crop::commit(s);
+    crate::page_state::set_tool(s, CanvasTool::Move);
     let Some(p) = shown_mut(s) else { return };
     p.turns = ((p.turns as i32 + quarters).rem_euclid(4)) as u8;
     p.crop = p.crop.map(|c| shinscan_image::turn_crop(c, quarters));
@@ -581,7 +617,7 @@ pub fn update_thumbs(s: &mut State) -> bool {
 
 /// Export: asks where, then writes every page (one PDF, or a TIFF / PNG per page).
 pub fn export(s: &mut State, tx: &mut Tx) {
-    crate::page_state::commit(s);
+    crate::page_state::set_tool(s, CanvasTool::Move);
     if s.busy != Busy::Idle {
         return;
     }
@@ -619,12 +655,22 @@ pub fn ask_where(s: &mut State, tx: &mut Tx) {
 
 /// Exports every page (all rendered) to `path` in `jobs::EXPORTS[format]`.
 pub fn export_to(s: &mut State, path: std::path::PathBuf, format: usize) {
-    crate::page_state::commit(s);
+    crate::page_state::set_tool(s, CanvasTool::Move);
     if s.pages.iter().any(|p| p.pending || p.rendered.is_none()) {
         s.status = "A page is still updating. Export when the preview is ready.".into();
         return;
     }
-    let pages = s.pages.iter().map(|p| jobs::ExportPage { image: p.image().unwrap(), crop: p.crop, tone: p.tone, dpi: p.dpi() }).collect();
+    let pages = s
+        .pages
+        .iter()
+        .map(|p| jobs::ExportPage {
+            image: p.image().unwrap(),
+            crop: p.crop,
+            tone: p.tone,
+            dpi: p.dpi(),
+            sheet: crate::page_state::pdf_sheet_for(p),
+        })
+        .collect();
     s.busy = Busy::Saving;
     s.status = format!("Exporting {} page{}…", s.pages.len(), if s.pages.len() == 1 { "" } else { "s" });
     jobs::export(pages, path, format, std::mem::take(&mut s.export_keep));

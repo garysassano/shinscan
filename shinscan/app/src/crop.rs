@@ -15,6 +15,7 @@ use rune_kit::{Button, ButtonVariant, Kit};
 use shinscan_devices::Source;
 use shinscan_image::{CropRect, View, crop_pixels};
 
+use crate::page_state::CanvasTool;
 use crate::{State, doc};
 
 /// The part of the glass to scan, set on the preview.
@@ -35,7 +36,7 @@ pub(crate) fn area_for(s: &State, source: Source) -> Option<ScanArea> {
 
 /// Whether the tool is setting the scan area (open on the preview).
 pub(crate) fn on_area(s: &State) -> bool {
-    s.on_preview
+    doc::on_preview(s)
 }
 
 const WHOLE: CropRect = [0.0, 0.0, 1.0, 1.0];
@@ -64,32 +65,50 @@ enum Grab {
     Edges([bool; 4]),
 }
 
-/// Opens the tool on the shown page.
-pub fn begin(s: &mut State) {
-    // Not over a scan coming in: the box would be on a page the live view then replaces.
+/// Opens the Crop tool on the shown page pre-populated with `rect`.
+pub fn begin_with(s: &mut State, rect: CropRect) {
     if matches!(s.busy, crate::Busy::Scanning { .. }) {
         return;
     }
     let Some(p) = doc::shown(s) else { return };
+    if !on_area(s) && p.rendered.is_none() {
+        return;
+    }
+    crate::page_state::set_tool(s, CanvasTool::Crop(CropEdit { rect, grab: Grab::None, start: rect, at: [0.0; 2] }));
+    doc::refresh_image(s, true);
+}
+
+/// Switches an auto-cropped flatbed page back to the full glass and opens the Crop tool
+/// pre-loaded with the detected document boundary so any edge can be widened or fine-tuned.
+pub fn adjust_on_full_glass(s: &mut State) {
+    let Some(p) = doc::shown(s) else { return };
+    let id = p.id;
+    let rect = p.detected_rect.unwrap_or(WHOLE);
+    if p.effective_opts().crop {
+        if let Some(pm) = doc::shown_mut(s) {
+            pm.crop = None;
+        }
+        s.pending_crop_edit = Some((id, rect));
+        crate::page_state::edit_page(s, crate::page_state::PageEdit::ToggleCrop);
+    } else {
+        begin_with(s, rect);
+    }
+}
+
+/// Opens the tool on the shown page.
+pub fn begin(s: &mut State) {
+    let Some(p) = doc::shown(s) else { return };
     let rect = if on_area(s) {
         area_for(s, p.req.source).map_or(WHOLE, |a| a.frac)
     } else {
-        if p.rendered.is_none() {
-            return;
-        }
         p.crop.unwrap_or(WHOLE)
     };
-    s.sampler = None;
-    s.brush = None;
-    s.redact = None;
-    s.before = false;
-    s.crop_edit = Some(CropEdit { rect, grab: Grab::None, start: rect, at: [0.0; 2] });
-    doc::refresh_image(s, true);
+    begin_with(s, rect);
 }
 
 /// Closes the tool, keeping the box (`keep`) or leaving the page as it was.
 pub fn finish(s: &mut State, keep: bool) {
-    let Some(e) = s.crop_edit.take() else { return };
+    let CanvasTool::Crop(e) = std::mem::replace(&mut s.tool, CanvasTool::Move) else { return };
     if keep && on_area(s) {
         let whole = e.rect.iter().zip(WHOLE).all(|(a, b)| (a - b).abs() < 1e-4);
         if let Some(p) = doc::shown(s) {
@@ -111,15 +130,8 @@ pub fn finish(s: &mut State, keep: bool) {
     doc::refresh_image(s, true);
 }
 
-/// Keeps the box when the page changes under the tool (another page shown, a scan arrives).
-pub fn commit(s: &mut State) {
-    if s.crop_edit.is_some() {
-        finish(s, true);
-    }
-}
-
 pub fn toggle(s: &mut State) {
-    if s.crop_edit.is_some() { finish(s, true) } else { begin(s) }
+    if matches!(s.tool, CanvasTool::Crop(_)) { finish(s, true) } else { begin(s) }
 }
 
 /// The view as drawn: before the first frame places it, the fit it will get.
@@ -145,9 +157,8 @@ fn to_page(s: &State, p: [f32; 2]) -> Option<[f32; 2]> {
 
 /// The canvas's drag while the tool is open.
 pub fn drag(s: &mut State, d: &Drag) {
-    let Some(e) = s.crop_edit else { return };
+    let CanvasTool::Crop(mut e) = s.tool else { return };
     let Some(f) = to_page(s, [d.x, d.y]) else { return };
-    let mut e = e;
     match d.phase {
         Phase::Down => {
             let (Some(a), Some(b)) = (to_screen(s, [e.rect[0], e.rect[1]]), to_screen(s, [e.rect[2], e.rect[3]])) else { return };
@@ -201,13 +212,13 @@ pub fn drag(s: &mut State, d: &Drag) {
             e.grab = Grab::None;
         }
     }
-    s.crop_edit = Some(e);
+    s.tool = CanvasTool::Crop(e);
 }
 
 /// The box over the page: the rest dimmed, edge and corner handles, thirds while dragging,
 /// and the size the crop will have.
 pub fn overlay(s: &State, k: &Kit) -> Option<El> {
-    let e = s.crop_edit?;
+    let CanvasTool::Crop(e) = s.tool else { return None };
     let a = to_screen(s, [e.rect[0], e.rect[1]])?;
     let b = to_screen(s, [e.rect[2], e.rect[3]])?;
     let (w, h) = (s.rect_px.0 / s.scale, s.rect_px.1 / s.scale);
@@ -279,7 +290,7 @@ pub fn overlay(s: &State, k: &Kit) -> Option<El> {
 /// Reset, Cancel and Done, floating at the top of the canvas while the tool is open.
 pub fn bar(s: &State, k: &Kit, available: f32) -> Option<El> {
     let narrow = available < crate::ui::sz(215.0);
-    s.crop_edit?;
+    if !matches!(s.tool, CanvasTool::Crop(_)) { return None; }
     let area = on_area(s);
     let (name, hint, reset, cancel, done) = if area {
         ("Scan area", "Draw the part of the glass to scan", "The whole glass", "Keep the area as it was (Esc)", "Scan only this area (Enter)")
@@ -304,7 +315,7 @@ pub fn bar(s: &State, k: &Kit, available: f32) -> Option<El> {
                     .help(hint)
                     .children((available >= crate::ui::sz(485.0)).then(|| text(hint).font(k.ty.text_small).color(k.c.text_muted).px(6.0)))
                     .child(Button::new("Reset").control_size(rune_kit::ControlSize::Small).variant(ButtonVariant::Ghost).help(reset).on_press(|s: &mut State| {
-                        if let Some(e) = &mut s.crop_edit {
+                        if let CanvasTool::Crop(e) = &mut s.tool {
                             e.rect = WHOLE;
                             e.start = WHOLE;
                         }

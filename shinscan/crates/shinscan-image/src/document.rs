@@ -310,7 +310,7 @@ pub fn center_content(img: &mut Image16, dpi: f32) -> Option<(i64, i64)> {
 }
 
 /// Typical paper brightness (luminance, 0..1): the 90th percentile of a sparse sample.
-fn paper_level(img: &Image16) -> f32 {
+pub(crate) fn paper_level(img: &Image16) -> f32 {
     let mut l: Vec<f32> = img.data.chunks_exact(4).step_by(97).map(|p| (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0).collect();
     if l.is_empty() {
         return 1.0;
@@ -319,7 +319,7 @@ fn paper_level(img: &Image16) -> f32 {
     *l.select_nth_unstable_by(k, f32::total_cmp).1
 }
 
-fn paper_rgb(img: &Image16) -> [u16; 3] {
+pub(crate) fn paper_rgb(img: &Image16) -> [u16; 3] {
     let level = paper_level(img);
     let (mut s, mut n) = ([0u64; 3], 0u64);
     for p in img.data.chunks_exact(4).step_by(97) {
@@ -475,6 +475,237 @@ pub fn remove_specks_at(img: &mut Image16, dpi: f32, strength: Strength) -> usiz
             }
         }
     }
+    // Also detect and remove pulled-staple pinhole pairs in empty page corners (Normal / Strong).
+    if strength != Strength::Gentle {
+        removed += remove_staple_marks(img, dpi);
+    }
+    removed
+}
+
+/// Removes pulled-staple pinhole pairs (unrusted grey/dark slits + tiny lifted-paper shadows)
+/// sitting isolated in empty page corners.
+///
+/// Safety guarantees:
+/// - Only inspects the 4 corner margins (45 × 45 mm) of sheets at least 80 mm per side.
+/// - Requires a matched pair of small pinhole clusters (each ≤ 4.5 mm) separated by standard
+///   staple crown spacing (6.5–15.5 mm), with zero other ink within 7 mm and ≥ 85% clean
+///   white paper around both marks, so page numbers, headers, and logos are never touched.
+pub fn remove_staple_marks(img: &mut Image16, dpi: f32) -> usize {
+    if !(50.0..=4800.0).contains(&dpi) {
+        return 0;
+    }
+    let (w, h) = (img.width as usize, img.height as usize);
+    let ppmm = dpi / 25.4;
+    if (w as f32 / ppmm) < 80.0 || (h as f32 / ppmm) < 80.0 {
+        return 0;
+    }
+    let paper = paper_level(img);
+    if paper < 0.65 {
+        return 0;
+    }
+    let fill = paper_rgb(img);
+    let lum = |p: &[u16]| (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0;
+    let mark_thr = paper * 0.90;
+    let halo_thr = paper * 0.95;
+
+    let corner_px = ((45.0 * ppmm).round() as usize).min(w / 2).min(h / 2);
+    let scan_px = ((55.0 * ppmm).round() as usize).min(w).min(h);
+    let merge_gap = 2.8 * ppmm;
+    let max_side = 4.8 * ppmm;
+    let min_area = (0.04 * ppmm * ppmm).max(2.0);
+    let max_area = 7.0 * ppmm * ppmm;
+    let min_dist = 6.5 * ppmm;
+    let max_dist = 15.5 * ppmm;
+    let clear_dist = 7.0 * ppmm;
+
+    let corners = [
+        (0usize, 0usize, scan_px, scan_px, 0usize, 0usize, corner_px, corner_px),
+        (w - scan_px, 0, w, scan_px, w - corner_px, 0, w, corner_px),
+        (0, h - scan_px, scan_px, h, 0, h - corner_px, corner_px, h),
+        (w - scan_px, h - scan_px, w, h, w - corner_px, h - corner_px, w, h),
+    ];
+
+    let mut removed = 0usize;
+    for (rx0, ry0, rx1, ry1, cx0, cy0, cx1, cy1) in corners {
+        let (rw, rh) = (rx1 - rx0, ry1 - ry0);
+        let mut seen = vec![false; rw * rh];
+        let mut stack = Vec::new();
+        // Raw connected components inside the 55×55 mm corner search zone.
+        let mut comps: Vec<(Vec<usize>, [usize; 4])> = Vec::new();
+        for ly in 0..rh {
+            let y = ry0 + ly;
+            for lx in 0..rw {
+                let x = rx0 + lx;
+                let li = ly * rw + lx;
+                if seen[li] || lum(&img.data[(y * w + x) * 4..]) >= mark_thr {
+                    continue;
+                }
+                seen[li] = true;
+                stack.clear();
+                stack.push((lx, ly));
+                let mut pixels = Vec::new();
+                let mut b = [x, y, x, y];
+                let mut huge = false;
+                while let Some((px, py)) = stack.pop() {
+                    let (gx, gy) = (rx0 + px, ry0 + py);
+                    pixels.push(gy * w + gx);
+                    b = [b[0].min(gx), b[1].min(gy), b[2].max(gx), b[3].max(gy)];
+                    if pixels.len() > (max_area as usize) * 4 {
+                        huge = true;
+                    }
+                    for dy in -1i64..=1 {
+                        let ny = py as i64 + dy;
+                        if ny < 0 || ny >= rh as i64 { continue; }
+                        for dx in -1i64..=1 {
+                            let nx = px as i64 + dx;
+                            if nx < 0 || nx >= rw as i64 { continue; }
+                            let (nx, ny) = (nx as usize, ny as usize);
+                            let nli = ny * rw + nx;
+                            if !seen[nli] && lum(&img.data[((ry0 + ny) * w + (rx0 + nx)) * 4..]) < halo_thr {
+                                seen[nli] = true;
+                                stack.push((nx, ny));
+                            }
+                        }
+                    }
+                }
+                if huge {
+                    // Keep bounding box as an obstacle so nearby text/graphics block false matches.
+                    comps.push((Vec::new(), b));
+                } else {
+                    comps.push((pixels, b));
+                }
+            }
+        }
+        if comps.len() < 2 {
+            continue;
+        }
+        // Merge closely adjacent fragments (within 2.8 mm) into clusters (e.g. pinhole slit +
+        // its immediate lifted-paper shadow flap).
+        let n = comps.len();
+        let mut parent: Vec<usize> = (0..n).collect();
+        let find = |parent: &mut [usize], mut i: usize| {
+            while parent[i] != i {
+                parent[i] = parent[parent[i]];
+                i = parent[i];
+            }
+            i
+        };
+        let box_gap = |a: [usize; 4], b: [usize; 4]| -> f32 {
+            let dx = if a[2] < b[0] { b[0] - a[2] } else if b[2] < a[0] { a[0] - b[2] } else { 0 };
+            let dy = if a[3] < b[1] { b[1] - a[3] } else if b[3] < a[1] { a[1] - b[3] } else { 0 };
+            (dx as f32).hypot(dy as f32)
+        };
+        for i in 0..n {
+            for j in (i + 1)..n {
+                if box_gap(comps[i].1, comps[j].1) <= merge_gap {
+                    let ri = find(&mut parent, i);
+                    let rj = find(&mut parent, j);
+                    if ri != rj {
+                        parent[rj] = ri;
+                    }
+                }
+            }
+        }
+        struct Cluster {
+            pixels: Vec<usize>,
+            b: [usize; 4],
+            obstacle: bool,
+        }
+        let mut map: std::collections::HashMap<usize, Cluster> = std::collections::HashMap::new();
+        for (i, (px, b)) in comps.into_iter().enumerate() {
+            let r = find(&mut parent, i);
+            let is_obs = px.is_empty();
+            map.entry(r)
+                .and_modify(|c| {
+                    c.obstacle |= is_obs;
+                    if !c.obstacle {
+                        c.pixels.extend_from_slice(&px);
+                    }
+                    c.b = [c.b[0].min(b[0]), c.b[1].min(b[1]), c.b[2].max(b[2]), c.b[3].max(b[3])];
+                })
+                .or_insert(Cluster { pixels: px, b, obstacle: is_obs });
+        }
+        let clusters: Vec<Cluster> = map.into_values().collect();
+        let center = |b: [usize; 4]| ((b[0] + b[2]) as f32 * 0.5, (b[1] + b[3]) as f32 * 0.5);
+        let in_corner = |b: [usize; 4]| b[0] >= cx0 && b[2] < cx1 && b[1] >= cy0 && b[3] < cy1;
+        let is_pinhole = |c: &Cluster| -> bool {
+            if c.obstacle || !in_corner(c.b) {
+                return false;
+            }
+            let bw = (c.b[2] - c.b[0] + 1) as f32;
+            let bh = (c.b[3] - c.b[1] + 1) as f32;
+            let area = c.pixels.len() as f32;
+            if bw > max_side || bh > max_side || area < min_area || area > max_area {
+                return false;
+            }
+            // Verify clean white paper halo (3 mm ring around the cluster).
+            let pad = (3.0 * ppmm).round() as usize;
+            let (hx0, hy0) = (c.b[0].saturating_sub(pad), c.b[1].saturating_sub(pad));
+            let (hx1, hy1) = ((c.b[2] + pad + 1).min(w), (c.b[3] + pad + 1).min(h));
+            let (mut bright, mut total) = (0usize, 0usize);
+            for y in hy0..hy1 {
+                for x in hx0..hx1 {
+                    if x >= c.b[0] && x <= c.b[2] && y >= c.b[1] && y <= c.b[3] {
+                        continue;
+                    }
+                    total += 1;
+                    if lum(&img.data[(y * w + x) * 4..]) >= paper * 0.90 {
+                        bright += 1;
+                    }
+                }
+            }
+            total > 0 && bright * 100 >= total * 85
+        };
+
+        let mut erase_indices = Vec::new();
+        for i in 0..clusters.len() {
+            if !is_pinhole(&clusters[i]) {
+                continue;
+            }
+            let ci = center(clusters[i].b);
+            for j in (i + 1)..clusters.len() {
+                if !is_pinhole(&clusters[j]) {
+                    continue;
+                }
+                let cj = center(clusters[j].b);
+                let dist = (ci.0 - cj.0).hypot(ci.1 - cj.1);
+                if !(min_dist..=max_dist).contains(&dist) {
+                    continue;
+                }
+                // Check total isolation: NO third cluster within `clear_dist` of either pinhole.
+                let isolated = clusters.iter().enumerate().all(|(k, ck)| {
+                    k == i
+                        || k == j
+                        || (box_gap(clusters[i].b, ck.b) > clear_dist
+                            && box_gap(clusters[j].b, ck.b) > clear_dist)
+                });
+                if isolated {
+                    erase_indices.push(i);
+                    erase_indices.push(j);
+                    break;
+                }
+            }
+            if !erase_indices.is_empty() {
+                break;
+            }
+        }
+        let dilate = (0.35 * ppmm).ceil().max(1.0) as i64;
+        for idx in erase_indices {
+            removed += 1;
+            for &pix in &clusters[idx].pixels {
+                let (x, y) = ((pix % w) as i64, (pix / w) as i64);
+                for dy in -dilate..=dilate {
+                    for dx in -dilate..=dilate {
+                        let (nx, ny) = (x + dx, y + dy);
+                        if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
+                            let j = (ny as usize * w + nx as usize) * 4;
+                            img.data[j..j + 3].copy_from_slice(&fill);
+                        }
+                    }
+                }
+            }
+        }
+    }
     removed
 }
 
@@ -545,6 +776,188 @@ pub fn remove_stains(img: &mut Image16, dpi: f32) -> usize {
         }
     }
     removed
+}
+
+/// Automatically cleans scan border defects (dark scanner rim lines, edge shadows,
+/// binder strips, and narrow corner wedges) within ~4 mm of the outer perimeter of a
+/// light-paper document.
+///
+/// Safety guarantees:
+/// - Only runs on sides whose inner margin (4–10 mm) is predominantly paper-bright,
+///   so full-bleed photos, dark covers, and edge-to-edge graphics are untouched.
+/// - Only removes dark connected components anchored directly to the outer 2 px edge
+///   that terminate strictly within 4 mm; any text, table rule, or graphic continuing
+///   deeper than 4 mm into the page is left 100% untouched.
+/// - Preserves exact physical page dimensions (fills to sampled paper color rather than
+///   shrinking A4 below 210 × 297 mm).
+pub fn clean_borders(img: &mut Image16, dpi: f32) -> usize {
+    if !(50.0..=4800.0).contains(&dpi) || img.width < 64 || img.height < 64 {
+        return 0;
+    }
+    let (w, h) = (img.width as usize, img.height as usize);
+    let ppmm = dpi / 25.4;
+    let max_depth = ((4.0 * ppmm).round() as usize).min(w.min(h) / 20);
+    if max_depth < 2 {
+        return 0;
+    }
+    let paper = paper_level(img);
+    if paper < 0.65 {
+        return 0;
+    }
+    let fill = paper_rgb(img);
+    let lum_at = |data: &[u16], x: usize, y: usize| -> f32 {
+        let p = &data[(y * w + x) * 4..];
+        (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0
+    };
+    // Check each side's inner band [max_depth .. 2.5*max_depth] to confirm white paper interior.
+    let inner_end = ((max_depth as f32 * 2.5).round() as usize).min(w.min(h) / 4);
+    let band_is_paper = |x0: usize, x1: usize, y0: usize, y1: usize| -> bool {
+        if x1 <= x0 || y1 <= y0 {
+            return false;
+        }
+        let step = ((x1 - x0) * (y1 - y0) / 4000).max(1);
+        let (mut ok, mut total, mut idx) = (0usize, 0usize, 0usize);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                idx += 1;
+                if idx % step == 0 {
+                    total += 1;
+                    if lum_at(&img.data, x, y) >= paper * 0.85 {
+                        ok += 1;
+                    }
+                }
+            }
+        }
+        total > 0 && ok * 10 >= total * 7
+    };
+    let eligible = [
+        band_is_paper(max_depth, inner_end, max_depth, h - max_depth),         // left
+        band_is_paper(max_depth, w - max_depth, max_depth, inner_end),         // top
+        band_is_paper(w - inner_end, w - max_depth, max_depth, h - max_depth), // right
+        band_is_paper(max_depth, w - max_depth, h - inner_end, h - max_depth), // bottom
+    ];
+    if !eligible.iter().any(|&e| e) {
+        return 0;
+    }
+    let in_ring = |x: usize, y: usize| -> bool {
+        (eligible[0] && x < max_depth)
+            || (eligible[1] && y < max_depth)
+            || (eligible[2] && x + max_depth >= w)
+            || (eligible[3] && y + max_depth >= h)
+    };
+    let on_outer_rim = |x: usize, y: usize| -> bool {
+        (eligible[0] && x < 2)
+            || (eligible[1] && y < 2)
+            || (eligible[2] && x + 2 >= w)
+            || (eligible[3] && y + 2 >= h)
+    };
+    let on_inner_wall = |x: usize, y: usize| -> bool {
+        (eligible[0] && x == max_depth - 1 && y >= max_depth && y + max_depth < h)
+            || (eligible[1] && y == max_depth - 1 && x >= max_depth && x + max_depth < w)
+            || (eligible[2] && x == w - max_depth && y >= max_depth && y + max_depth < h)
+            || (eligible[3] && y == h - max_depth && x >= max_depth && x + max_depth < w)
+    };
+
+    let seed_thr = paper * 0.92;
+    let grow_thr = paper * 0.96;
+    let mut visited = vec![false; w * h];
+    let mut stack = Vec::new();
+    let mut to_fill = Vec::new();
+    let mut cleaned = 0usize;
+
+    // Collect candidate rim seeds along the outer 2 px perimeter of eligible sides.
+    let mut seeds = Vec::new();
+    for y in 0..h {
+        if eligible[1] && y < 2 || eligible[3] && y + 2 >= h {
+            for x in 0..w {
+                if on_outer_rim(x, y) && lum_at(&img.data, x, y) < seed_thr {
+                    seeds.push(y * w + x);
+                }
+            }
+        } else {
+            if eligible[0] {
+                for x in 0..2 {
+                    if lum_at(&img.data, x, y) < seed_thr {
+                        seeds.push(y * w + x);
+                    }
+                }
+            }
+            if eligible[2] {
+                for x in (w - 2)..w {
+                    if lum_at(&img.data, x, y) < seed_thr {
+                        seeds.push(y * w + x);
+                    }
+                }
+            }
+        }
+    }
+
+    for start in seeds {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        stack.clear();
+        to_fill.clear();
+        stack.push(start);
+        let mut touches_inner = false;
+        while let Some(i) = stack.pop() {
+            to_fill.push(i);
+            let (x, y) = (i % w, i / w);
+            if on_inner_wall(x, y) {
+                touches_inner = true;
+            }
+            for dy in -1i64..=1 {
+                let ny = y as i64 + dy;
+                if ny < 0 || ny >= h as i64 {
+                    continue;
+                }
+                let ny = ny as usize;
+                for dx in -1i64..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let nx = x as i64 + dx;
+                    if nx < 0 || nx >= w as i64 {
+                        continue;
+                    }
+                    let nx = nx as usize;
+                    if !in_ring(nx, ny) {
+                        continue;
+                    }
+                    let j = ny * w + nx;
+                    if !visited[j] && lum_at(&img.data, nx, ny) < grow_thr {
+                        visited[j] = true;
+                        stack.push(j);
+                    }
+                }
+            }
+        }
+        if !touches_inner {
+            cleaned += to_fill.len();
+            for &i in &to_fill {
+                img.data[i * 4..i * 4 + 3].copy_from_slice(&fill);
+            }
+            // 1 px soft feather on immediate neighbors inside the ring to remove anti-aliased fringes.
+            for &i in &to_fill {
+                let (x, y) = (i % w, i / w);
+                for (dx, dy) in [(-1i64, 0), (1, 0), (0, -1), (0, 1)] {
+                    let (nx, ny) = (x as i64 + dx, y as i64 + dy);
+                    if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
+                        let (nx, ny) = (nx as usize, ny as usize);
+                        let j = ny * w + nx;
+                        if in_ring(nx, ny) && !visited[j] {
+                            let p = &mut img.data[j * 4..j * 4 + 3];
+                            for c in 0..3 {
+                                p[c] = ((p[c] as u32 + fill[c] as u32) / 2) as u16;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    cleaned
 }
 
 /// Undoes page-edge cuts that would lose printing. A ruler or border printed near the edge of
@@ -703,6 +1116,30 @@ pub fn place_fitted(img: &mut Image16, dpi: f32, paper_mm: (f32, f32)) -> Placem
     let px = |mm: f32| (mm / 25.4 * dpi).round() as u32;
     let paper_mm = if img.width > px(w) && img.width <= px(h) && img.height <= px(w) { (h, w) } else { paper_mm };
     place(img, dpi, paper_mm, Some(full), false, true)
+}
+
+/// Blends the whole item image onto a resolved white sheet buffer at `align`.
+pub fn place_on_sheet_aligned(img: &mut Image16, dpi: f32, sheet_mm: (f32, f32), align: crate::SheetAlign) -> Placement {
+    let ppmm = dpi / 25.4;
+    let (iw, ih) = (img.width as usize, img.height as usize);
+    let item_mm = (iw as f32 / ppmm, ih as f32 / ppmm);
+    let (pw, ph) = ((sheet_mm.0 * ppmm).round() as usize, (sheet_mm.1 * ppmm).round() as usize);
+    if iw > pw || ih > ph {
+        return Placement::TooLarge { item_mm };
+    }
+    let (ox_mm, oy_mm) = crate::sheet_offset_mm(sheet_mm, item_mm, align);
+    let dx = (ox_mm * ppmm).round().clamp(0.0, (pw - iw) as f32) as usize;
+    let dy = (oy_mm * ppmm).round().clamp(0.0, (ph - ih) as f32) as usize;
+    let fill = paper_rgb(img);
+    let mut out = vec![0u16; pw * ph * 4];
+    out.par_chunks_mut(4).for_each(|px| px.copy_from_slice(&[fill[0], fill[1], fill[2], 65535]));
+    for y in 0..ih {
+        let s0 = y * iw * 4;
+        let d0 = ((dy + y) * pw + dx) * 4;
+        out[d0..d0 + iw * 4].copy_from_slice(&img.data[s0..s0 + iw * 4]);
+    }
+    *img = Image16 { width: pw as u32, height: ph as u32, data: out, srgb: img.srgb };
+    Placement::Placed { item_mm }
 }
 
 fn place(img: &mut Image16, dpi: f32, paper_mm: (f32, f32), item: Option<[usize; 4]>, fed: bool, fitted: bool) -> Placement {

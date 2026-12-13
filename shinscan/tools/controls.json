@@ -12,7 +12,7 @@
   {
     "t": 1.6,
     "type": "click",
-    "key": "ws-crop"
+    "key": "ws-layout"
   },
   {
     "t": 2.2,
@@ -25,6 +25,11 @@
     "key": "segment1"
   },
   {
+    "t": 3.15,
+    "type": "click",
+    "key": "ws-crop"
+  },
+  {
     "t": 3.48,
     "type": "click",
     "key": "page.crop"
@@ -35,7 +40,12 @@
     "key": "page.crop"
   },
   {
-    "t": 4.7,
+    "t": 4.69,
+    "type": "click",
+    "key": "ws-layout"
+  },
+  {
+    "t": 4.85,
     "type": "click",
     "key": "all-sizes"
   },

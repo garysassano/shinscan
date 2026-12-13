@@ -1,4 +1,5 @@
 //! Recipes belong to completed pages. Nothing here changes a device request.
+use crate::page_state::{ActiveModal, PageEdit, edit_page, open_modal};
 use crate::{
     State, doc, multi, panels,
     ui::{hint, label, sz},
@@ -74,6 +75,9 @@ impl Kind {
             _ => 1,
         }
     }
+    pub(crate) fn title(self) -> &'static str {
+        self.info().1
+    }
     pub(crate) fn profile(self) -> ItemProfile {
         match self {
             Receipt => ItemProfile::Receipt,
@@ -97,10 +101,13 @@ impl Kind {
     }
 
     pub(crate) fn recipe(self, p: &doc::Page) -> Option<PageOptions> {
-        let paper = p.opts.and_then(|o| o.paper);
+        let prev = p.effective_opts();
         let fed = matches!(p.req.source, shinscan_devices::Source::Adf | shinscan_devices::Source::AdfDuplex);
         let mut o = PageOptions {
-            paper,
+            paper: prev.paper,
+            sheet_mode: prev.sheet_mode,
+            sheet_orientation: prev.sheet_orientation,
+            sheet_align: prev.sheet_align,
             fed,
             ..Default::default()
         };
@@ -125,6 +132,94 @@ impl Kind {
     }
 }
 
+/// Fast physical-size + color/ink classifier run on the worker thread right after capture.
+/// Returns a high-confidence `Kind` suggestion (or `None` when ambiguous), always editable by the user.
+pub(crate) fn classify(
+    img: &shinscan_image::Image16,
+    dpi: f32,
+    detected_rect: Option<[f32; 4]>,
+    ink: shinscan_image::Ink,
+) -> Option<Kind> {
+    if !(50.0..=4800.0).contains(&dpi) || img.width < 32 || img.height < 32 {
+        return None;
+    }
+    let ppmm = dpi / 25.4;
+    let [x0, y0, x1, y1] = match detected_rect {
+        Some([l, t, r, b]) => [
+            (l * img.width as f32).round().clamp(0.0, img.width as f32) as usize,
+            (t * img.height as f32).round().clamp(0.0, img.height as f32) as usize,
+            (r * img.width as f32).round().clamp(0.0, img.width as f32) as usize,
+            (b * img.height as f32).round().clamp(0.0, img.height as f32) as usize,
+        ],
+        None => [0, 0, img.width as usize, img.height as usize],
+    };
+    let (rw, rh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+    if rw < 16 || rh < 16 {
+        return None;
+    }
+    let w_mm = rw as f32 / ppmm;
+    let h_mm = rh as f32 / ppmm;
+    let (short_mm, long_mm) = (w_mm.min(h_mm), w_mm.max(h_mm));
+    let step = ((rw * rh) / 8000).isqrt().max(1);
+    let (mut total, mut paper, mut color, mut dark_ink) = (0usize, 0usize, 0usize, 0usize);
+    let mut y = y0;
+    while y < y1 {
+        let mut x = x0;
+        while x < x1 {
+            let p = &img.data[(y * img.width as usize + x) * 4..];
+            let (r, g, b) = (p[0] as f32 / 65535.0, p[1] as f32 / 65535.0, p[2] as f32 / 65535.0);
+            let maxc = r.max(g).max(b);
+            let minc = r.min(g).min(b);
+            let sat = maxc - minc;
+            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            total += 1;
+            if lum >= 0.78 && sat < 0.14 {
+                paper += 1;
+            }
+            if sat >= 0.18 && maxc >= 0.12 {
+                color += 1;
+            }
+            if lum < 0.45 && sat < 0.18 {
+                dark_ink += 1;
+            }
+            x += step;
+        }
+        y += step;
+    }
+    if total == 0 {
+        return None;
+    }
+    let paper_frac = paper as f32 / total as f32;
+    let color_frac = color as f32 / total as f32;
+    let ink_frac = dark_ink as f32 / total as f32;
+
+    if (51.0..=63.0).contains(&short_mm) && long_mm >= 65.0 && paper_frac >= 0.40 && color_frac < 0.14 {
+        return Some(Terminal);
+    }
+    if (74.0..=86.0).contains(&short_mm) && long_mm >= 85.0 && paper_frac >= 0.40 && color_frac < 0.14 {
+        return Some(Store);
+    }
+    if (50.0..=58.0).contains(&short_mm) && (80.0..=91.0).contains(&long_mm) {
+        return Some(Id);
+    }
+    if (94.0..=108.0).contains(&short_mm) && (142.0..=158.0).contains(&long_mm) && color_frac >= 0.18 {
+        return Some(Postcard);
+    }
+    if detected_rect.is_some() && paper_frac < 0.30 && color_frac >= 0.25 {
+        return Some(Photo);
+    }
+    if ink == shinscan_image::Ink::FaintOnly && paper_frac >= 0.50 {
+        return Some(Faded);
+    }
+    if short_mm >= 120.0 && paper_frac >= 0.62 && color_frac < 0.03 && ink_frac >= 0.005 {
+        return Some(Text);
+    }
+    if short_mm >= 120.0 && paper_frac >= 0.55 && ink_frac >= 0.005 {
+        return Some(Document);
+    }
+    None
+}
+
 pub(crate) struct Picker {
     group: usize,
     item: Option<usize>,
@@ -132,46 +227,61 @@ pub(crate) struct Picker {
     invoice: Option<[TextEdit; 2]>,
 }
 
+fn picker_ref(s: &State) -> Option<&Picker> {
+    match &s.modal {
+        ActiveModal::TypePicker(p) => Some(p),
+        _ => None,
+    }
+}
+
+fn picker_mut(s: &mut State) -> Option<&mut Picker> {
+    match &mut s.modal {
+        ActiveModal::TypePicker(p) => Some(p),
+        _ => None,
+    }
+}
+
 fn open(s: &mut State) {
-    s.picker = Some(Picker {
-        group: 0,
-        invoice: None,
-        item: None,
-    });
+    open_modal(
+        s,
+        ActiveModal::TypePicker(Picker {
+            group: 0,
+            invoice: None,
+            item: None,
+        }),
+    );
 }
 
 pub(crate) fn open_item(s: &mut State, n: usize) {
     if multi::reviewing(s) {
-        s.picker = Some(Picker {
-            group: 0,
-            invoice: None,
-            item: Some(n),
-        });
+        open_modal(
+            s,
+            ActiveModal::TypePicker(Picker {
+                group: 0,
+                invoice: None,
+                item: Some(n),
+            }),
+        );
     }
 }
 
 fn current(s: &State) -> Option<Kind> {
-    if let Some(i) = s.picker.as_ref().and_then(|p| p.item) {
+    if let Some(i) = picker_ref(s).and_then(|p| p.item) {
         return s.multi_items.as_ref()?.1.get(i).map(|c| c.kind);
     }
     doc::shown(s).map(|p| p.kind)
 }
 
 fn apply(s: &mut State, kind: Kind) {
-    if let Some(i) = s.picker.as_ref().and_then(|p| p.item) {
+    if let Some(i) = picker_ref(s).and_then(|p| p.item) {
         if let Some(c) = s.multi_items.as_mut().and_then(|(_, cs)| cs.get_mut(i)) {
             c.kind = kind;
         }
-        s.picker = None;
+        s.modal = ActiveModal::None;
         return;
     }
-    crate::page_state::commit(s);
-    let Some(p) = doc::shown_mut(s) else { return };
-    p.opts = kind.recipe(p);
-    p.kind = kind;
-    let id = p.id;
-    doc::load_recipe(s);
-    doc::render(s, id);
+    s.modal = ActiveModal::None;
+    edit_page(s, PageEdit::ApplyKind(kind));
 }
 
 fn pick(s: &mut State, kind: Kind) {
@@ -187,7 +297,7 @@ fn pick(s: &mut State, kind: Kind) {
 }
 
 fn set_dims(s: &mut State, w: f32, h: f32) {
-    if let Some(picker) = s.picker.as_mut() {
+    if let Some(picker) = picker_mut(s) {
         picker.invoice = Some([w, h].map(|v| TextEdit::new(&v.to_string())));
     }
 }
@@ -200,7 +310,7 @@ fn dimensions(fields: &[TextEdit; 2]) -> Option<Kind> {
     Some(Invoice(mm(&fields[0])?, mm(&fields[1])?))
 }
 fn accept_invoice(s: &mut State) {
-    if let Some(kind) = s.picker.as_ref().and_then(|p| p.invoice.as_ref()).and_then(dimensions) {
+    if let Some(kind) = picker_ref(s).and_then(|p| p.invoice.as_ref()).and_then(dimensions) {
         apply(s, kind);
     }
 }
@@ -212,7 +322,7 @@ fn invoice_dialog(fields: &[TextEdit; 2], k: &Kit, layer: &mut Vec<El>, width: f
         let field = TextInput::new(&fields[i])
             .label(title)
             .width(None)
-            .on_edit_opt(move |s: &mut State| s.picker.as_mut()?.invoice.as_mut()?.get_mut(i))
+            .on_edit_opt(move |s: &mut State| picker_mut(s)?.invoice.as_mut()?.get_mut(i))
             .on_submit(|s: &mut State, _: &mut rune::Tx| accept_invoice(s))
             .build(k)
             .key(format!("invoice-field-{i}"));
@@ -254,7 +364,7 @@ fn invoice_dialog(fields: &[TextEdit; 2], k: &Kit, layer: &mut Vec<El>, width: f
             Button::new("Back")
                 .variant(ButtonVariant::Ghost)
                 .on_press(|s: &mut State| {
-                    if let Some(p) = s.picker.as_mut() {
+                    if let Some(p) = picker_mut(s) {
                         p.invoice = None;
                     }
                 })
@@ -275,7 +385,7 @@ fn invoice_dialog(fields: &[TextEdit; 2], k: &Kit, layer: &mut Vec<El>, width: f
         .open(true)
         .child(col().w_full().grow(1.).min_h(0.).scroll(ScrollSpec::default()).child(body))
         .footer(footer)
-        .on_close(|s: &mut State| s.picker = None)
+        .on_close(|s: &mut State| s.modal = ActiveModal::None)
         .build(k, layer);
 }
 
@@ -283,7 +393,7 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
     let Some(p) = doc::shown(s) else {
         return hint(k, "Scan a page or open a file to identify its contents.");
     };
-    if s.on_preview {
+    if doc::on_preview(s) {
         return hint(k, "Finish scanning to identify items on the page.");
     }
     if p.film() {
@@ -386,9 +496,27 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
                 .focusable(true)
                 .on_press(open)
                 .child(symbol(k, p.kind, true))
-                .child(col().w(0.).grow(1.).gap(2.).child(label(k, title)).child(hint(k, p.kind.detail()))),
+                .child(
+                    col()
+                        .w(0.)
+                        .grow(1.)
+                        .gap(2.)
+                        .child(label(k, title))
+                        .child(hint(k, if p.auto_detected { format!("Auto-detected · {}", p.kind.detail()) } else { p.kind.detail() })),
+                ),
         );
     if key == "raw" {
+        if let Some(suggested) = p.suggested_kind {
+            kind = kind.child(
+                Button::new(format!("Use detected: {}", suggested.title()))
+                    .variant(ButtonVariant::Submit)
+                    .help("Apply the auto-detected document type (you can swap or clear it anytime)")
+                    .on_press(move |s: &mut State| apply(s, suggested))
+                    .build(k)
+                    .w_full()
+                    .key("apply-suggested-type"),
+            );
+        }
         kind = kind.child(hint(k, "Choose a type to suggest settings. Your manual changes stay in place."));
     } else {
         if p.kind.profile().receipt() && p.opts.is_some_and(|o| o.grayscale && o.clean) {
@@ -409,11 +537,7 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
         kind = kind.child(Button::new("Restore type defaults").variant(ButtonVariant::Neutral)
             .help("Reset manual switches and filters. Keep the output sheet and hand edits.")
             .on_press(|s: &mut State| {
-                if let Some(page) = doc::shown_mut(s) {
-                    page.manual.clear();
-                    let kind = page.kind;
-                    apply(s, kind);
-                }
+                edit_page(s, PageEdit::RestoreTypeDefaults);
             }).build(k).key("restore-defaults"));
     }
     if p.outline_uncertain && !p.pending {
@@ -545,7 +669,7 @@ fn tile(k: &Kit, kind: Kind, current: Kind) -> El {
 }
 
 pub(crate) fn gallery(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height: f32) {
-    let (Some(picker), Some(selected)) = (&s.picker, current(s)) else {
+    let (Some(picker), Some(selected)) = (picker_ref(s), current(s)) else {
         return;
     };
     if let Some(fields) = &picker.invoice {
@@ -554,7 +678,7 @@ pub(crate) fn gallery(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, heigh
     let w = (width - 40.).min(sz(890.));
     let cols = (((w - 40.) / sz(190.)).floor() as usize).clamp(1, 4);
     let tabs = panels::gallery_filters(k, "type-group", "Document category", GROUPS, picker.group, |s, i| {
-        if let Some(p) = s.picker.as_mut() {
+        if let Some(p) = picker_mut(s) {
             p.group = i;
         }
     });
@@ -579,7 +703,7 @@ pub(crate) fn gallery(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, heigh
         } else {
             format!(
                 "Page {} · Choose a type to update the preview from the original scan.",
-                s.sel.unwrap_or(0) + 1
+                doc::selected_index(s).unwrap_or(0) + 1
             )
         })
         .child(
@@ -599,7 +723,7 @@ pub(crate) fn gallery(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, heigh
                         .child(grid),
                 )),
         )
-        .on_close(|s: &mut State| s.picker = None)
+        .on_close(|s: &mut State| s.modal = ActiveModal::None)
         .build(k, layer);
 }
 
@@ -640,40 +764,38 @@ mod tests {
     }
 
     #[test]
-    fn pending_edits_follow_their_page_and_manual_switches_survive_a_type_change() {
-        use crate::{options, page_state};
-        use shinscan_settings::Value;
+    fn edits_apply_synchronously_to_each_page_and_manual_switches_survive_a_type_change() {
+        use crate::page_state::{PageEdit, ToneEdit, edit_page, edit_tone};
         let mut s = two_items();
         let raw = s.pages[0].original.clone();
         apply(&mut s, Receipt);
-        s.edits.set(options::STRAIGHTEN, Value::Bool(false));
-        s.edits.set(options::GRAY, Value::Bool(false));
-        options::set_paper(&mut s.edits, Some((158.5, 245.)));
-        s.tone.exposure = 0.75;
-        s.before = true;
-        // Change page before the next poll. Duplicate must flush the current draft.
+        edit_page(&mut s, PageEdit::ToggleStraighten); // Receipt turned it on; now off
+        edit_page(&mut s, PageEdit::ToggleGrayscale);  // Receipt turned it on; now off
+        edit_page(&mut s, PageEdit::SetPaper(Some((158.5, 245.))));
+        s.compare = crate::page_state::CompareMode::Flip;
+        edit_tone(&mut s, ToneEdit::Exposure(0.75));
+        assert_eq!(s.compare, crate::page_state::CompareMode::Off);
         doc::duplicate_selected(&mut s);
         assert_eq!(s.pages[1].capture_id, s.pages[0].capture_id);
         assert_ne!(s.pages[1].id, s.pages[0].id);
         assert_eq!(s.pages[0].opts, s.pages[1].opts);
         assert_eq!(s.pages[0].tone.exposure, 0.75);
-        assert!(!s.before);
         apply(&mut s, Text);
         let copy = s.pages[1].opts.unwrap();
         assert!(!copy.straighten && !copy.grayscale && copy.clean);
         assert_eq!(copy.filters.sharpen, 1);
         assert_eq!(copy.paper, Some((158.5, 245.)));
-        s.edits.set(options::STRAIGHTEN, Value::Bool(true));
-        s.tone.exposure = -0.5;
+        edit_page(&mut s, PageEdit::ToggleStraighten); // on for page 1 only
+        edit_tone(&mut s, ToneEdit::Exposure(-0.5));
         doc::select(&mut s, 0);
         for i in [0, 1, 0, 1] {
             doc::select(&mut s, i);
-            assert!(!page_state::commit(&mut s));
-            assert_eq!(s.edits.get::<bool>(options::STRAIGHTEN), Some(i == 1));
-            assert_eq!(s.tone.exposure, if i == 0 { 0.75 } else { -0.5 });
-            assert_eq!(options::paper(&s.edits), Some((158.5, 245.)));
-            assert_eq!(s.pages[i].kind, if i == 0 { Receipt } else { Text });
-            assert!(Arc::ptr_eq(&raw, &s.pages[i].original));
+            let shown = doc::shown(&s).unwrap();
+            assert_eq!(shown.effective_opts().straighten, i == 1);
+            assert_eq!(shown.tone.exposure, if i == 0 { 0.75 } else { -0.5 });
+            assert_eq!(shown.effective_opts().paper, Some((158.5, 245.)));
+            assert_eq!(shown.kind, if i == 0 { Receipt } else { Text });
+            assert!(Arc::ptr_eq(&raw, &shown.original));
         }
     }
 
@@ -711,7 +833,7 @@ mod tests {
         open(&mut s);
         pick(&mut s, Invoice(1400, 2100));
         set_dims(&mut s, 148., 210.);
-        s.picker = None;
+        s.modal = ActiveModal::None;
         assert_eq!(s.pages[0].kind, Raw);
         assert!(s.pages[0].opts.is_none());
     }

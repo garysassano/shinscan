@@ -10,7 +10,7 @@ pub(crate) struct Candidate {
 }
 
 pub(crate) fn reviewing(s: &State) -> bool {
-    !s.on_preview
+    !doc::on_preview(s)
         && s.panel_tab == crate::workspace::IDENTIFY
         && doc::shown(s).is_some_and(|p| s.multi_items.as_ref().is_some_and(|(id, _)| *id == p.id))
 }
@@ -26,7 +26,7 @@ pub(crate) fn available(p: &doc::Page) -> bool {
 }
 
 pub(crate) fn find(s: &mut State) {
-    let Some(p) = doc::shown(s).filter(|p| !s.on_preview && available(p)) else {
+    let Some(p) = doc::shown(s).filter(|p| !doc::on_preview(s) && available(p)) else {
         return;
     };
     let items = shinscan_image::find_items(&p.original, p.dpi())
@@ -42,7 +42,7 @@ pub(crate) fn split(s: &mut State) {
     if !reviewing(s) {
         return;
     }
-    let Some(i) = s.sel else { return };
+    let Some(i) = doc::selected_index(s) else { return };
     let p = &s.pages[i];
     if !available(p) {
         return;
@@ -76,7 +76,7 @@ pub(crate) fn split(s: &mut State) {
 }
 
 pub(crate) fn overlay(s: &State, k: &Kit) -> Option<El> {
-    if !reviewing(s) || s.crop_edit.is_some() {
+    if !reviewing(s) || matches!(s.tool, crate::page_state::CanvasTool::Crop(_)) {
         return None;
     }
     let p = doc::shown(s)?;

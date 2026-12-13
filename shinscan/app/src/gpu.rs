@@ -6,24 +6,28 @@ use std::sync::Arc;
 use shinscan_gpu::{Build, ComputeProgram, Draw, GpuWidget, Prepare, RenderProgram, Uniform};
 use shinscan_image::{HIST_BYTES, Image16, Params, Tone, View, hist_draw_wgsl, hist_wgsl, upload_rows, view_wgsl};
 
-use crate::State;
+use crate::{State, doc, tone_for};
 
 pub const IMAGE_SLOT: u32 = 1;
 pub const HIST_SLOT: u32 = 2;
 /// The histogram again, faint, under the tone curve.
 pub const CURVE_SLOT: u32 = 3;
+/// Original scan for Split and Side-by-side A/B comparison.
+pub const BEFORE_SLOT: u32 = 4;
 
 pub struct Res {
     view: RenderProgram,
     hist_draw: RenderProgram,
     hist: ComputeProgram,
     view_params: Uniform<Params>,
+    before_params: Uniform<Params>,
     hist_params: Uniform<Params>,
     /// One per histogram drawing (the panel's, the curve's backdrop): same bins, own size.
     hist_draw_params: [Uniform<Params>; 2],
     bins: wgpu::Buffer,
     hist_draw_group: [wgpu::BindGroup; 2],
     tex: Option<Tex>,
+    before_tex: Option<BeforeTex>,
     /// Tone the histogram was last built for.
     hist_tone: Option<Tone>,
 }
@@ -34,6 +38,12 @@ struct Tex {
     size: (u32, u32),
     view_group: wgpu::BindGroup,
     hist_group: wgpu::BindGroup,
+}
+
+struct BeforeTex {
+    rev: u64,
+    size: (u32, u32),
+    view_group: wgpu::BindGroup,
 }
 
 pub fn build(b: &Build<'_>) -> Res {
@@ -56,11 +66,13 @@ pub fn build(b: &Build<'_>) -> Res {
         hist_draw,
         hist,
         view_params: Uniform::new(device, "view"),
+        before_params: Uniform::new(device, "before"),
         hist_params: Uniform::new(device, "hist"),
         hist_draw_params,
         bins,
         hist_draw_group,
         tex: None,
+        before_tex: None,
         hist_tone: None,
     }
 }
@@ -102,9 +114,15 @@ impl GpuWidget<State, Res> for ImageWidget {
         s.scale = scale;
         let previous = s.rect_px;
         s.rect_px = size;
+        s.fit_changed |= previous != size;
         let Some(img) = s.image.clone() else { return };
         let rev = s.image_rev;
-        let extent = s.live_size.unwrap_or(img.size());
+        let embed = s.embed_sheet;
+        let extent = if let Some(sh) = embed {
+            (sh.sheet_px.0.max(1.0) as u32, sh.sheet_px.1.max(1.0) as u32)
+        } else {
+            s.live_size.unwrap_or(img.size())
+        };
         // Keep Fit active when the strip moves or a panel is resized. Preserve manual zoom.
         let refit = previous != size && s.view.zoom == View::fit(extent, previous).zoom;
         if s.view.zoom == 0.0 || refit {
@@ -113,7 +131,7 @@ impl GpuWidget<State, Res> for ImageWidget {
             s.fit_changed |= fit.zoom != s.view.zoom;
             s.view = fit;
         }
-        let (view, tone) = (s.view, Tone { srgb_input: s.image.as_ref().is_some_and(|i| i.srgb), ..s.shown_tone() });
+        let (view, tone) = (s.view, Tone { srgb_input: img.srgb, ..s.shown_tone() });
         if res.tex.as_ref().map(|t| t.rev) != Some(rev) {
             let tex = new_tex(res, cx, &img, rev);
             res.tex = Some(tex);
@@ -121,7 +139,14 @@ impl GpuWidget<State, Res> for ImageWidget {
         }
         let Some(tex) = &res.tex else { return };
         let img_size = tex.size;
-        cx.write(&res.view_params, &Params::new([0.0, 0.0, size.0, size.1], size, img_size, view, srgb, &tone).backdrop(crate::ui::backdrop()));
+        let (draw_view, backdrop) = match embed {
+            Some(sh) => (
+                View { center: [view.center[0] - sh.offset_px.0, view.center[1] - sh.offset_px.1], zoom: view.zoom },
+                -1.0, // discard outside item so Rune's white sheet rect shines through
+            ),
+            None => (view, crate::ui::backdrop()),
+        };
+        cx.write(&res.view_params, &Params::new([0.0, 0.0, size.0, size.1], size, img_size, draw_view, srgb, &tone).backdrop(backdrop));
         // The histogram is of the levels' input: before black/white/midtones and the curves,
         // so the markers under it sit on the tones they move (see `levels.rs`).
         let input = Tone { black: 0.0, white: 1.0, gamma: 1.0, curve: Default::default(), channel_curves: Default::default(), ..tone };
@@ -171,6 +196,56 @@ impl GpuWidget<State, Res> for HistWidget {
     fn draw(&self, res: &Res, cx: &mut Draw<'_, '_>) {
         if res.tex.is_some() {
             cx.quad(&res.hist_draw, &[&res.hist_draw_group[self.0]]);
+        }
+    }
+}
+
+/// Renders the untouched original scan for Split and Side-by-side comparison.
+pub struct BeforeWidget;
+
+impl GpuWidget<State, Res> for BeforeWidget {
+    fn prepare(&mut self, res: &mut Res, cx: &mut Prepare<'_, '_, State>) {
+        let (size, srgb) = (cx.slot.size(), cx.srgb_blend());
+        let s = cx.state();
+        let Some(img) = s.before_image.clone() else { return };
+        let rev = s.before_rev;
+        let source = doc::shown(s).map(|p| p.req.source);
+        let after_size = s.image.as_ref().map(|i| i.size());
+        let after_view = s.view;
+        let embed = s.embed_sheet;
+        let full = s.rect_px;
+        let is_split = s.compare == crate::page_state::CompareMode::Split && full.0 > 0.0;
+        let tone = Tone { srgb_input: img.srgb, ..tone_for(source) };
+        if res.before_tex.as_ref().map(|t| t.rev) != Some(rev) {
+            let tex_view = upload(cx.device(), cx.queue(), &img);
+            let view_group = res.view.bind(cx.device(), 0, &[res.before_params.binding(), wgpu::BindingResource::TextureView(&tex_view)]);
+            res.before_tex = Some(BeforeTex { rev, size: img.size(), view_group });
+        }
+        let Some(tex) = &res.before_tex else { return };
+        let base_size = if is_split { full } else { size };
+        // Lock zoom & pan pixel-for-pixel when Before and After share identical dimensions;
+        // otherwise fit cleanly to the full canvas (or pane in Side-by-side).
+        let base_view = if embed.is_none() && after_size == Some(tex.size) && after_view.zoom > 0.0 {
+            after_view
+        } else {
+            View::fit(tex.size, base_size)
+        };
+        // In Split mode, BEFORE_SLOT occupies the left [0..size.0] slice of [0..full.0].
+        // Shift center.x so pixels in [0..size.0] align identically with base_view across the divider.
+        let view = if is_split && base_view.zoom > 0.0 {
+            View {
+                center: [base_view.center[0] - (full.0 - size.0) * 0.5 / base_view.zoom, base_view.center[1]],
+                zoom: base_view.zoom,
+            }
+        } else {
+            base_view
+        };
+        cx.write(&res.before_params, &Params::new([0.0, 0.0, size.0, size.1], size, tex.size, view, srgb, &tone).backdrop(crate::ui::backdrop()));
+    }
+
+    fn draw(&self, res: &Res, cx: &mut Draw<'_, '_>) {
+        if let Some(t) = &res.before_tex {
+            cx.quad(&res.view, &[&t.view_group]);
         }
     }
 }

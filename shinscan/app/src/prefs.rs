@@ -357,10 +357,9 @@ mod tests {
     fn capture_presets_exclude_framing() {
         let mut s = crate::initial_state();
         let mut saved = Saved::default();
-        saved.settings.insert(options::PAPER.into(), Saved1::Text("A4".into()));
+        saved.settings.insert("page.paper".into(), Saved1::Text("A4".into()));
         apply_start(&mut s, &saved);
-        assert_eq!(s.panel.choice_label(options::PAPER), Some("No frame"));
-        s.panel.set_choice_label(options::PAPER, "Letter");
+        assert!(s.panel.value("page.paper").is_none());
         for purpose in [0, 1] {
             s.purpose = purpose;
             assert!(!snapshot(&s).settings.keys().any(|k| k.starts_with("page.")));
@@ -384,7 +383,7 @@ mod tests {
             };
             saved.settings.insert(id.into(), v);
         }
-        saved.settings.insert(options::PAPER.into(), Saved1::Text("A5".into()));
+        saved.settings.insert("page.paper".into(), Saved1::Text("A5".into()));
         saved.settings.insert("input.gone".into(), Saved1::Bool(true));
         saved.settings.insert(options::AUTO_FEED.into(), Saved1::Text("yes".into()));
         Prefs::at(&file).set(KEY, &saved).unwrap();
@@ -397,7 +396,7 @@ mod tests {
         assert_eq!(fresh.get::<bool>(options::SKIP_BLANK), Some(true));
         assert_eq!(fresh.get::<bool>(options::AUTO_FEED), Some(false), "wrong kind: default kept");
         assert_eq!(fresh.get::<String>(options::NAME).as_deref(), Some("receipt####"));
-        assert_eq!(fresh.choice_label(options::PAPER), Some("No frame"));
+        assert!(fresh.value("page.paper").is_none());
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Scripted click-through of the real ShinScan app (header D): opens each workspace, saves a
   screenshot of it and checks the accessibility tree.
@@ -52,11 +52,12 @@ $W, $H = $Size -split 'x' | ForEach-Object { [double]$_ }
 $workspaces = @(
   @{ File = '1-scan'; Key = 'ws-scan'; Name = 'Scan'; Only = @{ Role = 'combo-box'; Key = 'device-trigger' } },
   @{ File = '1b-identify'; Key = 'ws-identify'; Name = 'Identify'; Only = @{ Role = 'button'; Key = 'all-types' } },
-  @{ File = '2-crop-and-rotate'; Key = 'ws-crop'; Name = 'Crop and rotate'; Only = @{ Role = 'radio-group'; Name = 'Output size' } },
+  @{ File = '2-crop-and-rotate'; Key = 'ws-crop'; Name = 'Crop and rotate'; Only = @{ Key = 'page.straighten' } },
   @{ File = '3-clean-up'; Key = 'ws-clean'; Name = 'Clean up'; Only = @{ Name = 'Remove dust and specks' } },
-  @{ File = '4-light-and-color'; Key = 'ws-light'; Name = 'Light and color'; Only = @{ Role = 'image'; NameLike = 'Histogram*' } }
+  @{ File = '4-light-and-color'; Key = 'ws-light'; Name = 'Light and color'; Only = @{ Role = 'image'; NameLike = 'Histogram*' } },
+  @{ File = '5-page-layout'; Key = 'ws-layout'; Name = 'Page layout'; Only = @{ Role = 'radio-group'; Name = 'Output size' } }
 )
-$tabNames = @('Scan', 'Identify', 'Crop and rotate', 'Clean up', 'Light and color')
+$tabNames = @('Scan', 'Identify', 'Crop and rotate', 'Clean up', 'Light and color', 'Page layout')
 
 # --- tree helpers ------------------------------------------------------------------------------
 function Get-Nodes($n) {
@@ -69,9 +70,9 @@ function Has-State($n, $s) { @($n.states) -contains $s }
 function Get-HeaderBounds($tree) {
   # Measure the actual glyph boxes as well as the buttons surrounding them.
   $parts = @($tree.elements | Where-Object {
-    $_.path -match '/(ws-(scan|identify|light|clean|crop)|export)(/|$)' -and $_.role -in 'text','tab','button'
+    $_.path -match '/(ws-(scan|identify|light|clean|crop|layout)|export)(/|$)' -and $_.role -in 'text','tab','button'
   })
-  if ($parts.Count -ne 12) { return '' }
+  if ($parts.Count -ne 14) { return '' }
   return ($parts | ForEach-Object { "$($_.role) $($_.text) $($_.rect -join ',') $($_.scale)" }) -join '|'
 }
 $headerBounds = $null
@@ -118,7 +119,7 @@ foreach ($ws in $workspaces) {
   $events += @{ t = 0.6; type = 'move'; x = 4; y = $H - 4 }
   $times = '0.10,0.43,0.52,0.75'
   $sizes = @('A4', 'A5', 'No frame')
-  if ($ws.Key -eq 'ws-crop') {
+  if ($ws.Key -eq 'ws-layout') {
     # The archived screenshot remains at 1.5 s. Exercise the shortcuts, then pick Letter from the gallery.
     for ($i = 0; $i -lt $sizes.Count; $i++) {
       $events += @{ t = 2 + $i; type = 'click'; key = "segment$i" }
@@ -133,7 +134,7 @@ foreach ($ws in $workspaces) {
     $times += ',2.7,3.7,4.7,5.7,6.7,7.4,8.0,8.6,9.2'
   }
   if ($ws.Key -eq 'ws-identify') {
-    $steps = @('all-types','type-group-2','type-terminal','ws-crop','segment0','ws-identify','all-types','type-invoice','invoice-148','invoice-apply','ws-crop')
+    $steps = @('all-types','type-group-2','type-terminal','ws-layout','segment0','ws-identify','all-types','type-invoice','invoice-148','invoice-apply','ws-layout')
     for ($i = 0; $i -lt $steps.Count; $i++) {
       $events += @{ t = 2 + $i * 0.65; type = 'click'; key = $steps[$i] }
     }
@@ -234,9 +235,13 @@ foreach ($ws in $workspaces) {
   $scheme = @($all | Where-Object { $_.role -eq 'combo-box' -and $_.name -eq 'Appearance' })
   Check ($scheme.Count -eq 1 -and $scheme[0].bounds[1] -gt $pages.bounds[1]) 'appearance menu is in the status bar'
   if ($ws.Key -eq 'ws-crop') {
-    Check (($tree.elements.key -contains 'input-extent') -and ($tree.elements.text -contains 'Output size')) 'input and output dimensions are separate'
+    Check (($tree.elements.key -contains 'input-extent') -and ($tree.elements.key -notcontains 'size-shortcuts')) 'Crop and rotate owns input & item geometry, not output sheet'
+  }
+  if ($ws.Key -eq 'ws-layout') {
+    Check ($tree.elements.text -contains 'Output size') 'Page layout owns Output size'
     Check (Test-PageSizeRow $tree 'No frame') 'No frame starts centered on its highlight'
     Check (($tree.elements.key -contains 'custom-size') -and ($tree.elements.key -contains 'all-sizes')) 'Presets and Custom are both available'
+    Check ($tree.elements.key -contains 'show-bounds') 'Show image bounds toggle is in Page layout'
     for ($i = 0; $i -lt $sizes.Count; $i++) {
       $sample = Join-Path $tmp "$($ws.File).tree.$($i+4).json"
       $state = Get-Content -Raw -LiteralPath $sample | ConvertFrom-Json -Depth 200
@@ -244,7 +249,7 @@ foreach ($ws in $workspaces) {
     }
   }
 
-  if ($ws.Key -eq 'ws-crop') {
+  if ($ws.Key -eq 'ws-layout') {
     $gallery,$letter,$reopened,$photos,$all,$dismissed = 7..12 | ForEach-Object {
       Get-Content -Raw -LiteralPath (Join-Path $tmp "$($ws.File).tree.$_.json") | ConvertFrom-Json -Depth 200
     }
@@ -335,7 +340,7 @@ foreach ($reduced in '0','1') {
     $instant = $reduced -eq '1'
     foreach ($case in @(
       @(0, '*/input.source/indicator', 0), @(3, '*/size-shortcuts/*/indicator', 0),
-      @(6, '*/page.crop/control/thumb', 0), @(8, '*/page.crop/control/thumb', 0),
+      @(6, '*/page.crop/*/control/thumb', 0), @(8, '*/page.crop/*/control/thumb', 0),
       @(11, '*/filter-indicator', 0), @(14, '*/tool-indicator', 1),
       @(16, '*/brush-indicator', 0), @(18, '*/brush-indicator', 1)
     )) {

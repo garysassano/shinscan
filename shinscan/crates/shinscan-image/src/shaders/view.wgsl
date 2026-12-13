@@ -24,6 +24,9 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     let zoom = P.view.z;
     let ip = P.view.xy + (local - P.rect.zw * 0.5) / zoom;
     if (any(ip < vec2<f32>(0.0)) || any(ip >= P.sizes.zw)) {
+        if (P.misc.w < 0.0) {
+            discard;
+        }
         return encode_out(vec3<f32>(P.misc.w)); // the canvas backdrop
     }
     var raw: vec3<f32>;

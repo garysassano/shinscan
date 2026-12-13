@@ -19,6 +19,7 @@ use rune_kit::{Button, ButtonVariant, Kit};
 use shinscan_gpu as gw;
 use shinscan_image::{CURVE_MAX, Curve, Tone};
 
+use crate::page_state::{ToneEdit, edit_tone};
 use crate::{State, gpu};
 
 /// Smallest x gap between neighbouring points.
@@ -48,14 +49,6 @@ struct Grab {
 }
 
 const CHANNELS: [&str; 4] = ["RGB", "Red", "Green", "Blue"];
-
-/// The curve of channel `ch` (0 RGB, 1–3 red, green, blue).
-fn slot(t: &mut Tone, ch: usize) -> &mut Curve {
-    match ch {
-        0 => &mut t.curve,
-        c => &mut t.channel_curves[c - 1],
-    }
-}
 
 fn curve_of(t: &Tone, ch: usize) -> Curve {
     match ch {
@@ -107,19 +100,19 @@ fn drag(s: &mut State, d: &Drag) {
     let (w, h) = (d.w.max(1.0), d.h.max(1.0));
     let p = [d.x / w, 1.0 - d.y / h];
     let ch = s.curve_edit.channel;
-    let mut pts = curve_of(&s.tone, ch).points();
-    let e = &mut s.curve_edit;
+    let tone = s.shown_tone();
+    let mut pts = curve_of(&tone, ch).points();
     match d.phase {
         Phase::Down => {
-            let before = curve_of(&s.tone, ch);
+            let before = curve_of(&tone, ch);
             let hit = nearest(&pts, p, w, h);
             if d.clicks == 2 {
                 if let Some(i) = hit
                     && remove(&mut pts, i)
                 {
-                    e.selected = Some(i - 1);
-                    e.grab = None;
-                    *slot(&mut s.tone, ch) = Curve::new(&pts);
+                    s.curve_edit.selected = Some(i - 1);
+                    s.curve_edit.grab = None;
+                    edit_tone(s, ToneEdit::SetCurve { channel: ch, curve: Curve::new(&pts) });
                 }
                 return;
             }
@@ -134,11 +127,11 @@ fn drag(s: &mut State, d: &Drag) {
                     i
                 }
             };
-            e.selected = Some(i);
-            e.grab = Some(Grab { i, start: pts[i], before, tearing: false });
+            s.curve_edit.selected = Some(i);
+            s.curve_edit.grab = Some(Grab { i, start: pts[i], before, tearing: false });
         }
         Phase::Move => {
-            let Some(g) = e.grab.as_mut() else { return };
+            let Some(g) = s.curve_edit.grab.as_mut() else { return };
             let fine = if d.press_mods().shift { 0.25 } else { 1.0 };
             let to = [g.start[0] + d.dx * fine / w, g.start[1] - d.dy * fine / h];
             let end = g.i == 0 || g.i + 1 == pts.len();
@@ -146,23 +139,24 @@ fn drag(s: &mut State, d: &Drag) {
             set(&mut pts, g.i, to);
         }
         Phase::Up => {
-            let Some(g) = e.grab.take() else { return };
+            let Some(g) = s.curve_edit.grab.take() else { return };
             if d.cancelled() {
-                *slot(&mut s.tone, ch) = g.before;
+                edit_tone(s, ToneEdit::SetCurve { channel: ch, curve: g.before });
                 return;
             }
             if g.tearing && remove(&mut pts, g.i) {
-                e.selected = None;
+                s.curve_edit.selected = None;
             }
         }
     }
-    *slot(&mut s.tone, ch) = Curve::new(&pts);
+    edit_tone(s, ToneEdit::SetCurve { channel: ch, curve: Curve::new(&pts) });
 }
 
 fn key(s: &mut State, ev: &rune::KeyEvent) -> bool {
     let Some(i) = s.curve_edit.selected else { return false };
     let ch = s.curve_edit.channel;
-    let mut pts = curve_of(&s.tone, ch).points();
+    let tone = s.shown_tone();
+    let mut pts = curve_of(&tone, ch).points();
     if i >= pts.len() {
         return false;
     }
@@ -184,7 +178,7 @@ fn key(s: &mut State, ev: &rune::KeyEvent) -> bool {
         }
         _ => return false,
     }
-    *slot(&mut s.tone, ch) = Curve::new(&pts);
+    edit_tone(s, ToneEdit::SetCurve { channel: ch, curve: Curve::new(&pts) });
     true
 }
 
@@ -219,7 +213,8 @@ fn circle(c: [f32; 2], r: f32) -> rune::Path {
 pub fn group(s: &State, k: &Kit, side: f32) -> El {
     let e = &s.curve_edit;
     let ch = e.channel;
-    let curve = curve_of(&s.tone, ch);
+    let tone = s.shown_tone();
+    let curve = curve_of(&tone, ch);
     let pts = curve.points();
     let v = |f: f32| (f * 255.0).round() as i32;
     let words = match (e.hover, e.selected) {
@@ -237,7 +232,7 @@ pub fn group(s: &State, k: &Kit, side: f32) -> El {
     };
     let (color, grid, diag, ring, bg) = (tint(ch), k.c.border_weak, k.c.border_base, k.c.text_strong, k.c.bg_deep);
     // The other curves that bend, faintly behind the edited one.
-    let others: Vec<(Curve, Color)> = (0..4).filter(|&c| c != ch).map(|c| (curve_of(&s.tone, c), tint(c))).filter(|(c, _)| !c.is_identity()).collect();
+    let others: Vec<(Curve, Color)> = (0..4).filter(|&c| c != ch).map(|c| (curve_of(&tone, c), tint(c))).filter(|(c, _)| !c.is_identity()).collect();
     let hot = hover.and_then(|h| nearest(&pts, h, side, side));
     let paint = canvas_with(move |[w, h], _| {
         let to = |p: [f32; 2]| [p[0] * w, (1.0 - p[1]) * h];
@@ -333,7 +328,7 @@ pub fn group(s: &State, k: &Kit, side: f32) -> El {
                         .help("Straighten this curve")
                         .on_press(|s: &mut State| {
                             let ch = s.curve_edit.channel;
-                            *slot(&mut s.tone, ch) = Curve::default();
+                            edit_tone(s, ToneEdit::ResetCurve { channel: ch });
                             s.curve_edit = CurveEdit { channel: ch, ..CurveEdit::default() };
                         })
                         .build(k),

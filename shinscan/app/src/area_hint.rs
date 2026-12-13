@@ -17,7 +17,7 @@ use crate::{State, doc};
 pub(crate) type Hint = (u64, Option<[f32; 4]>);
 
 fn wanted(s: &State) -> Option<&doc::Page> {
-    let p = s.preview.as_ref().filter(|p| s.on_preview && p.req.source == Source::Flatbed)?;
+    let p = s.preview.as_ref().filter(|p| doc::on_preview(s) && p.req.source == Source::Flatbed)?;
     area_for(s, p.req.source).is_none().then_some(p)
 }
 
@@ -33,7 +33,7 @@ pub(crate) fn prepare(s: &mut State) {
 
 /// The glass size in mm of the preview, and the suggestion.
 fn current(s: &State) -> Option<(&doc::Page, [f32; 4])> {
-    let p = wanted(s).filter(|_| s.crop_edit.is_none())?;
+    let p = wanted(s).filter(|_| !matches!(s.tool, crate::page_state::CanvasTool::Crop(_)))?;
     let r = s.area_hint.filter(|(id, _)| *id == p.id)?.1?;
     Some((p, r))
 }

@@ -47,63 +47,288 @@ struct Line {
     end: usize,
 }
 
-// Look for a long, coherent trace beyond the print. On clipped white lids even
-// a one-level highlight is evidence if it continues across most of the item.
-fn trace(
-    pixels: &[u8],
+/// Straightened search window keeping full 16-bit luma and RGB chroma so
+/// white paper on a white scanner lid can be separated by shadow ridges,
+/// subtle tint differences (e.g. optical brighteners), or clipped-lid dips.
+struct WowGrid {
     w: usize,
+    h: usize,
+    lum: Vec<u16>,
+    /// `(B - R) / 2`: positive for cooler/bluer paper, negative for warmer paper.
+    cb: Vec<i16>,
+    /// `(2*G - R - B) / 4`: green–magenta chroma axis.
+    cg: Vec<i16>,
+    gray: Vec<u8>,
+    clipped_lid: bool,
+    background: u8,
+    lid: (f32, f32, f32),
+}
+
+impl WowGrid {
+    #[inline]
+    fn idx(&self, vertical: bool, a: usize, b: usize) -> usize {
+        if vertical { a * self.w + b } else { b * self.w + a }
+    }
+
+    /// Multi-channel 16-bit difference combining luma and weighted chroma.
+    /// For grayscale inputs (`cb == cg == 0`), reduces identically to `|Δlum|`.
+    #[inline]
+    fn ch_diff(&self, p1: usize, p2: usize) -> u32 {
+        let dl = self.lum[p1].abs_diff(self.lum[p2]) as u32;
+        let db = (self.cb[p1] as i32 - self.cb[p2] as i32).unsigned_abs();
+        let dg = (self.cg[p1] as i32 - self.cg[p2] as i32).unsigned_abs();
+        dl.max(db * 2).max(dg * 2)
+    }
+
+    fn strip_mean(&self, vertical: bool, a0: usize, a1: usize, b0: usize, b1: usize) -> Option<(f32, f32, f32)> {
+        if a1 <= a0 || b1 <= b0 {
+            return None;
+        }
+        let (mut sl, mut sb, mut sg, mut n) = (0.0f64, 0.0f64, 0.0f64, 0usize);
+        for b in b0..b1 {
+            for a in a0..a1 {
+                let i = self.idx(vertical, a, b);
+                // Exclude dark printed ink from surface brightness/tint averaging.
+                if self.gray[i] < 190 {
+                    continue;
+                }
+                sl += self.lum[i] as f64;
+                sb += self.cb[i] as f64;
+                sg += self.cg[i] as f64;
+                n += 1;
+            }
+        }
+        (n > 0).then(|| ((sl / n as f64) as f32, (sb / n as f64) as f32, (sg / n as f64) as f32))
+    }
+}
+
+#[inline]
+fn mean_diff(a: (f32, f32, f32), b: (f32, f32, f32)) -> f32 {
+    let dl = (a.0 - b.0).abs();
+    let db = (a.1 - b.1).abs() * 2.0;
+    let dg = (a.2 - b.2).abs() * 2.0;
+    dl.max(db).max(dg)
+}
+
+/// Look for a long, coherent edge ridge beyond the print using 16-bit luma + chroma.
+/// When multiple valid full-span edges exist (e.g. an interior crease and the true
+/// outer paper edge), prefers the outermost valid edge (`outer_low` = true for the
+/// top/left search range, false for the bottom/right search range).
+fn trace_ridge(
+    g: &WowGrid,
     vertical: bool,
     range: std::ops::Range<usize>,
-    along: usize,
+    along_range: std::ops::Range<usize>,
     mm: usize,
-    threshold: u8,
+    min_span: usize,
+    outer_low: bool,
 ) -> Option<Line> {
-    let at = |a: usize, b: usize| pixels[if vertical { a * w + b } else { b * w + a }];
-    let d = (mm / 4).max(1);
-    let response = |a, b| {
-        let v = at(a, b);
-        v.abs_diff(at(a, b - d)).max(v.abs_diff(at(a, b + d))) >= threshold
-    };
-    let mut scores = Vec::new();
-    let (score, pos) = range
-        .clone()
-        .map(|b| {
-            let count = (0..along).filter(|&a| response(a, b)).count();
-            scores.push(count);
-            (count, b)
-        })
-        .max()?;
-    if score < 15 * mm {
+    if range.is_empty() || along_range.len() < min_span {
         return None;
     }
-    // Average both flanks of a thin ridge instead of picking its brighter flank.
-    let mut total = 0;
-    let mut weighted = 0;
-    for (b, n) in range.zip(scores) {
-        if pos.abs_diff(b) <= mm && n * 4 >= score {
-            total += n;
-            weighted += n * b;
+    let d = (mm / 4).max(1);
+    let thr16: u32 = if g.clipped_lid { 220 } else { 1400 };
+    let response = |a: usize, b: usize| {
+        let i = g.idx(vertical, a, b);
+        let lo = g.idx(vertical, a, b - d);
+        let hi = g.idx(vertical, a, b + d);
+        g.ch_diff(i, lo).max(g.ch_diff(i, hi)) >= thr16
+    };
+    let min_score = (15 * mm).min(min_span / 2).max(1);
+    let mut scores = Vec::with_capacity(range.len());
+    let mut max_score = 0usize;
+    for b in range.clone() {
+        let count = along_range.clone().filter(|&a| response(a, b)).count();
+        max_score = max_score.max(count);
+        scores.push((b, count));
+    }
+    if max_score < min_score {
+        return None;
+    }
+
+    let validate = |peak_pos: usize, peak_score: usize| -> Option<Line> {
+        let (mut total, mut weighted) = (0usize, 0usize);
+        for &(b, n) in &scores {
+            if peak_pos.abs_diff(b) <= mm && n * 4 >= peak_score {
+                total += n;
+                weighted += n * b;
+            }
+        }
+        if total == 0 {
+            return None;
+        }
+        let pos = (weighted + total / 2) / total;
+        let (mut start, mut end, mut best) = (along_range.start, along_range.start, along_range.start..along_range.start);
+        for a in along_range.clone() {
+            if (pos - d..=pos + d).any(|b| response(a, b)) {
+                if a > end + mm {
+                    start = a;
+                }
+                end = a + 1;
+                if end - start > best.len() {
+                    best = start..end;
+                }
+            }
+        }
+        (best.len() >= min_span && peak_score * 3 >= best.len()).then_some(Line {
+            pos,
+            start: best.start,
+            end: best.end,
+        })
+    };
+
+    // Collect local maxima (at least 45% of global max, >= min_score) and prefer the
+    // outermost valid paper-to-lid boundary so an interior fold or crease never cuts the item.
+    let mut peaks: Vec<(usize, usize)> = Vec::new();
+    let keep_floor = (max_score * 9 / 20).max(min_score);
+    for i in 0..scores.len() {
+        let (b, n) = scores[i];
+        if n < keep_floor {
+            continue;
+        }
+        let lo = i.saturating_sub(2 * mm);
+        let hi = (i + 2 * mm + 1).min(scores.len());
+        if scores[lo..hi].iter().all(|&(_, other)| n >= other) {
+            // Avoid duplicate equal-height neighbors within 2*mm.
+            if peaks.last().is_none_or(|&(pb, _)| b.abs_diff(pb) > 2 * mm) {
+                peaks.push((b, n));
+            }
         }
     }
-    let pos = (weighted + total / 2) / total;
-    // Use the longest span, allowing short breaks in the tear or shadow.
-    let (mut start, mut end, mut best) = (0, 0, 0..0);
-    for a in 0..along {
-        if (pos - d..=pos + d).any(|b| response(a, b)) {
-            if a > end + mm {
-                start = a;
-            }
-            end = a + 1;
-            if end - start > best.len() {
-                best = start..end;
+    if !outer_low {
+        peaks.reverse();
+    }
+    for (b, n) in peaks {
+        if let Some(line) = validate(b, n) {
+            return Some(line);
+        }
+    }
+    let &(best_pos, best_score) = scores.iter().max_by_key(|&&(_, n)| n)?;
+    validate(best_pos, best_score)
+}
+
+/// White-on-white surface step detector: finds a shadowless paper edge where the
+/// paper stock's 16-bit brightness or chroma (tint) differs slightly from the scanner lid.
+/// Averaging across the document width boosts SNR by ~20×, revealing edges invisible to
+/// single-pixel 8-bit luma gradients.
+fn trace_step(
+    g: &WowGrid,
+    vertical: bool,
+    range: std::ops::Range<usize>,
+    along_range: std::ops::Range<usize>,
+    mm: usize,
+    min_span: usize,
+    outer_low: bool,
+) -> Option<Line> {
+    let across = if vertical { g.w } else { g.h };
+    let band = (2 * mm).max(3);
+    if range.len() < band * 2 || along_range.len() < min_span {
+        return None;
+    }
+    let lo = range.start.max(band);
+    let hi = range.end.min(across.saturating_sub(band + 1));
+    if lo >= hi {
+        return None;
+    }
+    let mut best_pos = 0usize;
+    let mut best_step = 0.0f32;
+    let mut best_signed = (0.0f32, 0.0f32, 0.0f32);
+    let mut candidates: Vec<(usize, f32, (f32, f32, f32))> = Vec::new();
+    for b in lo..hi {
+        let (out_r, in_r) = if outer_low {
+            (b - band..b, b + 1..b + 1 + band)
+        } else {
+            (b + 1..b + 1 + band, b - band..b)
+        };
+        let (Some(m_out), Some(m_in)) = (
+            g.strip_mean(vertical, along_range.start, along_range.end, out_r.start, out_r.end),
+            g.strip_mean(vertical, along_range.start, along_range.end, in_r.start, in_r.end),
+        ) else {
+            continue;
+        };
+        let step = mean_diff(m_out, m_in);
+        // Outside must be closer to the lid baseline than inside (true paper→lid transition).
+        let out_to_lid = mean_diff(m_out, g.lid);
+        let in_to_lid = mean_diff(m_in, g.lid);
+        if step >= 220.0 && out_to_lid < step * 0.65 && in_to_lid > out_to_lid + step * 0.35 {
+            let signed = (m_in.0 - m_out.0, m_in.1 - m_out.1, m_in.2 - m_out.2);
+            candidates.push((b, step, signed));
+            if step > best_step {
+                best_step = step;
+                best_pos = b;
+                best_signed = signed;
             }
         }
     }
-    (best.len() >= 30 * mm && score * 3 >= best.len()).then_some(Line {
-        pos,
-        start: best.start,
-        end: best.end,
-    })
+    if best_step < 220.0 {
+        return None;
+    }
+    // Prefer the outermost strong local maximum (>= 55% of best_step).
+    if !outer_low {
+        candidates.reverse();
+    }
+    let floor = (best_step * 0.55).max(220.0);
+    let picked = candidates
+        .iter()
+        .find(|&&(b, s, _)| {
+            s >= floor
+                && candidates
+                    .iter()
+                    .filter(|&&(ob, _, _)| ob.abs_diff(b) <= 2 * mm)
+                    .all(|&(_, os, _)| s >= os)
+        })
+        .copied()
+        .unwrap_or((best_pos, best_step, best_signed));
+    let (pos, step, signed) = picked;
+    // Measure the coherent span along `along_range` in 2 mm chunks agreeing with the step sign.
+    let chunk = (2 * mm).max(2);
+    let (out_r, in_r) = if outer_low {
+        (pos - band..pos, pos + 1..pos + 1 + band)
+    } else {
+        (pos + 1..pos + 1 + band, pos - band..pos)
+    };
+    let dominant_axis = if signed.0.abs() >= signed.1.abs() * 2.0 && signed.0.abs() >= signed.2.abs() * 2.0 {
+        0
+    } else if signed.1.abs() >= signed.2.abs() {
+        1
+    } else {
+        2
+    };
+    let sign = match dominant_axis {
+        0 => signed.0.signum(),
+        1 => signed.1.signum(),
+        _ => signed.2.signum(),
+    };
+    let (mut cur_start, mut cur_end, mut best) = (along_range.start, along_range.start, along_range.start..along_range.start);
+    let mut a = along_range.start;
+    while a < along_range.end {
+        let a_end = (a + chunk).min(along_range.end);
+        let ok = match (
+            g.strip_mean(vertical, a, a_end, out_r.start, out_r.end),
+            g.strip_mean(vertical, a, a_end, in_r.start, in_r.end),
+        ) {
+            (Some(mo), Some(mi)) => {
+                let d = match dominant_axis {
+                    0 => (mi.0 - mo.0) * sign,
+                    1 => (mi.1 - mo.1) * 2.0 * sign,
+                    _ => (mi.2 - mo.2) * 2.0 * sign,
+                };
+                d >= (step * 0.35).max(120.0)
+            }
+            _ => false,
+        };
+        if ok {
+            if a > cur_end + chunk {
+                cur_start = a;
+            }
+            cur_end = a_end;
+            if cur_end - cur_start > best.len() {
+                best = cur_start..cur_end;
+            }
+        }
+        a = a_end;
+    }
+    (best.len() >= min_span).then_some(Line { pos, start: best.start, end: best.end })
 }
 
 /// Fit one page, returning whether a physical outline was found. A missed
@@ -111,7 +336,7 @@ fn trace(
 pub fn fit_scan(img: &Image16, dpi: f32, opts: page::PageOptions) -> (PageFit, bool) {
     let mut local_angle = None;
     let guided = opts.profile != ItemProfile::Automatic;
-    if !opts.fed && (opts.straighten || (guided && opts.crop)) && (50.0..=4800.0).contains(&dpi)
+    if !opts.fed && (opts.straighten || opts.crop) && (50.0..=4800.0).contains(&dpi)
         && let Some(ink @ [l, t, r, b]) = content_bounds(img, dpi)
     {
         let (w, h) = ((r - l) as f32, (b - t) as f32);
@@ -188,8 +413,9 @@ fn fit_outline(
     let (fw, fh) = (img.width as usize, img.height as usize);
     let (cx, cy) = (fw as f32 / 2., fh as f32 / 2.);
     let scale = dpi / 25.4;
-    let mm = scale.round() as usize;
-    let pad = 32 * mm;
+    let mm = scale.round().max(1.0) as usize;
+    // Generous search margin (60 mm) so long blank receipt headers/tails are never truncated.
+    let pad = 60 * mm;
     let rotate = |x: usize, y: usize| {
         let (x, y) = (x as f32 - cx, y as f32 - cy);
         [cx + x * c + y * s, cy - x * s + y * c]
@@ -209,11 +435,17 @@ fn fit_outline(
     if w.min(h) < 10 * mm {
         return None;
     }
-    let mut gray = vec![255; w * h];
+    let mut lum = vec![65535u16; w * h];
+    let mut cb = vec![0i16; w * h];
+    let mut cg = vec![0i16; w * h];
+    let mut gray = vec![255u8; w * h];
     let mut hist = [0usize; 256];
     let mut bounds = [w, h, 0, 0];
+    let (mut lid_l, mut lid_b, mut lid_g, mut lid_n) = (0.0f64, 0.0f64, 0.0f64, 0usize);
+    let rim = (3 * mm).min(w / 6).min(h / 6).max(1);
     for y in 0..h {
         let dy = (y + oy) as f32 + 0.5 - cy;
+        let on_rim_y = y < rim || y + rim >= h;
         for x in 0..w {
             let dx = (x + ox) as f32 + 0.5 - cx;
             let (u, v) = (
@@ -225,9 +457,23 @@ fn fit_outline(
                 continue;
             }
             let p = &img.data[(v * fw + u) * 4..];
-            let value = ((p[0] as u32 + 2 * p[1] as u32 + p[2] as u32) / 1028) as u8;
-            gray[y * w + x] = value;
+            let (pr, pg, pb) = (p[0] as i32, p[1] as i32, p[2] as i32);
+            let l16 = ((pr + 2 * pg + pb) / 4) as u16;
+            let b16 = ((pb - pr) / 2) as i16;
+            let g16 = ((2 * pg - pr - pb) / 4) as i16;
+            let value = ((pr as u32 + 2 * pg as u32 + pb as u32) / 1028) as u8;
+            let i = y * w + x;
+            lum[i] = l16;
+            cb[i] = b16;
+            cg[i] = g16;
+            gray[i] = value;
             hist[value as usize] += 1;
+            if (on_rim_y || x < rim || x + rim >= w) && value >= 190 {
+                lid_l += l16 as f64;
+                lid_b += b16 as f64;
+                lid_g += g16 as f64;
+                lid_n += 1;
+            }
             if value < 190 && (l..r).contains(&u) && (t..b).contains(&v) {
                 bounds = [
                     bounds[0].min(x),
@@ -241,30 +487,130 @@ fn fit_outline(
     if bounds[2] == 0 {
         return None;
     }
-    let threshold = if hist[240..].iter().max().copied()? > w * h * 2 / 3 {
-        1
+    let clipped_lid = hist[240..].iter().max().copied()? > w * h * 2 / 3;
+    let background = (240..=255).max_by_key(|&i| hist[i]).unwrap_or(255) as u8;
+    let lid = if lid_n > 0 {
+        ((lid_l / lid_n as f64) as f32, (lid_b / lid_n as f64) as f32, (lid_g / lid_n as f64) as f32)
     } else {
-        6
+        (background as f32 * 257.0, 0.0, 0.0)
     };
+    let grid = WowGrid { w, h, lum, cb, cg, gray, clipped_lid, background, lid };
+
+    let d_stencil = (mm / 4).max(1);
+    // Strict ink-clearance guard (>= 2 mm and strictly wider than `d_stencil`) so the
+    // finite-difference stencil can NEVER reach into printed text/headers like a top logo.
+    let guard = (2 * mm).max(d_stencil + mm / 2 + 2);
+    let near = |n: usize, target: f32, tol: f32| (n as f32 / scale - target).abs() <= tol;
+    let matches_roll = |n: usize| match profile {
+        ItemProfile::Receipt => near(n, 57.5, 2.5) || near(n, 79.5, 2.5),
+        ItemProfile::NarrowReceipt => near(n, 57.5, 2.5),
+        ItemProfile::WideReceipt => near(n, 79.5, 2.5),
+        _ => false,
+    };
+
+    // Helper: find one edge using ridge first, then shadowless white-on-white surface step.
+    let find_edge = |vertical: bool, range: std::ops::Range<usize>, along_r: std::ops::Range<usize>, min_span: usize, outer_low: bool| {
+        trace_ridge(&grid, vertical, range.clone(), along_r.clone(), mm, min_span, outer_low)
+            .or_else(|| trace_step(&grid, vertical, range, along_r, mm, min_span, outer_low))
+    };
+
+    // Pass A (Receipts): Long factory-cut roll edges FIRST!
+    // On a thermal receipt, the two long parallel roll edges run the entire length of the
+    // receipt and have far stronger signal than a torn white-on-white top/bottom edge.
+    if profile.receipt() {
+        for vertical in [true, false] {
+            let (along, across, [a, b, c, d_ink]) = if vertical {
+                (h, w, [bounds[1], bounds[0], bounds[3], bounds[2]])
+            } else {
+                (w, h, bounds)
+            };
+            let before = mm..b.saturating_sub(guard);
+            let after = d_ink + guard..across.saturating_sub(mm);
+            let min_long = (35 * mm).min(c.saturating_sub(a) + 4 * mm).max(20 * mm);
+            let (Some(first), Some(last)) = (
+                find_edge(vertical, before, 0..along, min_long, true),
+                find_edge(vertical, after, 0..along, min_long, false),
+            ) else {
+                continue;
+            };
+            let roll_w = last.pos.saturating_sub(first.pos);
+            if !matches_roll(roll_w) {
+                continue;
+            }
+            // Found the two long parallel roll edges! Now search strictly between them
+            // for the top/bottom cut edges using ridge + white-on-white surface step + fragments.
+            let span_in = (first.pos + mm)..last.pos.saturating_sub(mm);
+            let min_short = (roll_w * 2 / 3).max(20 * mm);
+            let perp = !vertical;
+            let p_before = mm..a.saturating_sub(guard);
+            let p_after = c + guard..along.saturating_sub(mm);
+            let mut p_first = find_edge(perp, p_before.clone(), span_in.clone(), min_short, true);
+            let mut p_last = find_edge(perp, p_after.clone(), span_in.clone(), min_short, false);
+            if p_first.is_none() && grid.clipped_lid {
+                if let Some(opp) = p_last {
+                    p_first = fragmented_edge(&grid.gray, w, perp, p_before.clone(), opp, mm, grid.background);
+                }
+            }
+            if p_last.is_none() && grid.clipped_lid {
+                if let Some(opp) = p_first {
+                    p_last = fragmented_edge(&grid.gray, w, perp, p_after.clone(), opp, mm, grid.background);
+                }
+            }
+            // If a torn edge was completely clipped white-on-white, the termination of the
+            // two long parallel roll edges (when they agree) still gives the paper corner!
+            let tol = 4 * mm;
+            let (top_pos, top_found) = match p_first {
+                Some(l) => (l.pos, true),
+                None if first.start.abs_diff(last.start) <= tol && first.start.min(last.start) <= a.saturating_sub(guard) => {
+                    ((first.start + last.start) / 2, false)
+                }
+                None => (a.saturating_sub(10 * mm), false),
+            };
+            let (bot_pos, bot_found) = match p_last {
+                Some(l) => (l.pos, true),
+                None if first.end.abs_diff(last.end) <= tol && first.end.max(last.end) >= c + guard => {
+                    ((first.end + last.end) / 2, false)
+                }
+                None => ((c + 10 * mm).min(along), false),
+            };
+            if top_pos > a || bot_pos < c || first.pos > b || last.pos < d_ink || bot_pos <= top_pos {
+                continue;
+            }
+            let (crop, edges) = if vertical {
+                ([first.pos + ox, top_pos + oy, last.pos + ox, bot_pos + oy], [true, top_found, true, bot_found])
+            } else {
+                ([top_pos + ox, first.pos + oy, bot_pos + ox, last.pos + oy], [top_found, true, bot_found, true])
+            };
+            return Some(PageFit {
+                measured_deg: measured,
+                angle_deg: angle,
+                crop: crop.map(|x| x as f32),
+                edges,
+            });
+        }
+    }
+
+    // Pass B: Opposite cut edges whose span matches the profile width (cards, fixed formats,
+    // or receipts whose side edges had zero contrast against the lid).
     for vertical in [false, true] {
-        let (along, across, [a, b, c, d]) = if vertical {
+        let (along, across, [a, b, c, d_ink]) = if vertical {
             (h, w, [bounds[1], bounds[0], bounds[3], bounds[2]])
         } else {
             (w, h, bounds)
         };
-        let find = |range| trace(&gray, w, vertical, range, along, mm, threshold);
-        // Keep a printed rule itself out of both edge searches.
-        let guard = (mm / 4).max(1);
         let before = mm..b.saturating_sub(guard);
-        let after = d + guard..across - mm;
+        let after = d_ink + guard..across.saturating_sub(mm);
+        let min_span = 30 * mm;
         let fragments = |range, opposite| {
-            if !profile.receipt() || threshold != 1 {
+            if !profile.receipt() || !grid.clipped_lid {
                 return None;
             }
-            let background = (240..=255).max_by_key(|&i| hist[i])? as u8;
-            fragmented_edge(&gray, w, vertical, range, opposite, mm, background)
+            fragmented_edge(&grid.gray, w, vertical, range, opposite, mm, grid.background)
         };
-        let (first, last) = match (find(before.clone()), find(after.clone())) {
+        let (first, last) = match (
+            find_edge(vertical, before.clone(), 0..along, min_span, true),
+            find_edge(vertical, after.clone(), 0..along, min_span, false),
+        ) {
             (Some(first), Some(last)) => (first, last),
             (None, Some(last)) => {
                 let Some(first) = fragments(before, last) else { continue };
@@ -285,14 +631,13 @@ fn fit_outline(
         let end = (first.end + last.end) / 2;
         let span = end - start;
         let depth = last.pos - first.pos;
-        let near = |n: usize, target: f32, tol: f32| (n as f32 / scale - target).abs() <= tol;
         let (width, height) = match profile {
             ItemProfile::Receipt if near(span, 57.5, 2.5) || near(span, 79.5, 2.5) => (span, depth),
             ItemProfile::NarrowReceipt if near(span, 57.5, 2.5) => (span, depth),
             ItemProfile::WideReceipt if near(span, 79.5, 2.5) => (span, depth),
             ItemProfile::Card | ItemProfile::Fixed(..) => {
                 let (short, long) = match profile {
-                    ItemProfile::Fixed(x,y) => (x.min(y) as f32 / 10., x.max(y) as f32 / 10.),
+                    ItemProfile::Fixed(x, y) => (x.min(y) as f32 / 10., x.max(y) as f32 / 10.),
                     _ => (53.98, 85.6),
                 };
                 let (x, y) = if span < depth {
@@ -313,7 +658,7 @@ fn fit_outline(
         let left = ((start + end).saturating_sub(width)) / 2;
         let top = ((first.pos + last.pos).saturating_sub(height)) / 2;
         let (right, bottom) = (left + width, top + height);
-        if left > a || right < c || top > b || bottom < d || right > along || bottom > across {
+        if left > a || right < c || top > b || bottom < d_ink || right > along || bottom > across {
             continue;
         }
         let (crop, edges) = if vertical {
@@ -481,5 +826,74 @@ mod tests {
         img.data[80 * row..81 * row].fill(253 * 257);
         assert!(fit_profile(&img, DPI, ItemProfile::Receipt, true).is_none());
         assert!(fit_profile(&img, 0., ItemProfile::Receipt, true).is_none());
+    }
+
+    #[test]
+    fn heavy_header_ink_never_tricks_top_edge_detection() {
+        // Reproduces the real-world bug: a wide, dark header ("INTESA SANPAOLO") spanning
+        // almost the full receipt width 12 mm below a faint 1-level top tear must NOT pull
+        // the top crop down onto the header ink.
+        let (rw, rh) = (230usize, 480usize); // 57.5 × 120 mm at 4 px/mm
+        let (w, h) = (rw + 200, rh + 240);
+        let (ox, oy) = (100usize, 120usize);
+        let mut img = Image16 { width: w as u32, height: h as u32, srgb: true, data: vec![253 * 257; w * h * 4] };
+        for y in 0..h {
+            for x in 0..w {
+                let p = &mut img.data[(y * w + x) * 4..];
+                let in_x = (ox..ox + rw).contains(&x);
+                let in_y = (oy..oy + rh).contains(&y);
+                let wide_header = (ox + 12..ox + rw - 12).contains(&x) && (oy + 48..oy + 64).contains(&y);
+                let body_ink = (ox + 28..ox + rw - 28).contains(&x) && (oy + 100..oy + rh - 80).contains(&y) && y % 28 < 5;
+                let level = if wide_header || body_ink {
+                    35u16
+                } else if in_x && y == oy {
+                    254 // faint 1-level top tear
+                } else if in_x && y == oy + rh {
+                    246 // bottom tear
+                } else if in_y && (x == ox || x == ox + rw) {
+                    251 // faint vertical roll edges
+                } else {
+                    253
+                };
+                p[..3].fill(level * 257);
+            }
+        }
+        let fit = fit_profile(&img, DPI, ItemProfile::Receipt, false).unwrap();
+        let out = straighten(&img, &fit);
+        assert!(out.width.abs_diff(rw as u32) <= 2, "width {} vs expected {rw}", out.width);
+        assert!(out.height.abs_diff(rh as u32) <= 2, "height {} vs expected {rh} (top margin must not be chopped!)", out.height);
+        assert_eq!(fit.edges, [true, true, true, true]);
+    }
+
+    #[test]
+    fn white_on_white_chroma_tint_detects_all_four_edges_without_shadows() {
+        // Pure white-on-white thermal receipt: lid and paper have IDENTICAL 8-bit luma (253),
+        // ZERO edge shadow pixels, and differ only by a subtle cool-blue optical-brightener
+        // tint on the paper vs neutral-warm white lid.
+        let (rw, rh) = (230usize, 520usize); // 57.5 × 130 mm, including 42 mm blank top margin
+        let (w, h) = (rw + 240, rh + 240);
+        let (ox, oy) = (120usize, 120usize);
+        let mut img = Image16 { width: w as u32, height: h as u32, srgb: true, data: vec![65535; w * h * 4] };
+        let lid = [254 * 257, 253 * 257, 250 * 257];
+        let paper = [251 * 257, 253 * 257, 255 * 257];
+        for y in 0..h {
+            for x in 0..w {
+                let p = &mut img.data[(y * w + x) * 4..];
+                let on_paper = (ox..ox + rw).contains(&x) && (oy..oy + rh).contains(&y);
+                let ink = (ox + 30..ox + rw - 30).contains(&x) && (oy + 168..oy + rh - 80).contains(&y) && y % 30 < 5;
+                if ink {
+                    p[..3].fill(40 * 257);
+                } else if on_paper {
+                    p[..3].copy_from_slice(&paper);
+                } else {
+                    p[..3].copy_from_slice(&lid);
+                }
+            }
+        }
+        let fit = fit_profile(&img, DPI, ItemProfile::Receipt, false).unwrap();
+        let out = straighten(&img, &fit);
+        assert!(out.width.abs_diff(rw as u32) <= 2, "width {} vs {rw}", out.width);
+        assert!(out.height.abs_diff(rh as u32) <= 2, "height {} vs {rh}", out.height);
+        assert_eq!(fit.edges, [true, true, true, true]);
     }
 }

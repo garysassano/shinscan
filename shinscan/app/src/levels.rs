@@ -13,14 +13,11 @@
 use rune::{Drag, El, Key, LineCap, Phase, Shape, Tx, canvas_with, el};
 use rune_kit::Kit;
 
-use crate::State;
+use crate::page_state::{ToneEdit, edit_tone};
+use crate::{State, doc};
 
 /// The slider ranges, so markers and sliders agree.
-const BLACK: (f32, f32) = (0.0, 0.5);
-const WHITE: (f32, f32) = (0.5, 1.0);
 const GAMMA: (f32, f32) = (0.3, 3.0);
-/// Smallest gap between the black and white points.
-const GAP: f32 = 0.02;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Marker {
@@ -43,16 +40,17 @@ fn gamma_for(black: f32, white: f32, x: f32) -> f32 {
 
 /// Moves marker `m` to input level `x` (0..1), keeping black below white.
 fn put(s: &mut State, m: Marker, x: f32) {
-    let t = &mut s.tone;
-    match m {
-        Marker::Black => t.black = x.clamp(BLACK.0, BLACK.1.min(t.white - GAP)),
-        Marker::White => t.white = x.clamp(WHITE.0.max(t.black + GAP), WHITE.1),
-        Marker::Grey => t.gamma = gamma_for(t.black, t.white, x),
-    }
+    let Some(t) = doc::shown(s).map(|p| p.tone) else { return };
+    let edit = match m {
+        Marker::Black => ToneEdit::Black(x),
+        Marker::White => ToneEdit::White(x),
+        Marker::Grey => ToneEdit::Gamma(gamma_for(t.black, t.white, x)),
+    };
+    edit_tone(s, edit);
 }
 
 fn positions(s: &State) -> [(Marker, f32); 3] {
-    let t = &s.tone;
+    let t = s.shown_tone();
     [(Marker::Black, t.black), (Marker::Grey, grey_at(t.black, t.white, t.gamma)), (Marker::White, t.white)]
 }
 
@@ -64,11 +62,12 @@ fn drag(s: &mut State, d: &Drag) {
         let m = positions(s).into_iter().min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs())).map_or(Marker::Black, |p| p.0);
         s.levels_marker = m;
         if d.clicks == 2 {
-            match m {
-                Marker::Black => s.tone.black = 0.0,
-                Marker::White => s.tone.white = 1.0,
-                Marker::Grey => s.tone.gamma = 1.0,
-            }
+            let reset = match m {
+                Marker::Black => ToneEdit::Black(0.0),
+                Marker::White => ToneEdit::White(1.0),
+                Marker::Grey => ToneEdit::Gamma(1.0),
+            };
+            edit_tone(s, reset);
             return;
         }
     }
@@ -116,7 +115,7 @@ pub fn strip(s: &State, k: &Kit, h: f32) -> El {
     .w_full()
     .h_full()
     .a11y_hidden();
-    let t = &s.tone;
+    let t = s.shown_tone();
     let value = format!("Black {:.0}, midtones {:.2}, white {:.0}", t.black * 255.0, t.gamma, t.white * 255.0);
     el()
         .key("levels-strip")

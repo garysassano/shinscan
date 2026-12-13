@@ -1,12 +1,6 @@
-//! The five workspaces of the top bar (header D, `docs/ui/header-d.md`): Scan, Identify and three
-//! adjust workspaces. `State::panel_tab` is an index into [`ALL`].
-//!
-//! Each has a stable element key for its tab, so scripted UI checks (`tools/ui-test.ps1`) can
-//! press it, and the key of its panel's scroll area.
+//! The six workspaces of the top bar: Scan, Identify, Crop and rotate, Clean up,
+//! Light and color, and Page layout. `State::panel_tab` is an index into [`ALL`].
 
-/// One workspace: its tab's label (also the right panel's heading), its tab's element key, its
-/// panel's scroll key, the line under the panel's heading (none when empty, as in the P1d
-/// boards) and the tab's tooltip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Workspace {
     pub name: &'static str,
@@ -21,8 +15,9 @@ pub(crate) const IDENTIFY: usize = 1;
 pub(crate) const CROP: usize = 2;
 pub(crate) const CLEAN: usize = 3;
 pub(crate) const LIGHT: usize = 4;
+pub(crate) const LAYOUT: usize = 5;
 
-pub(crate) const ALL: [Workspace; 5] = [
+pub(crate) const ALL: [Workspace; 6] = [
     Workspace {
         name: "Scan",
         key: "ws-scan",
@@ -42,7 +37,7 @@ pub(crate) const ALL: [Workspace; 5] = [
         key: "ws-crop",
         scroll: "crop-scroll",
         subtitle: "Adjust the selected page",
-        help: "Page size, turning, straightening and cropping",
+        help: "Turning, straightening and cropping to item edges",
     },
     Workspace {
         name: "Clean up",
@@ -57,6 +52,13 @@ pub(crate) const ALL: [Workspace; 5] = [
         scroll: "recipe-scroll",
         subtitle: "",
         help: "Levels, color, tone and curve of the shown page",
+    },
+    Workspace {
+        name: "Page layout",
+        key: "ws-layout",
+        scroll: "layout-scroll",
+        subtitle: "Output sheet for the selected page",
+        help: "Sheet size, orientation, embed vs blend and alignment",
     },
 ];
 
@@ -82,8 +84,7 @@ mod tests {
     #[test]
     fn order_matches_the_bar() {
         let names: Vec<_> = ALL.iter().map(|w| w.name).collect();
-        assert_eq!(names, ["Scan", "Identify", "Crop and rotate", "Clean up", "Light and color"]);
-        assert_eq!((ALL[SCAN].name, ALL[IDENTIFY].name, ALL[CROP].name, ALL[CLEAN].name, ALL[LIGHT].name), ("Scan", "Identify", "Crop and rotate", "Clean up", "Light and color"));
+        assert_eq!(names, ["Scan", "Identify", "Crop and rotate", "Clean up", "Light and color", "Page layout"]);
     }
 
     #[test]
@@ -92,15 +93,24 @@ mod tests {
             assert_eq!(get(i), w);
             assert_eq!(index(i), i);
         }
-        // Out-of-range state never panics: it shows the last workspace.
-        assert_eq!(get(9).name, "Light and color");
-        assert_eq!(index(usize::MAX), LIGHT);
+        assert_eq!(get(9).name, "Page layout");
+        assert_eq!(index(usize::MAX), LAYOUT);
     }
 
     #[test]
     fn tabs_in_display_order() {
         let v: Vec<_> = tabs().map(|(i, w)| (i, w.name)).collect();
-        assert_eq!(v, [(0, "Scan"), (1, "Identify"), (2, "Crop and rotate"), (3, "Clean up"), (4, "Light and color")]);
+        assert_eq!(
+            v,
+            [
+                (0, "Scan"),
+                (1, "Identify"),
+                (2, "Crop and rotate"),
+                (3, "Clean up"),
+                (4, "Light and color"),
+                (5, "Page layout"),
+            ]
+        );
     }
 
     #[test]
@@ -110,14 +120,12 @@ mod tests {
         keys.sort_unstable();
         keys.dedup();
         assert_eq!(keys.len(), n, "every tab and panel key is distinct");
-        // tools/ui-test.ps1 presses these keys; renaming one breaks the scripted check.
-        assert_eq!(ALL.map(|w| w.key), ["ws-scan", "ws-identify", "ws-crop", "ws-clean", "ws-light"]);
+        assert_eq!(ALL.map(|w| w.key), ["ws-scan", "ws-identify", "ws-crop", "ws-clean", "ws-light", "ws-layout"]);
     }
 
     #[test]
     fn adjust_panels_that_edit_pages_say_so() {
-        // P1d boards: Crop and rotate and Clean up carry a line under the heading.
-        assert!(!ALL[CROP].subtitle.is_empty() && !ALL[CLEAN].subtitle.is_empty());
+        assert!(!ALL[CROP].subtitle.is_empty() && !ALL[CLEAN].subtitle.is_empty() && !ALL[LAYOUT].subtitle.is_empty());
     }
 
     #[test]

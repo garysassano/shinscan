@@ -242,7 +242,7 @@ mod tests {
             })
             .collect();
         let path = std::env::temp_dir().join(format!("shinscan-pdf-in-{}.pdf", std::process::id()));
-        shinscan_image::save_pdf_pages(&path, &[shinscan_image::PdfPage { width: w, height: h, rgb16: &rgb16, dpi: 75.0 }]).unwrap();
+        shinscan_image::save_pdf_pages(&path, &[shinscan_image::PdfPage { width: w, height: h, rgb16: &rgb16, dpi: 75.0, sheet: None }]).unwrap();
         let mut got = Vec::new();
         let mut hidden = None;
         render_pages(std::fs::read(&path).unwrap(), |h| hidden = Some(h), |i, n, r| got.push((i, n, r))).unwrap();
@@ -317,7 +317,7 @@ mod tests {
     #[test]
     fn kept_info_is_written_and_nothing_else() {
         let rgb16 = vec![65535u16; 3 * 20 * 20];
-        let page = [shinscan_image::PdfPage { width: 20, height: 20, rgb16: &rgb16, dpi: 72.0 }];
+        let page = [shinscan_image::PdfPage { width: 20, height: 20, rgb16: &rgb16, dpi: 72.0, sheet: None }];
         let path = std::env::temp_dir().join(format!("shinscan-pdf-info-{}.pdf", std::process::id()));
         shinscan_image::save_pdf_pages_with_info(&path, &page, &[("Title", "Città – 2024"), ("Producer", "never written")]).unwrap();
         let bytes = std::fs::read(&path).unwrap();

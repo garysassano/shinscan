@@ -9,9 +9,9 @@ $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force "$Out/prefs","$Out/folder" | Out-Null
 $Out = (Resolve-Path $Out).Path
 $steps = @(
-  'ws-identify','all-types','type-receipt','ws-crop','segment0','page.straighten',
-  'ws-clean','ws-light','ws-scan','ws-identify','ws-crop',
-  'duplicate-page','segment1','page.straighten','ws-clean','ws-crop',
+  'ws-identify','all-types','type-receipt','ws-layout','segment0','ws-crop','page.straighten',
+  'ws-clean','ws-light','ws-scan','ws-identify','ws-layout',
+  'duplicate-page','segment1','ws-crop','page.straighten','ws-clean','ws-layout',
   'page-1','page-2','page-1','custom-size','Escape'
 )
 $events = for ($i = 0; $i -lt $steps.Count; $i++) {
@@ -20,7 +20,7 @@ $events = for ($i = 0; $i -lt $steps.Count; $i++) {
   else { @{type='click'; key=$steps[$i]; t=$t} }
 }
 $events | ConvertTo-Json | Set-Content "$Out/steps.json" -Encoding utf8
-$times = '3.5,6.2,8.95,9.5,10.05,10.6,11.15,11.7'
+$times = '2.85,6.7,10.0,10.55,11.1,11.65,12.2,12.75'
 $trace = "$Out/pages.jsonl"
 if (Test-Path -LiteralPath $trace) { throw 'Choose a new output directory to keep the previous state log.' }
 $inputPage = if ($Receipt) { (Resolve-Path -LiteralPath $Receipt).Path } else { 'glass' }
@@ -32,7 +32,7 @@ try {
     $old[$k] = [Environment]::GetEnvironmentVariable($k)
     [Environment]::SetEnvironmentVariable($k, $vars[$k])
   }
-  & $Exe --script "$Out/steps.json" --realtime --tree "$Out/page.json" --tree-at $times --size 1100x720 --theme dark --scale 1 --text-scale 1 --at 11.8 --fps 60
+  & $Exe --script "$Out/steps.json" --realtime --tree "$Out/page.json" --tree-at $times --size 1100x720 --theme dark --scale 1 --text-scale 1 --at 13.0 --fps 60
   if ($LASTEXITCODE -ne 0) { throw 'Replay failed' }
 } finally {
   foreach ($k in $old.Keys) { [Environment]::SetEnvironmentVariable($k, $old[$k]) }
@@ -42,7 +42,7 @@ if (@($states | Where-Object { $_.selected -ne $_.owner }).Count) { throw 'Wrong
 $round = @($states | Where-Object {
   $_.pages.Count -eq 1 -and $_.pages[0].edits.manual -contains 'page.straighten'
 })
-if (($round.tab | Select-Object -Unique).Count -ne 5) { throw 'Did not visit all five workspaces' }
+if (($round.tab | Select-Object -Unique).Count -ne 6) { throw 'Did not visit all six workspaces' }
 function Read-Edits($page) { $page.edits | ConvertTo-Json -Compress -Depth 100 }
 $first = Read-Edits $round[0].pages[0]
 foreach ($row in $round) {
@@ -73,9 +73,7 @@ foreach ($i in 0..7) {
   }
   $copy = $i -in 2,4
   $expected = if ($copy) { 'A5' } else { 'A4' }
-  $switch = @(Get-Controls $tree.accessibility)
   $radio = @($tree.elements | Where-Object { $_.path -like '*/size-shortcuts/*' -and $_.itemSelected })
-  if ($switch.Count -ne 1 -or ($switch[0].states -contains 'checked') -ne $copy -or
-      $radio.Count -ne 1 -or $radio[0].label -ne $expected) { throw "Visible settings mismatch at sample $i" }
+  if ($radio.Count -ne 1 -or $radio[0].label -ne $expected) { throw "Visible paper size mismatch at sample $i" }
 }
-Write-Host "Five workspaces, two pages, one capture. All checks passed. State log at $trace"
+Write-Host "Six workspaces, two pages, one capture. All checks passed. State log at $trace"

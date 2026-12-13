@@ -16,8 +16,9 @@ use shinscan_gpu as gw;
 use shinscan_image::View;
 use shinscan_settings as settings;
 
+use crate::page_state::{ActiveModal, CanvasTool, CompareMode, OpenMenu, open_modal, set_compare, set_tool, toggle_compare};
 use crate::panels::{pages_panel, recipe_panel};
-use crate::{Busy, LENS, Sampler, State, device, doc, gpu, icons, jobs, options, select_device, start_scan, workspace};
+use crate::{Busy, LENS, State, device, doc, gpu, icons, jobs, options, select_device, start_scan, workspace};
 
 /// ShinScan's text is this much larger than the kit's defaults (which suit dense tools), before
 /// the system's own text size (Windows Settings > Accessibility > Text size) multiplies it.
@@ -25,9 +26,8 @@ const BASE_TEXT_SCALE: f32 = 1.15;
 /// The app's own text sizes (times the system's): Small, Normal, Large, Larger.
 pub(crate) const TEXT_SIZES: [(&str, f32); 4] = [("Small", 0.9), ("Normal", 1.0), ("Large", 1.15), ("Larger", 1.3)];
 
-/// The theme for the system's light or dark mode, contrast setting and text size. One calm
-/// blue accent, kept off the image. Built once per combination (palette derivation is too slow
-/// to repeat per frame).
+/// Native Rune neutral theme cached per (dark, contrast, text scale).
+/// No custom shadcn/fork metric overrides — stays directly compatible with upstream Rune.
 fn kit(dark: bool, contrast: bool, scale: f32) -> Kit {
     static D: OnceLock<Kit> = OnceLock::new();
     static L: OnceLock<Kit> = OnceLock::new();
@@ -38,55 +38,17 @@ fn kit(dark: bool, contrast: bool, scale: f32) -> Kit {
     if let Some(k) = CACHE.with(|c| c.borrow().iter().find(|(k, _)| *k == key).map(|(_, k)| k.clone())) {
         return k;
     }
-    // shadcn/ui's look (user's preference): Tailwind zinc neutrals, the primary colour is the
-    // text colour (white on dark, near-black on light) rather than a hue, Tailwind control sizes.
     let hex = |c: &str| rune::color::hex(c).unwrap();
-    let seed = |bg: &str, fg: &str, accent: &str| PaletteSeed { bg: hex(bg), fg: hex(fg), accent: hex(accent) };
     let base = if dark {
-        D.get_or_init(|| shadcn_sizes(Kit::from_palette(seed("#09090b", "#fafafa", "#fafafa")), "#09090b", "#fafafa", "#fafafa", "#27272a"))
+        D.get_or_init(|| Kit::from_palette(PaletteSeed { bg: hex("#111214"), fg: hex("#f4f4f6"), accent: hex("#3b82f6") }))
     } else {
-        L.get_or_init(|| shadcn_sizes(Kit::from_palette(seed("#ffffff", "#09090b", "#18181b")), "#ffffff", "#ffffff", "#18181b", "#f4f4f5"))
+        L.get_or_init(|| Kit::from_palette(PaletteSeed { bg: hex("#ffffff"), fg: hex("#111214"), accent: hex("#2563eb") }))
     };
     let mut k = base.with_text_scale(scale);
     if contrast {
         k = k.increased_contrast();
     }
     CACHE.with(|c| c.borrow_mut().push((key, k.clone())));
-    k
-}
-
-/// Tailwind/shadcn control sizes: 32 pt buttons and fields (36 large), a 32 × 18 switch whose
-/// knob, when on, is the background colour on the primary-coloured track; off, `knob` (white
-/// in both themes, as shadcn's) on the muted track. Sliders as shadcn's: a 6 pt track in the
-/// `muted` colour, a `primary` range, and a 16 pt background-filled thumb in a 1 pt primary ring.
-fn shadcn_sizes(mut k: Kit, background: &str, knob: &str, primary: &str, muted: &str) -> Kit {
-    use rune_kit::{BySize, ButtonMetrics, FieldMetrics, SliderLook, SliderMetrics, SwitchLook, SwitchMetrics};
-    let hex = |c: &str| rune::color::hex(c).unwrap();
-    // Short feedback for repeated clicks, with enough release time to see a quick tap.
-    let ease = |seconds| rune::Curve::tween(seconds, rune::Easing::EASE_OUT);
-    k.motion.control = rune::Spring::new(0.18, 0.0);
-    k.motion.overlay = rune::Spring::new(0.21, 0.0);
-    k.motion = k.motion.hover_motion(ease(0.075), ease(0.13)).press_motion(ease(0.045), k.motion.control);
-    k.c.knob_on = hex(background);
-    k.c.knob = hex(knob);
-    // Flat, like shadcn: no glossy sheen on switches, buttons or radios (rune-gaps G10).
-    k.metrics.switch_look = Some(SwitchLook::flat(&k));
-    k.metrics.sheen = Some(false);
-    let sl = SliderMetrics { hit_height: 20.0, track_height: 6.0, thumb: 16.0 };
-    k.metrics.slider = Some(BySize { mini: sl, small: sl, regular: sl, large: sl, extra_large: sl });
-    k.metrics.slider_look = Some(SliderLook {
-        track: hex(muted),
-        range: hex(primary),
-        thumb: hex(background),
-        thumb_border: 1.0,
-        thumb_border_color: hex(primary),
-        thumb_shadow: true,
-    });
-    let b = |height, padding_x| ButtonMetrics { height, padding_x, radius: 8.0, icon: 16.0 };
-    k.metrics.button = Some(BySize { mini: b(24.0, 8.0), small: b(28.0, 10.0), regular: b(32.0, 12.0), large: b(36.0, 14.0), extra_large: b(40.0, 16.0) });
-    let sw = SwitchMetrics { track_width: 32.0, track_height: 18.0, knob_width: 14.0, knob_height: 14.0, inset: 2.0 };
-    k.metrics.switch = Some(BySize { mini: sw, small: sw, regular: sw, large: sw, extra_large: sw });
-    k.metrics.field = Some(FieldMetrics { height: 32.0, padding_x: 11.0, radius: 8.0, ..FieldMetrics::kit(&k) });
     k
 }
 
@@ -131,7 +93,7 @@ pub(crate) fn label(k: &Kit, t: &str) -> El {
 /// App-wide shortcuts (see DESIGN §7b). Returns true when the key was used. Only Ctrl
 /// combinations and keys text fields don't use, so typing in a field is never taken.
 pub fn keys(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.size_gallery || s.picker.is_some() { return false; }
+    if !matches!(s.modal, ActiveModal::None) { return false; }
     let ctrl = e.mods.ctrl || e.mods.cmd;
     match (&e.key, ctrl) {
         (Key::Command('p'), true) | (Key::Text(_), true) if is_char(e, 'p') => start_scan(s, true),
@@ -148,15 +110,14 @@ pub fn keys(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
         (Key::Command('='), true) | (Key::Command('+'), true) => zoom_by(s, 1.25),
         (Key::Text(_), true) if is_char(e, '=') || is_char(e, '+') => zoom_by(s, 1.25),
         (Key::Command('-'), true) | (Key::Text(_), true) if is_char(e, '-') => zoom_by(s, 0.8),
-        (Key::Enter, false) if s.crop_edit.is_some() => crate::crop::finish(s, true),
-        (Key::Command('z'), true) | (Key::Text(_), true) if is_char(e, 'z') && s.redact.is_some() => return crate::redact::undo(s),
+        (Key::Enter, false) if matches!(s.tool, CanvasTool::Crop(_)) => crate::crop::finish(s, true),
+        (Key::Command('z'), true) | (Key::Text(_), true) if is_char(e, 'z') && matches!(s.tool, CanvasTool::Redact(_)) => return crate::redact::undo(s),
         (Key::Command('z'), true) | (Key::Text(_), true) if is_char(e, 'z') => return crate::brush::undo(s),
-        (Key::Escape, _) if s.brush.is_some() => crate::brush::end(s),
-        (Key::Escape, _) if s.redact.is_some() => crate::redact::end(s),
-        (Key::Text(t), false) if s.brush.is_some() && t.as_str() == "[" => crate::brush::resize(s, 0.8),
-        (Key::Text(t), false) if s.brush.is_some() && t.as_str() == "]" => crate::brush::resize(s, 1.25),
-        (Key::Escape, _) if s.crop_edit.is_some() => crate::crop::finish(s, false),
-        (Key::Escape, _) if s.sampler.is_some() => s.sampler = None,
+        (Key::Escape, _) if matches!(s.tool, CanvasTool::Crop(_)) => crate::crop::finish(s, false),
+        (Key::Escape, _) if !matches!(s.tool, CanvasTool::Move) => set_tool(s, CanvasTool::Move),
+        (Key::Escape, _) if s.compare != CompareMode::Off => set_compare(s, CompareMode::Off),
+        (Key::Text(t), false) if matches!(s.tool, CanvasTool::Brush(_)) && t.as_str() == "[" => crate::brush::resize(s, 0.8),
+        (Key::Text(t), false) if matches!(s.tool, CanvasTool::Brush(_)) && t.as_str() == "]" => crate::brush::resize(s, 1.25),
         (Key::Escape, _) if matches!(s.busy, Busy::Scanning { .. }) => s.cancel.store(true, Ordering::Relaxed),
         (Key::Escape, _) if s.busy == Busy::WaitingForPaper => crate::stop_waiting(s),
         _ => return false,
@@ -169,10 +130,10 @@ pub(crate) fn step_page(s: &mut State, d: i32) {
     if s.pages.is_empty() {
         return;
     }
-    let i = match (s.on_preview, s.sel) {
-        (false, Some(i)) => (i as i32 + d).clamp(0, s.pages.len() as i32 - 1) as usize,
-        _ if d > 0 => 0,
-        _ => s.pages.len() - 1,
+    let i = match doc::selected_index(s) {
+        Some(i) => (i as i32 + d).clamp(0, s.pages.len() as i32 - 1) as usize,
+        None if d > 0 => 0,
+        None => s.pages.len() - 1,
     };
     doc::select(s, i);
 }
@@ -244,7 +205,7 @@ fn workspace_key(s: &mut State, e: &KeyEvent, tx: &mut Tx, i: usize) -> bool {
         Key::Right => (i + 1) % count,
         Key::Left => (i + count - 1) % count,
         Key::Home => 0,
-        Key::End => workspace::LIGHT,
+        Key::End => workspace::LAYOUT,
         Key::Enter => i,
         Key::Text(ref t) if t.as_str() == " " => i,
         _ => return false,
@@ -256,7 +217,7 @@ fn workspace_key(s: &mut State, e: &KeyEvent, tx: &mut Tx, i: usize) -> bool {
 
 fn top_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, dark: bool) -> El {
     let ws = workspace::index(s.panel_tab);
-    let compact = width < sz(560.0) + 136.0;
+    let compact = width < sz(650.0) + 140.0;
     // The tabs size their own grid columns. A single decoration can then follow both
     // edges of the selected cell without moving labels, focus rings or hit targets.
     let color = |hex: &str| rune::color::hex(hex).unwrap();
@@ -284,7 +245,7 @@ fn top_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, dark: bool) -> E
     for (i, w) in workspace::tabs() {
         let active = ws == i;
         let scan = i == workspace::SCAN;
-        let name = if compact { ["Scan", "Identify", "Crop", "Clean", "Color"][i] } else { w.name };
+        let name = if compact { ["Scan", "Identify", "Crop", "Clean", "Color", "Layout"][i] } else { w.name };
         let ink = if active { selected } else { k.c.text_muted };
         let hover = if active { selected } else { k.c.text_base };
         let help = if scan && s.caps.is_some() {
@@ -307,12 +268,13 @@ fn top_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, dark: bool) -> E
         .on_press(|s: &mut State, tx: &mut Tx| doc::export(s, tx))
         .build(k)
         .key("export")
+        .h(sz(32.0))
         .radius(sz(9.0))
         .opacity(if s.pages.is_empty() { 0.5 } else { 1.0 });
     let controls = row().key("workspace-controls").gap(12.0).center_y().child(bar).child(export);
     let mut logo = row().gap(9.0).center_y()
         .child(rune::el().pixels(&logo()).w(sz(28.0)).h(sz(28.0)).label("ShinScan logo").role("img"));
-    if width >= sz(690.0) + 180.0 {
+    if width >= sz(790.0) + 180.0 {
         logo = logo.child(text("ShinScan").font(rune::TextStyle::new(sz(15.0), 650.0)).color(k.c.text_base));
     }
     // The bar sits in the middle of the window: equal-growing sides around it.
@@ -339,11 +301,11 @@ pub(crate) fn scanner_picker(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             .label("Scanner").appearance(rune_kit::SelectAppearance::Field)
             .current(device(s).map(|d| d.name()).as_deref())
             .fill()
-            .open(s.device_menu_open)
-            .on_toggle(|s: &mut State| s.device_menu_open = !s.device_menu_open)
-            .on_close(|s: &mut State| s.device_menu_open = false)
+            .open(s.menu == OpenMenu::Device)
+            .on_toggle(|s: &mut State| s.menu = if s.menu == OpenMenu::Device { OpenMenu::None } else { OpenMenu::Device })
+            .on_close(|s: &mut State| if s.menu == OpenMenu::Device { s.menu = OpenMenu::None })
             .on_choose(|s: &mut State, picked: &str, _: &mut Tx| {
-                s.device_menu_open = false;
+                s.menu = OpenMenu::None;
                 if let Some(i) = s.devices.iter().position(|d| d.name() == picked) {
                     if s.device != Some(i) && s.busy == Busy::Idle {
                         select_device(s, i);
@@ -454,7 +416,7 @@ pub(crate) fn reveal_form(form: El) -> El {
 fn area_readout(s: &State, k: &Kit) -> El {
     let area = text(scan_area(s).unwrap_or_default()).key("scan-area")
         .font(k.caption()).color(k.c.text_muted)
-        .help("Area read by the scanner. Set the output paper size in Crop and rotate.");
+        .help("Area read by the scanner. Set the output paper size in Page layout.");
     // Only the right edge changes when the sensor responds. The area label
     // keeps the line at its final height even before the first reading.
     let mut line = row().w_full().center_y().child(area).child(col().grow(1.0));
@@ -528,16 +490,16 @@ pub(crate) fn scan_body(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         let current = crate::purposes::current_name(s);
         body = body.child(label(k,"Saved capture settings")).child(Select::new("purpose", &names)
             .label("Saved capture settings").appearance(rune_kit::SelectAppearance::Field)
-            .current(Some(&current)).fill().open(s.purpose_menu_open)
-            .on_toggle(|s: &mut State| s.purpose_menu_open = !s.purpose_menu_open)
-            .on_close(|s: &mut State| s.purpose_menu_open = false)
+            .current(Some(&current)).fill().open(s.menu == OpenMenu::Purpose)
+            .on_toggle(|s: &mut State| s.menu = if s.menu == OpenMenu::Purpose { OpenMenu::None } else { OpenMenu::Purpose })
+            .on_close(|s: &mut State| if s.menu == OpenMenu::Purpose { s.menu = OpenMenu::None })
             .on_choose(|s: &mut State, picked: &str, _: &mut Tx| crate::purposes::choose(s, picked))
             .build(k, layer));
         if let Some(a) = crate::purposes::own_actions(s,k) {body=body.child(a);}
     }
     let save = Button::new("Save as preset…").variant(ButtonVariant::Ghost)
         .help("Reuse these scan settings later")
-        .on_press(|s: &mut State| s.purpose_name = Some(rune::TextEdit::new("")))
+        .on_press(|s: &mut State| open_modal(s, ActiveModal::SavePreset(rune::TextEdit::new(""))))
         .build(k).key("save-scan-preset");
     form.child(reveal_form(body.child(hint(k, details)).child(row().child(save))))
 }
@@ -597,8 +559,12 @@ fn settings_menu(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(hint(k, format!("Next: {next}")))
         .child(ctl(options::KEEP, layer))
         .child(hint(k, "Keep a lossless original of each page. Export saves a separate copy with your edits."));
-    let trigger = IconButton::new(&icons::SETTINGS).label("Settings").help("Page layout, text size and files").on_press(|s: &mut State| s.settings_open = !s.settings_open).build(k);
-    Popover::new("settings").width(sz(380.0)).trigger(trigger).title("Settings").open(s.settings_open).on_close(|s: &mut State| s.settings_open = false).child(rune_kit::popover::fit_scroll(body)).build(k, layer)
+    let trigger = IconButton::new(&icons::SETTINGS).label("Settings").help("Page layout, text size and files").on_press(|s: &mut State| {
+        s.menu = if s.menu == OpenMenu::Settings { OpenMenu::None } else { OpenMenu::Settings };
+    }).build(k);
+    Popover::new("settings").width(sz(380.0)).trigger(trigger).title("Settings").open(s.menu == OpenMenu::Settings).on_close(|s: &mut State| {
+        if s.menu == OpenMenu::Settings { s.menu = OpenMenu::None; }
+    }).child(rune_kit::popover::fit_scroll(body)).build(k, layer)
 }
 
 /// Light / Dark / System, as rune's `ColorScheme` (the title bar follows too).
@@ -618,11 +584,11 @@ fn appearance(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     Select::new("appearance", &["System", "Light", "Dark"])
         .label("Appearance").current(Some(name)).icon(icon)
         .menu_width(sz(132.0)).placement(rune_kit::Placement::TopEnd)
-        .open(s.theme_open)
-        .on_toggle(|s: &mut State| s.theme_open = !s.theme_open)
-        .on_close(|s: &mut State| s.theme_open = false)
+        .open(s.menu == OpenMenu::Theme)
+        .on_toggle(|s: &mut State| s.menu = if s.menu == OpenMenu::Theme { OpenMenu::None } else { OpenMenu::Theme })
+        .on_close(|s: &mut State| if s.menu == OpenMenu::Theme { s.menu = OpenMenu::None })
         .on_choose(|s: &mut State, value: &str, tx: &mut Tx| {
-            s.theme_open = false;
+            s.menu = OpenMenu::None;
             s.appearance = match value { "Dark" => Dark, "Light" => Light, _ => System };
             tx.set_color_scheme(s.appearance);
         }).build(k, layer)
@@ -632,36 +598,20 @@ fn appearance(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
 // Canvas, tools and status bar
 // ---------------------------------------------------------------------------------------------
 
-fn toggle_before(s: &mut State) {
-    crate::brush::end(s);
-    s.before = !s.before;
-    doc::refresh_image(s, false);
-}
-
-/// Tools for the canvas: move, the three samplers, before / after.
-fn tool_rail(s: &State, k: &Kit, height: f32) -> El {
-    // Eight buttons, eight gaps and a spacer. Tighten spacing before shrinking targets.
-    let gap = ((height - 24.0 - 8.0 * sz(23.0)) / 10.0).clamp(2.0, 4.0);
-    let side = ((height - 24.0 - 10.0 * gap) / 8.0).max(24.0).min(sz(23.0));
+/// Focused canvas tools: Move, Manual cleanup, Redact, Crop, and Before/after.
+/// Color samplers live solely in Light and color so there are no duplicated controls.
+fn tool_rail(s: &State, k: &Kit) -> El {
+    let gap = 4.0;
+    let side = sz(24.0);
     let tool = |icon: &'static rune::Icon, name: &str, help: &str, on: bool, f: fn(&mut State)| {
         IconButton::new(icon).label(name.to_owned()).help(help.to_owned()).pressed(on).on_press(move |s: &mut State| f(s)).build(k).w(side).h(side).press_scale(0.93).motion(k.motion.control)
     };
-    fn pick(s: &mut State, w: Sampler) {
-        crate::crop::commit(s);
-        s.brush = None;
-        s.redact = None;
-        s.sampler = if s.sampler == Some(w) { None } else { Some(w) };
-    }
-    // Follow the active tool. Before/after is independent of the editing tool.
-    let active = match (s.brush.is_some(), s.redact.is_some(), s.crop_edit.is_some(), s.sampler) {
-        (true, ..) => Some(1),
-        (_, true, ..) => Some(2),
-        (_, _, true, _) => Some(3),
-        (_, _, _, Some(Sampler::White)) => Some(4),
-        (_, _, _, Some(Sampler::Grey)) => Some(5),
-        (_, _, _, Some(Sampler::Black)) => Some(6),
-        (_, _, _, Some(Sampler::FilmBase)) => None,
-        _ => Some(0),
+    let active = match &s.tool {
+        CanvasTool::Move => Some(0),
+        CanvasTool::Brush(_) => Some(1),
+        CanvasTool::Redact(_) => Some(2),
+        CanvasTool::Crop(_) => Some(3),
+        CanvasTool::Sample(_) => None,
     };
     let mut rail = col()
         .gap(gap)
@@ -677,28 +627,365 @@ fn tool_rail(s: &State, k: &Kit, height: f32) -> El {
             .size(side, side).radius(6.0).fill(accent.alpha(0.14)).border(1.0, accent.alpha(0.7))
             .paint_order(1).motion(k.motion.control).inert().a11y_hidden());
     }
-    rail.child(tool(&icons::HAND, "Move", "Drag to move around the page; scroll to zoom", s.sampler.is_none() && s.crop_edit.is_none() && s.brush.is_none() && s.redact.is_none(), |s| {
-            crate::crop::commit(s);
-            s.brush = None;
-            s.redact = None;
-            s.sampler = None;
+    rail.child(tool(&icons::HAND, "Move", "Drag to move around the page; scroll to zoom", matches!(s.tool, CanvasTool::Move), |s| {
+            set_tool(s, CanvasTool::Move);
         }))
-        .child(tool(&icons::BRUSH, "Manual cleanup", "Open Clean up to heal or erase marks on a scanned page", s.brush.is_some(), crate::brush::toggle).disabled(!crate::brush::available(s)))
-        .child(tool(&icons::REDACT, "Redact", "Black out an area (a number, a name, a signature): burned into exports, nothing of it is left", s.redact.is_some(), crate::redact::toggle))
-        .child(if s.on_preview {
-            tool(&icons::CROP, "Scan area", "Draw the part of the glass to scan: the next scan asks the scanner for that area only", s.crop_edit.is_some(), crate::crop::toggle)
+        .child(tool(&icons::BRUSH, "Manual cleanup", "Open Clean up to heal or erase marks on a scanned page", matches!(s.tool, CanvasTool::Brush(_)), crate::brush::toggle).disabled(!crate::brush::available(s)))
+        .child(tool(&icons::REDACT, "Redact", "Black out an area (a number, a name, a signature): burned into exports, nothing of it is left", matches!(s.tool, CanvasTool::Redact(_)), crate::redact::toggle))
+        .child(if doc::on_preview(s) {
+            tool(&icons::CROP, "Scan area", "Draw the part of the glass to scan: the next scan asks the scanner for that area only", matches!(s.tool, CanvasTool::Crop(_)), crate::crop::toggle)
         } else {
-            tool(&icons::CROP, "Crop", "Crop the page by hand: drag the edges, Enter to keep. The page itself is never cut", s.crop_edit.is_some(), crate::crop::toggle)
+            tool(&icons::CROP, "Crop", "Crop the page by hand: drag the edges, Enter to keep. The page itself is never cut", matches!(s.tool, CanvasTool::Crop(_)), crate::crop::toggle)
         })
-        .child(tool(&glyphs::EYEDROPPER, "White sampler", "Click paper: that colour becomes pure white", s.sampler == Some(Sampler::White), |s| pick(s, Sampler::White)))
-        .child(tool(&glyphs::EYEDROPPER, "Grey sampler", "Click something neutral: its tint is removed", s.sampler == Some(Sampler::Grey), |s| pick(s, Sampler::Grey)))
-        .child(tool(&glyphs::EYEDROPPER, "Black sampler", "Click text: that colour becomes pure black", s.sampler == Some(Sampler::Black), |s| pick(s, Sampler::Black)))
         .child(col().h(2.0 * gap))
-        .child(tool(&icons::COMPARE, "Before and after", "Show the original page without adjustments (\\ when the page has focus)", s.before, toggle_before))
+        .child(tool(&icons::COMPARE, "Before and after", "Compare the original and edited page (\\ when the page has focus)", s.compare != CompareMode::Off, toggle_compare).key("tool-compare"))
 }
 
-fn canvas(s: &State, k: &Kit, dark: bool, stage: f32, height: f32) -> El {
-    let available = stage - sz(23.0) - 56.0;
+/// Converts a rectangle in canvas-space pixels `[x0, y0, x1, y1]` to logical slot coordinates `[x, y, w, h]`.
+fn canvas_rect(s: &State, [x0, y0, x1, y1]: [f32; 4]) -> Option<[f32; 4]> {
+    if s.rect_px.0 <= 0.0 || s.rect_px.1 <= 0.0 || s.scale <= 0.0 {
+        return None;
+    }
+    let extent = match s.embed_sheet {
+        Some(sh) => (sh.sheet_px.0.max(1.0) as u32, sh.sheet_px.1.max(1.0) as u32),
+        None => s.live_size.or_else(|| s.image.as_ref().map(|i| i.size()))?,
+    };
+    let v = if s.view.zoom > 0.0 { s.view } else { View::fit(extent, s.rect_px) };
+    if v.zoom <= 0.0 {
+        return None;
+    }
+    let sx = |x: f32| ((x - v.center[0]) * v.zoom + s.rect_px.0 / 2.0) / s.scale;
+    let sy = |y: f32| ((y - v.center[1]) * v.zoom + s.rect_px.1 / 2.0) / s.scale;
+    let (l, t, r, b) = (sx(x0), sy(y0), sx(x1), sy(y1));
+    Some([l, t, (r - l).max(0.0), (b - t).max(0.0)])
+}
+
+/// White paper sheet painted behind `IMAGE_SLOT` when Embed-on-sheet mode is active.
+fn embed_backdrop(s: &State) -> Option<El> {
+    if s.compare == CompareMode::Flip {
+        return None;
+    }
+    let sh = s.embed_sheet?;
+    let [x, y, w, h] = canvas_rect(s, [0.0, 0.0, sh.sheet_px.0, sh.sheet_px.1])?;
+    Some(
+        rune::el()
+            .key("embed-backdrop")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .clip_x()
+            .clip_y()
+            .inert()
+            .a11y_hidden()
+            .child(
+                rune::el()
+                    .key("embed-sheet")
+                    .absolute(x, y)
+                    .w(w)
+                    .h(h)
+                    .fill(rune::Color::WHITE)
+                    .border(1.0, rune::Color::BLACK.alpha(0.22)),
+            ),
+    )
+}
+
+/// Dashed blue outline showing the detected document boundary on an uncropped flatbed scan,
+/// with quick 1-click "Adjust" (opens Crop on the full glass) and "Crop" actions.
+fn detected_bounds_overlay(s: &State, k: &Kit) -> Option<El> {
+    if !s.show_detected
+        || !matches!(s.panel_tab, workspace::IDENTIFY | workspace::CROP)
+        || s.compare != CompareMode::Off
+        || !matches!(s.tool, CanvasTool::Move)
+        || s.live_size.is_some()
+        || doc::on_preview(s)
+        || s.embed_sheet.is_some()
+    {
+        return None;
+    }
+    let page = doc::shown(s)?;
+    if page.req.source != shinscan_devices::Source::Flatbed
+        || page.region.is_some()
+        || page.effective_opts().crop
+        || page.crop.is_some()
+    {
+        return None;
+    }
+    let r = page.detected_rect?;
+    let img = s.image.as_ref()?;
+    let (iw, ih) = (img.width as f32, img.height as f32);
+    let [x, y, w, h] = canvas_rect(s, [r[0] * iw, r[1] * ih, r[2] * iw, r[3] * ih])?;
+    if w < 12.0 || h < 12.0 {
+        return None;
+    }
+    let dpi = page.dpi().max(1.0);
+    let mw = (r[2] - r[0]) * iw * 25.4 / dpi;
+    let mh = (r[3] - r[1]) * ih * 25.4 / dpi;
+    let red = rune::color::hex("#ef4444").unwrap();
+    let tag_title = match page.suggested_kind {
+        Some(kind) => format!("{} · {mw:.0} × {mh:.0} mm", kind.title()),
+        None => format!("Detected · {mw:.0} × {mh:.0} mm"),
+    };
+    let (a, b) = ([x, y], [x + w, y + h]);
+    let paint = rune::canvas_with(move |_, _| {
+        let mut sh = rune::Shape::new();
+        let side = |mut sh: rune::Shape, p: [f32; 2], q: [f32; 2]| {
+            let len = (q[0] - p[0]).hypot(q[1] - p[1]);
+            let n = (len / 9.0).floor().max(1.0) as usize;
+            for i in (0..n).step_by(2) {
+                let (t0, t1) = (i as f32 / n as f32, ((i + 1) as f32 / n as f32).min(1.0));
+                let at = |t: f32| [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t];
+                sh = sh.line(at(t0), at(t1), 2.0, rune::LineCap::Butt, red);
+            }
+            sh
+        };
+        sh = side(sh, a, [b[0], a[1]]);
+        sh = side(sh, [b[0], a[1]], b);
+        sh = side(sh, b, [a[0], b[1]]);
+        sh = side(sh, [a[0], b[1]], a);
+        sh
+    })
+    .absolute(0.0, 0.0)
+    .w_full()
+    .h_full()
+    .inert()
+    .a11y_hidden();
+    let chip = row()
+        .key("detected-bounds-chip")
+        .gap(4.0)
+        .padding(4.0)
+        .center_y()
+        .radius(8.0)
+        .fill(k.c.bg_base.alpha(0.94))
+        .border(1.0, red.alpha(0.85))
+        .child(
+            text(tag_title)
+                .font(k.ty.text_xsmall_medium)
+                .color(k.c.text_base)
+                .px(6.0),
+        )
+        .child(
+            Button::new("Adjust")
+                .control_size(rune_kit::ControlSize::Small)
+                .variant(ButtonVariant::Ghost)
+                .help("Open Crop on the full flatbed glass with handles on this detected boundary")
+                .on_press(crate::crop::adjust_on_full_glass)
+                .build(k)
+                .key("detected-adjust"),
+        )
+        .child(
+            Button::new("Crop")
+                .control_size(rune_kit::ControlSize::Small)
+                .variant(ButtonVariant::Submit)
+                .help("Turn on Crop to page edges")
+                .on_press(|s: &mut State| { crate::page_state::edit_page(s, crate::page_state::PageEdit::ToggleCrop); })
+                .build(k)
+                .key("detected-crop"),
+        );
+    let top = if y >= 40.0 { y - 36.0 } else { y + 8.0 };
+    Some(
+        rune::el()
+            .key("detected-bounds-overlay")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .clip_x()
+            .clip_y()
+            .child(paint)
+            .child(chip.absolute(x.max(6.0), top)),
+    )
+}
+
+/// Red outline showing the exact raster image bounds stored in the exported PDF.
+fn bounds_overlay(s: &State, k: &Kit) -> Option<El> {
+    if !s.show_bounds
+        || s.panel_tab != workspace::LAYOUT
+        || s.compare != CompareMode::Off
+        || !matches!(s.tool, CanvasTool::Move)
+        || s.live_size.is_some()
+    {
+        return None;
+    }
+    let page = doc::shown(s)?;
+    let img = s.image.as_ref()?;
+    let dpi = page.dpi().max(1.0);
+    let mm = |px: f32| px * 25.4 / dpi;
+    let red = rune::color::hex("#ef4444").unwrap();
+    let (rect_px, tag, sheet_tag) = if let Some(sh) = s.embed_sheet {
+        let item_rect = [
+            sh.offset_px.0,
+            sh.offset_px.1,
+            sh.offset_px.0 + sh.item_px.0,
+            sh.offset_px.1 + sh.item_px.1,
+        ];
+        let tag = format!("PDF image · {:.0} × {:.0} mm", mm(sh.item_px.0), mm(sh.item_px.1));
+        let sheet_name = options::PAPERS[options::paper_index(page.effective_opts().paper)];
+        let sheet_rect = canvas_rect(s, [0.0, 0.0, sh.sheet_px.0, sh.sheet_px.1]);
+        let stag = sheet_rect.map(|r| (r, format!("{sheet_name} sheet · {:.0} × {:.0} mm", mm(sh.sheet_px.0), mm(sh.sheet_px.1))));
+        (item_rect, tag, stag)
+    } else {
+        let (w, h) = (img.width as f32, img.height as f32);
+        let tag = if page.effective_opts().paper.is_some() {
+            format!("Merged PDF image · {:.0} × {:.0} mm", mm(w), mm(h))
+        } else {
+            format!("PDF image · {:.0} × {:.0} mm", mm(w), mm(h))
+        };
+        ([0.0, 0.0, w, h], tag, None)
+    };
+    let [x, y, w, h] = canvas_rect(s, rect_px)?;
+    let mut layer = rune::el()
+        .key("pdf-bounds-overlay")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .clip_x()
+        .clip_y()
+        .inert()
+        .a11y_hidden();
+    if let Some(([sx, sy, _, _], label_text)) = sheet_tag {
+        let ty = if sy >= 24.0 { sy - 22.0 } else { sy + 6.0 };
+        layer = layer.child(
+            row()
+                .absolute(sx.max(6.0), ty)
+                .px(6.0)
+                .py(2.0)
+                .radius(4.0)
+                .fill(k.c.bg_base.alpha(0.9))
+                .border(1.0, k.c.border_base)
+                .child(text(label_text).font(k.ty.text_xsmall_medium).color(k.c.text_muted)),
+        );
+    }
+    let tag_y = if y >= 24.0 { y - 22.0 } else { y + 6.0 };
+    let tag_x = if y >= 24.0 { x.max(6.0) } else { (x + 6.0).max(6.0) };
+    layer = layer
+        .child(rune::el().key("pdf-bounds-stroke").absolute(x, y).w(w).h(h).border(2.0, red))
+        .child(
+            row()
+                .key("pdf-bounds-tag")
+                .absolute(tag_x, tag_y)
+                .px(6.0)
+                .py(2.0)
+                .radius(4.0)
+                .fill(red.alpha(0.92))
+                .child(text(tag).font(k.ty.text_xsmall_medium).color(rune::Color::WHITE)),
+        );
+    Some(layer)
+}
+
+fn canvas_badge(k: &Kit, label: &str, left: Option<f32>, right: Option<f32>) -> El {
+    row()
+        .pin(left, Some(12.0), right, None)
+        .px(8.0)
+        .py(3.0)
+        .radius(6.0)
+        .fill(k.c.bg_base.alpha(0.86))
+        .border(1.0, k.c.border_base)
+        .inert()
+        .a11y_hidden()
+        .child(text(label.to_owned()).font(k.ty.text_xsmall_medium).color(k.c.text_base))
+}
+
+/// Floating A/B compare toolbar on the canvas: Flip | Split | Side by side | Done.
+fn compare_bar(s: &State, k: &Kit) -> Option<El> {
+    if s.compare == CompareMode::Off || s.image.is_none() {
+        return None;
+    }
+    let btn = |mode: CompareMode, title: &'static str, key: &'static str, help: &'static str| {
+        let on = s.compare == mode;
+        Button::new(title)
+            .control_size(rune_kit::ControlSize::Small)
+            .variant(if on { ButtonVariant::Submit } else { ButtonVariant::Ghost })
+            .pressed(on)
+            .help(help)
+            .on_press(move |s: &mut State| set_compare(s, mode))
+            .build(k)
+            .key(key)
+    };
+    Some(
+        row()
+            .pin(None, Some(12.0), None, None)
+            .w_full()
+            .justify_center()
+            .child(
+                row()
+                    .key("compare-bar")
+                    .gap(4.0)
+                    .padding(5.0)
+                    .center_y()
+                    .radius(10.0)
+                    .fill(k.c.bg_base)
+                    .border(1.0, k.c.border_base)
+                    .role("toolbar")
+                    .label("Compare")
+                    .child(btn(CompareMode::Flip, "Flip", "compare-flip", "Show the untouched original page (\\ toggles)"))
+                    .child(btn(CompareMode::Split, "Split", "compare-split", "Drag the divider between original (left) and edited (right)"))
+                    .child(btn(CompareMode::SideBySide, "Side by side", "compare-side", "View original and edited side by side"))
+                    .child(col().w(1.0).h(sz(16.0)).fill(k.c.border_muted).a11y_hidden())
+                    .child(
+                        Button::new("Done")
+                            .control_size(rune_kit::ControlSize::Small)
+                            .variant(ButtonVariant::Ghost)
+                            .help("Exit compare mode (Esc)")
+                            .on_press(|s: &mut State| set_compare(s, CompareMode::Off))
+                            .build(k)
+                            .key("compare-done"),
+                    ),
+            ),
+    )
+}
+
+fn attach_canvas_input(el: El, s: &State) -> El {
+    let mut area = el
+        .role("img")
+        .label(s.status.clone())
+        .focusable(true)
+        .on_key(|s: &mut State, e: &KeyEvent, _: &mut Tx| {
+            let step = 64.0 / s.view.zoom.max(1e-3);
+            match &e.key {
+                Key::Left => s.view.center[0] -= step,
+                Key::Right => s.view.center[0] += step,
+                Key::Up => s.view.center[1] -= step,
+                Key::Down => s.view.center[1] += step,
+                Key::Text(t) if t.as_str() == "\\" => toggle_compare(s),
+                _ => return false,
+            }
+            true
+        })
+        .on_drag(|s: &mut State, d: &mut Drag, _: &mut Tx| {
+            match &s.tool {
+                CanvasTool::Crop(_) => return crate::crop::drag(s, d),
+                CanvasTool::Brush(_) => return crate::brush::drag(s, d),
+                CanvasTool::Redact(_) => return crate::redact::drag(s, d),
+                CanvasTool::Sample(_) => {
+                    if d.phase == Phase::Down {
+                        let p = [d.x * s.scale, d.y * s.scale];
+                        crate::sample_at(s, s.view.to_image(p, s.rect_px));
+                    }
+                    return;
+                }
+                CanvasTool::Move => {}
+            }
+            match d.phase {
+                Phase::Down if d.clicks == 2 => s.view.zoom = 0.0,
+                Phase::Down => s.drag_center = s.view.center,
+                Phase::Move => {
+                    s.view.center = [s.drag_center[0] - d.dx * s.scale / s.view.zoom, s.drag_center[1] - d.dy * s.scale / s.view.zoom];
+                }
+                _ => {}
+            }
+        })
+        .on_wheel(|s: &mut State, e: WheelEvent, _: &mut Tx| {
+            let p = [e.x * s.scale, e.y * s.scale];
+            s.view.zoom_at(p, s.rect_px, (e.dy * 0.004).exp());
+            true
+        });
+    if !matches!(s.tool, CanvasTool::Move) {
+        area = area.cursor(rune::Cursor::Crosshair);
+    }
+    if matches!(s.tool, CanvasTool::Brush(_)) {
+        area = area.on_pointer_move_local(crate::brush::hover)
+            .on_hover_change(|s: &mut State, inside, _| {
+                if !inside { crate::brush::leave(s); }
+            });
+    }
+    area
+}
+
+fn canvas(s: &State, k: &Kit, dark: bool, stage: f32) -> El {
+    let available = stage - sz(24.0) - 56.0;
     let grey = canvas_grey(dark);
     let empty = |title: &str, body: &str| {
         col()
@@ -736,60 +1023,101 @@ fn canvas(s: &State, k: &Kit, dark: bool, stage: f32, height: f32) -> El {
                 empty("Start a document", "Scan a page or drop images and PDFs here."),
             _ => empty("No scanner available", "Connect a scanner or press Ctrl+O to open files."),
         }
-    } else {
-        gw::slot(s.gpu_ready, gpu::IMAGE_SLOT, "image", || col().center().child(text("Preparing image…")))
+    } else if s.compare == CompareMode::SideBySide {
+        let left_pane = col()
+            .key("compare-left")
+            .w(0.0)
+            .grow(1.0)
+            .h_full()
+            .clip_x()
+            .clip_y()
+            .child(gw::slot(s.gpu_ready, gpu::BEFORE_SLOT, "before", || col().center().child(text("Preparing original…"))).w_full().grow(1.0))
+            .child(canvas_badge(k, "Original", Some(12.0), None));
+        let mut right_pane = col()
+            .key("compare-right")
+            .w(0.0)
+            .grow(1.0)
+            .h_full()
+            .clip_x()
+            .clip_y();
+        if let Some(bg) = embed_backdrop(s) {
+            right_pane = right_pane.child(bg);
+        }
+        right_pane = right_pane
+            .child(gw::slot(s.gpu_ready, gpu::IMAGE_SLOT, "image", || col().center().child(text("Preparing image…"))).w_full().grow(1.0))
+            .child(canvas_badge(k, "Edited", None, Some(12.0)));
+        let right_pane = attach_canvas_input(right_pane, s);
+        col()
             .w_full()
             .grow(1.0)
-            .role("img")
-            .label(s.status.clone())
-            .focusable(true)
-            .on_key(|s: &mut State, e: &KeyEvent, _: &mut Tx| {
-                let step = 64.0 / s.view.zoom.max(1e-3);
-                match &e.key {
-                    Key::Left => s.view.center[0] -= step,
-                    Key::Right => s.view.center[0] += step,
-                    Key::Up => s.view.center[1] -= step,
-                    Key::Down => s.view.center[1] += step,
-                    Key::Text(t) if t.as_str() == "\\" => toggle_before(s),
-                    _ => return false,
-                }
-                true
-            })
-            .on_drag(|s: &mut State, d: &mut Drag, _: &mut Tx| {
-                if s.crop_edit.is_some() {
-                    return crate::crop::drag(s, d);
-                }
-                if s.brush.is_some() {
-                    return crate::brush::drag(s, d);
-                }
-                if s.redact.is_some() {
-                    return crate::redact::drag(s, d);
-                }
-                let p = [d.x * s.scale, d.y * s.scale];
-                match d.phase {
-                    Phase::Down if d.clicks == 2 && s.sampler.is_none() => s.view.zoom = 0.0,
-                    Phase::Down if s.sampler.is_some() => crate::sample_at(s, s.view.to_image(p, s.rect_px)),
-                    Phase::Down => s.drag_center = s.view.center,
-                    Phase::Move if s.sampler.is_none() => {
-                        s.view.center = [s.drag_center[0] - d.dx * s.scale / s.view.zoom, s.drag_center[1] - d.dy * s.scale / s.view.zoom];
+            .child(row().w_full().grow(1.0).gap(8.0).child(left_pane).child(right_pane))
+    } else {
+        let mut stage_box = col().w_full().grow(1.0).clip_x().clip_y();
+        if let Some(bg) = embed_backdrop(s) {
+            stage_box = stage_box.child(bg);
+        }
+        stage_box = stage_box.child(
+            gw::slot(s.gpu_ready, gpu::IMAGE_SLOT, "image", || col().center().child(text("Preparing image…")))
+                .w_full()
+                .grow(1.0),
+        );
+        if s.compare == CompareMode::Split {
+            let slot_w = if s.rect_px.0 > 0.0 && s.scale > 0.0 { s.rect_px.0 / s.scale } else { available.max(100.0) };
+            let split_x = (slot_w * s.compare_split).clamp(16.0, (slot_w - 16.0).max(16.0));
+            let accent = rune::color::hex("#438fff").unwrap();
+            let before_clip = gw::slot(s.gpu_ready, gpu::BEFORE_SLOT, "before", || col().fill(grey))
+                .pin(Some(0.0), Some(0.0), None, Some(0.0))
+                .w(split_x)
+                .inert();
+            let divider = col()
+                .key("compare-divider")
+                .absolute(split_x - 10.0, 0.0)
+                .w(20.0)
+                .h_full()
+                .center()
+                .cursor(rune::Cursor::ResizeColumn)
+                .role("slider")
+                .label("Compare split divider")
+                .on_drag(|s: &mut State, d: &mut Drag, _: &mut Tx| {
+                    match d.phase {
+                        Phase::Down => d.data = s.compare_split,
+                        Phase::Move => {
+                            let w = if s.rect_px.0 > 0.0 && s.scale > 0.0 { s.rect_px.0 / s.scale } else { 1.0 };
+                            s.compare_split = (d.data + d.dx / w.max(1.0)).clamp(0.05, 0.95);
+                        }
+                        _ => {}
                     }
-                    _ => {}
-                }
-            })
-            .on_wheel(|s: &mut State, e: WheelEvent, _: &mut Tx| {
-                let p = [e.x * s.scale, e.y * s.scale];
-                s.view.zoom_at(p, s.rect_px, (e.dy * 0.004).exp());
-                true
-            })
+                })
+                .child(col().w(2.0).h_full().fill(rune::Color::WHITE.alpha(0.95)).border(0.5, rune::Color::BLACK.alpha(0.35)).inert().a11y_hidden())
+                .child(
+                    col()
+                        .absolute(2.0, (if s.rect_px.1 > 0.0 && s.scale > 0.0 { s.rect_px.1 / s.scale * 0.5 } else { 160.0 }) - 14.0)
+                        .w(16.0)
+                        .h(28.0)
+                        .radius(8.0)
+                        .fill(accent)
+                        .border(1.5, rune::Color::WHITE)
+                        .inert()
+                        .a11y_hidden(),
+                );
+            stage_box = stage_box
+                .child(before_clip)
+                .child(divider)
+                .child(canvas_badge(k, "Original", Some(12.0), None))
+                .child(canvas_badge(k, "Edited", None, Some(12.0)));
+        } else if s.compare == CompareMode::Flip {
+            stage_box = stage_box.child(canvas_badge(k, "Original", Some(12.0), None));
+        }
+        attach_canvas_input(stage_box, s)
     };
-    if s.sampler.is_some() || s.crop_edit.is_some() || s.redact.is_some() {
-        area = area.cursor(rune::Cursor::Crosshair);
+    if let Some(o) = detected_bounds_overlay(s, k) {
+        area = area.child(o);
     }
-    if s.brush.is_some() {
-        area = area.cursor(rune::Cursor::Crosshair).on_pointer_move_local(crate::brush::hover)
-            .on_hover_change(|s: &mut State, inside, _| {
-                if !inside { crate::brush::leave(s); }
-            });
+    if let Some(o) = bounds_overlay(s, k) {
+        area = area.child(o);
+    }
+    if let Some(b) = compare_bar(s, k) {
+        area = area.child(b);
     }
     if let Some(o) = crate::brush::overlay(s) {
         area = area.child(o);
@@ -813,10 +1141,10 @@ fn canvas(s: &State, k: &Kit, dark: bool, stage: f32, height: f32) -> El {
         area = area.child(b);
     }
     // The live and finished image use the same canvas bounds.
-    let rail_width = sz(23.0) + 24.0;
+    let rail_width = sz(24.0) + 26.0;
     let rail = if s.image.is_some() && !matches!(s.busy, Busy::Scanning { .. }) {
         col().key("tools-scroll").w(rail_width).h_full().min_h(0.0).padding(8.0)
-            .scroll(rune::ScrollSpec::default()).child(tool_rail(s, k, height))
+            .scroll(rune::ScrollSpec::default()).child(tool_rail(s, k))
     } else if matches!(s.busy, Busy::Scanning { .. }) {
         col().w(rail_width)
     } else { col() };
@@ -881,7 +1209,13 @@ fn status_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32) -> El {
     if s.image.is_some() {
         let z = match (s.view.zoom, &s.image) {
             (z, _) if z > 0.0 => z,
-            (_, Some(i)) if s.rect_px.0 > 0.0 => View::fit(s.live_size.unwrap_or(i.size()), s.rect_px).zoom,
+            (_, Some(i)) if s.rect_px.0 > 0.0 => {
+                let extent = s.embed_sheet.map_or_else(
+                    || s.live_size.unwrap_or(i.size()),
+                    |sh| (sh.sheet_px.0.max(1.0) as u32, sh.sheet_px.1.max(1.0) as u32),
+                );
+                View::fit(extent, s.rect_px).zoom
+            }
             _ => 0.0,
         };
         let pct = if z > 0.0 { format!("{:.0}%", z * 100.0) } else { "–".into() };
@@ -976,9 +1310,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         content = content.child(pages_panel(s, &k, layout.left, layout.stage, body_height))
             .child(grip(&k, "pages-grip", "Resize the pages list", true, w));
     }
-    let strip = if layout.left.is_none() { 96.0 + sz(20.0) } else { 0.0 };
-    let canvas_height = body_height - strip;
-    let mut stage = col().grow(1.0).h_full().min_w(0.0).child(canvas(s, &k, dark, layout.stage, canvas_height));
+    let mut stage = col().grow(1.0).h_full().min_w(0.0).child(canvas(s, &k, dark, layout.stage));
     if layout.left.is_none() {
         stage = stage.child(pages_panel(s, &k, None, layout.stage, body_height));
     }

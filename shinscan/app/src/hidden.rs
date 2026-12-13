@@ -9,8 +9,9 @@ use std::sync::Arc;
 use rune::{Tx, col, row};
 use rune_kit::{Button, ButtonVariant, Checkbox, Dialog, Kit};
 
-use crate::State;
+use crate::page_state::{ActiveModal, open_modal};
 use crate::pdf::{Hidden, KEEPABLE};
+use crate::State;
 
 /// The export dialog's state: each keepable field found, its value, and whether to keep it.
 pub(crate) struct Check {
@@ -44,7 +45,7 @@ pub(crate) fn start(s: &mut State) -> bool {
             keep.push((field, v, false));
         }
     }
-    s.export_check = Some(Check { keep });
+    open_modal(s, ActiveModal::ExportHidden(Check { keep }));
     true
 }
 
@@ -54,7 +55,7 @@ pub(crate) fn chosen(c: &Check) -> Vec<(String, String)> {
 }
 
 fn go(s: &mut State, tx: &mut Tx) {
-    if let Some(c) = s.export_check.take() {
+    if let ActiveModal::ExportHidden(c) = std::mem::take(&mut s.modal) {
         s.export_keep = chosen(&c);
         crate::doc::ask_where(s, tx);
     }
@@ -65,7 +66,7 @@ fn short(v: &str) -> String {
 }
 
 pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<rune::El>) {
-    let Some(c) = &s.export_check else { return };
+    let ActiveModal::ExportHidden(c) = &s.modal else { return };
     let mut body = col().w_full().gap(10.0).child(crate::ui::hint(k, "Pages from PDFs are exported as pictures of the pages. What the files held besides their look is left out:"));
     for (file, h) in sources(s) {
         let line = format!("{file}: {}.", h.found().join(", "));
@@ -78,7 +79,7 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<rune::El>) {
                 Checkbox::new(*on)
                     .label(format!("{field}: {}", short(value)))
                     .on_toggle(move |s: &mut State| {
-                        if let Some(c) = &mut s.export_check {
+                        if let ActiveModal::ExportHidden(c) = &mut s.modal {
                             c.keep[i].2 = !c.keep[i].2;
                         }
                     })
@@ -90,7 +91,7 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<rune::El>) {
         .w_full()
         .gap(8.0)
         .justify_end()
-        .child(Button::new("Cancel").variant(ButtonVariant::Ghost).shortcut("Esc").on_press(|s: &mut State| s.export_check = None).build(k))
+        .child(Button::new("Cancel").variant(ButtonVariant::Ghost).shortcut("Esc").on_press(|s: &mut State| s.modal = ActiveModal::None).build(k))
         .child(Button::new("Choose where…").variant(ButtonVariant::Submit).shortcut("Enter").on_press(|s: &mut State, tx: &mut Tx| go(s, tx)).build(k));
     Dialog::new("export-hidden", "Hidden data left out")
         .open(true)
@@ -99,6 +100,6 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<rune::El>) {
         .body_padded(true)
         .child(body)
         .footer(footer)
-        .on_close(|s: &mut State| s.export_check = None)
+        .on_close(|s: &mut State| s.modal = ActiveModal::None)
         .build(k, layer);
 }

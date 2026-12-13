@@ -82,15 +82,24 @@ fn compact8(rgb16: &[u16]) -> (bool, Vec<u8>) {
 /// Writes one page as a PDF: the image, 8-bit RGB or gray, losslessly (Flate) compressed, filling a
 /// page of its physical size at `dpi` (so an A4 image at any dpi is an A4 page).
 pub fn save_pdf(path: &Path, width: u32, height: u32, rgb16: &[u16], dpi: f32) -> Result<(), String> {
-    save_pdf_pages(path, &[PdfPage { width, height, rgb16, dpi }])
+    save_pdf_pages(path, &[PdfPage { width, height, rgb16, dpi, sheet: None }])
 }
 
-/// One page of [`save_pdf_pages`]: developed RGB16 and the resolution it was scanned at.
+/// Optional sheet container for a PDF page: the page `/MediaBox` is `size_mm`, while the embedded
+/// raster image `/Im0` keeps the item's own cropped pixel bounds placed at `offset_mm` from top-left.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PdfSheet {
+    pub size_mm: (f32, f32),
+    pub offset_mm: (f32, f32),
+}
+
+/// One page of [`save_pdf_pages`]: developed RGB16, its resolution, and optional PDF sheet frame.
 pub struct PdfPage<'a> {
     pub width: u32,
     pub height: u32,
     pub rgb16: &'a [u16],
     pub dpi: f32,
+    pub sheet: Option<PdfSheet>,
 }
 
 /// A PDF with one image per page, each page exactly its image's physical size (pixels at its
@@ -127,9 +136,20 @@ pub fn save_pdf_pages_with_info(path: &Path, pages: &[PdfPage<'_>], info: &[(&st
         let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         z.write_all(&bytes).map_err(|e| e.to_string())?;
         let data = z.finish().map_err(|e| e.to_string())?;
-        let (pw, ph) = (p.width as f32 / p.dpi * 72.0, p.height as f32 / p.dpi * 72.0);
-        let content = format!("q {pw:.3} 0 0 {ph:.3} 0 0 cm /Im0 Do Q\n");
-        obj(&mut out, format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {pw:.3} {ph:.3}] /Resources << /XObject << /Im0 {img_id} 0 R >> >> /Contents {content_id} 0 R >>").as_bytes());
+        let (iw, ih) = (p.width as f32 / p.dpi * 72.0, p.height as f32 / p.dpi * 72.0);
+        let (mw, mh, dx, dy) = match p.sheet {
+            Some(s) => {
+                let mw = s.size_mm.0 / 25.4 * 72.0;
+                let mh = s.size_mm.1 / 25.4 * 72.0;
+                let dx = s.offset_mm.0 / 25.4 * 72.0;
+                // PDF coordinates start at bottom-left.
+                let dy = mh - (s.offset_mm.1 / 25.4 * 72.0) - ih;
+                (mw, mh, dx, dy)
+            }
+            None => (iw, ih, 0.0, 0.0),
+        };
+        let content = format!("q {iw:.3} 0 0 {ih:.3} {dx:.3} {dy:.3} cm /Im0 Do Q\n");
+        obj(&mut out, format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {mw:.3} {mh:.3}] /Resources << /XObject << /Im0 {img_id} 0 R >> >> /Contents {content_id} 0 R >>").as_bytes());
         let mut img = format!("<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /{space} /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n", p.width, p.height, data.len()).into_bytes();
         img.extend_from_slice(&data);
         img.extend_from_slice(b"\nendstream");
