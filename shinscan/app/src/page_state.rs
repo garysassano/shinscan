@@ -112,7 +112,6 @@ pub(crate) enum OpenMenu {
     Export,
     Device,
     Purpose,
-    Theme,
 }
 
 /// Typed identifier for every page-level setting that can override a document-type default.

@@ -231,9 +231,7 @@ pub struct State {
     pub(crate) tool: CanvasTool,
     pub(crate) modal: ActiveModal,
     pub(crate) menu: OpenMenu,
-    /// Widths of the pages list and the recipe panel, in points.
-    pub(crate) pages_w: f32,
-    pub(crate) pages_left: bool,
+    /// Width of the right inspector panel, in points.
     pub(crate) reveal_page: bool,
     pub(crate) recipe_w: f32,
     pub(crate) drag_w: f32,
@@ -327,8 +325,6 @@ fn initial_state() -> State {
         tool: CanvasTool::Move,
         modal: ActiveModal::None,
         menu: OpenMenu::None,
-        pages_w: PAGES_W,
-        pages_left: false,
         reveal_page: false,
         recipe_w: RECIPE_W,
         drag_w: 0.0,
@@ -617,9 +613,7 @@ pub(crate) fn start_scan(s: &mut State, preview: bool) {
 /// WIA: 300 dpi 8.9 MP in 18.8 s, 600 dpi 35.8 MP in 71 s, i.e. 1.5 s + 1.94 s/MP).
 pub(crate) const SCAN_SETUP_SECS: f32 = 1.5;
 
-/// Default and allowed widths of the side panels, in points.
-pub(crate) const PAGES_W: f32 = 190.0;
-pub(crate) const PAGES_W_RANGE: (f32, f32) = (130.0, 460.0);
+/// Default and allowed width of the inspector panel, in points.
 pub(crate) const RECIPE_W: f32 = 340.0;
 pub(crate) const RECIPE_W_RANGE: (f32, f32) = (270.0, 560.0);
 

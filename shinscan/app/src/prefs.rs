@@ -232,8 +232,6 @@ pub struct Saved {
     /// "system", "light" or "dark".
     pub appearance: String,
     pub purpose: String,
-    pub pages_w: Option<f32>,
-    pub pages_left: bool,
     pub recipe_w: Option<f32>,
     /// The scanner last used (its identity).
     pub device: Option<String>,
@@ -410,8 +408,6 @@ pub fn snapshot(s: &State) -> Saved {
     Saved {
         appearance: scheme_name(s.appearance).into(),
         purpose: crate::purposes::current_name(s),
-        pages_w: Some(s.pages_w),
-        pages_left: s.pages_left,
         recipe_w: Some(s.recipe_w),
         device: s.last_device.clone(),
         settings,
@@ -437,7 +433,6 @@ pub fn snapshot(s: &State) -> Saved {
 /// Applies the parts that need no scanner, before the first frame.
 pub fn apply_start(s: &mut State, saved: &Saved) {
     s.appearance = scheme(saved);
-    s.pages_left = saved.pages_left;
     s.own_purposes = saved.own_purposes.clone();
     s.window_frame = saved.window;
     if let Some(f) = saved.text_size.filter(|f| crate::ui::TEXT_SIZES.iter().any(|(_, g)| (f - g).abs() < 0.01)) {
@@ -445,9 +440,6 @@ pub fn apply_start(s: &mut State, saved: &Saved) {
     }
     if let Some(i) = crate::purposes::index_of(s, &saved.purpose) {
         s.purpose = i;
-    }
-    if let Some(w) = saved.pages_w {
-        s.pages_w = w.clamp(crate::PAGES_W_RANGE.0, crate::PAGES_W_RANGE.1);
     }
     if let Some(w) = saved.recipe_w {
         s.recipe_w = w.clamp(crate::RECIPE_W_RANGE.0, crate::RECIPE_W_RANGE.1);
@@ -589,7 +581,7 @@ mod tests {
         let mut p = SettingsPanel::new(options::schema());
         p.set(options::SKIP_BLANK, Value::Bool(true));
         p.set(options::NAME, Value::Text("receipt####".into()));
-        let mut saved = Saved { appearance: "dark".into(), pages_w: Some(300.0), pages_left: true, ..Saved::default() };
+        let mut saved = Saved { appearance: "dark".into(), recipe_w: Some(360.0), ..Saved::default() };
         for id in [options::SKIP_BLANK, options::NAME] {
             let v = match p.value(id).unwrap() {
                 Value::Bool(b) => Saved1::Bool(*b),
@@ -623,7 +615,7 @@ mod tests {
         std::fs::write(&file, r#"{"state":{"appearance":"light","future_field":3}}"#).unwrap();
         let back: Saved = Prefs::at(&file).get(KEY).unwrap();
         assert_eq!(back.appearance, "light");
-        assert!(back.settings.is_empty() && back.pages_w.is_none());
+        assert!(back.settings.is_empty() && back.recipe_w.is_none());
         assert!(back.show_bounds.is_none() && back.inspector_style.is_empty() && back.capture_place.is_empty() && back.default_recipe.is_none());
         std::fs::remove_dir_all(&dir).ok();
     }

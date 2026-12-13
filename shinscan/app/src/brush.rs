@@ -243,10 +243,10 @@ pub fn overlay(s: &State) -> Option<El> {
 /// Retain the picked corners in page coordinates when the view zooms.
 fn shape_preview(s: &State, brush: &Brush, mut overlay: El) -> El {
     let mut pts: Vec<_> = brush.corners.iter().filter_map(|&p| to_screen(s, p)).collect();
-    let blue = rune::color::hex("#338aff").unwrap();
+    let ink = rune::color::hex("#18181b").unwrap();
     for &[x, y] in &pts {
         overlay = overlay.child(el().absolute(x-4.0, y-4.0).w(8.0).h(8.0).radius(4.0)
-            .fill(blue).border(1.0, rune::Color::WHITE));
+            .fill(ink).border(1.0, rune::Color::WHITE));
     }
     if let Some(p) = brush.hover {
         if let Some(&[x, y]) = brush.stroke.first() {
@@ -262,9 +262,9 @@ fn shape_preview(s: &State, brush: &Brush, mut overlay: El) -> El {
         let mut shape = Shape::new();
         if pts.len() >= 3 {
             path = path.close();
-            shape = shape.fill_path(&path, blue.alpha(0.24));
+            shape = shape.fill_path(&path, rune::Color::WHITE.alpha(0.28));
         }
-        shape.stroke_path(&path, 1.5, LineCap::Round, blue)
+        shape.stroke_path(&path, 1.5, LineCap::Round, ink)
     });
     overlay.child(paint.pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
 }

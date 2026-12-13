@@ -560,10 +560,9 @@ fn setting_row<S: 'static>(p: &SettingsPanel, lens: Lens<S>, k: &Kit, i: usize, 
 
 /// One decoration follows the selected cell without moving the focus or hit targets.
 pub fn selection(k: &Kit) -> El {
-    let tint = rune::color::hex("#438fff").unwrap();
-    el().key("indicator").radius(8.0)
-        .fill(k.c.bg_base.mix(tint, if k.dark { 0.18 } else { 0.11 }))
-        .border(1.0, k.c.border_strong.mix(tint, 0.45))
+    el().key("indicator").radius(7.0)
+        .fill(if k.dark { k.c.layer_02 } else { k.c.bg_base })
+        .border(1.0, k.c.border_strong)
         .lead(rune::Spring::new(0.19, 0.0), rune::Spring::new(0.23, 0.0))
         .inert().a11y_hidden()
 }

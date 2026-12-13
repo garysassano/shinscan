@@ -122,8 +122,10 @@ impl Kind {
             prev.paper
         } else if binder_paper.is_some() {
             binder_paper
-        } else if matches!(self, Document | Text | Faded | Notes | Magazine) {
-            infer_standard_paper(p)
+        } else if matches!(self, Document | Invoice(..) | Text | Faded | Notes | Magazine) {
+            Some(infer_standard_paper(p).unwrap_or((210.0, 297.0)))
+        } else if matches!(self, Receipt | Terminal | Store | Id | Business) {
+            Some((210.0, 297.0))
         } else {
             None
         };
@@ -609,7 +611,7 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
     }
     let (key, title, _, _) = p.kind.info();
     let choose = Button::new("All types")
-        .variant(ButtonVariant::Neutral)
+        .variant(ButtonVariant::Ghost)
         .trailing_with(|c| rune::icon(&crate::icons::RIGHT, sz(12.)).color(c))
         .on_press(open)
         .build(k)
@@ -656,7 +658,7 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
         if let Some(suggested) = p.suggested_kind {
             kind = kind.child(
                 Button::new(format!("Use detected: {}", suggested.title()))
-                    .variant(ButtonVariant::Submit)
+                    .variant(ButtonVariant::Neutral)
                     .help("Apply the auto-detected document type (you can swap or clear it anytime)")
                     .on_press(move |s: &mut State| apply(s, suggested))
                     .build(k)
@@ -697,7 +699,7 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
 fn symbol(k: &Kit, kind: Kind, active: bool) -> El {
     use rune::{LineCap, Path, Shape, canvas_with};
     let ink = if active { k.c.text_base } else { k.c.text_muted };
-    let blue = rune::color::hex("#428af5").unwrap();
+    let detail_ink = if kind == Faded { ink.alpha(0.45) } else { k.c.text_muted };
     let scale = sz(1.);
     canvas_with(move |_, _| {
         let point = |x: f32, y: f32| [x * scale, y * scale];
@@ -780,9 +782,9 @@ fn symbol(k: &Kit, kind: Kind, active: bool) -> El {
             }
         };
         Shape::new()
-            .fill_path(&outline, blue.alpha(0.09))
+            .fill_path(&outline, ink.alpha(0.06))
             .stroke_path(&outline, 1.35 * scale, LineCap::Round, ink)
-            .stroke_path(&detail, 1.35 * scale, LineCap::Round, if kind == Faded { ink.alpha(0.5) } else { blue })
+            .stroke_path(&detail, 1.35 * scale, LineCap::Round, detail_ink)
     })
     .w(sz(42.))
     .h(sz(40.))
@@ -792,7 +794,6 @@ fn symbol(k: &Kit, kind: Kind, active: bool) -> El {
 fn tile(k: &Kit, kind: Kind, current: Kind) -> El {
     let (key, title, detail, settings) = kind.info();
     let active = key == current.info().0;
-    let blue = rune::color::hex("#438fff").unwrap();
     let tile = col()
         .w(0.)
         .grow(1.)
@@ -801,8 +802,8 @@ fn tile(k: &Kit, kind: Kind, current: Kind) -> El {
         .center()
         .radius(10.)
         .key(format!("type-{key}"))
-        .fill(if active { blue.alpha(0.14) } else { k.c.bg_deep })
-        .border(1.5, if active { blue } else { k.c.border_muted })
+        .fill(if active { k.c.layer_02 } else { k.c.layer_01 })
+        .border(1.5, if active { k.c.text_base } else { k.c.border_muted })
         .focusable(true)
         .role("button")
         .label(format!("{title}, {detail}, {settings}"))
@@ -1229,40 +1230,38 @@ mod tests {
         s.pages.push(p1);
         doc::select_id(&mut s, p1_id);
 
-        // Standalone receipt in an empty binder stays No frame + Embed.
+        // Receipt scanned FIRST in an empty binder still defaults to A4 + Embed!
         let solo_receipt = Terminal.recipe_in(&s.pages[0], None).unwrap();
-        assert_eq!(solo_receipt.paper, None, "standalone receipt should stay No frame by default");
+        assert_eq!(solo_receipt.paper, Some((210.0, 297.0)), "receipt should default to A4 sheet");
         assert_eq!(solo_receipt.sheet_mode, SheetMode::Embed, "receipt should default to Embed mode");
 
-        // Page 1 identified as Document automatically defaults to A4 + Blend!
-        edit_page(&mut s, PageEdit::ApplyKind(Document));
+        // Receipt first -> Document second produces BOTH A4 (Embed on receipt, Blend on document)!
+        edit_page(&mut s, PageEdit::ApplyKind(Terminal));
         let o1 = s.pages[0].effective_opts();
-        assert_eq!(o1.paper, Some((210.0, 297.0)), "A4-sized Document should default to A4 sheet");
-        assert_eq!(o1.sheet_mode, SheetMode::Blend, "Document should default to Blend mode");
+        assert_eq!(o1.paper, Some((210.0, 297.0)));
+        assert_eq!(o1.sheet_mode, SheetMode::Embed);
 
-        // Page 2 (receipt) added to the A4 binder automatically inherits A4 + Embed!
-        let p2 = doc::new_page(&mut s, bed, req, "receipt.png".into());
+        let p2 = doc::new_page(&mut s, bed.clone(), req.clone(), "invoice.png".into());
         let p2_id = p2.id;
         s.pages.push(p2);
         doc::select_id(&mut s, p2_id);
-        edit_page(&mut s, PageEdit::ApplyKind(Terminal));
+        edit_page(&mut s, PageEdit::ApplyKind(Document));
         let o2 = s.pages[1].effective_opts();
-        assert_eq!(o2.paper, Some((210.0, 297.0)), "receipt added to A4 binder should inherit A4");
-        assert_eq!(o2.sheet_mode, SheetMode::Embed, "receipt in A4 binder must keep Embed mode");
+        assert_eq!(o2.paper, Some((210.0, 297.0)), "Document after receipt should also be A4");
+        assert_eq!(o2.sheet_mode, SheetMode::Blend, "Document should default to Blend mode");
 
-        // Manual override protection: explicitly choosing No frame on Page 1 survives a type change.
-        doc::select_id(&mut s, p1_id);
+        // Manual override protection: explicitly choosing No frame on Page 2 survives a type change.
         edit_page(&mut s, PageEdit::SetPaper(None));
         edit_page(&mut s, PageEdit::ApplyKind(Text));
-        assert_eq!(s.pages[0].effective_opts().paper, None, "manual No frame choice must survive type change");
-        assert_eq!(s.pages[0].effective_opts().sheet_mode, SheetMode::Blend);
+        assert_eq!(s.pages[1].effective_opts().paper, None, "manual No frame choice must survive type change");
+        assert_eq!(s.pages[1].effective_opts().sheet_mode, SheetMode::Blend);
 
-        // ApplyPaperToAll updates every page's sheet size while preserving each page's Blend vs Embed mode.
+        // ApplyPaperToAll updates every page's sheet size while preserving each page's Embed vs Blend mode.
         edit_page(&mut s, PageEdit::SetPaper(Some((210.0, 297.0))));
         edit_page(&mut s, PageEdit::ApplyPaperToAll);
         assert_eq!(s.pages[0].effective_opts().paper, Some((210.0, 297.0)));
-        assert_eq!(s.pages[0].effective_opts().sheet_mode, SheetMode::Blend);
+        assert_eq!(s.pages[0].effective_opts().sheet_mode, SheetMode::Embed);
         assert_eq!(s.pages[1].effective_opts().paper, Some((210.0, 297.0)));
-        assert_eq!(s.pages[1].effective_opts().sheet_mode, SheetMode::Embed);
+        assert_eq!(s.pages[1].effective_opts().sheet_mode, SheetMode::Blend);
     }
 }

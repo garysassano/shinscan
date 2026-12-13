@@ -63,7 +63,7 @@ fn dismiss(s: &mut State) {
 pub(crate) fn overlay(s: &State, k: &Kit) -> Option<El> {
     let (p, r) = current(s)?;
     let (a, b) = (to_screen(s, [r[0], r[1]])?, to_screen(s, [r[2], r[3]])?);
-    let line = rune::color::hex("#4da3ff").unwrap_or(rune::Color::WHITE);
+    let line = rune::Color::WHITE;
     let paint = canvas_with(move |_, _| {
         // Dashes along each side, so it reads as a suggestion, not a set area.
         let mut sh = Shape::new();

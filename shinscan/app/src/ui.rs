@@ -10,14 +10,13 @@ use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 
 use rune::{Cx, Drag, El, Key, KeyEvent, LiveRegion, Phase, Tx, WheelEvent, col, row, text};
-use rune_kit::{Button, ButtonVariant, Callout, IconButton, Kit, PaletteSeed, Popover, Progress, Select, glyphs, root};
+use rune_kit::{Button, ButtonVariant, Callout, IconButton, Kit, PaletteFocus, PaletteSeed, Popover, Progress, Select, glyphs, root};
 use shinscan_devices::Device;
 use shinscan_gpu as gw;
 use shinscan_image::View;
 use shinscan_settings as settings;
 
 use crate::page_state::{ActiveModal, CanvasTool, CompareMode, OpenMenu, open_modal, set_compare, set_tool, toggle_compare};
-use crate::panels::{pages_panel, recipe_panel};
 use crate::{Busy, LENS, State, device, doc, gpu, icons, jobs, options, select_device, start_scan, workspace};
 
 /// ShinScan's text is this much larger than the kit's defaults (which suit dense tools), before
@@ -26,8 +25,8 @@ const BASE_TEXT_SCALE: f32 = 1.15;
 /// The app's own text sizes (times the system's): Small, Normal, Large, Larger.
 pub(crate) const TEXT_SIZES: [(&str, f32); 4] = [("Small", 0.9), ("Normal", 1.0), ("Large", 1.15), ("Larger", 1.3)];
 
-/// Native Rune neutral theme cached per (dark, contrast, text scale).
-/// No custom shadcn/fork metric overrides — stays directly compatible with upstream Rune.
+/// Pure neutral monochrome palette (Vercel/shadcn style) cached per (dark, contrast, text scale).
+/// Uses upstream Rune `Kit::from_palette_focus` with `PaletteFocus::Ink` and contrasting switch knobs.
 fn kit(dark: bool, contrast: bool, scale: f32) -> Kit {
     static D: OnceLock<Kit> = OnceLock::new();
     static L: OnceLock<Kit> = OnceLock::new();
@@ -40,9 +39,23 @@ fn kit(dark: bool, contrast: bool, scale: f32) -> Kit {
     }
     let hex = |c: &str| rune::color::hex(c).unwrap();
     let base = if dark {
-        D.get_or_init(|| Kit::from_palette(PaletteSeed { bg: hex("#111214"), fg: hex("#f4f4f6"), accent: hex("#3b82f6") }))
+        D.get_or_init(|| {
+            let mut k = Kit::from_palette_focus(
+                PaletteSeed { bg: hex("#09090b"), fg: hex("#fafafa"), accent: hex("#fafafa") },
+                PaletteFocus::Ink,
+            );
+            k.c.knob_on = k.c.bg_base;
+            k
+        })
     } else {
-        L.get_or_init(|| Kit::from_palette(PaletteSeed { bg: hex("#ffffff"), fg: hex("#111214"), accent: hex("#2563eb") }))
+        L.get_or_init(|| {
+            let mut k = Kit::from_palette_focus(
+                PaletteSeed { bg: hex("#ffffff"), fg: hex("#09090b"), accent: hex("#18181b") },
+                PaletteFocus::Ink,
+            );
+            k.c.knob_on = k.c.bg_base;
+            k
+        })
     };
     let mut k = base.with_text_scale(scale);
     if contrast {
@@ -202,40 +215,42 @@ pub(crate) fn select_workspace(s: &mut State, index: usize) {
     s.panel_tab = index;
 }
 
-pub(crate) fn export_button(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    let main = Button::new("Export")
-        .variant(ButtonVariant::Contrast)
-        .trailing_with(|c| rune::icon(&icons::EXPORT, sz(14.0)).color(c))
+/// Unified Export control (Secondary button hierarchy so it never competes with Primary Scan).
+/// 0–1 page: exports directly on click. 2+ pages: opens one clean scope menu (All pages vs Current page).
+pub(crate) fn export_button(s: &State, k: &Kit, layer: &mut Vec<El>, full_width: bool) -> El {
+    let multi = s.pages.len() > 1;
+    let label = if multi { "Export ▾" } else { "Export" };
+    let mut trigger = Button::new(label)
+        .variant(ButtonVariant::Neutral)
+        .icon(&icons::EXPORT)
         .shortcut("Ctrl+E")
-        .help(if s.pages.len() > 1 {
-            "Export all pages together (or use the menu / Pages header to export one page)"
+        .help(if multi {
+            "Export all pages as one document, or export just the selected page"
         } else {
-            "Save the document: one PDF with every page, or a TIFF or PNG per page"
+            "Save the document as PDF, TIFF, PNG or JPEG"
         })
-        .on_press(|s: &mut State, tx: &mut Tx| doc::export(s, tx))
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            if s.pages.len() > 1 {
+                s.menu = if s.menu == OpenMenu::Export { OpenMenu::None } else { OpenMenu::Export };
+            } else {
+                doc::export(s, tx);
+            }
+        })
         .build(k)
         .key("export")
         .h(sz(32.0))
-        .radius(sz(9.0))
-        .opacity(if s.pages.is_empty() { 0.5 } else { 1.0 });
-    if s.pages.len() <= 1 {
-        return main;
+        .radius(sz(8.0))
+        .opacity(if s.pages.is_empty() { 0.45 } else { 1.0 });
+    if full_width {
+        trigger = trigger.w_full();
+    }
+    if !multi {
+        return trigger;
     }
     let page_num = doc::selected_index(s).map(|i| i + 1);
-    let trigger = Button::new("▾")
-        .variant(ButtonVariant::Neutral)
-        .help("Choose export scope: all pages or only the current page")
-        .on_press(|s: &mut State| {
-            s.menu = if s.menu == OpenMenu::Export { OpenMenu::None } else { OpenMenu::Export };
-        })
-        .build(k)
-        .key("export-scope")
-        .h(sz(32.0))
-        .px(8.0)
-        .radius(sz(9.0));
     let body = col()
         .w_full()
-        .gap(6.0)
+        .gap(8.0)
         .child(
             Button::new(format!("Export all {} pages", s.pages.len()))
                 .variant(ButtonVariant::Contrast)
@@ -265,11 +280,12 @@ pub(crate) fn export_button(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             .build(k)
             .w_full()
             .key("export-page-menu"),
-        );
-    let scope = Popover::new("export-menu")
-        .width(sz(240.0))
+        )
+        .child(hint(k, "Choose PDF, PNG, TIFF or JPEG in the next dialog."));
+    Popover::new("export-menu")
+        .width(sz(248.0))
         .trigger(trigger)
-        .title("Export scope")
+        .title("Export")
         .open(s.menu == OpenMenu::Export)
         .on_close(|s: &mut State| {
             if s.menu == OpenMenu::Export {
@@ -277,8 +293,7 @@ pub(crate) fn export_button(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             }
         })
         .child(body)
-        .build(k, layer);
-    row().gap(4.0).center_y().child(main).child(scope)
+        .build(k, layer)
 }
 
 /// The scanner choice and the search for scanners.
@@ -338,53 +353,6 @@ pub(crate) fn scanner_picker(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 })
                 .build(k).key("refresh-scanners").disabled(s.busy != Busy::Idle),
         )
-}
-
-/// The Scan workspace's actions, under its settings: Scan page (or Cancel), Preview where it
-/// pays, and Open for image files.
-pub(crate) fn scan_actions(s: &State, k: &Kit) -> El {
-    let scanning = matches!(s.busy, Busy::Scanning { .. });
-    let ready = s.caps.is_some() && s.busy == Busy::Idle;
-    let feeder = crate::feeder_chosen(s);
-    let primary = if s.busy == Busy::WaitingForPaper {
-        Button::new("Cancel").variant(ButtonVariant::Danger).shortcut("Esc").help("Stop waiting for paper").on_press(crate::stop_waiting).build(k)
-    } else if scanning {
-        Button::new("Cancel").variant(ButtonVariant::Danger).shortcut("Esc").help("Stop the scan").on_press(|s: &mut State| s.cancel.store(true, Ordering::Relaxed)).build(k)
-    } else {
-        Button::new(if feeder { "Scan pages" } else { "Scan page" })
-            .variant(ButtonVariant::Submit)
-            .icon(&icons::SCAN)
-            .shortcut("Ctrl+Enter")
-            .help(if feeder { "Scan every page in the feeder and add them to the document" } else { "Scan at full quality and add the page to the document (the original is kept)" })
-            .on_press(|s: &mut State| start_scan(s, false))
-            .build(k)
-            .disabled(!ready)
-            .opacity(if ready { 1.0 } else { 0.5 })
-    };
-    let mut more = row().w_full().gap(8.0).child(
-        Button::new("Open files")
-            .variant(ButtonVariant::Ghost)
-            .icon(&glyphs::FOLDER_OPEN)
-            .shortcut("Ctrl+O")
-            .help("Add image files as pages (they are never changed)")
-            .on_press(|s: &mut State, tx: &mut Tx| doc::open_dialog(s, tx))
-            .build(k),
-    );
-    if crate::preview_pays(s) {
-        // Only where it saves time (high resolutions, film): otherwise the scan itself is the
-        // preview, cropped afterwards.
-        more = more.child(col().grow(1.0)).child(
-            Button::new("Preview")
-                .shortcut("Ctrl+P")
-                .help("A quick low-resolution scan to choose the area before a long scan (not added to the document)")
-                .on_press(|s: &mut State| start_scan(s, true))
-                .build(k)
-                .opacity(if ready { 1.0 } else { 0.5 }),
-        );
-    }
-    col().w_full().gap(8.0)
-        .child(col().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
-        .child(col().w_full().child(primary.w_full())).child(more)
 }
 
 /// Pulsing skeleton silhouette reserving exact capture control heights while connecting.
@@ -507,7 +475,20 @@ pub(crate) fn scan_body(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .help("Reuse these scan settings later")
         .on_press(|s: &mut State| open_modal(s, ActiveModal::SavePreset(rune::TextEdit::new(""))))
         .build(k).key("save-scan-preset");
-    form.child(reveal_form(body.child(hint(k, details)).child(row().child(save))))
+    let mut footer = row().w_full().gap(6.0).child(save);
+    if crate::preview_pays(s) {
+        let ready = s.caps.is_some() && s.busy == Busy::Idle;
+        footer = footer.child(col().grow(1.0)).child(
+            Button::new("Preview")
+                .variant(ButtonVariant::Ghost)
+                .shortcut("Ctrl+P")
+                .help("Quick low-resolution preview scan before a high-DPI or film scan")
+                .disabled(!ready)
+                .on_press(|s: &mut State| start_scan(s, true))
+                .build(k),
+        );
+    }
+    form.child(reveal_form(body.child(hint(k, details)).child(footer)))
 }
 
 /// A scanner choice as a switch with short names ("Flatbed", "ADF", "B&W"), so its segments
@@ -1220,7 +1201,6 @@ pub(crate) fn canvas_stage(s: &State, k: &Kit, dark: bool, stage: f32) -> El {
         if s.compare == CompareMode::Split {
             let slot_w = if s.rect_px.0 > 0.0 && s.scale > 0.0 { s.rect_px.0 / s.scale } else { available.max(100.0) };
             let split_x = (slot_w * s.compare_split).clamp(16.0, (slot_w - 16.0).max(16.0));
-            let accent = rune::color::hex("#438fff").unwrap();
             let before_clip = gw::slot(s.gpu_ready, gpu::BEFORE_SLOT, "before", || col().fill(grey))
                 .pin(Some(0.0), Some(0.0), None, Some(0.0))
                 .w(split_x)
@@ -1251,8 +1231,8 @@ pub(crate) fn canvas_stage(s: &State, k: &Kit, dark: bool, stage: f32) -> El {
                         .w(16.0)
                         .h(28.0)
                         .radius(8.0)
-                        .fill(accent)
-                        .border(1.5, rune::Color::WHITE)
+                        .fill(k.c.bg_contrast)
+                        .border(1.5, k.c.bg_base)
                         .inert()
                         .a11y_hidden(),
                 );
@@ -1305,10 +1285,9 @@ pub(crate) fn canvas_stage(s: &State, k: &Kit, dark: bool, stage: f32) -> El {
         .child(col().key("canvas-slot").grow(1.0).h_full().min_w(0.0).padding(16.0).child(area))
 }
 
-/// A panel edge the user drags to resize it (double-click: back to the default width).
-/// `left`: the pages list, which grows as the edge moves right; else the recipe panel.
-pub(crate) fn grip(k: &Kit, key: &'static str, label: &'static str, left: bool, shown_width: f32) -> El {
-    use crate::{PAGES_W, PAGES_W_RANGE, RECIPE_W, RECIPE_W_RANGE};
+/// Inspector resize grip (double-click resets to the default width).
+pub(crate) fn grip(k: &Kit, key: &'static str, label: &'static str, shown_width: f32) -> El {
+    use crate::{RECIPE_W, RECIPE_W_RANGE};
     rune::el::el()
         .key(key)
         .w(5.0)
@@ -1317,14 +1296,11 @@ pub(crate) fn grip(k: &Kit, key: &'static str, label: &'static str, left: bool, 
         .cursor(rune::Cursor::ResizeColumn)
         .label(label)
         .help(format!("{label}: drag, or double-click for the default width"))
-        .on_drag(move |s: &mut State, d: &mut Drag, _: &mut Tx| {
-            let (w, def, (lo, hi), sign) = if left { (&mut s.pages_w, PAGES_W, PAGES_W_RANGE, 1.0) } else { (&mut s.recipe_w, RECIPE_W, RECIPE_W_RANGE, -1.0) };
-            match d.phase {
-                Phase::Down if d.clicks == 2 => *w = def,
-                Phase::Down => s.drag_w = shown_width,
-                Phase::Move => *w = (s.drag_w + sign * d.dx).clamp(lo, hi).round(),
-                _ => {}
-            }
+        .on_drag(move |s: &mut State, d: &mut Drag, _: &mut Tx| match d.phase {
+            Phase::Down if d.clicks == 2 => s.recipe_w = RECIPE_W,
+            Phase::Down => s.drag_w = shown_width,
+            Phase::Move => s.recipe_w = (s.drag_w - d.dx).clamp(RECIPE_W_RANGE.0, RECIPE_W_RANGE.1).round(),
+            _ => {}
         })
 }
 
@@ -1334,8 +1310,8 @@ pub(crate) fn status_bar(s: &State, k: &Kit, _layer: &mut Vec<El>, width: f32) -
         Busy::Discovering | Busy::Opening | Busy::Saving => Some(None),
         Busy::Idle | Busy::WaitingForPaper => None,
     };
-    let color = if s.error.is_some() { "#ef5555" } else if progress.is_some() { "#4895f5" }
-        else if s.caps.is_some() || s.image.is_some() { "#15ab79" } else { "#888890" };
+    let color = if s.error.is_some() { "#ef4444" } else if progress.is_some() { "#a1a1aa" }
+        else if s.caps.is_some() || s.image.is_some() { "#10b981" } else { "#71717a" };
     let tip = if s.status_detail.is_empty() { s.status.clone() } else { s.status_detail.clone() };
     let mut bar = row().key("status-bar").w_full().h(sz(34.0)).gap(10.0).px(14.0).center_y().fill(k.c.bg_base)
         .child(col().w(7.0).h(7.0).radius(4.0).fill(rune::color::hex(color).unwrap()).a11y_hidden())
@@ -1377,52 +1353,12 @@ pub(crate) fn status_bar(s: &State, k: &Kit, _layer: &mut Vec<El>, width: f32) -
 /// Minimum usable desktop client area, in logical points.
 pub(crate) const MIN_WINDOW: (f32, f32) = (720.0, 500.0);
 
-/// Budget widths from the current window, without writing temporary limits to preferences.
-#[derive(Clone, Copy, Debug)]
-struct Layout {
-    recipe: f32,
-    left: Option<f32>,
-    stage: f32,
-    short: bool,
-}
-
-impl Layout {
-    fn new(width: f32, height: f32, scale: f32, recipe: f32, pages: Option<f32>) -> Self {
-        let minimum = 254.0 * scale + 32.0;
-        let canvas = (width * 0.36).clamp(290.0, 480.0);
-        let budget = width - canvas - 5.0;
-        let min_left = 150.0 * scale + 22.0;
-        let left = pages.filter(|_| budget >= minimum + min_left + 5.0)
-            .map(|w| w.clamp(min_left, (budget - minimum - 5.0).max(min_left)));
-        let room = width - 5.0 - left.map_or(0.0, |w| w + 5.0);
-        let recipe = recipe.clamp(minimum, (room - canvas).max(minimum));
-        Self { recipe, left, stage: room - recipe, short: height < 360.0 + 175.0 * scale }
-    }
-}
-
-#[cfg(test)]
-mod resize_tests {
-    use super::*;
-    #[test]
-    fn panelling_preserves_canvas_and_recovers_saved_widths() {
-        for (_, text) in TEXT_SIZES {
-            let scale = BASE_TEXT_SCALE * text;
-            for pages in [None, Some(130.0), Some(460.0)] {
-                for recipe in [270.0, 340.0, 560.0] {
-                    let wide = Layout::new(1920.0, 1080.0, scale, recipe, pages);
-                    for w in (720..=1920).chain((720..=1920).rev()) {
-                        let l = Layout::new(w as f32, 500.0, scale, recipe, pages);
-                        assert!(l.stage >= 289.9 && l.recipe >= 254.0 * scale + 32.0);
-                        if let Some(left) = l.left { assert!(left >= 150.0 * scale + 22.0); }
-                        let used = l.stage + l.recipe + 5.0 + l.left.map_or(0.0, |v| v + 5.0);
-                        assert!((used - w as f32).abs() < 0.01);
-                    }
-                    assert_eq!(wide.left, pages.map(|w| w.max(150.0 * scale + 22.0)));
-                    assert_eq!(wide.recipe, recipe.max(254.0 * scale + 32.0));
-                }
-            }
-        }
-    }
+/// Budget inspector width from the current window without mutating saved preferences.
+fn layout_budget(width: f32, height: f32, scale: f32, recipe: f32) -> (f32, bool) {
+    let minimum = 254.0 * scale + 32.0;
+    let canvas = (width * 0.36).clamp(290.0, 480.0);
+    let room = width - 5.0;
+    (recipe.clamp(minimum, (room - canvas).max(minimum)), height < 360.0 + 175.0 * scale)
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -1441,11 +1377,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let (width, height) = cx.window_size();
     // Only constrain combined OS + app magnification when the minimum controls would overflow.
     let scale = (BASE_TEXT_SCALE * cx.system_text_scale() * own).min(width / 470.0).min(height / 330.0);
-    let layout = Layout::new(width, height, scale, s.recipe_w, s.pages_left.then_some(s.pages_w));
+    let (recipe_w, short) = layout_budget(width, height, scale, s.recipe_w);
     SCALE.with(|s| s.set(scale));
     let k = kit(dark, cx.system_increased_contrast(), scale);
     let mut layer = Vec::new();
-    let body = crate::layouts::build(s, &k, &mut layer, width, height, dark, layout.recipe, layout.short)
+    let body = crate::layouts::build(s, &k, &mut layer, width, height, dark, recipe_w, short)
         // Images and PDFs dropped anywhere on the window are added as pages.
         .on_drop_files(|s: &mut State, files: &[std::path::PathBuf], _: &mut Tx| {
             s.drop_over = false;

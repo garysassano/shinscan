@@ -24,17 +24,13 @@ fn thumb_w((w, h): (f32, f32), aspect: f32) -> f32 {
 /// Gap between thumbnails in the list.
 const LIST_GAP: f32 = 6.0;
 
-fn tile(k: &Kit, side_limits: Option<(f32, f32)>, thumb: Option<&rune::Pixels>, aspect: f32, selected: bool, caption: String, name: String) -> El {
-    let w = match side_limits {
-        Some(limits) => thumb_w(limits, aspect),
-        None => (66.0 * aspect).min(88.0),
-    };
+fn tile(k: &Kit, limits: (f32, f32), thumb: Option<&rune::Pixels>, aspect: f32, selected: bool, caption: String, name: String) -> El {
+    let w = thumb_w(limits, aspect);
     let img = match thumb {
         Some(px) => el().pixels(px).w(w).aspect_ratio(aspect),
         None => col().w(w).aspect_ratio(aspect).fill(k.c.bg_deep).center().child(text("…").font(k.ty.text_small).color(k.c.text_muted)),
     };
-    let border = if selected { rune::color::hex("#438fff").unwrap() } else { k.c.border_muted };
-    let img = if side_limits.is_none() { col().w(88.0).h(66.0).center().child(img) } else { img };
+    let border = if selected { k.c.text_base } else { k.c.border_muted };
     col()
         .gap(4.0)
         .items_center()
@@ -68,23 +64,22 @@ fn aspect(p: &doc::Page) -> f32 {
     }
 }
 
-/// Drag to reorder: Down notes the tile's size; Move works out where it would land (it passes a
-/// page once past that page's middle); Up drops it there. A cancelled drag (Esc) changes nothing.
-fn drag_page(s: &mut State, i: usize, limits: (f32, f32), vertical: bool, d: &mut rune::Drag) {
+/// Drag to reorder vertically: Down notes tile height; Move works out target index; Up drops.
+fn drag_page(s: &mut State, i: usize, limits: (f32, f32), d: &mut rune::Drag) {
     use rune::Phase;
-    let travel = if vertical { d.dy } else { d.dx };
+    let travel = d.dy;
     let pic_h = |s: &State, j: usize| s.pages.get(j).map_or(0.0, |p| { let a = aspect(p); thumb_w(limits, a) / a });
     match d.phase {
         Phase::Down => {
             s.page_drag = None;
-            d.data = if vertical { d.h } else { d.w };
+            d.data = d.h;
         }
         Phase::Move => {
             if s.page_drag.is_none() && travel.abs() < 6.0 {
                 return; // a click, not a drag yet
             }
             let extra = (d.data - pic_h(s, i)).max(0.0);
-            let extent = |s: &State, j: usize| if vertical { pic_h(s, j) + extra + LIST_GAP } else { d.data + LIST_GAP };
+            let extent = |s: &State, j: usize| pic_h(s, j) + extra + LIST_GAP;
             let mut to = i;
             let mut acc = 0.0;
             if travel > 0.0 {
@@ -117,17 +112,13 @@ fn drag_page(s: &mut State, i: usize, limits: (f32, f32), vertical: bool, d: &mu
     }
 }
 
-pub fn pages_panel(s: &State, k: &Kit, left: Option<f32>, stage: f32, height: f32) -> El {
-    let vertical = left.is_some();
-    let compact = !vertical && stage < sz(150.0) + 185.0;
-    let actions_width = if compact { sz(76.0) + 10.0 } else { sz(150.0) + 22.0 };
-    let width = left.unwrap_or(actions_width);
+pub fn pages_panel(s: &State, k: &Kit, width: f32, height: f32) -> El {
     // Reserve room for the Pages heading, actions, tile caption and padding.
     let limits = (width - 40.0, (height - sz(20.0 + 23.0 + 18.0) - 48.0).max(66.0));
-    let mut list = if vertical { col().w_full().items_center() } else { row().center_y() }.gap(LIST_GAP);
+    let mut list = col().w_full().items_center().gap(LIST_GAP);
     if let Some(p) = &s.preview {
         list = list.child(
-            tile(k, vertical.then_some(limits), p.thumb.as_ref().map(|t| &t.1), aspect(p), doc::on_preview(s), "Preview".into(), "Preview, not part of the document".into()).key("page-preview").on_press(|s: &mut State| doc::show_preview(s)),
+            tile(k, limits, p.thumb.as_ref().map(|t| &t.1), aspect(p), doc::on_preview(s), "Preview".into(), "Preview, not part of the document".into()).key("page-preview").on_press(|s: &mut State| doc::show_preview(s)),
         );
     }
     let sel_index = doc::selected_index(s);
@@ -140,16 +131,13 @@ pub fn pages_panel(s: &State, k: &Kit, left: Option<f32>, stage: f32, height: f3
             _ => None,
         };
         let caption = match turned {
-            Some(_) if !vertical => format!("{} ↻", i + 1),
             Some(_) => format!("{} · turned", i + 1),
             None => format!("{}", i + 1),
         };
-        let mut t = tile(k, vertical.then_some(limits), p.thumb.as_ref().map(|t| &t.1), aspect(p), selected, caption, format!("Page {}", i + 1))
+        let mut t = tile(k, limits, p.thumb.as_ref().map(|t| &t.1), aspect(p), selected, caption, format!("Page {}", i + 1))
             .key(format!("page-{}", p.id))
             .on_press(move |s: &mut State| doc::select(s, i))
-            .on_drag(move |s: &mut State, d: &mut rune::Drag, _: &mut Tx| drag_page(s, i, limits, vertical, d));
-        // While a page is dragged: it follows the pointer, raised; the pages it passes slide
-        // aside to show where it will land.
+            .on_drag(move |s: &mut State, d: &mut rune::Drag, _: &mut Tx| drag_page(s, i, limits, d));
         if let Some(g) = s.page_drag {
             let shift = if i == g.from {
                 g.travel
@@ -160,7 +148,7 @@ pub fn pages_panel(s: &State, k: &Kit, left: Option<f32>, stage: f32, height: f3
             } else {
                 0.0
             };
-            t = if vertical { t.offset(0.0, shift) } else { t.offset(shift, 0.0) };
+            t = t.offset(0.0, shift);
             if i == g.from {
                 t = t.offset_motion(rune::Anim::INSTANT).raise().fill(k.c.surface_raised).border(1.5, k.c.border_focus).opacity(0.92);
             }
@@ -178,64 +166,32 @@ pub fn pages_panel(s: &State, k: &Kit, left: Option<f32>, stage: f32, height: f3
     let act = |icon: &'static rune::Icon, name: &str, keys: &str, on: bool, f: fn(&mut State)| {
         IconButton::new(icon).label(name.to_owned()).shortcut(keys.to_owned()).on_press(move |s: &mut State| { if on { f(s) } }).build(k).press_scale(0.93).disabled(!on).opacity(if on { 1.0 } else { 0.35 })
     };
-    let actions = row().w_full().gap(2.0).center();
-    let actions = if compact { actions.flex_wrap() } else { actions };
-    let actions = actions
+    let actions = row().w_full().gap(2.0).center()
         .child(act(&icons::ROTATE_LEFT, "Turn left", "Ctrl+Shift+R", has, |s| doc::rotate(s, -1)))
         .child(act(&icons::ROTATE_RIGHT, "Turn right", "Ctrl+R", has, |s| doc::rotate(s, 1)))
-        .child(act(if vertical { &icons::ARROW_UP } else { &icons::LEFT }, "Move earlier", if vertical { "Alt+Up" } else { "Alt+Left" },
-            doc_page && sel_index.is_some_and(|i| i > 0), |s| doc::move_selected(s, -1)))
-        .child(act(if vertical { &icons::ARROW_DOWN } else { &icons::RIGHT }, "Move later", if vertical { "Alt+Down" } else { "Alt+Right" },
-            doc_page && sel_index.is_some_and(|i| i + 1 < s.pages.len()), |s| doc::move_selected(s, 1)))
+        .child(act(&icons::ARROW_UP, "Move earlier", "Alt+Up", doc_page && sel_index.is_some_and(|i| i > 0), |s| doc::move_selected(s, -1)))
+        .child(act(&icons::ARROW_DOWN, "Move later", "Alt+Down", doc_page && sel_index.is_some_and(|i| i + 1 < s.pages.len()), |s| doc::move_selected(s, 1)))
         .child(act(&glyphs::COPY, "Duplicate page", "Ctrl+D", doc_page, doc::duplicate_selected).key("duplicate-page"))
         .child(act(&icons::TRASH, "Remove page", "Delete", has, doc::delete_selected));
-    let mut title = row().w_full().gap(8.0).px(12.0).py(8.0).center_y()
+    let title = row().w_full().gap(8.0).px(12.0).py(8.0).center_y()
         .child(label(k, "Pages"))
-        .child(row().px(7.0).radius(9.0).fill(k.c.bg_deep)
-            .child(text(s.pages.len().to_string()).font(k.ty.text_xsmall_medium).color(k.c.text_muted)));
-    if vertical {
-        title = title
-            .child(col().grow(1.0))
-            .child(
-                IconButton::new(&glyphs::FOLDER_OPEN)
-                    .label("Open files")
-                    .shortcut("Ctrl+O")
-                    .help("Import images or PDFs as pages")
-                    .on_press(|s: &mut State, tx: &mut Tx| doc::open_dialog(s, tx))
-                    .build(k)
-                    .key("pages-open-files"),
-            )
-            .child(
-                IconButton::new(&icons::EXPORT)
-                    .label("Export selected page")
-                    .shortcut("Ctrl+Shift+E")
-                    .help("Export only the selected page")
-                    .on_press(move |s: &mut State, tx: &mut Tx| {
-                        if doc_page {
-                            doc::export_selected(s, tx);
-                        }
-                    })
-                    .build(k)
-                    .key("export-page")
-                    .disabled(!doc_page)
-                    .opacity(if doc_page { 1.0 } else { 0.35 }),
-            );
-    }
-    let title = if compact {
-        text(format!("Pages · {}", s.pages.len())).font(k.ty.text_xsmall_medium).color(k.c.text_muted)
-    } else { title };
-    let panel = if vertical {
-        col().w(width).h_full().min_h(0.0)
-            .child(title)
-            .child(col().key("pages-scroll").w_full().grow(1.0).min_h(0.0).px(8.0).scroll(ScrollSpec::default()).child(list))
-            .child(col().w_full().py(6.0).child(actions))
-    } else {
-        row().w_full().h(96.0 + sz(20.0)).gap(12.0).px(10.0).center_y()
-            .child(col().w(actions_width).gap(4.0).items_center().child(title).child(actions))
-            .child(col().w(1.0).h(76.0).fill(k.c.border_muted))
-            .child(row().key("pages-strip").grow(1.0).min_w(0.0).h_full().center_y().scroll_x().child(list))
-    };
-    panel.key("pages-panel").fill(k.c.bg_base).role("region").label("Pages")
+        .child(row().px(7.0).radius(9.0).fill(k.c.layer_01)
+            .child(text(s.pages.len().to_string()).font(k.ty.text_xsmall_medium).color(k.c.text_muted)))
+        .child(col().grow(1.0))
+        .child(
+            IconButton::new(&glyphs::FOLDER_OPEN)
+                .label("Open files")
+                .shortcut("Ctrl+O")
+                .help("Import images or PDFs as pages")
+                .on_press(|s: &mut State, tx: &mut Tx| doc::open_dialog(s, tx))
+                .build(k)
+                .key("pages-open-files"),
+        );
+    col().w(width).h_full().min_h(0.0)
+        .child(title)
+        .child(col().key("pages-scroll").w_full().grow(1.0).min_h(0.0).px(8.0).scroll(ScrollSpec::default()).child(list))
+        .child(col().w_full().py(6.0).child(actions))
+        .key("pages-panel").fill(k.c.bg_base).role("region").label("Pages")
         .focusable(true)
         .on_key(|s: &mut State, e: &KeyEvent, _: &mut Tx| {
             match e.key {
@@ -336,7 +292,7 @@ const GROUPS: &[(&str, &[usize])] = &[
 
 fn all_sizes(k: &Kit) -> El {
     Button::new("Presets")
-        .variant(ButtonVariant::Neutral)
+        .variant(ButtonVariant::Ghost)
         .trailing_with(|c| rune::icon(&icons::RIGHT, sz(12.0)).color(c))
         .help("Browse paper, photos, cards and envelopes by size")
         .on_press(|s: &mut State| open_modal(s, ActiveModal::SizeGallery { group: 0 }))
@@ -404,11 +360,10 @@ pub(crate) fn gallery_grid(grid: El) -> El {
 }
 
 pub(crate) fn card_feedback(k: &Kit, card: El, selected: bool) -> El {
-    let blue = rune::color::hex("#438fff").unwrap();
     k.apply_interaction_motion(card.motion(k.motion.control)
-        .hover_fill(if selected { blue.alpha(0.20) } else { k.c.surface_raised })
-        .hover_border(if selected { blue } else { blue.alpha(0.5) })
-        .press_fill(blue.alpha(0.24)).press_border(blue))
+        .hover_fill(if selected { k.c.layer_02 } else { k.c.surface_raised })
+        .hover_border(if selected { k.c.text_base } else { k.c.border_strong })
+        .press_fill(k.c.layer_03).press_border(k.c.text_base))
 }
 
 /// Relative silhouettes help distinguish A3, A4 and A5 even when their aspect ratios match.
@@ -446,11 +401,10 @@ fn size_card(k: &Kit, index: usize, selected: bool) -> El {
     let (name, w, h) = options::PAPER_SIZES[index];
     let dims = format!("{w} × {h} mm");
     let title = name.strip_prefix("Photo ").unwrap_or(name);
-    let blue = rune::color::hex("#438fff").unwrap();
     let card = col().key(format!("sheet-{index}")).w(0.0).grow(1.0).h(sz(108.0))
         .gap(4.0).radius(10.0).center()
-        .fill(if selected { blue.alpha(0.14) } else { k.c.bg_deep })
-        .border(2.0, if selected { blue } else { blue.alpha(0.0) })
+        .fill(if selected { k.c.layer_02 } else { k.c.layer_01 })
+        .border(1.5, if selected { k.c.text_base } else { k.c.border_muted })
         .role("button").label(format!("{name}, {dims}{}", if selected { ", current size" } else { "" }))
         .focusable(true)
         .on_press(move |s: &mut State| choose_size(s, index))
@@ -1030,7 +984,7 @@ pub fn recipe_panel(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, short: 
         let note = if doc::shown(s).is_some() { w.subtitle } else { "No page selected" };
         heading = heading.child(hint(k, note));
     }
-    let mut c = col()
+    col()
         .key("recipe-panel")
         .w(width)
         .h_full()
@@ -1040,11 +994,7 @@ pub fn recipe_panel(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, short: 
         .label(title)
         .child(heading.instant_changes())
         .child(crate::ui::reveal_form(col().key(key).w_full().grow(1.0).min_h(0.0)
-            .px(inset).py(spacing).scroll(ScrollSpec::default()).child(body)));
-    if i == ws::SCAN {
-        c = c.child(crate::ui::reveal_form(col().w_full().px(inset).py(spacing).child(crate::ui::scan_actions(s, k))));
-    }
-    c
+            .px(inset).py(spacing).scroll(ScrollSpec::default()).child(body)))
 }
 
 /// Editing follows the selected page, even after the next scan source changes.

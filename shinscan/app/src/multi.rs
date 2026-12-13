@@ -93,7 +93,7 @@ pub(crate) fn overlay(s: &State, k: &Kit) -> Option<El> {
             Some([at(-hw, -hh)?, at(hw, -hh)?, at(hw, hh)?, at(-hw, hh)?])
         })
         .collect();
-    let line = rune::color::hex("#4da3ff").unwrap_or(rune::Color::WHITE);
+    let line = rune::Color::WHITE;
     let quads = corners.clone();
     let paint = canvas_with(move |_, _| {
         let mut sh = Shape::new();
@@ -116,7 +116,8 @@ pub(crate) fn overlay(s: &State, k: &Kit) -> Option<El> {
                 .w(28.0)
                 .h(28.0)
                 .radius(14.0)
-                .fill(rune::color::hex("#255ed8").unwrap())
+                .fill(rune::color::hex("#18181b").unwrap())
+                .border(1.5, rune::Color::WHITE)
                 .key(format!("item-marker-{n}"))
                 .role("button")
                 .focusable(true)

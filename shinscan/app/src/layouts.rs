@@ -158,14 +158,14 @@ pub(crate) fn build(
     let header = if is_dock {
         dock_top_bar(s, k, layer, !is_rail)
     } else {
-        top_capture_bar(s, k, layer, width, dark, !is_rail)
+        top_capture_bar(s, k, layer, width, !is_rail)
     };
 
     // Left column: either full-height Pages (TopBar) or collapsible Capture + Pages (LeftDock).
     let left_col = if is_dock {
-        left_capture_dock(s, k, layer, dark, left_w, stage_w, body_h)
+        left_capture_dock(s, k, layer, left_w, body_h)
     } else {
-        pages_panel(s, k, Some(left_w), stage_w, body_h)
+        pages_panel(s, k, left_w, body_h)
     };
 
     // Center canvas stage (+ floating tool pill when in Rail style).
@@ -192,7 +192,7 @@ pub(crate) fn build(
     // Right inspector: Accordion, Tabs, or Rail drawer (+ sticky Export when LeftDock).
     let right_col = match s.inspector_style {
         InspectorStyle::Accordion => unified_accordion_panel(s, k, layer, insp_w, short, !is_dock, is_dock),
-        InspectorStyle::Tabs => tabs_inspector_panel(s, k, layer, dark, insp_w, short, !is_dock, is_dock),
+        InspectorStyle::Tabs => tabs_inspector_panel(s, k, layer, insp_w, short, !is_dock, is_dock),
         InspectorStyle::Rail => {
             let mut panel = col()
                 .w(insp_w)
@@ -213,13 +213,13 @@ pub(crate) fn build(
         .child(left_col)
         .child(col().w(1.0).h_full().fill(k.c.border_muted))
         .child(center)
-        .child(grip(k, "recipe-grip", "Resize inspector", false, insp_w))
+        .child(grip(k, "recipe-grip", "Resize inspector", insp_w))
         .child(right_col);
 
     if is_rail {
         content = content
             .child(col().w(1.0).h_full().fill(k.c.border_muted))
-            .child(vertical_icon_rail(s, k, dark, rail_w, !is_dock));
+            .child(vertical_icon_rail(s, k, rail_w, !is_dock));
     }
 
     col()
@@ -236,20 +236,34 @@ pub(crate) fn build(
 // Building blocks
 // ---------------------------------------------------------------------------------------------
 
-fn scan_accent_button(s: &State, k: &Kit, dark: bool, full_width: bool) -> El {
+/// The single Primary CTA of the main window: crisp high-contrast monochrome (solid white in dark,
+/// solid black in light), switching to semantic red only while actively scanning to Stop.
+fn scan_primary_button(s: &State, k: &Kit, full_width: bool) -> El {
     let connecting = matches!(s.busy, Busy::Discovering | Busy::Opening) && s.caps.is_none();
     let scanning = matches!(s.busy, Busy::Scanning { .. });
     let busy = !matches!(s.busy, Busy::Idle);
     let disabled = !scanning && (busy || s.caps.is_none());
-    let accent = rune::color::hex(if dark { "#2563eb" } else { "#1d4ed8" }).unwrap();
-    let accent_hover = rune::color::hex(if dark { "#3b82f6" } else { "#2563eb" }).unwrap();
     let cancel_red = rune::color::hex("#dc2626").unwrap();
     let fill = if scanning {
         cancel_red
     } else if disabled {
-        k.c.surface_raised
+        k.c.layer_01
     } else {
-        accent
+        k.c.bg_contrast
+    };
+    let hover = if scanning {
+        cancel_red
+    } else if disabled {
+        fill
+    } else {
+        k.on(k.c.contrast_hover, k.c.bg_contrast)
+    };
+    let fg = if scanning {
+        rune::Color::WHITE
+    } else if disabled {
+        k.c.text_muted
+    } else {
+        k.c.text_contrast
     };
     let label_txt = if scanning {
         "Stop"
@@ -263,7 +277,7 @@ fn scan_accent_button(s: &State, k: &Kit, dark: bool, full_width: bool) -> El {
     let leading = if connecting {
         rune_kit::Loader::new().size(sz(14.0)).essential(true).build(k)
     } else {
-        rune::icon(&icons::SCAN, sz(15.0)).color(if disabled { k.c.text_muted } else { rune::Color::WHITE })
+        rune::icon(&icons::SCAN, sz(15.0)).color(fg)
     };
     let mut b = row()
         .key("primary-scan")
@@ -273,7 +287,7 @@ fn scan_accent_button(s: &State, k: &Kit, dark: bool, full_width: bool) -> El {
         .center()
         .radius(8.0)
         .fill(fill)
-        .hover_fill(if scanning { cancel_red } else if disabled { fill } else { accent_hover })
+        .hover_fill(hover)
         .opacity(if disabled && !connecting { 0.45 } else { 1.0 })
         .focusable(!disabled)
         .role("button")
@@ -287,7 +301,7 @@ fn scan_accent_button(s: &State, k: &Kit, dark: bool, full_width: bool) -> El {
             }
         })
         .child(leading)
-        .child(text(label_txt).font(k.ty.text_small_medium).color(if disabled { k.c.text_muted } else { rune::Color::WHITE }));
+        .child(text(label_txt).font(k.ty.text_small_medium).color(fg));
     if full_width {
         b = b.w_full();
     }
@@ -309,7 +323,7 @@ fn page_badge(s: &State) -> String {
     format!("Page {idx} of {} · {kind} · {paper}", s.pages.len().max(1))
 }
 
-fn top_capture_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, dark: bool, show_tools: bool) -> El {
+fn top_capture_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, show_tools: bool) -> El {
     let picker_w = if width < sz(800.0) { sz(140.0) } else { sz(210.0) };
     let mut bar = row()
         .key("top-header")
@@ -321,13 +335,13 @@ fn top_capture_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, dark: bo
         .fill(k.c.bg_base)
         .child(el().pixels(&logo()).w(sz(24.0)).h(sz(24.0)))
         .child(col().w(picker_w).child(scanner_picker(s, k, layer)))
-        .child(scan_accent_button(s, k, dark, false));
+        .child(scan_primary_button(s, k, false));
     if show_tools {
         bar = bar.child(col().grow(1.0).center().child(tool_strip(s, k)));
     } else {
         bar = bar.child(col().grow(1.0));
     }
-    bar.child(export_button(s, k, layer)).child(settings_menu(s, k, layer))
+    bar.child(export_button(s, k, layer, false)).child(settings_menu(s, k, layer))
 }
 
 fn dock_top_bar(s: &State, k: &Kit, layer: &mut Vec<El>, show_tools: bool) -> El {
@@ -358,9 +372,7 @@ fn left_capture_dock(
     s: &State,
     k: &Kit,
     layer: &mut Vec<El>,
-    dark: bool,
     left_w: f32,
-    stage_w: f32,
     body_h: f32,
 ) -> El {
     let capture_header = row()
@@ -398,49 +410,13 @@ fn left_capture_dock(
                     .scroll(ScrollSpec::default())
                     .child(col().w_full().gap(10.0).child(scanner_picker(s, k, layer)).child(scan_body(s, k, layer))),
             )
-            .child(col().w_full().px(12.0).pb(10.0).child(scan_accent_button(s, k, dark, true)))
+            .child(col().w_full().px(12.0).pb(10.0).child(scan_primary_button(s, k, true)))
             .child(col().w_full().h(1.0).fill(k.c.border_muted));
     }
-    dock.child(col().w_full().grow(1.0).min_h(0.0).child(pages_panel(s, k, Some(left_w), stage_w, body_h * 0.46)))
+    dock.child(col().w_full().grow(1.0).min_h(0.0).child(pages_panel(s, k, left_w, body_h * 0.46)))
 }
 
 fn sticky_export_footer(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    let buttons = if s.pages.len() > 1 {
-        let page_num = doc::selected_index(s).map(|i| i + 1);
-        row()
-            .w_full()
-            .gap(6.0)
-            .child(
-                Button::new(format!("Export all ({})", s.pages.len()))
-                    .variant(ButtonVariant::Contrast)
-                    .trailing_with(|c| rune::icon(&icons::EXPORT, sz(14.0)).color(c))
-                    .shortcut("Ctrl+E")
-                    .help("Export every page as one binder PDF (or one image per page)")
-                    .on_press(|s: &mut State, tx: &mut rune::Tx| doc::export(s, tx))
-                    .build(k)
-                    .key("export")
-                    .h(sz(32.0))
-                    .radius(sz(9.0))
-                    .grow(1.0),
-            )
-            .child(
-                Button::new(match page_num {
-                    Some(n) => format!("Page {n}"),
-                    None => "This page".into(),
-                })
-                .variant(ButtonVariant::Neutral)
-                .shortcut("Ctrl+Shift+E")
-                .help("Export only the selected page")
-                .disabled(page_num.is_none())
-                .on_press(|s: &mut State, tx: &mut rune::Tx| doc::export_selected(s, tx))
-                .build(k)
-                .key("export-single-footer")
-                .h(sz(32.0))
-                .radius(sz(9.0)),
-            )
-    } else {
-        export_button(s, k, layer).w_full()
-    };
     col()
         .w_full()
         .child(col().w_full().h(1.0).fill(k.c.border_muted))
@@ -451,7 +427,7 @@ fn sticky_export_footer(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 .py(10.0)
                 .gap(6.0)
                 .child(text(page_badge(s)).font(k.caption()).color(k.c.text_muted).truncate())
-                .child(buttons),
+                .child(export_button(s, k, layer, true)),
         )
 }
 
@@ -623,7 +599,6 @@ fn tabs_inspector_panel(
     s: &State,
     k: &Kit,
     layer: &mut Vec<El>,
-    dark: bool,
     right_w: f32,
     short: bool,
     include_capture_tab: bool,
@@ -652,10 +627,10 @@ fn tabs_inspector_panel(
             (ws::LAYOUT, "Layout"),
         ]
     };
-    let accent = rune::color::hex(if dark { "#3b82f6" } else { "#2563eb" }).unwrap();
-    let mut tab_row = row().w_full().gap(2.0).padding(3.0).radius(9.0).fill(k.c.bg_deep).border(1.0, k.c.border_muted);
+    let mut tab_row = row().w_full().gap(2.0).padding(3.0).radius(9.0).fill(k.c.layer_01).border(1.0, k.c.border_muted);
     for &(idx, short_name) in tabs {
         let on = cur == idx;
+        let active_fill = if k.dark { k.c.layer_02 } else { k.c.bg_base };
         tab_row = tab_row.child(
             row()
                 .key(ws::get(idx).key)
@@ -664,14 +639,15 @@ fn tabs_inspector_panel(
                 .h(sz(28.0))
                 .center()
                 .radius(6.0)
-                .fill(if on { accent } else { rune::Color::TRANSPARENT })
-                .hover_fill(if on { accent } else { k.c.surface_raised })
+                .fill(if on { active_fill } else { rune::Color::TRANSPARENT })
+                .border(1.0, if on { k.c.border_strong } else { rune::Color::TRANSPARENT })
+                .hover_fill(if on { active_fill } else { k.c.hover })
                 .focusable(true)
                 .role("tab")
                 .checked(on)
                 .label(ws::get(idx).name)
                 .on_press(move |s: &mut State| select_workspace(s, idx))
-                .child(text(short_name).font(k.ty.text_xsmall_medium).color(if on { rune::Color::WHITE } else { k.c.text_muted })),
+                .child(text(short_name).font(k.ty.text_xsmall_medium).color(if on { k.c.text_base } else { k.c.text_muted })),
         );
     }
     let w_info = ws::get(cur);
@@ -698,8 +674,7 @@ fn tabs_inspector_panel(
     panel
 }
 
-fn vertical_icon_rail(s: &State, k: &Kit, dark: bool, rail_w: f32, include_scan: bool) -> El {
-    let accent = rune::color::hex(if dark { "#3b82f6" } else { "#2563eb" }).unwrap();
+fn vertical_icon_rail(s: &State, k: &Kit, rail_w: f32, include_scan: bool) -> El {
     let all: [(usize, &'static str, &'static rune::Icon); 6] = [
         (ws::SCAN, "Scan", &icons::SCAN),
         (ws::IDENTIFY, "Identify", &glyphs::FILE),
@@ -719,6 +694,7 @@ fn vertical_icon_rail(s: &State, k: &Kit, dark: bool, rail_w: f32, include_scan:
         .fill(k.c.bg_deep)
         .role("tablist")
         .label("Workspaces");
+    let active_fill = if k.dark { k.c.layer_02 } else { k.c.layer_01 };
     for &(idx, name, ic) in items {
         let on = cur == idx;
         vrail = vrail.child(
@@ -729,15 +705,15 @@ fn vertical_icon_rail(s: &State, k: &Kit, dark: bool, rail_w: f32, include_scan:
                 .gap(4.0)
                 .center()
                 .radius(9.0)
-                .fill(if on { accent.alpha(0.18) } else { rune::Color::TRANSPARENT })
-                .border(1.0, if on { accent.alpha(0.7) } else { rune::Color::TRANSPARENT })
-                .hover_fill(if on { accent.alpha(0.22) } else { k.c.surface_raised })
+                .fill(if on { active_fill } else { rune::Color::TRANSPARENT })
+                .border(1.0, if on { k.c.border_strong } else { rune::Color::TRANSPARENT })
+                .hover_fill(if on { active_fill } else { k.c.hover })
                 .focusable(true)
                 .role("tab")
                 .checked(on)
                 .label(name)
                 .on_press(move |s: &mut State| select_workspace(s, idx))
-                .child(rune::icon(ic, sz(16.0)).color(if on { accent } else { k.c.text_muted }))
+                .child(rune::icon(ic, sz(16.0)).color(if on { k.c.text_base } else { k.c.text_muted }))
                 .child(text(name).font(k.ty.text_xsmall_medium).color(if on { k.c.text_base } else { k.c.text_muted })),
         );
     }
