@@ -87,7 +87,7 @@ try {
         Assert-Layout (Test-Inside $box $window) "$key outside window"
         if ($key -ne 'status-bar') { Assert-Layout ($box[1]+$box[3] -le $status[1]+1) "$key overlaps status" }
       }
-      Assert-Layout (Test-Inside (Get-Box 'appearance-trigger') $status) 'Appearance clipped'
+      Assert-Layout (Test-Inside (Get-Box 'zoom-in') $status) 'Zoom controls clipped'
       $list = if ($boxes.ContainsKey('pages-scroll')) { Get-Box 'pages-scroll' } else { Get-Box 'pages-strip' }
       Assert-Layout (Test-Inside (Get-Box 'page-1') $list) 'Thumbnail clipped'
       Assert-Layout (Test-Inside (Get-Box 'rail') $tools) 'Tools clipped'

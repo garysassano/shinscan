@@ -105,7 +105,7 @@ function Find-Key($tree, [string]$key) {
   @($tree.elements | Where-Object { $_.key -eq $key })
 }
 
-$layouts = @('classic', 'studio-rail', 'unified-inspector', 'dual-workbench', 'floating-canvas', 'workflow-stepper')
+$layouts = @('classic', 'unified-top', 'unified-dock', 'workbench-dock', 'workbench-top', 'studio-rail')
 
 foreach ($lay in $layouts) {
   Write-Host "Layout: $lay"
@@ -170,8 +170,8 @@ foreach ($lay in $layouts) {
     Check (Rect-Inside $boundsEl.rect $slot.rect 2.0) "[$lay] pdf-bounds-overlay stays inside canvas-slot"
   }
 
-  # Dock / panel non-overlap invariants (FloatingCanvas intentionally floats its inspector over stage).
-  if ($null -ne $stage -and $lay -ne 'floating-canvas') {
+  # Dock / panel non-overlap invariants across all layouts.
+  if ($null -ne $stage) {
     $leftDock = (Find-Key $tZoom 'left-dock') | Select-Object -First 1
     if ($null -ne $leftDock) {
       Check (Rect-Disjoint $leftDock.rect $stage.rect 2.0) "[$lay] left-dock does not overlap canvas-stage"
@@ -181,6 +181,10 @@ foreach ($lay in $layouts) {
       Check (Rect-Disjoint $recipe.rect $stage.rect 2.0) "[$lay] recipe-panel does not overlap canvas-stage"
     }
   }
+
+  # Canvas toolbar invariant: Show image bounds lives on the canvas toolbar (not buried in Layout).
+  $boundsBtn = (Find-Key $tZoom 'tool-bounds') | Select-Object -First 1
+  Check ($null -ne $boundsBtn) "[$lay] tool-bounds toggle is on the canvas toolbar"
 
   # Status bar conciseness invariant (no bloated technical dump).
   $statusNode = @($tZoom.elements | Where-Object { $_.path -like '*/status-bar/*' -and $_.text -like 'Page *' }) | Select-Object -First 1

@@ -232,8 +232,8 @@ foreach ($ws in $workspaces) {
   $pages = $all | Where-Object key -eq 'pages-panel'
   $canvas = $all | Where-Object key -eq 'image' | Select-Object -First 1
   Check ($null -ne $pages -and $null -ne $canvas -and $pages.bounds[1] -ge ($canvas.bounds[1] + $canvas.bounds[3] - 1)) 'page strip is below the document by default'
-  $scheme = @($all | Where-Object { $_.role -eq 'combo-box' -and $_.name -eq 'Appearance' })
-  Check ($scheme.Count -eq 1 -and $scheme[0].bounds[1] -gt $pages.bounds[1]) 'appearance menu is in the status bar'
+  $boundsBtn = @($all | Where-Object key -eq 'tool-bounds')
+  Check ($boundsBtn.Count -eq 1) 'Show image bounds toggle is on the canvas toolbar'
   if ($ws.Key -eq 'ws-crop') {
     Check (($tree.elements.key -contains 'input-extent') -and ($tree.elements.key -notcontains 'size-shortcuts')) 'Crop and rotate owns input & item geometry, not output sheet'
   }
@@ -241,7 +241,7 @@ foreach ($ws in $workspaces) {
     Check ($tree.elements.text -contains 'Output size') 'Page layout owns Output size'
     Check (Test-PageSizeRow $tree 'No frame') 'No frame starts centered on its highlight'
     Check (($tree.elements.key -contains 'custom-size') -and ($tree.elements.key -contains 'all-sizes')) 'Presets and Custom are both available'
-    Check ($tree.elements.key -contains 'show-bounds') 'Show image bounds toggle is in Page layout'
+    Check (($tree.elements.key -notcontains 'show-bounds') -and ($tree.elements.key -contains 'tool-bounds')) 'Show image bounds lives on canvas toolbar, not inside Page layout'
     for ($i = 0; $i -lt $sizes.Count; $i++) {
       $sample = Join-Path $tmp "$($ws.File).tree.$($i+4).json"
       $state = Get-Content -Raw -LiteralPath $sample | ConvertFrom-Json -Depth 200

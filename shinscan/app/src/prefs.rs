@@ -48,10 +48,32 @@ pub struct OwnPurpose {
     pub settings: BTreeMap<String, Saved1>,
 }
 
-/// Saved default Page layout applied to newly scanned or opened pages.
+/// Saved whole-app default recipe applied to newly scanned or opened pages,
+/// covering Crop & rotate, Clean up, Light & color, and Page layout together.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct LayoutDefaults {
+pub struct DefaultRecipe {
+    // Crop & rotate
+    pub upright: bool,
+    pub crop: bool,
+    pub straighten: bool,
+    pub center: bool,
+    // Clean up
+    pub clean: bool,
+    pub despeckle: bool,
+    pub stains: bool,
+    pub grayscale: bool,
+    /// "gentle", "normal", or "strong".
+    pub strength: String,
+    pub descreen: bool,
+    pub grain: u8,
+    pub sharpen: u8,
+    // Light & color
+    pub exposure: f32,
+    pub black: f32,
+    pub white: f32,
+    pub gamma: f32,
+    // Page layout
     /// Output sheet size in mm (`None`: No frame).
     pub paper: Option<[f32; 2]>,
     /// "embed" or "blend".
@@ -62,10 +84,31 @@ pub struct LayoutDefaults {
     pub sheet_align: String,
 }
 
-impl LayoutDefaults {
-    pub fn from_opts(o: &shinscan_image::PageOptions) -> Self {
-        use shinscan_image::{SheetAlign, SheetMode, SheetOrientation};
+impl DefaultRecipe {
+    pub fn from_page(o: &shinscan_image::PageOptions, tone: &shinscan_image::Tone) -> Self {
+        use shinscan_image::{SheetAlign, SheetMode, SheetOrientation, Strength};
         Self {
+            upright: o.upright,
+            crop: o.crop,
+            straighten: o.straighten,
+            center: o.center,
+            clean: o.clean,
+            despeckle: o.despeckle,
+            stains: o.stains,
+            grayscale: o.grayscale,
+            strength: match o.strength {
+                Strength::Gentle => "gentle",
+                Strength::Normal => "normal",
+                Strength::Strong => "strong",
+            }
+            .into(),
+            descreen: o.filters.descreen,
+            grain: o.filters.grain,
+            sharpen: o.filters.sharpen,
+            exposure: tone.exposure,
+            black: tone.black,
+            white: tone.white,
+            gamma: tone.gamma,
             paper: o.paper.map(|(w, h)| [w, h]),
             sheet_mode: match o.sheet_mode {
                 SheetMode::Embed => "embed",
@@ -88,40 +131,79 @@ impl LayoutDefaults {
     }
 
     pub fn to_page_options(&self) -> Option<shinscan_image::PageOptions> {
-        use shinscan_image::{PageOptions, SheetAlign, SheetMode, SheetOrientation};
-        let paper = self.paper.map(|[w, h]| (w, h));
-        let sheet_mode = match self.sheet_mode.as_str() {
-            "blend" => SheetMode::Blend,
-            _ => SheetMode::Embed,
-        };
-        let sheet_orientation = match self.sheet_orientation.as_str() {
-            "portrait" => SheetOrientation::Portrait,
-            "landscape" => SheetOrientation::Landscape,
-            _ => SheetOrientation::Auto,
-        };
-        let sheet_align = match self.sheet_align.as_str() {
-            "top" => SheetAlign::TopCenter,
-            "top-left" => SheetAlign::TopLeft,
-            _ => SheetAlign::Center,
-        };
+        use shinscan_image::{Filters, PageOptions, SheetAlign, SheetMode, SheetOrientation, Strength};
         let o = PageOptions {
-            paper,
-            sheet_mode,
-            sheet_orientation,
-            sheet_align,
+            upright: self.upright,
+            crop: self.crop,
+            straighten: self.straighten,
+            center: self.center,
+            clean: self.clean,
+            despeckle: self.despeckle,
+            stains: self.stains,
+            grayscale: self.grayscale,
+            strength: match self.strength.as_str() {
+                "gentle" => Strength::Gentle,
+                "strong" => Strength::Strong,
+                _ => Strength::Normal,
+            },
+            filters: Filters {
+                descreen: self.descreen,
+                grain: self.grain,
+                sharpen: self.sharpen,
+                negative: false,
+            },
+            paper: self.paper.map(|[w, h]| (w, h)),
+            sheet_mode: match self.sheet_mode.as_str() {
+                "blend" => SheetMode::Blend,
+                _ => SheetMode::Embed,
+            },
+            sheet_orientation: match self.sheet_orientation.as_str() {
+                "portrait" => SheetOrientation::Portrait,
+                "landscape" => SheetOrientation::Landscape,
+                _ => SheetOrientation::Auto,
+            },
+            sheet_align: match self.sheet_align.as_str() {
+                "top" => SheetAlign::TopCenter,
+                "top-left" => SheetAlign::TopLeft,
+                _ => SheetAlign::Center,
+            },
             ..Default::default()
         };
         (o != PageOptions::default()).then_some(o)
     }
 
+    pub fn apply_tone(&self, tone: &mut shinscan_image::Tone) {
+        if self.white > self.black && self.gamma > 0.05 {
+            tone.exposure = self.exposure;
+            tone.black = self.black;
+            tone.white = self.white;
+            tone.gamma = self.gamma;
+        }
+    }
+
     pub fn summary(&self) -> String {
-        match self.paper {
-            Some([w, h]) => {
-                let name = options::PAPERS[options::paper_index(Some((w, h)))];
-                let mode = if self.sheet_mode == "blend" { "Blend" } else { "Embed" };
-                format!("{name} · {mode}")
-            }
-            None => "No frame".into(),
+        let mut parts: Vec<String> = Vec::new();
+        if self.crop || self.straighten {
+            parts.push(if self.crop { "Auto-crop".into() } else { "Straighten".into() });
+        }
+        if self.clean {
+            parts.push("Clean paper".into());
+        }
+        if self.grayscale {
+            parts.push("Grayscale".into());
+        }
+        if self.descreen || self.grain > 0 || self.sharpen > 0 {
+            parts.push("Filters".into());
+        }
+        if let Some([w, h]) = self.paper {
+            let name = options::PAPERS[options::paper_index(Some((w, h)))];
+            let mode = if self.sheet_mode == "blend" { "Blend" } else { "Embed" };
+            parts.push(format!("{name} {mode}"));
+        }
+        if parts.is_empty() {
+            "Raw scan defaults".into()
+        } else {
+            parts.join(" · ")
         }
     }
 }
@@ -164,8 +246,8 @@ pub struct Saved {
     pub inspector_open: Option<bool>,
     /// Clean up Advanced disclosure expanded state.
     pub clean_advanced: bool,
-    /// Saved default Page layout for newly scanned or opened pages.
-    pub default_layout: Option<LayoutDefaults>,
+    /// Saved whole-app default scan recipe applied to newly scanned or opened pages.
+    pub default_recipe: Option<DefaultRecipe>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -327,7 +409,7 @@ pub fn snapshot(s: &State) -> Saved {
         capture_open: Some(s.capture_open),
         inspector_open: Some(s.inspector_open),
         clean_advanced: s.clean_advanced,
-        default_layout: s.default_layout.clone(),
+        default_recipe: s.default_recipe.clone(),
         failed_routes: match crate::jobs::registry_if_ready() {
             Some(r) => r.failures().iter().map(FailedRoute::from).collect(),
             None => s.saved.as_ref().map_or(Vec::new(), |p| p.failed_routes.clone()),
@@ -369,7 +451,7 @@ pub fn apply_start(s: &mut State, saved: &Saved) {
         s.inspector_open = b;
     }
     s.clean_advanced = saved.clean_advanced;
-    s.default_layout = saved.default_layout.clone();
+    s.default_recipe = saved.default_recipe.clone();
     s.scan_rate = saved.scan_rate.iter().map(|(k, v)| (k.clone(), *v)).collect();
     s.capture = saved.capture.clone();
     s.last_device = saved.device.clone();
@@ -525,23 +607,32 @@ mod tests {
         let back: Saved = Prefs::at(&file).get(KEY).unwrap();
         assert_eq!(back.appearance, "light");
         assert!(back.settings.is_empty() && back.pages_w.is_none());
-        assert!(back.show_bounds.is_none() && back.layout.is_empty() && back.default_layout.is_none());
+        assert!(back.show_bounds.is_none() && back.layout.is_empty() && back.default_recipe.is_none());
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn layout_and_view_prefs_round_trip() {
-        use shinscan_image::{PageOptions, SheetAlign, SheetMode, SheetOrientation};
+        use shinscan_image::{Filters, PageOptions, SheetAlign, SheetMode, SheetOrientation, Strength, Tone};
         let dir = std::env::temp_dir().join(format!("shinscan-prefs-layout-{}", std::process::id()));
         let file = dir.join("prefs.json");
         let opts = PageOptions {
+            crop: true,
+            straighten: true,
+            clean: true,
+            despeckle: true,
+            grayscale: true,
+            strength: Strength::Strong,
+            filters: Filters { descreen: true, grain: 2, sharpen: 1, negative: false },
             paper: Some((210.0, 297.0)),
             sheet_mode: SheetMode::Blend,
             sheet_orientation: SheetOrientation::Landscape,
             sheet_align: SheetAlign::TopLeft,
             ..Default::default()
         };
-        let def = LayoutDefaults::from_opts(&opts);
+        let mut tone = Tone::default();
+        tone.exposure = 0.25;
+        let def = DefaultRecipe::from_page(&opts, &tone);
         let saved = Saved {
             layout: "dual-workbench".into(),
             show_bounds: Some(false),
@@ -549,18 +640,25 @@ mod tests {
             capture_open: Some(false),
             inspector_open: Some(true),
             clean_advanced: true,
-            default_layout: Some(def.clone()),
+            default_recipe: Some(def.clone()),
             ..Default::default()
         };
         Prefs::at(&file).set(KEY, &saved).unwrap();
         let back: Saved = Prefs::at(&file).get(KEY).unwrap();
         assert_eq!(back, saved);
         assert_eq!(crate::layouts::LayoutStyle::from_name(&back.layout), crate::layouts::LayoutStyle::DualWorkbench);
-        let restored = back.default_layout.unwrap().to_page_options().unwrap();
+        let rec = back.default_recipe.unwrap();
+        let restored = rec.to_page_options().unwrap();
+        assert!(restored.crop && restored.straighten && restored.clean && restored.grayscale);
+        assert_eq!(restored.strength, Strength::Strong);
+        assert!(restored.filters.descreen && restored.filters.grain == 2 && restored.filters.sharpen == 1);
         assert_eq!(restored.paper, Some((210.0, 297.0)));
         assert_eq!(restored.sheet_mode, SheetMode::Blend);
         assert_eq!(restored.sheet_orientation, SheetOrientation::Landscape);
         assert_eq!(restored.sheet_align, SheetAlign::TopLeft);
+        let mut t2 = Tone::default();
+        rec.apply_tone(&mut t2);
+        assert!((t2.exposure - 0.25).abs() < 1e-5);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -543,21 +543,22 @@ fn short_switch(s: &State, k: &Kit, id: &'static str, title: &str, layer: &mut V
     }).key(id)
 }
 
-/// Settings for page layout, text size, files and originals.
+/// Unified app settings popover: Layout, Appearance, Text size, whole-app Default scan settings,
+/// and Export folder / originals.
 pub(crate) fn settings_menu(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let p = &s.panel;
     let ctl = |id: &str, layer: &mut Vec<El>| settings::control(p, LENS, id, false, k, layer);
     let next = jobs::next_stem(std::path::Path::new(&p.get::<String>(options::FOLDER).unwrap_or_default()), &p.get::<String>(options::NAME).unwrap_or_default());
     let layout_choices = [
-        (crate::layouts::LayoutStyle::Classic, "Classic"),
+        (crate::layouts::LayoutStyle::UnifiedInspector, "Unified (Top)"),
+        (crate::layouts::LayoutStyle::UnifiedDock, "Unified (Dock)"),
+        (crate::layouts::LayoutStyle::DualWorkbench, "Workbench (Dock)"),
+        (crate::layouts::LayoutStyle::WorkbenchTop, "Workbench (Top)"),
         (crate::layouts::LayoutStyle::StudioRail, "Studio Rail"),
-        (crate::layouts::LayoutStyle::UnifiedInspector, "Unified"),
-        (crate::layouts::LayoutStyle::DualWorkbench, "Workbench"),
-        (crate::layouts::LayoutStyle::FloatingCanvas, "Floating"),
-        (crate::layouts::LayoutStyle::WorkflowStepper, "Stepper"),
+        (crate::layouts::LayoutStyle::Classic, "Classic"),
     ];
     let mut layout_grid = col().w_full().gap(6.0);
-    for chunk in layout_choices.chunks(3) {
+    for chunk in layout_choices.chunks(2) {
         let mut line = row().w_full().gap(6.0);
         for &(style, name) in chunk {
             let on = s.layout_style == style;
@@ -577,55 +578,104 @@ pub(crate) fn settings_menu(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         }
         layout_grid = layout_grid.child(line);
     }
-    let body = col()
+
+    // Consolidated Appearance switcher (moved out of the bottom status bar into Settings).
+    let appearance_row = {
+        use rune::ColorScheme::*;
+        let mut r = row().w_full().gap(4.0).key("appearance-picker");
+        for (scheme, name, ic) in [(System, "System", &icons::DISPLAY), (Light, "Light", &icons::SUN), (Dark, "Dark", &icons::MOON)] {
+            let on = s.appearance == scheme;
+            r = r.child(
+                Button::new(name)
+                    .control_size(rune_kit::ControlSize::Small)
+                    .variant(if on { ButtonVariant::Submit } else { ButtonVariant::Neutral })
+                    .icon(ic)
+                    .pressed(on)
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        s.appearance = scheme;
+                        tx.set_color_scheme(scheme);
+                    })
+                    .build(k)
+                    .w(0.0)
+                    .grow(1.0),
+            );
+        }
+        r
+    };
+
+    // Whole-app default scan recipe (covers Crop, Clean up, Light & color, and Page layout together).
+    let current_page = doc::shown(s).map(|page| {
+        let o = page.effective_opts();
+        crate::prefs::DefaultRecipe::from_page(&o, &page.tone)
+    });
+    let saved_rec = s.default_recipe.as_ref();
+    let matches_saved = current_page.as_ref().is_some_and(|cur| saved_rec == Some(cur));
+    let mut defaults_row = row().w_full().gap(6.0).center_y().child(
+        Button::new(if matches_saved { "Saved as default" } else { "Save current as default" })
+            .control_size(rune_kit::ControlSize::Small)
+            .variant(if matches_saved { ButtonVariant::Ghost } else { ButtonVariant::default() })
+            .disabled(current_page.is_none() || matches_saved)
+            .help("Save this page's Crop, Clean up, Light & color, and Page layout settings to app config for all future scans")
+            .on_press(|s: &mut State| {
+                if let Some(page) = doc::shown(s) {
+                    let o = page.effective_opts();
+                    s.default_recipe = Some(crate::prefs::DefaultRecipe::from_page(&o, &page.tone));
+                }
+            })
+            .build(k)
+            .key("save-default-recipe"),
+    );
+    if saved_rec.is_some() {
+        defaults_row = defaults_row.child(
+            Button::new("Reset")
+                .control_size(rune_kit::ControlSize::Small)
+                .variant(ButtonVariant::Ghost)
+                .help("Clear saved default scan settings")
+                .on_press(|s: &mut State| s.default_recipe = None)
+                .build(k)
+                .key("clear-default-recipe"),
+        );
+    }
+    let defaults_hint = match saved_rec {
+        Some(d) => format!("New scans start with: {}. App UI, scanner & export settings auto-save.", d.summary()),
+        None => "App UI, view overlays, scanner & export settings auto-save. Save a page's settings here to make them the default for new scans.".into(),
+    };
+
+    let mut body = col()
         .w_full()
         .gap(12.0)
-        .child(col().w_full().gap(6.0).child(label(k, "App layout")).child(layout_grid).child(hint(k, "Switch layouts live without losing your open pages.")))
-        .child(col().w_full().gap(6.0).child(label(k, "Pages position")).child(
-            settings::segments(k, "Pages position", &["Bottom", "Left"], Some(usize::from(s.pages_left)), &[], |s: &mut State, i| {
-                s.pages_left = i == 1;
-                s.page_drag = None;
-                s.reveal_page = true;
-            })))
-        .child(col().w_full().gap(6.0).child(label(k, "Text size")).child(text_size(s, k)).child(hint(k, "On top of the size set for the whole system.")))
+        .child(col().w_full().gap(6.0).child(label(k, "App layout")).child(layout_grid))
+        .child(col().w_full().gap(6.0).child(label(k, "Appearance")).child(appearance_row))
+        .child(col().w_full().gap(6.0).child(label(k, "Text size")).child(text_size(s, k)))
+        .child(col().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
+        .child(col().w_full().gap(6.0).child(label(k, "Default scan settings")).child(defaults_row).child(hint(k, defaults_hint)))
+        .child(col().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
         .child(col().w_full().gap(6.0).child(label(k, "Folder")).child(row().w_full().gap(8.0).items_end().child(col().grow(1.0).min_w(0.0).child(ctl(options::FOLDER, layer))).child(browse_folder(k))))
         .child(col().w_full().gap(6.0).child(label(k, "File name")).child(ctl(options::NAME, layer)))
         .child(hint(k, format!("Next: {next}")))
         .child(ctl(options::KEEP, layer))
         .child(hint(k, "Keep a lossless original of each page. Export saves a separate copy with your edits."));
-    let trigger = IconButton::new(&icons::SETTINGS).label("Settings").help("Page layout, text size and files").on_press(|s: &mut State| {
+    if s.layout_style == crate::layouts::LayoutStyle::Classic {
+        body = body.child(col().w_full().gap(6.0).child(label(k, "Pages position")).child(
+            settings::segments(k, "Pages position", &["Bottom", "Left"], Some(usize::from(s.pages_left)), &[], |s: &mut State, i| {
+                s.pages_left = i == 1;
+                s.page_drag = None;
+                s.reveal_page = true;
+            })));
+    }
+    let trigger = IconButton::new(&icons::SETTINGS).label("Settings").help("Layout, appearance, default scan settings and files").on_press(|s: &mut State| {
         s.menu = if s.menu == OpenMenu::Settings { OpenMenu::None } else { OpenMenu::Settings };
     }).build(k);
-    Popover::new("settings").width(sz(380.0)).trigger(trigger).title("Settings").open(s.menu == OpenMenu::Settings).on_close(|s: &mut State| {
+    Popover::new("settings").width(sz(390.0)).trigger(trigger).title("Settings").open(s.menu == OpenMenu::Settings).on_close(|s: &mut State| {
         if s.menu == OpenMenu::Settings { s.menu = OpenMenu::None; }
     }).child(rune_kit::popover::fit_scroll(body)).build(k, layer)
 }
 
-/// Light / Dark / System, as rune's `ColorScheme` (the title bar follows too).
+/// Text size scale switcher inside Settings.
 fn text_size(s: &State, k: &Kit) -> El {
     let names: Vec<&str> = TEXT_SIZES.iter().map(|(n, _)| *n).collect();
     let i = TEXT_SIZES.iter().position(|(_, f)| (*f - s.text_size).abs() < 0.01);
     settings::segments(k, "Text size", &names, i, &[], |s: &mut State, i| s.text_size = TEXT_SIZES[i].1)
-}
-
-pub(crate) fn appearance(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    use rune::ColorScheme::*;
-    let (name, icon) = match s.appearance {
-        Dark => ("Dark", &icons::MOON),
-        Light => ("Light", &icons::SUN),
-        System => ("System", &icons::DISPLAY),
-    };
-    Select::new("appearance", &["System", "Light", "Dark"])
-        .label("Appearance").current(Some(name)).icon(icon)
-        .menu_width(sz(132.0)).placement(rune_kit::Placement::TopEnd)
-        .open(s.menu == OpenMenu::Theme)
-        .on_toggle(|s: &mut State| s.menu = if s.menu == OpenMenu::Theme { OpenMenu::None } else { OpenMenu::Theme })
-        .on_close(|s: &mut State| if s.menu == OpenMenu::Theme { s.menu = OpenMenu::None })
-        .on_choose(|s: &mut State, value: &str, tx: &mut Tx| {
-            s.menu = OpenMenu::None;
-            s.appearance = match value { "Dark" => Dark, "Light" => Light, _ => System };
-            tx.set_color_scheme(s.appearance);
-        }).build(k, layer)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -635,8 +685,8 @@ pub(crate) fn appearance(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
 /// Focused canvas tools: Move, Manual cleanup, Redact, Crop, and Before/after.
 /// Color samplers live solely in Light and color so there are no duplicated controls.
 fn tool_rail(s: &State, k: &Kit) -> El {
-    let gap = 4.0;
-    let side = sz(24.0);
+    let gap = 3.0;
+    let side = sz(22.0);
     let tool = |icon: &'static rune::Icon, name: &str, help: &str, on: bool, f: fn(&mut State)| {
         IconButton::new(icon).label(name.to_owned()).help(help.to_owned()).pressed(on).on_press(move |s: &mut State| f(s)).build(k).w(side).h(side).press_scale(0.93).motion(k.motion.control)
     };
@@ -671,7 +721,8 @@ fn tool_rail(s: &State, k: &Kit) -> El {
         } else {
             tool(&icons::CROP, "Crop", "Crop the page by hand: drag the edges, Enter to keep. The page itself is never cut", matches!(s.tool, CanvasTool::Crop(_)), crate::crop::toggle)
         })
-        .child(col().h(2.0 * gap))
+        .child(col().w(sz(16.0)).h(1.0).fill(k.c.border_muted).a11y_hidden())
+        .child(tool(&icons::BOUNDS, "Show image bounds", "Toggle red outline showing exact raster image bounds stored in the exported PDF", s.show_bounds, |s| s.show_bounds = !s.show_bounds).key("tool-bounds"))
         .child(tool(&icons::COMPARE, "Before and after", "Compare the original and edited page (\\ when the page has focus)", s.compare != CompareMode::Off, toggle_compare).key("tool-compare"))
 }
 
@@ -1062,6 +1113,7 @@ pub(crate) fn tool_strip(s: &State, k: &Kit) -> El {
         .child(tool(&icons::REDACT, "Redact", "Black out sensitive areas", matches!(s.tool, CanvasTool::Redact(_)), crate::redact::toggle))
         .child(tool(&icons::CROP, "Crop", "Crop the page by hand", matches!(s.tool, CanvasTool::Crop(_)), crate::crop::toggle))
         .child(col().w(1.0).h(sz(16.0)).fill(k.c.border_muted).a11y_hidden())
+        .child(tool(&icons::BOUNDS, "Show image bounds", "Toggle red outline showing exact raster image bounds stored in the exported PDF", s.show_bounds, |s| s.show_bounds = !s.show_bounds).key("tool-bounds"))
         .child(tool(&icons::COMPARE, "Before and after", "Compare original and edited (\\)", s.compare != CompareMode::Off, toggle_compare).key("tool-compare"))
 }
 
@@ -1250,7 +1302,7 @@ pub(crate) fn canvas_stage(s: &State, k: &Kit, dark: bool, stage: f32, show_left
         area = area.child(b);
     }
     // The live and finished image use the same canvas bounds.
-    let rail_width = sz(24.0) + 26.0;
+    let rail_width = sz(22.0) + 26.0;
     let rail = if show_left_rail && s.image.is_some() && !matches!(s.busy, Busy::Scanning { .. }) {
         col().key("tools-scroll").w(rail_width).h_full().min_h(0.0).padding(8.0)
             .scroll(rune::ScrollSpec::default()).child(tool_rail(s, k))
@@ -1290,7 +1342,7 @@ pub(crate) fn grip(k: &Kit, key: &'static str, label: &'static str, left: bool, 
         })
 }
 
-pub(crate) fn status_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32) -> El {
+pub(crate) fn status_bar(s: &State, k: &Kit, _layer: &mut Vec<El>, width: f32) -> El {
     let progress = match &s.busy {
         Busy::Scanning { fraction, .. } => Some(*fraction),
         Busy::Discovering | Busy::Opening | Busy::Saving => Some(None),
@@ -1299,7 +1351,7 @@ pub(crate) fn status_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32) ->
     let color = if s.error.is_some() { "#ef5555" } else if progress.is_some() { "#4895f5" }
         else if s.caps.is_some() || s.image.is_some() { "#15ab79" } else { "#888890" };
     let tip = if s.status_detail.is_empty() { s.status.clone() } else { s.status_detail.clone() };
-    let mut bar = row().key("status-bar").w_full().h(sz(35.0)).gap(10.0).px(14.0).center_y().fill(k.c.bg_base)
+    let mut bar = row().key("status-bar").w_full().h(sz(34.0)).gap(10.0).px(14.0).center_y().fill(k.c.bg_base)
         .child(col().w(7.0).h(7.0).radius(4.0).fill(rune::color::hex(color).unwrap()).a11y_hidden())
         .child(row().grow(1.0).min_w(0.0).center_y().role("status")
             .child(text(s.status.clone()).font(k.ty.text_xsmall).color(k.c.text_base)
@@ -1309,18 +1361,6 @@ pub(crate) fn status_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32) ->
         let pct = f.map(|n| format!("{:.0}%", n * 100.0)).unwrap_or_default();
         bar = bar.child(col().w(w).child(Progress::new(f).build(k)))
             .child(text(pct).font(k.ty.text_xsmall_medium).color(k.c.text_base).w(sz(40.0)));
-    }
-    if let Some(path) = s.last_saved.clone().filter(|_| progress.is_none() && width >= sz(520.0)) {
-        bar = bar.child(
-            Button::new("Show in folder")
-                .variant(ButtonVariant::Ghost)
-                .icon(&glyphs::FOLDER_OPEN)
-                .help(path.display().to_string())
-                .on_press(move |_: &mut State| {
-                    rune::reveal_path(&path).ok();
-                })
-                .build(k),
-        );
     }
     let mut zoom = row().w(sz(158.0)).gap(7.0).center_y().justify_end();
     if s.image.is_some() {
@@ -1342,11 +1382,9 @@ pub(crate) fn status_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32) ->
             .child(IconButton::new(&glyphs::PLUS).label("Zoom in").shortcut("Ctrl+=").on_press(|s: &mut State| zoom_by(s, 1.25)).build(k).key("zoom-in"))
             .child(Button::new("Fit").variant(ButtonVariant::Ghost).shortcut("Ctrl+0").help("Fit the page in the window").on_press(|s: &mut State| s.view.zoom = 0.0).build(k));
     }
-    // Reserve room for zoom before the first image so progress stays anchored.
     if s.image.is_some() || progress.is_some() {
         bar = bar.child(zoom);
     }
-    bar = bar.child(col().w(1.0).h(sz(15.0)).fill(k.c.border_muted)).child(row().w(sz(104.0)).justify_end().child(appearance(s, k, layer)));
     col().w_full().child(col().w_full().h(1.0).fill(k.c.border_muted)).child(bar)
 }
 
