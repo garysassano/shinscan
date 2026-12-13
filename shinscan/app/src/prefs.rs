@@ -48,6 +48,84 @@ pub struct OwnPurpose {
     pub settings: BTreeMap<String, Saved1>,
 }
 
+/// Saved default Page layout applied to newly scanned or opened pages.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LayoutDefaults {
+    /// Output sheet size in mm (`None`: No frame).
+    pub paper: Option<[f32; 2]>,
+    /// "embed" or "blend".
+    pub sheet_mode: String,
+    /// "auto", "portrait", or "landscape".
+    pub sheet_orientation: String,
+    /// "center", "top", or "top-left".
+    pub sheet_align: String,
+}
+
+impl LayoutDefaults {
+    pub fn from_opts(o: &shinscan_image::PageOptions) -> Self {
+        use shinscan_image::{SheetAlign, SheetMode, SheetOrientation};
+        Self {
+            paper: o.paper.map(|(w, h)| [w, h]),
+            sheet_mode: match o.sheet_mode {
+                SheetMode::Embed => "embed",
+                SheetMode::Blend => "blend",
+            }
+            .into(),
+            sheet_orientation: match o.sheet_orientation {
+                SheetOrientation::Auto => "auto",
+                SheetOrientation::Portrait => "portrait",
+                SheetOrientation::Landscape => "landscape",
+            }
+            .into(),
+            sheet_align: match o.sheet_align {
+                SheetAlign::Center => "center",
+                SheetAlign::TopCenter => "top",
+                SheetAlign::TopLeft => "top-left",
+            }
+            .into(),
+        }
+    }
+
+    pub fn to_page_options(&self) -> Option<shinscan_image::PageOptions> {
+        use shinscan_image::{PageOptions, SheetAlign, SheetMode, SheetOrientation};
+        let paper = self.paper.map(|[w, h]| (w, h));
+        let sheet_mode = match self.sheet_mode.as_str() {
+            "blend" => SheetMode::Blend,
+            _ => SheetMode::Embed,
+        };
+        let sheet_orientation = match self.sheet_orientation.as_str() {
+            "portrait" => SheetOrientation::Portrait,
+            "landscape" => SheetOrientation::Landscape,
+            _ => SheetOrientation::Auto,
+        };
+        let sheet_align = match self.sheet_align.as_str() {
+            "top" => SheetAlign::TopCenter,
+            "top-left" => SheetAlign::TopLeft,
+            _ => SheetAlign::Center,
+        };
+        let o = PageOptions {
+            paper,
+            sheet_mode,
+            sheet_orientation,
+            sheet_align,
+            ..Default::default()
+        };
+        (o != PageOptions::default()).then_some(o)
+    }
+
+    pub fn summary(&self) -> String {
+        match self.paper {
+            Some([w, h]) => {
+                let name = options::PAPERS[options::paper_index(Some((w, h)))];
+                let mode = if self.sheet_mode == "blend" { "Blend" } else { "Embed" };
+                format!("{name} · {mode}")
+            }
+            None => "No frame".into(),
+        }
+    }
+}
+
 /// Everything remembered, as one JSON object. Fields missing from an older file take defaults.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -74,6 +152,20 @@ pub struct Saved {
     pub failed_routes: Vec<FailedRoute>,
     /// The app's own text size factor (`None`: Normal).
     pub text_size: Option<f32>,
+    /// Preferred app layout ("classic", "dual-workbench", etc.; overridden by --layout/SHINSCAN_LAYOUT).
+    pub layout: String,
+    /// Show red PDF image-bounds outline across all pages (`None` defaults to `true`).
+    pub show_bounds: Option<bool>,
+    /// Show detected document boundary on uncropped flatbed scans (`None` defaults to `true`).
+    pub show_detected: Option<bool>,
+    /// Dual Workbench left capture drawer open state (`None` defaults to `true`).
+    pub capture_open: Option<bool>,
+    /// Floating Canvas inspector card open state (`None` defaults to `true`).
+    pub inspector_open: Option<bool>,
+    /// Clean up Advanced disclosure expanded state.
+    pub clean_advanced: bool,
+    /// Saved default Page layout for newly scanned or opened pages.
+    pub default_layout: Option<LayoutDefaults>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -229,6 +321,13 @@ pub fn snapshot(s: &State) -> Saved {
         own_purposes: s.own_purposes.clone(),
         window: s.window_frame,
         text_size: (s.text_size != 1.0).then_some(s.text_size),
+        layout: s.layout_style.key().into(),
+        show_bounds: Some(s.show_bounds),
+        show_detected: Some(s.show_detected),
+        capture_open: Some(s.capture_open),
+        inspector_open: Some(s.inspector_open),
+        clean_advanced: s.clean_advanced,
+        default_layout: s.default_layout.clone(),
         failed_routes: match crate::jobs::registry_if_ready() {
             Some(r) => r.failures().iter().map(FailedRoute::from).collect(),
             None => s.saved.as_ref().map_or(Vec::new(), |p| p.failed_routes.clone()),
@@ -254,6 +353,23 @@ pub fn apply_start(s: &mut State, saved: &Saved) {
     if let Some(w) = saved.recipe_w {
         s.recipe_w = w.clamp(crate::RECIPE_W_RANGE.0, crate::RECIPE_W_RANGE.1);
     }
+    if crate::layouts::LayoutStyle::from_env_override().is_none() && !saved.layout.is_empty() {
+        s.layout_style = crate::layouts::LayoutStyle::from_name(&saved.layout);
+    }
+    if let Some(b) = saved.show_bounds {
+        s.show_bounds = b;
+    }
+    if let Some(b) = saved.show_detected {
+        s.show_detected = b;
+    }
+    if let Some(b) = saved.capture_open {
+        s.capture_open = b;
+    }
+    if let Some(b) = saved.inspector_open {
+        s.inspector_open = b;
+    }
+    s.clean_advanced = saved.clean_advanced;
+    s.default_layout = saved.default_layout.clone();
     s.scan_rate = saved.scan_rate.iter().map(|(k, v)| (k.clone(), *v)).collect();
     s.capture = saved.capture.clone();
     s.last_device = saved.device.clone();
@@ -409,6 +525,42 @@ mod tests {
         let back: Saved = Prefs::at(&file).get(KEY).unwrap();
         assert_eq!(back.appearance, "light");
         assert!(back.settings.is_empty() && back.pages_w.is_none());
+        assert!(back.show_bounds.is_none() && back.layout.is_empty() && back.default_layout.is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn layout_and_view_prefs_round_trip() {
+        use shinscan_image::{PageOptions, SheetAlign, SheetMode, SheetOrientation};
+        let dir = std::env::temp_dir().join(format!("shinscan-prefs-layout-{}", std::process::id()));
+        let file = dir.join("prefs.json");
+        let opts = PageOptions {
+            paper: Some((210.0, 297.0)),
+            sheet_mode: SheetMode::Blend,
+            sheet_orientation: SheetOrientation::Landscape,
+            sheet_align: SheetAlign::TopLeft,
+            ..Default::default()
+        };
+        let def = LayoutDefaults::from_opts(&opts);
+        let saved = Saved {
+            layout: "dual-workbench".into(),
+            show_bounds: Some(false),
+            show_detected: Some(true),
+            capture_open: Some(false),
+            inspector_open: Some(true),
+            clean_advanced: true,
+            default_layout: Some(def.clone()),
+            ..Default::default()
+        };
+        Prefs::at(&file).set(KEY, &saved).unwrap();
+        let back: Saved = Prefs::at(&file).get(KEY).unwrap();
+        assert_eq!(back, saved);
+        assert_eq!(crate::layouts::LayoutStyle::from_name(&back.layout), crate::layouts::LayoutStyle::DualWorkbench);
+        let restored = back.default_layout.unwrap().to_page_options().unwrap();
+        assert_eq!(restored.paper, Some((210.0, 297.0)));
+        assert_eq!(restored.sheet_mode, SheetMode::Blend);
+        assert_eq!(restored.sheet_orientation, SheetOrientation::Landscape);
+        assert_eq!(restored.sheet_align, SheetAlign::TopLeft);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

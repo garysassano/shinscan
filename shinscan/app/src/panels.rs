@@ -787,11 +787,49 @@ pub(crate) fn layout_tab(s: &State, k: &Kit) -> El {
             .child(all_sizes(k)))
         .child(col().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
         .child(sheet_body);
+    let saved_def = s.default_layout.as_ref();
+    let current_def = crate::prefs::LayoutDefaults::from_opts(&o);
+    let matches_saved = saved_def.is_some_and(|d| *d == current_def);
+    let mut def_row = row().w_full().gap(6.0).center_y()
+        .child(
+            Button::new(if matches_saved { "Saved as default" } else { "Save as default" })
+                .control_size(rune_kit::ControlSize::Small)
+                .variant(if matches_saved { ButtonVariant::Ghost } else { ButtonVariant::default() })
+                .disabled(matches_saved)
+                .help("Save this output size, Embed/Blend mode, orientation and position to app config for future scans")
+                .on_press(move |s: &mut State| {
+                    if let Some(p) = doc::shown(s) {
+                        let o = p.effective_opts();
+                        s.default_layout = Some(crate::prefs::LayoutDefaults::from_opts(&o));
+                    }
+                })
+                .build(k)
+                .key("save-default-layout"),
+        );
+    if saved_def.is_some() {
+        def_row = def_row.child(
+            Button::new("Reset default")
+                .control_size(rune_kit::ControlSize::Small)
+                .variant(ButtonVariant::Ghost)
+                .help("Clear saved default layout so new scans start as No frame")
+                .on_press(|s: &mut State| {
+                    s.default_layout = None;
+                })
+                .build(k)
+                .key("clear-default-layout"),
+        );
+    }
+    let def_hint = match saved_def {
+        Some(d) => format!("New scans start with {}. Saved in app config.", d.summary()),
+        None => "App settings (layout, view options, scanner & export) save automatically. Save here to also make this page layout your default for new scans.".into(),
+    };
     let preview_body = col().w_full().gap(8.0)
         .child(row_switch(k, "show-bounds", "Show image bounds", s.show_bounds, |s: &mut State| {
             s.show_bounds = !s.show_bounds;
         }))
-        .child(hint(k, "Red outline shows the exact raster image bounds stored in the exported PDF."));
+        .child(hint(k, "Red outline shows the exact raster image bounds stored in the exported PDF across all pages and tabs."))
+        .child(def_row)
+        .child(hint(k, def_hint));
     col().w_full().gap(18.0)
         .child(sheet_section)
         .child(group(k, "PDF preview", preview_body))

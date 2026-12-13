@@ -190,6 +190,8 @@ pub struct State {
     pub(crate) capture_open: bool,
     /// Clean up tab: whether the collapsible Advanced filters & switches section is expanded.
     pub(crate) clean_advanced: bool,
+    /// User's saved default Page layout (applied to newly scanned or opened pages).
+    pub(crate) default_layout: Option<prefs::LayoutDefaults>,
     /// Technical tooltip detail for the status line (kept out of the main bar for calm readability).
     pub(crate) status_detail: String,
     /// Live Embed-sheet geometry when the shown page uses `SheetMode::Embed`.
@@ -300,6 +302,7 @@ fn initial_state() -> State {
         accordion: [true, false, false, false, false],
         capture_open: true,
         clean_advanced: false,
+        default_layout: None,
         status_detail: String::new(),
         embed_sheet: None,
         before_image: None,

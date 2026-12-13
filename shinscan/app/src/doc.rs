@@ -141,12 +141,13 @@ pub fn new_page(s: &mut State, original: Image16, req: ScanRequest, name: String
 /// A page on an original other pages may share (the items of one scan).
 pub fn new_page_shared(s: &mut State, original: Arc<Image16>, req: ScanRequest, name: String) -> Page {
     s.next_id += 1;
+    let opts = s.default_layout.as_ref().and_then(|d| d.to_page_options());
     Page {
         id: s.next_id,
         capture_id: s.next_id,
         original,
         region: None,
-        opts: None,
+        opts,
         kind: crate::identify::Kind::Raw,
         manual: Default::default(),
         pending: false,

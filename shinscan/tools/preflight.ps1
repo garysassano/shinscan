@@ -188,10 +188,13 @@ foreach ($lay in $layouts) {
     Check ($statusNode.text.Length -le 75) "[$lay] status bar stays concise ($($statusNode.text.Length) chars: '$($statusNode.text)')"
   }
 
-  # Clean up UX invariant: Advanced disclosure present & collapsed by default.
+  # Clean up UX invariant: Advanced disclosure present & collapsed by default,
+  # and PDF image bounds overlay remains visible across non-Layout tabs when enabled.
   $advBtn = (Find-Key $tClean 'clean-advanced-toggle') | Select-Object -First 1
   $descreen = @($tClean.elements | Where-Object { $_.label -eq 'Remove printing dots' })
   Check ($null -ne $advBtn -and $descreen.Count -eq 0) "[$lay] Clean up Advanced starts collapsed (Remove printing dots tucked away)"
+  $boundsOnClean = (Find-Key $tClean 'pdf-bounds-overlay') | Select-Object -First 1
+  Check ($null -ne $boundsOnClean) "[$lay] pdf-bounds-overlay remains visible on Clean up tab while enabled"
 }
 
 # Narrow-window Split-compare stress check on Dual Workbench (900x600).

@@ -25,6 +25,17 @@ pub enum LayoutStyle {
 }
 
 impl LayoutStyle {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Classic => "classic",
+            Self::StudioRail => "studio-rail",
+            Self::UnifiedInspector => "unified-inspector",
+            Self::DualWorkbench => "dual-workbench",
+            Self::FloatingCanvas => "floating-canvas",
+            Self::WorkflowStepper => "workflow-stepper",
+        }
+    }
+
     pub fn from_name(name: &str) -> Self {
         match name.trim().to_ascii_lowercase().as_str() {
             "studio" | "studio-rail" | "1" => Self::StudioRail,
@@ -36,20 +47,28 @@ impl LayoutStyle {
         }
     }
 
-    pub fn from_env() -> Self {
+    /// Explicit CLI flag (`--layout=...`) or `SHINSCAN_LAYOUT` env override, if set.
+    pub fn from_env_override() -> Option<Self> {
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             if let Some(v) = arg.strip_prefix("--layout=") {
-                return Self::from_name(v);
+                return Some(Self::from_name(v));
             }
             if arg == "--layout" {
                 if let Some(v) = args.next() {
-                    return Self::from_name(&v);
+                    return Some(Self::from_name(&v));
                 }
             }
         }
         if let Ok(v) = std::env::var("SHINSCAN_LAYOUT") {
-            return Self::from_name(&v);
+            return Some(Self::from_name(&v));
+        }
+        None
+    }
+
+    pub fn from_env() -> Self {
+        if let Some(l) = Self::from_env_override() {
+            return l;
         }
         if let Some(v) = option_env!("SHINSCAN_DEFAULT_LAYOUT") {
             return Self::from_name(v);

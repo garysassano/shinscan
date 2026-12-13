@@ -835,9 +835,10 @@ fn detected_bounds_overlay(s: &State, k: &Kit) -> Option<El> {
 }
 
 /// Red outline showing the exact raster image bounds stored in the exported PDF.
+/// Shown on all pages and workspaces while `Show image bounds` is enabled, and hidden
+/// everywhere when disabled (or while an interactive canvas tool / compare mode is active).
 fn bounds_overlay(s: &State, k: &Kit) -> Option<El> {
     if !s.show_bounds
-        || s.panel_tab != workspace::LAYOUT
         || s.compare != CompareMode::Off
         || !matches!(s.tool, CanvasTool::Move)
         || s.live_size.is_some()
