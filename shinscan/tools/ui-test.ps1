@@ -152,7 +152,7 @@ foreach ($ws in $workspaces) {
   $env:RUNE_PREFS_DIR = Join-Path $tmp 'prefs'
   $env:SHINSCAN_REDUCED_MOTION = '0'
   $runTree = Join-Path $tmp "$($ws.File).tree.json"
-  $log = & $Exe --script $script --at 1.5 --snap $png --tree $runTree --tree-at $times --size $Size --scale $Scale --theme $Theme --text-scale 1 2>&1
+  $log = & $Exe --script $script --at 1.5 --snap $png --tree $runTree --tree-at $times --size $Size --scale $Scale --theme $Theme --text-scale 1 2>&1 | ForEach-Object { $_ }
   $code = $LASTEXITCODE
   Remove-Item Env:SHINSCAN_DEMO, Env:SHINSCAN_FOLDER, Env:RUNE_PREFS_DIR, Env:SHINSCAN_REDUCED_MOTION, Env:SHINSCAN_TEXT_SIZE
   Check ($code -eq 0) "app ran (exit $code)"
@@ -326,10 +326,10 @@ foreach ($reduced in '0','1') {
   $env:RUNE_PREFS_DIR = Join-Path $tmp 'prefs'
   $env:SHINSCAN_REDUCED_MOTION = $reduced
   $dest = Join-Path $tmp "motion-$reduced.json"
-  $log = & $Exe --script $rapidFile --tree $dest --tree-at 0.33,0.51,0.69,1.3 --at 1.3 --fps 60 --size $Size --scale $Scale --theme $Theme --text-scale 1 2>&1
+  $log = & $Exe --script $rapidFile --tree $dest --tree-at 0.33,0.51,0.69,1.3 --at 1.3 --fps 60 --size $Size --scale $Scale --theme $Theme --text-scale 1 2>&1 | ForEach-Object { $_ }
   $code = $LASTEXITCODE
   $controls = Join-Path $tmp "controls-$reduced.json"
-  $controlLog = & $Exe --script $controlScript --tree $controls --tree-at $controlTimes --at 10.6 --fps 60 --size $Size --scale $Scale --theme $Theme --text-scale 1 2>&1
+  $controlLog = & $Exe --script $controlScript --tree $controls --tree-at $controlTimes --at 10.6 --fps 60 --size $Size --scale $Scale --theme $Theme --text-scale 1 2>&1 | ForEach-Object { $_ }
   $controlCode = $LASTEXITCODE
   Remove-Item Env:SHINSCAN_DEMO, Env:SHINSCAN_FOLDER, Env:RUNE_PREFS_DIR, Env:SHINSCAN_REDUCED_MOTION, Env:SHINSCAN_TEXT_SIZE
   Check ($controlCode -eq 0) "control replay ran (reduced motion $reduced)"

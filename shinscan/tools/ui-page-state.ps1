@@ -32,7 +32,7 @@ try {
     $old[$k] = [Environment]::GetEnvironmentVariable($k)
     [Environment]::SetEnvironmentVariable($k, $vars[$k])
   }
-  & $Exe --script "$Out/steps.json" --realtime --tree "$Out/page.json" --tree-at $times --size 1100x720 --theme dark --scale 1 --text-scale 1 --at 13.0 --fps 60
+  & $Exe --script "$Out/steps.json" --realtime --tree "$Out/page.json" --tree-at $times --size 1100x720 --theme dark --scale 1 --text-scale 1 --at 13.0 --fps 60 2>&1 | Out-Host
   if ($LASTEXITCODE -ne 0) { throw 'Replay failed' }
 } finally {
   foreach ($k in $old.Keys) { [Environment]::SetEnvironmentVariable($k, $old[$k]) }

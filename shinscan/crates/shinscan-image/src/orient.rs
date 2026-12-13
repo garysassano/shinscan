@@ -110,6 +110,47 @@ impl Grid {
         }
         (above, below)
     }
+
+    /// Measures how strongly ink is organized into horizontal text lines separated by blank
+    /// inter-line gaps (row-projection gradient variance). Along real text lines this is
+    /// much higher than across stacked character columns, preventing all-caps / numeric
+    /// receipts from ever being rotated 90° sideways.
+    fn line_structure(&self) -> f64 {
+        let strips = 4.min((self.w / 24).max(1));
+        let sw = self.w / strips;
+        let mut energy = 0.0f64;
+        for s in 0..strips {
+            let (x0, x1) = (s * sw, if s == strips - 1 { self.w } else { (s + 1) * sw });
+            let w_strip = (x1 - x0).max(1) as f64;
+            let p: Vec<f64> = (0..self.h)
+                .map(|y| self.ink[y * self.w + x0..y * self.w + x1].iter().filter(|&&b| b).count() as f64 / w_strip)
+                .collect();
+            let mean = p.iter().sum::<f64>() / self.h.max(1) as f64;
+            if mean < 1e-4 {
+                continue;
+            }
+            let var = p.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>() / self.h.max(1) as f64;
+            // Count clean blank-to-ink line bands of typical text height (3..=48 px at 150 dpi).
+            let thr = (mean * 0.25).max(2.0 / w_strip);
+            let mut y = 0;
+            let mut bands = 0usize;
+            while y < self.h {
+                if p[y] < thr {
+                    y += 1;
+                    continue;
+                }
+                let start = y;
+                while y < self.h && p[y] >= thr {
+                    y += 1;
+                }
+                if (3..=48).contains(&(y - start)) {
+                    bands += 1;
+                }
+            }
+            energy += (var / (mean * mean + 1e-6)) * (1.0 + bands as f64 * 0.15);
+        }
+        energy
+    }
 }
 
 /// How to turn a page so its text is upright, or `None` when there is too little text to tell.
@@ -118,11 +159,23 @@ pub fn upright(img: &Image16, dpi: f32) -> Option<Upright> {
     if g.w < 32 || g.h < 32 {
         return None;
     }
+    let g90 = g.turned();
     // Along the rows as scanned, and along the rows after a quarter turn clockwise.
     let (a0, b0) = g.vote();
-    let (a1, b1) = g.turned().vote();
+    let (a1, b1) = g90.vote();
     let (m0, m1) = ((a0 - b0).abs(), (a1 - b1).abs());
-    let (base, above, below, other) = if m0 >= m1 { (0u8, a0, b0, m1) } else { (1u8, a1, b1, m0) };
+    let (ls0, ls1) = (g.line_structure(), g90.line_structure());
+    // When one axis has clearly stronger horizontal text-line structure (rows separated by
+    // white gaps), lock to that axis so all-caps/digit receipts are never rotated sideways.
+    let (base, above, below, other) = if ls0 > ls1 * 1.25 {
+        (0u8, a0, b0, 0.0)
+    } else if ls1 > ls0 * 1.25 {
+        (1u8, a1, b1, 0.0)
+    } else if m0 >= m1 {
+        (0u8, a0, b0, m1)
+    } else {
+        (1u8, a1, b1, m0)
+    };
     let total = above + below;
     let margin = (above - below).abs();
     // Too little evidence (a handful of words, or only capitals and digits), or the two axes
@@ -132,4 +185,40 @@ pub fn upright(img: &Image16, dpi: f32) -> Option<Upright> {
     }
     let turns = if above > below { base } else { base + 2 };
     Some(Upright { turns, confidence: (margin / total) as f32 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_caps_receipt_is_never_rotated_sideways() {
+        // Synthetic upright all-caps receipt at 150 dpi (340 × 700 px = 57.6 × 118.5 mm):
+        // horizontal rows of uniform-height capital-style glyph blocks separated by white line gaps.
+        // Without line-structure gating, slight asymmetric glyph shapes across columns can fool
+        // the perpendicular ascender vote into rotating the receipt 90° sideways.
+        let (w, h) = (340usize, 700usize);
+        let mut img = Image16 { width: w as u32, height: h as u32, data: vec![65535; w * h * 4], srgb: true };
+        for row_idx in 0..16 {
+            let y0 = 60 + row_idx * 34;
+            for col_idx in 0..16 {
+                let x0 = 32 + col_idx * 17;
+                // Capital L/E-like vertical stem on the left + bottom/top bar (asymmetric horizontally!).
+                for y in y0..y0 + 18 {
+                    for x in x0..x0 + 3 {
+                        img.data[(y * w + x) * 4..][..3].fill(0);
+                    }
+                }
+                for y in y0 + 15..y0 + 18 {
+                    for x in x0..x0 + 11 {
+                        img.data[(y * w + x) * 4..][..3].fill(0);
+                    }
+                }
+            }
+        }
+        let res = upright(&img, 150.0);
+        if let Some(u) = res {
+            assert!(u.turns == 0 || u.turns == 2, "upright all-caps receipt must never be rotated 90° sideways (got turns={})", u.turns);
+        }
+    }
 }

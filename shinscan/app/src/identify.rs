@@ -867,4 +867,99 @@ mod tests {
         assert_eq!(s.pages[1].kind, Photo);
         assert!(s.pages.iter().all(|p| Arc::ptr_eq(&p.original, &original)));
     }
+
+    #[test]
+    fn tilted_white_on_white_receipt_detects_classifies_and_stays_upright() {
+        // End-to-end regression for a real-world tilted thermal receipt on a white flatbed lid:
+        // 58 × 125 mm cool-white receipt rotated +2.3° on a 216 × 297 mm warm-white bed at 150 dpi,
+        // with horizontal all-caps text rows (classic POS receipt).
+        let dpi = 150.0f32;
+        let ppmm = dpi / 25.4;
+        let (w, h) = ((216.0 * ppmm).round() as usize, (297.0 * ppmm).round() as usize);
+        let (cx, cy) = (w as f32 * 0.50, h as f32 * 0.42);
+        let (hw, hh) = (29.0 * ppmm, 62.5 * ppmm);
+        let angle = 2.3f32.to_radians();
+        let (cos, sin) = (angle.cos(), angle.sin());
+        let mut data = vec![0u16; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let dx = x as f32 - cx;
+                let dy = y as f32 - cy;
+                let rx = dx * cos + dy * sin;
+                let ry = -dx * sin + dy * cos;
+                let idx = (y * w + x) * 4;
+                if rx.abs() <= hw && ry.abs() <= hh {
+                    // Cool-white thermal paper (subtle blue-tinted white vs warm lid).
+                    let mut rgb = [62000u16, 62600, 64100];
+                    // Draw 16 horizontal lines of block all-caps characters with word gaps.
+                    let local_x = rx + hw;
+                    let local_y = ry + hh;
+                    let margin_x = 5.0 * ppmm;
+                    let margin_y = 10.0 * ppmm;
+                    if local_x >= margin_x
+                        && local_x <= 2.0 * hw - margin_x
+                        && local_y >= margin_y
+                        && local_y <= 2.0 * hh - margin_y
+                    {
+                        let line_pitch = 6.2 * ppmm;
+                        let in_line = (local_y - margin_y) % line_pitch;
+                        let line_idx = ((local_y - margin_y) / line_pitch) as usize;
+                        let char_pitch = 2.4 * ppmm;
+                        let in_char = (local_x - margin_x) % char_pitch;
+                        let char_idx = ((local_x - margin_x) / char_pitch) as usize;
+                        let glyph_h = 2.8 * ppmm;
+                        if in_line < glyph_h && in_char < 1.5 * ppmm && (char_idx + line_idx) % 7 != 0 {
+                            // Vertical stems + top/bottom bars like uppercase thermal print.
+                            if in_char < 0.45 * ppmm || in_char > 1.05 * ppmm || in_line < 0.45 * ppmm || in_line > glyph_h - 0.45 * ppmm {
+                                rgb = [7500, 7500, 7500];
+                            }
+                        }
+                    }
+                    data[idx..idx + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 65535]);
+                } else {
+                    // Slightly warmer flatbed lid white.
+                    data[idx..idx + 4].copy_from_slice(&[64600, 64200, 62800, 65535]);
+                }
+            }
+        }
+        let raw = shinscan_image::Image16 { width: w as u32, height: h as u32, data, srgb: true };
+        // Mirror jobs::detect_glass_rect: straighten + crop probe on full flatbed.
+        let probe = shinscan_image::PageOptions {
+            crop: true,
+            straighten: true,
+            profile: ItemProfile::Automatic,
+            ..Default::default()
+        };
+        let (fit, outlined) = shinscan_image::fit_scan(&raw, dpi, probe);
+        assert!(outlined || fit.edges.iter().any(|&e| e), "white-on-white tilted receipt edges must be found");
+        let [l, t, r, b] = fit.crop;
+        let rect = [
+            l as f32 / raw.width as f32,
+            t as f32 / raw.height as f32,
+            r as f32 / raw.width as f32,
+            b as f32 / raw.height as f32,
+        ];
+        let det_w_mm = (r - l) as f32 / ppmm;
+        let det_h_mm = (b - t) as f32 / ppmm;
+        assert!((50.0..=66.0).contains(&det_w_mm), "detected receipt width {det_w_mm:.1} mm out of range");
+        assert!((112.0..=138.0).contains(&det_h_mm), "detected receipt height {det_h_mm:.1} mm out of range");
+        // Classification must recognize Receipt (Terminal), never Text page.
+        let ink = shinscan_image::ink(&raw);
+        let kind = classify(&raw, dpi, Some(rect), ink);
+        assert_eq!(kind, Some(Terminal), "tilted 58mm receipt should auto-classify as Terminal Receipt, got {kind:?}");
+        // Full Receipt recipe with upright enabled must NOT rotate it 90° sideways.
+        let opts = shinscan_image::PageOptions {
+            crop: true,
+            straighten: true,
+            upright: true,
+            clean: true,
+            despeckle: true,
+            grayscale: true,
+            profile: ItemProfile::NarrowReceipt,
+            ..Default::default()
+        };
+        let (final_img, final_report) = crate::jobs::render_page(&raw, None, Some(opts), 0, dpi);
+        assert_eq!(final_report.upright, 0, "upright all-caps receipt must never be rotated sideways (upright={})", final_report.upright);
+        assert!(final_img.height > final_img.width, "receipt output must remain portrait ({}×{})", final_img.width, final_img.height);
+    }
 }

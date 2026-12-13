@@ -7,5 +7,8 @@ ShinScan (`SCAN-LAB`) is a full-Rust native scanning app built on **pure upstrea
 - `VueScan/`, `VueScan2/`: local reference installs only; never modify.
 - `third_party/rune/`: upstream `anomalyco/rune` checkout (no custom fork patches). Keep `[patch.crates-io]` in `shinscan/Cargo.toml` synced with `third_party/rune/Cargo.toml` whenever pulling upstream Rune.
 - `shinscan/`: the Cargo workspace. Build with `cargo build --release -j 6` (keep CPU below 100%); `dxcompiler.dll` sits beside the exe.
+- **Preflight before handing over any build:** run `pwsh -File shinscan/tools/preflight.ps1` and inspect the stress screenshots in `$env:TEMP\ShinScan-preflight` (zoomed A4 Embed + red bounds across all 6 layouts, narrow-window Split compare, release GUI subsystem check, paired filter do-no-harm tests, tilted receipt pipeline test).
+- **Image filter test rule:** every filter or detector change must include *paired* unit tests—positive ("fixes the target artifact") AND do-no-harm ("preserves crisp text/edges and upright orientation").
+- **Single binary rule:** keep release builds on `#![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]` and use `.lnk` shortcuts / `--layout=...` rather than duplicating `.exe` files (avoids Windows Terminal popups and repeated Firewall/Defender prompts).
 - `spikes/`: throw-away prototypes.
 - Run side sessions strictly one at a time (no 100% CPU/GPU).

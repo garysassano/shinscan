@@ -667,7 +667,7 @@ fn crop_group(s: &State, k: &Kit, dpi: f32) -> El {
 
 /// The Page layout workspace: output sheet size, Embed vs Blend mode, orientation, alignment,
 /// and the canvas PDF-image-bounds overlay toggle.
-fn layout_tab(s: &State, k: &Kit) -> El {
+pub(crate) fn layout_tab(s: &State, k: &Kit) -> El {
     let Some(page) = doc::shown(s) else { return col() };
     let dpi = page_dpi(s);
     let o = page.effective_opts();
@@ -797,15 +797,14 @@ fn layout_tab(s: &State, k: &Kit) -> El {
         .child(group(k, "PDF preview", preview_body))
 }
 
-/// The Clean up workspace's paper settings: whiter paper, specks and stains, and how strongly.
+/// The Clean up workspace's primary paper settings: clean paper/ink, strength, and dust/specks.
+/// Advanced switches (stains, grayscale, descreen, grain, sharpen) live in the collapsible Advanced group.
 fn clean_group(s: &State, k: &Kit) -> El {
     let Some(page) = doc::shown(s) else { return col() };
     let o = page.effective_opts();
     let mut body = col().clip_y().w_full().gap(10.0)
         .child(page_switch(k, PageField::Clean, "Clean up paper and ink", o.clean, PageEdit::ToggleClean))
-        .child(page_switch(k, PageField::Despeckle, "Remove dust and specks", o.despeckle, PageEdit::ToggleDespeckle))
-        .child(page_switch(k, PageField::Stains, "Remove rust and stains", o.stains, PageEdit::ToggleStains))
-        .child(page_switch(k, PageField::Grayscale, "Grayscale output", o.grayscale, PageEdit::ToggleGrayscale));
+        .child(page_switch(k, PageField::Despeckle, "Remove dust and specks", o.despeckle, PageEdit::ToggleDespeckle));
     if o.clean || o.despeckle {
         let strength_idx = match o.strength {
             Strength::Gentle => 0,
@@ -829,7 +828,7 @@ fn clean_group(s: &State, k: &Kit) -> El {
                     Strength::Strong => "For faint copies and faxes. Darken text and remove larger marks.",
                     Strength::Normal if page.kind.profile().receipt() && o.clean =>
                         "Deepen thermal print. Choose Gentle to keep lighter grays.",
-                    Strength::Normal => "Whiten paper, deepen dark text and remove dust.",
+                    Strength::Normal => "Whiten paper, deepen dark text and remove dust & staple marks.",
                 },
             ));
         body = body.child(crate::ui::reveal_form(strength));
@@ -932,14 +931,9 @@ fn tone_group(s: &State, k: &Kit) -> El {
 
 const PANEL_INSET: f32 = 20.0;
 
-/// The right panel: the workspace chosen in the top bar. Scan holds the next scan's settings
-/// (what the scanner needs to know); the other three hold what is done to pages afterwards.
-pub fn recipe_panel(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, short: bool) -> El {
+pub(crate) fn panel_body(s: &State, k: &Kit, layer: &mut Vec<El>, i: usize, width: f32, short: bool) -> El {
     use crate::workspace as ws;
-    let i = ws::index(s.panel_tab);
-    let w = ws::get(i);
-    let (title, key) = (w.name, w.scroll);
-    let body = match i {
+    match i {
         ws::SCAN => scan_tab(s, k, layer, short),
         ws::IDENTIFY => crate::identify::panel(s, k),
         _ if doc::shown(s).is_none() => hint(k, "Scan a page or open a file to start editing."),
@@ -947,7 +941,17 @@ pub fn recipe_panel(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, short: 
         ws::CLEAN => clean_tab(s, k),
         ws::LIGHT => adjust_tab(s, k, width),
         _ => layout_tab(s, k),
-    };
+    }
+}
+
+/// The right panel: the workspace chosen in the top bar. Scan holds the next scan's settings
+/// (what the scanner needs to know); the other workspaces hold what is done to pages afterwards.
+pub fn recipe_panel(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, short: bool) -> El {
+    use crate::workspace as ws;
+    let i = ws::index(s.panel_tab);
+    let w = ws::get(i);
+    let (title, key) = (w.name, w.scroll);
+    let body = panel_body(s, k, layer, i, width, short);
     let inset = PANEL_INSET;
     let spacing = if short { 10.0 } else { inset };
     let mut heading = col().w_full().px(inset).pt(if short { 10.0 } else { 18.0 }).gap(4.0)
@@ -974,7 +978,7 @@ pub fn recipe_panel(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, short: 
 }
 
 /// Editing follows the selected page, even after the next scan source changes.
-fn page_dpi(s: &State) -> f32 {
+pub(crate) fn page_dpi(s: &State) -> f32 {
     doc::shown(s).map(|p| p.dpi()).unwrap_or_else(|| crate::chosen_dpi(s).unwrap_or(300) as f32)
 }
 
@@ -982,7 +986,7 @@ fn is_film(s: &State) -> bool {
     doc::shown(s).map_or_else(|| current_source(s) == Some(Source::Film), |p| p.film())
 }
 
-fn scan_tab(s: &State, k: &Kit, layer: &mut Vec<El>, short: bool) -> El {
+pub(crate) fn scan_tab(s: &State, k: &Kit, layer: &mut Vec<El>, short: bool) -> El {
     // At minimum height, keep the device and source in view.
     if short {
         return col().w_full().gap(14.0)
@@ -994,34 +998,70 @@ fn scan_tab(s: &State, k: &Kit, layer: &mut Vec<El>, short: bool) -> El {
         .child(group(k, "Capture settings", crate::ui::scan_body(s, k, layer)))
 }
 
-fn crop_tab(s: &State, k: &Kit) -> El {
+pub(crate) fn crop_tab(s: &State, k: &Kit) -> El {
     if is_film(s) {
         return hint(k, "Film frames are found, cropped and turned on their own. Crop by hand with the crop tool beside the page.");
     }
     crop_group(s, k, page_dpi(s))
 }
 
-fn clean_tab(s: &State, k: &Kit) -> El {
+pub(crate) fn clean_tab(s: &State, k: &Kit) -> El {
     let film = is_film(s);
     let mut c = col().w_full().gap(18.0);
-    if crate::brush::available(s) {
-        c = c.child(group(k, "Manual cleanup", crate::brush::controls(s, k)));
-    }
     if !film {
         c = c.child(clean_group(s, k));
     }
-    c.child(filter_group(s, k, film))
+    if crate::brush::available(s) {
+        c = c.child(group(k, "Manual cleanup", crate::brush::controls(s, k)));
+    }
+    c.child(advanced_clean_group(s, k, film))
 }
 
-/// Descreen (paper only), grain reduction and sharpening: page recipe options like the fixes.
-fn filter_group(s: &State, k: &Kit, film: bool) -> El {
+/// Collapsible Advanced section holding niche/pro switches (stains, grayscale, descreen,
+/// grain reduction, sharpen) so everyday document cleanup stays calm and uncluttered.
+fn advanced_clean_group(s: &State, k: &Kit, film: bool) -> El {
     let Some(page) = doc::shown(s) else { return col() };
-    let filters = page.effective_opts().filters;
-    let mut body = col().w_full().gap(10.0);
+    let o = page.effective_opts();
+    let filters = o.filters;
+    let mut active_tags = Vec::new();
+    if !film && o.stains { active_tags.push("Stains"); }
+    if !film && o.grayscale { active_tags.push("Grayscale"); }
+    if !film && filters.descreen { active_tags.push("Descreen"); }
+    if filters.grain > 0 { active_tags.push("Grain"); }
+    if filters.sharpen > 0 { active_tags.push("Sharpen"); }
+    let summary = if active_tags.is_empty() { "Default".to_owned() } else { active_tags.join(" · ") };
+    let chev = if s.clean_advanced { "▾" } else { "▸" };
+    let header = row()
+        .w_full()
+        .px(10.0)
+        .py(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(8.0)
+        .fill(k.c.bg_deep)
+        .border(1.0, k.c.border_muted)
+        .hover_border(k.c.border_strong)
+        .focusable(true)
+        .role("button")
+        .label("Advanced cleanup")
+        .on_press(|s: &mut State| s.clean_advanced = !s.clean_advanced)
+        .key("clean-advanced-toggle")
+        .child(text(chev).font(k.ty.ui_medium).color(k.c.text_muted))
+        .child(text("Advanced").font(k.ty.text_small_medium).color(k.c.text_base))
+        .child(col().grow(1.0))
+        .child(text(summary).font(k.caption()).color(k.c.text_muted).truncate());
+
+    let mut section = col().w_full().gap(10.0).child(header);
+    if !s.clean_advanced {
+        return section;
+    }
+    let mut body = col().w_full().gap(10.0).px(4.0);
     if !film {
         body = body
+            .child(page_switch(k, PageField::Stains, "Remove rust and stains", o.stains, PageEdit::ToggleStains))
+            .child(page_switch(k, PageField::Grayscale, "Grayscale output", o.grayscale, PageEdit::ToggleGrayscale))
             .child(page_switch(k, PageField::Descreen, "Remove printing dots", filters.descreen, PageEdit::ToggleDescreen))
-            .child(hint(k, "Reduce moiré in photos from magazines and newspapers."));
+            .child(hint(k, "Smooths halftone dots in magazines and newspapers while keeping sharp text crisp."));
     }
     let grain_head = rune::text("Reduce grain and noise").font(k.ty.text_small).color(k.c.text_base).a11y_hidden();
     let grain_ctl = settings::segments(k, "Reduce grain and noise", &options::LEVELS4, Some(filters.grain as usize), &[], |s: &mut State, x| {
@@ -1036,10 +1076,11 @@ fn filter_group(s: &State, k: &Kit, film: bool) -> El {
     }).key(PageField::Sharpen.key());
     body = body.child(col().w_full().gap(4.0).child(sharp_head).child(sharp_ctl)
         .child(hint(k, "Crisper text and detail; noise is left alone.")));
-    group(k, "Filters", body)
+    section = section.child(crate::ui::reveal_form(body));
+    section
 }
 
-fn adjust_tab(s: &State, k: &Kit, width: f32) -> El {
+pub(crate) fn adjust_tab(s: &State, k: &Kit, width: f32) -> El {
     let t = s.shown_tone();
     let page = doc::shown(s);
     let has = s.image.is_some();

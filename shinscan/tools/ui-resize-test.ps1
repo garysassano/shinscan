@@ -51,7 +51,7 @@ try {
         Set-Content "$dir/prefs/ShinScan/prefs.json" -Encoding utf8NoBOM
     }
     ConvertTo-Json -InputObject $events | Set-Content "$dir/events.json" -Encoding utf8NoBOM
-    & $Exe --size 1600x940 --text-scale 1 --theme dark --scale 1 --script "$dir/events.json" --tree "$dir/run.json" --tree-at $times --fps 20 --at 5.5
+    & $Exe --size 1600x940 --text-scale 1 --theme dark --scale 1 --script "$dir/events.json" --tree "$dir/run.json" --tree-at $times --fps 20 --at 5.5 2>&1 | Out-Host
     if ($LASTEXITCODE) { throw "Renderer failed in $dir" }
     $minimum = $false
     $seen = @{}

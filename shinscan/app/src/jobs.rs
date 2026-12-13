@@ -341,7 +341,7 @@ fn normalize_fit_rect(crop: [f32; 4], (w, h): (u32, u32)) -> Option<[f32; 4]> {
 }
 
 fn detect_glass_rect(img: &Image16, dpi: f32, profile: shinscan_image::ItemProfile) -> Option<[f32; 4]> {
-    let probe = PageOptions { crop: true, straighten: false, profile, ..Default::default() };
+    let probe = PageOptions { crop: true, straighten: true, profile, ..Default::default() };
     let (fit, outlined) = shinscan_image::fit_scan(img, dpi, probe);
     if outlined || fit.edges.iter().any(|&e| e) {
         if let Some(r) = normalize_fit_rect(fit.crop, img.size()) {

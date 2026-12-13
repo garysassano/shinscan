@@ -3,6 +3,7 @@
 /VueScan2/
 # Build output (also holds dxcompiler.dll beside the exe).
 target/
+/prototypes/
 *.pdb
 # Local tool settings.
 .claude/settings.local.json

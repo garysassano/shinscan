@@ -68,7 +68,7 @@ const CANVAS_LIGHT: f32 = 0.78;
 
 static DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-fn canvas_grey(dark: bool) -> rune::Color {
+pub(crate) fn canvas_grey(dark: bool) -> rune::Color {
     let g = if dark { CANVAS_DARK } else { CANVAS_LIGHT };
     rune::color::hex(&format!("#{0:02x}{0:02x}{0:02x}", (g * 255.0).round() as u8)).unwrap()
 }
@@ -168,7 +168,7 @@ fn zoom_to(s: &mut State, z: f32) {
 /// One vector master for the workspace and the native taskbar.
 const MARK: &[u8] = include_bytes!("../assets/shinscan.svg");
 
-fn logo() -> rune::Pixels {
+pub(crate) fn logo() -> rune::Pixels {
     thread_local! {
         static LOGO: rune::Pixels = {
             let (w, h, rgba) = rune::image::svg_rgba(MARK, 96).expect("ShinScan logo");
@@ -189,7 +189,7 @@ pub(crate) fn set_icon() {
     let _ = rune::set_app_icon(bytes);
 }
 
-fn select_workspace(s: &mut State, index: usize) {
+pub(crate) fn select_workspace(s: &mut State, index: usize) {
     if index != workspace::CLEAN { crate::brush::end(s); }
     if crate::multi::reviewing(s) && index != workspace::IDENTIFY {
         s.multi_items = None;
@@ -213,6 +213,20 @@ fn workspace_key(s: &mut State, e: &KeyEvent, tx: &mut Tx, i: usize) -> bool {
     select_workspace(s, index);
     tx.focus(workspace::ALL[index].key, true);
     true
+}
+
+pub(crate) fn export_button(s: &State, k: &Kit) -> El {
+    Button::new("Export")
+        .variant(ButtonVariant::Contrast)
+        .trailing_with(|c| rune::icon(&icons::EXPORT, sz(14.0)).color(c))
+        .shortcut("Ctrl+E")
+        .help("Save the document: one PDF with every page, or a TIFF or PNG per page")
+        .on_press(|s: &mut State, tx: &mut Tx| doc::export(s, tx))
+        .build(k)
+        .key("export")
+        .h(sz(32.0))
+        .radius(sz(9.0))
+        .opacity(if s.pages.is_empty() { 0.5 } else { 1.0 })
 }
 
 fn top_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, dark: bool) -> El {
@@ -260,17 +274,7 @@ fn top_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, dark: bool) -> E
         bar = bar.child(k.focus_ring(tab, 2.0, 2.0));
     }
     // Export: white, the way pages go out. An action: it opens the save dialog.
-    let export = Button::new("Export")
-        .variant(ButtonVariant::Contrast)
-        .trailing_with(|c| rune::icon(&icons::EXPORT, sz(14.0)).color(c))
-        .shortcut("Ctrl+E")
-        .help("Save the document: one PDF with every page, or a TIFF or PNG per page")
-        .on_press(|s: &mut State, tx: &mut Tx| doc::export(s, tx))
-        .build(k)
-        .key("export")
-        .h(sz(32.0))
-        .radius(sz(9.0))
-        .opacity(if s.pages.is_empty() { 0.5 } else { 1.0 });
+    let export = export_button(s, k);
     let controls = row().key("workspace-controls").gap(12.0).center_y().child(bar).child(export);
     let mut logo = row().gap(9.0).center_y()
         .child(rune::el().pixels(&logo()).w(sz(28.0)).h(sz(28.0)).label("ShinScan logo").role("img"));
@@ -540,13 +544,43 @@ fn short_switch(s: &State, k: &Kit, id: &'static str, title: &str, layer: &mut V
 }
 
 /// Settings for page layout, text size, files and originals.
-fn settings_menu(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+pub(crate) fn settings_menu(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let p = &s.panel;
     let ctl = |id: &str, layer: &mut Vec<El>| settings::control(p, LENS, id, false, k, layer);
     let next = jobs::next_stem(std::path::Path::new(&p.get::<String>(options::FOLDER).unwrap_or_default()), &p.get::<String>(options::NAME).unwrap_or_default());
+    let layout_choices = [
+        (crate::layouts::LayoutStyle::Classic, "Classic"),
+        (crate::layouts::LayoutStyle::StudioRail, "Studio Rail"),
+        (crate::layouts::LayoutStyle::UnifiedInspector, "Unified"),
+        (crate::layouts::LayoutStyle::DualWorkbench, "Workbench"),
+        (crate::layouts::LayoutStyle::FloatingCanvas, "Floating"),
+        (crate::layouts::LayoutStyle::WorkflowStepper, "Stepper"),
+    ];
+    let mut layout_grid = col().w_full().gap(6.0);
+    for chunk in layout_choices.chunks(3) {
+        let mut line = row().w_full().gap(6.0);
+        for &(style, name) in chunk {
+            let on = s.layout_style == style;
+            line = line.child(
+                Button::new(name)
+                    .control_size(rune_kit::ControlSize::Small)
+                    .variant(if on { ButtonVariant::Submit } else { ButtonVariant::Neutral })
+                    .pressed(on)
+                    .on_press(move |s: &mut State| {
+                        s.layout_style = style;
+                        s.view.zoom = 0.0;
+                    })
+                    .build(k)
+                    .w(0.0)
+                    .grow(1.0),
+            );
+        }
+        layout_grid = layout_grid.child(line);
+    }
     let body = col()
         .w_full()
         .gap(12.0)
+        .child(col().w_full().gap(6.0).child(label(k, "App layout")).child(layout_grid).child(hint(k, "Switch layouts live without losing your open pages.")))
         .child(col().w_full().gap(6.0).child(label(k, "Pages position")).child(
             settings::segments(k, "Pages position", &["Bottom", "Left"], Some(usize::from(s.pages_left)), &[], |s: &mut State, i| {
                 s.pages_left = i == 1;
@@ -574,7 +608,7 @@ fn text_size(s: &State, k: &Kit) -> El {
     settings::segments(k, "Text size", &names, i, &[], |s: &mut State, i| s.text_size = TEXT_SIZES[i].1)
 }
 
-fn appearance(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+pub(crate) fn appearance(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     use rune::ColorScheme::*;
     let (name, icon) = match s.appearance {
         Dark => ("Dark", &icons::MOON),
@@ -661,12 +695,21 @@ fn canvas_rect(s: &State, [x0, y0, x1, y1]: [f32; 4]) -> Option<[f32; 4]> {
 }
 
 /// White paper sheet painted behind `IMAGE_SLOT` when Embed-on-sheet mode is active.
+/// Clamped strictly to the logical canvas slot bounds `[0..sw, 0..sh]` so zooming in never
+/// paints over adjacent panels or docks.
 fn embed_backdrop(s: &State) -> Option<El> {
-    if s.compare == CompareMode::Flip {
+    if s.compare == CompareMode::Flip || s.rect_px.0 <= 0.0 || s.rect_px.1 <= 0.0 || s.scale <= 0.0 {
         return None;
     }
     let sh = s.embed_sheet?;
     let [x, y, w, h] = canvas_rect(s, [0.0, 0.0, sh.sheet_px.0, sh.sheet_px.1])?;
+    let (sw, sh_pt) = (s.rect_px.0 / s.scale, s.rect_px.1 / s.scale);
+    let (x0, y0) = (x.clamp(0.0, sw), y.clamp(0.0, sh_pt));
+    let (x1, y1) = ((x + w).clamp(0.0, sw), (y + h).clamp(0.0, sh_pt));
+    let (cw, ch) = (x1 - x0, y1 - y0);
+    if cw <= 0.5 || ch <= 0.5 {
+        return None;
+    }
     Some(
         rune::el()
             .key("embed-backdrop")
@@ -678,9 +721,9 @@ fn embed_backdrop(s: &State) -> Option<El> {
             .child(
                 rune::el()
                     .key("embed-sheet")
-                    .absolute(x, y)
-                    .w(w)
-                    .h(h)
+                    .absolute(x0, y0)
+                    .w(cw)
+                    .h(ch)
                     .fill(rune::Color::WHITE)
                     .border(1.0, rune::Color::BLACK.alpha(0.22)),
             ),
@@ -828,6 +871,13 @@ fn bounds_overlay(s: &State, k: &Kit) -> Option<El> {
         ([0.0, 0.0, w, h], tag, None)
     };
     let [x, y, w, h] = canvas_rect(s, rect_px)?;
+    let (sw, sh_pt) = (s.rect_px.0 / s.scale, s.rect_px.1 / s.scale);
+    let (x0, y0) = (x.clamp(0.0, sw), y.clamp(0.0, sh_pt));
+    let (x1, y1) = ((x + w).clamp(0.0, sw), (y + h).clamp(0.0, sh_pt));
+    let (cw, ch) = (x1 - x0, y1 - y0);
+    if cw <= 0.5 || ch <= 0.5 {
+        return None;
+    }
     let mut layer = rune::el()
         .key("pdf-bounds-overlay")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -836,10 +886,11 @@ fn bounds_overlay(s: &State, k: &Kit) -> Option<El> {
         .inert()
         .a11y_hidden();
     if let Some(([sx, sy, _, _], label_text)) = sheet_tag {
-        let ty = if sy >= 24.0 { sy - 22.0 } else { sy + 6.0 };
+        let sx = sx.clamp(6.0, (sw - 120.0).max(6.0));
+        let ty = if sy >= 24.0 { sy - 22.0 } else { sy.max(0.0) + 6.0 };
         layer = layer.child(
             row()
-                .absolute(sx.max(6.0), ty)
+                .absolute(sx, ty.clamp(4.0, (sh_pt - 24.0).max(4.0)))
                 .px(6.0)
                 .py(2.0)
                 .radius(4.0)
@@ -848,10 +899,10 @@ fn bounds_overlay(s: &State, k: &Kit) -> Option<El> {
                 .child(text(label_text).font(k.ty.text_xsmall_medium).color(k.c.text_muted)),
         );
     }
-    let tag_y = if y >= 24.0 { y - 22.0 } else { y + 6.0 };
-    let tag_x = if y >= 24.0 { x.max(6.0) } else { (x + 6.0).max(6.0) };
+    let tag_y = (if y0 >= 24.0 { y0 - 22.0 } else { y0 + 6.0 }).clamp(4.0, (sh_pt - 24.0).max(4.0));
+    let tag_x = (if y0 >= 24.0 { x0 } else { x0 + 6.0 }).clamp(6.0, (sw - 120.0).max(6.0));
     layer = layer
-        .child(rune::el().key("pdf-bounds-stroke").absolute(x, y).w(w).h(h).border(2.0, red))
+        .child(rune::el().key("pdf-bounds-stroke").absolute(x0, y0).w(cw).h(ch).border(2.0, red))
         .child(
             row()
                 .key("pdf-bounds-tag")
@@ -984,7 +1035,64 @@ fn attach_canvas_input(el: El, s: &State) -> El {
     area
 }
 
+/// Horizontal toolbar of the same canvas tools (Move, Brush, Redact, Crop, Compare)
+/// used by floating/top-bar layout prototypes.
+pub(crate) fn tool_strip(s: &State, k: &Kit) -> El {
+    let side = sz(26.0);
+    let tool = |icon: &'static rune::Icon, name: &str, help: &str, on: bool, f: fn(&mut State)| {
+        IconButton::new(icon)
+            .label(name.to_owned())
+            .help(help.to_owned())
+            .pressed(on)
+            .on_press(move |s: &mut State| f(s))
+            .build(k)
+            .w(side)
+            .h(side)
+    };
+    row()
+        .gap(4.0)
+        .center_y()
+        .role("toolbar")
+        .label("Tools")
+        .child(tool(&icons::HAND, "Move", "Drag to move around the page; scroll to zoom", matches!(s.tool, CanvasTool::Move), |s| {
+            set_tool(s, CanvasTool::Move);
+        }))
+        .child(tool(&icons::BRUSH, "Manual cleanup", "Heal or erase marks on a scanned page", matches!(s.tool, CanvasTool::Brush(_)), crate::brush::toggle).disabled(!crate::brush::available(s)))
+        .child(tool(&icons::REDACT, "Redact", "Black out sensitive areas", matches!(s.tool, CanvasTool::Redact(_)), crate::redact::toggle))
+        .child(tool(&icons::CROP, "Crop", "Crop the page by hand", matches!(s.tool, CanvasTool::Crop(_)), crate::crop::toggle))
+        .child(col().w(1.0).h(sz(16.0)).fill(k.c.border_muted).a11y_hidden())
+        .child(tool(&icons::COMPARE, "Before and after", "Compare original and edited (\\)", s.compare != CompareMode::Off, toggle_compare).key("tool-compare"))
+}
+
+pub(crate) fn zoom_controls(s: &State, k: &Kit) -> El {
+    let mut zoom = row().gap(5.0).center_y();
+    if s.image.is_some() {
+        let z = match (s.view.zoom, &s.image) {
+            (z, _) if z > 0.0 => z,
+            (_, Some(i)) if s.rect_px.0 > 0.0 => {
+                let extent = s.embed_sheet.map_or_else(
+                    || s.live_size.unwrap_or(i.size()),
+                    |sh| (sh.sheet_px.0.max(1.0) as u32, sh.sheet_px.1.max(1.0) as u32),
+                );
+                View::fit(extent, s.rect_px).zoom
+            }
+            _ => 0.0,
+        };
+        let pct = if z > 0.0 { format!("{:.0}%", z * 100.0) } else { "–".into() };
+        zoom = zoom
+            .child(IconButton::new(&glyphs::MINUS).label("Zoom out").shortcut("Ctrl+-").on_press(|s: &mut State| zoom_by(s, 0.8)).build(k).key("zoom-out"))
+            .child(text(pct).font(k.ty.text_small).color(k.c.text_base).w(sz(42.0)).align(rune::Align::Center).label("Zoom"))
+            .child(IconButton::new(&glyphs::PLUS).label("Zoom in").shortcut("Ctrl+=").on_press(|s: &mut State| zoom_by(s, 1.25)).build(k).key("zoom-in"))
+            .child(Button::new("Fit").variant(ButtonVariant::Ghost).shortcut("Ctrl+0").help("Fit the page in the window").on_press(|s: &mut State| s.view.zoom = 0.0).build(k));
+    }
+    zoom
+}
+
 fn canvas(s: &State, k: &Kit, dark: bool, stage: f32) -> El {
+    canvas_stage(s, k, dark, stage, true)
+}
+
+pub(crate) fn canvas_stage(s: &State, k: &Kit, dark: bool, stage: f32, show_left_rail: bool) -> El {
     let available = stage - sz(24.0) - 56.0;
     let grey = canvas_grey(dark);
     let empty = |title: &str, body: &str| {
@@ -1142,18 +1250,25 @@ fn canvas(s: &State, k: &Kit, dark: bool, stage: f32) -> El {
     }
     // The live and finished image use the same canvas bounds.
     let rail_width = sz(24.0) + 26.0;
-    let rail = if s.image.is_some() && !matches!(s.busy, Busy::Scanning { .. }) {
+    let rail = if show_left_rail && s.image.is_some() && !matches!(s.busy, Busy::Scanning { .. }) {
         col().key("tools-scroll").w(rail_width).h_full().min_h(0.0).padding(8.0)
             .scroll(rune::ScrollSpec::default()).child(tool_rail(s, k))
-    } else if matches!(s.busy, Busy::Scanning { .. }) {
+    } else if show_left_rail && matches!(s.busy, Busy::Scanning { .. }) {
         col().w(rail_width)
     } else { col() };
-    row().w_full().grow(1.0).min_h(0.0).fill(grey).child(rail).child(col().grow(1.0).h_full().min_w(0.0).padding(16.0).child(area))
+    row()
+        .key("canvas-stage")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .fill(grey)
+        .child(rail)
+        .child(col().key("canvas-slot").grow(1.0).h_full().min_w(0.0).padding(16.0).child(area))
 }
 
 /// A panel edge the user drags to resize it (double-click: back to the default width).
 /// `left`: the pages list, which grows as the edge moves right; else the recipe panel.
-fn grip(k: &Kit, key: &'static str, label: &'static str, left: bool, shown_width: f32) -> El {
+pub(crate) fn grip(k: &Kit, key: &'static str, label: &'static str, left: bool, shown_width: f32) -> El {
     use crate::{PAGES_W, PAGES_W_RANGE, RECIPE_W, RECIPE_W_RANGE};
     rune::el::el()
         .key(key)
@@ -1174,7 +1289,7 @@ fn grip(k: &Kit, key: &'static str, label: &'static str, left: bool, shown_width
         })
 }
 
-fn status_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32) -> El {
+pub(crate) fn status_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32) -> El {
     let progress = match &s.busy {
         Busy::Scanning { fraction, .. } => Some(*fraction),
         Busy::Discovering | Busy::Opening | Busy::Saving => Some(None),
@@ -1182,11 +1297,12 @@ fn status_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32) -> El {
     };
     let color = if s.error.is_some() { "#ef5555" } else if progress.is_some() { "#4895f5" }
         else if s.caps.is_some() || s.image.is_some() { "#15ab79" } else { "#888890" };
+    let tip = if s.status_detail.is_empty() { s.status.clone() } else { s.status_detail.clone() };
     let mut bar = row().key("status-bar").w_full().h(sz(35.0)).gap(10.0).px(14.0).center_y().fill(k.c.bg_base)
         .child(col().w(7.0).h(7.0).radius(4.0).fill(rune::color::hex(color).unwrap()).a11y_hidden())
         .child(row().grow(1.0).min_w(0.0).center_y().role("status")
             .child(text(s.status.clone()).font(k.ty.text_xsmall).color(k.c.text_base)
-                .truncate().grow(1.0).min_w(0.0).help(s.status.clone()).live_region(LiveRegion::Polite)));
+                .truncate().grow(1.0).min_w(0.0).help(tip).live_region(LiveRegion::Polite)));
     if let Some(f) = progress.filter(|_| width >= sz(420.0) + 120.0) {
         let w = if width < sz(760.0) { 80.0 } else { 142.0 };
         let pct = f.map(|n| format!("{:.0}%", n * 100.0)).unwrap_or_default();
@@ -1220,9 +1336,9 @@ fn status_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32) -> El {
         };
         let pct = if z > 0.0 { format!("{:.0}%", z * 100.0) } else { "–".into() };
         zoom = zoom
-            .child(IconButton::new(&glyphs::MINUS).label("Zoom out").shortcut("Ctrl+-").on_press(|s: &mut State| zoom_by(s, 0.8)).build(k))
+            .child(IconButton::new(&glyphs::MINUS).label("Zoom out").shortcut("Ctrl+-").on_press(|s: &mut State| zoom_by(s, 0.8)).build(k).key("zoom-out"))
             .child(text(pct).font(k.ty.text_small).color(k.c.text_base).w(sz(44.0)).align(rune::Align::Center).label("Zoom"))
-            .child(IconButton::new(&glyphs::PLUS).label("Zoom in").shortcut("Ctrl+=").on_press(|s: &mut State| zoom_by(s, 1.25)).build(k))
+            .child(IconButton::new(&glyphs::PLUS).label("Zoom in").shortcut("Ctrl+=").on_press(|s: &mut State| zoom_by(s, 1.25)).build(k).key("zoom-in"))
             .child(Button::new("Fit").variant(ButtonVariant::Ghost).shortcut("Ctrl+0").help("Fit the page in the window").on_press(|s: &mut State| s.view.zoom = 0.0).build(k));
     }
     // Reserve room for zoom before the first image so progress stays anchored.
@@ -1304,22 +1420,26 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     SCALE.with(|s| s.set(scale));
     let k = kit(dark, cx.system_increased_contrast(), scale);
     let mut layer = Vec::new();
-    let mut content = row().w_full().grow(1.0).min_h(0.0);
-    let body_height = height - sz(56.0 + 35.0) - 1.0;
-    if let Some(w) = layout.left {
-        content = content.child(pages_panel(s, &k, layout.left, layout.stage, body_height))
-            .child(grip(&k, "pages-grip", "Resize the pages list", true, w));
+    let body = if s.layout_style != crate::layouts::LayoutStyle::Classic {
+        crate::layouts::build(s, &k, &mut layer, width, height, dark, layout.recipe, layout.short)
+    } else {
+        let mut content = row().w_full().grow(1.0).min_h(0.0);
+        let body_height = height - sz(56.0 + 35.0) - 1.0;
+        if let Some(w) = layout.left {
+            content = content.child(pages_panel(s, &k, layout.left, layout.stage, body_height))
+                .child(grip(&k, "pages-grip", "Resize the pages list", true, w));
+        }
+        let mut stage = col().grow(1.0).h_full().min_w(0.0).child(canvas(s, &k, dark, layout.stage));
+        if layout.left.is_none() {
+            stage = stage.child(pages_panel(s, &k, None, layout.stage, body_height));
+        }
+        col().w_full().h_full().fill(k.c.page)
+            .child(top_bar(s, &k, &mut layer, width, dark))
+            .child(content.child(stage)
+                .child(grip(&k, "recipe-grip", "Resize the settings panel", false, layout.recipe))
+                .child(recipe_panel(s, &k, &mut layer, layout.recipe, layout.short || (s.panel_tab == workspace::SCAN && height < sz(500.0)))))
+            .child(status_bar(s, &k, &mut layer, width))
     }
-    let mut stage = col().grow(1.0).h_full().min_w(0.0).child(canvas(s, &k, dark, layout.stage));
-    if layout.left.is_none() {
-        stage = stage.child(pages_panel(s, &k, None, layout.stage, body_height));
-    }
-    let body = col().w_full().h_full().fill(k.c.page)
-        .child(top_bar(s, &k, &mut layer, width, dark))
-        .child(content.child(stage)
-            .child(grip(&k, "recipe-grip", "Resize the settings panel", false, layout.recipe))
-            .child(recipe_panel(s, &k, &mut layer, layout.recipe, layout.short || (s.panel_tab == workspace::SCAN && height < sz(500.0)))))
-        .child(status_bar(s, &k, &mut layer, width))
         // Images and PDFs dropped anywhere on the window are added as pages.
         .on_drop_files(|s: &mut State, files: &[std::path::PathBuf], _: &mut Tx| {
             s.drop_over = false;

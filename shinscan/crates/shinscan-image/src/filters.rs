@@ -79,13 +79,69 @@ fn to_domain(img: &mut Image16, d: Domain, into: bool) {
 fn filter(img: &mut Image16, f: Filters, dpi: f32) {
     let (w, h) = (img.width as usize, img.height as usize);
     if f.descreen {
-        // Screens of 85–133 lpi: half a period of the coarsest common one, in pixels.
+        // Selective halftone descreening (85–133 lpi): merges periodic printing dots into smooth
+        // tone while protecting crisp text strokes and sharp macro-edges from blurring.
         let period = dpi / 133.0;
         if period >= 1.5 {
+            let sigma = 0.5 * period;
+            let lum: Vec<f32> = img
+                .data
+                .par_chunks(4)
+                .map(|p| (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0)
+                .collect();
+            let mut lum_blur = lum.clone();
+            gauss(&mut lum_blur, w, h, sigma);
+
+            // Halftone dots oscillate symmetrically above and below the local mean; isolated
+            // text strokes create strong directional gradients in the smoothed luminance.
+            let mut pos = vec![0.0f32; w * h];
+            let mut neg = vec![0.0f32; w * h];
+            for i in 0..w * h {
+                let d = lum[i] - lum_blur[i];
+                if d > 0.0 {
+                    pos[i] = d;
+                } else {
+                    neg[i] = -d;
+                }
+            }
+            let r_osc = (period * 1.5).round().clamp(2.0, 12.0) as usize;
+            box_blur(&mut pos, w, h, r_osc);
+            box_blur(&mut neg, w, h, r_osc);
+
+            let step = (period * 0.5).round().max(1.0) as usize;
+            let mut grad = vec![0.0f32; w * h];
+            for y in 0..h {
+                let ym = y.saturating_sub(step);
+                let yp = (y + step).min(h - 1);
+                for x in 0..w {
+                    let xm = x.saturating_sub(step);
+                    let xp = (x + step).min(w - 1);
+                    let gx = lum_blur[y * w + xp] - lum_blur[y * w + xm];
+                    let gy = lum_blur[yp * w + x] - lum_blur[ym * w + x];
+                    grad[y * w + x] = gx.hypot(gy);
+                }
+            }
+            // Dilate macro-gradient by `step` so the exact centerline of a thin text stroke
+            // (where centered differences pass through zero) stays 100% protected from blurring.
+            let grad_max = dilate_box(&grad, w, h, step);
+            let mut mask = vec![0.0f32; w * h];
+            for i in 0..w * h {
+                let osc = pos[i].min(neg[i]);
+                let is_halftone = ((osc - 0.025) / 0.055).clamp(0.0, 1.0);
+                let edge_protect = ((grad_max[i] - 0.08) / (osc * 2.2 + 0.08)).clamp(0.0, 1.0);
+                mask[i] = is_halftone * (1.0 - edge_protect);
+            }
+            box_blur(&mut mask, w, h, step);
+
             for c in 0..3 {
-                let mut p = plane(img, c);
-                gauss(&mut p, w, h, 0.5 * period);
-                put(img, c, &p);
+                let orig = plane(img, c);
+                let mut blurred = orig.clone();
+                gauss(&mut blurred, w, h, sigma);
+                let blended: Vec<f32> = (0..w * h)
+                    .into_par_iter()
+                    .map(|i| orig[i] * (1.0 - mask[i]) + blurred[i] * mask[i])
+                    .collect();
+                put(img, c, &blended);
             }
         }
     }
@@ -159,6 +215,44 @@ fn box_blur(p: &mut [f32], w: usize, h: usize, r: usize) {
             p[y * w + x0..y * w + x0 + bw].copy_from_slice(&out[y * bw..(y + 1) * bw]);
         }
     }
+}
+
+/// Separable max-dilation over a (2r+1)² box, clamped at image edges.
+fn dilate_box(p: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    if r == 0 || w == 0 || h == 0 {
+        return p.to_vec();
+    }
+    let mut horiz = vec![0.0f32; w * h];
+    horiz.par_chunks_mut(w).enumerate().for_each(|(y, out)| {
+        let row = &p[y * w..(y + 1) * w];
+        for x in 0..w {
+            let x0 = x.saturating_sub(r);
+            let x1 = (x + r).min(w - 1);
+            let mut m = row[x0];
+            for &v in &row[x0 + 1..=x1] {
+                if v > m {
+                    m = v;
+                }
+            }
+            out[x] = m;
+        }
+    });
+    let mut out = vec![0.0f32; w * h];
+    out.par_chunks_mut(w).enumerate().for_each(|(y, row_out)| {
+        let y0 = y.saturating_sub(r);
+        let y1 = (y + r).min(h - 1);
+        for x in 0..w {
+            let mut m = horiz[y0 * w + x];
+            for yy in y0 + 1..=y1 {
+                let v = horiz[yy * w + x];
+                if v > m {
+                    m = v;
+                }
+            }
+            row_out[x] = m;
+        }
+    });
+    out
 }
 
 /// Close to a Gaussian of `sigma` px: three box passes of the matching width.
@@ -307,5 +401,51 @@ mod tests {
         assert!(after < before * 0.15, "dots {before} → {after}");
         let mean = (20..70).flat_map(|y| (20..160).map(move |x| (x, y))).map(|(x, y)| at(&d, x, y)).sum::<f32>() / (50.0 * 140.0);
         assert!((mean - 0.5).abs() < 0.03, "tone kept: {mean}");
+    }
+
+    #[test]
+    fn descreen_keeps_sharp_text_crisp() {
+        // Crisp black text stroke (3 px wide at 300 dpi) on white paper: selective descreen
+        // must leave sharp text strokes crisp rather than blurring them into grey mush.
+        let text_img = img(120, 80, |x, y| if (40..=42).contains(&x) && (20..60).contains(&y) { 0.05 } else { 0.98 });
+        let mut out = text_img.clone();
+        apply_filters(&mut out, Filters { descreen: true, ..Default::default() }, 300.0);
+        assert!(at(&out, 41, 40) < 0.15, "text stroke center must stay dark/sharp, got {}", at(&out, 41, 40));
+        assert!(at(&out, 36, 40) > 0.95 && at(&out, 46, 40) > 0.95, "paper beside text must stay clean white");
+    }
+
+    #[test]
+    fn descreen_halftone_beside_text_smooths_dots_and_preserves_text() {
+        // Mixed magazine page at 600 dpi: left half is a 133 lpi halftone photo patch,
+        // right half is white paper with a sharp 4 px black vertical text stem.
+        let mixed = img(220, 90, |x, y| {
+            if x < 110 {
+                if ((x as f32 / 4.5).fract() < 0.5) ^ ((y as f32 / 4.5).fract() < 0.5) { 0.1 } else { 0.9 }
+            } else if (160..=163).contains(&x) && (18..72).contains(&y) {
+                0.04
+            } else {
+                0.98
+            }
+        });
+        let mut out = mixed.clone();
+        apply_filters(&mut out, Filters { descreen: true, ..Default::default() }, 600.0);
+        let dots_before = spread(&mixed, 15, 95, 15, 75);
+        let dots_after = spread(&out, 15, 95, 15, 75);
+        assert!(dots_after < dots_before * 0.2, "halftone patch must smooth: {dots_before} -> {dots_after}");
+        assert!(at(&out, 161, 45) < 0.14 && at(&out, 162, 45) < 0.14, "text stem beside halftone must stay crisp black");
+    }
+
+    #[test]
+    fn grain_reduction_keeps_sharp_text_crisp() {
+        // 300 dpi document scan with subtle paper noise + 3 px black stroke: Mid grain reduction
+        // must smooth paper noise without washing out text strokes.
+        let noise = |x: usize, y: usize| (((x * 7919 + y * 104729) % 1000) as f32 / 1000.0 - 0.5) * 0.05;
+        let doc = img(120, 80, |x, y| {
+            if (60..=62).contains(&x) && (18..62).contains(&y) { 0.05 } else { 0.95 + noise(x, y) }
+        });
+        let mut out = doc.clone();
+        apply_filters(&mut out, Filters { grain: 2, ..Default::default() }, 300.0);
+        assert!(spread(&out, 10, 45, 15, 65) < spread(&doc, 10, 45, 15, 65) * 0.75, "paper noise must drop");
+        assert!(at(&out, 61, 40) < 0.18, "text stroke must stay dark/sharp under grain reduction, got {}", at(&out, 61, 40));
     }
 }

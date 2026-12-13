@@ -1,3 +1,5 @@
+#![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
+
 //! ShinScan: a full-Rust scanning app (docs/DESIGN.md).
 //!
 //! Window (DESIGN §7b): the next scan in the top bar, the document's pages on the left, the
@@ -16,6 +18,7 @@ mod doc;
 mod gpu;
 mod icons;
 mod jobs;
+mod layouts;
 mod options;
 mod page_state;
 mod brush;
@@ -177,6 +180,18 @@ pub struct State {
     /// When switching from auto-crop to "Adjust boundary on full glass", open the Crop tool
     /// with this rectangle as soon as the uncropped render arrives.
     pub(crate) pending_crop_edit: Option<(u64, shinscan_image::CropRect)>,
+    /// Active UI layout prototype (`Classic` by default, or one of the 5 redesigned layouts).
+    pub(crate) layout_style: layouts::LayoutStyle,
+    /// Prototype 4 (Floating Canvas): collapsible inspector drawer state.
+    pub(crate) inspector_open: bool,
+    /// Prototype 2 (Unified Inspector): open/closed state of each accordion section.
+    pub(crate) accordion: [bool; 5],
+    /// Prototype 3 (Dual Workbench): collapsible left Capture panel.
+    pub(crate) capture_open: bool,
+    /// Clean up tab: whether the collapsible Advanced filters & switches section is expanded.
+    pub(crate) clean_advanced: bool,
+    /// Technical tooltip detail for the status line (kept out of the main bar for calm readability).
+    pub(crate) status_detail: String,
     /// Live Embed-sheet geometry when the shown page uses `SheetMode::Embed`.
     pub(crate) embed_sheet: Option<EmbedSheetPx>,
     /// Original scan for Split / Side-by-side GPU comparison.
@@ -280,6 +295,12 @@ fn initial_state() -> State {
         show_bounds: true,
         show_detected: true,
         pending_crop_edit: None,
+        layout_style: layouts::LayoutStyle::from_env(),
+        inspector_open: true,
+        accordion: [true, false, false, false, false],
+        capture_open: true,
+        clean_advanced: false,
+        status_detail: String::new(),
         embed_sheet: None,
         before_image: None,
         before_rev: 0,

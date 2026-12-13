@@ -321,9 +321,9 @@ pub fn refresh_image(s: &mut State, refit: bool) {
     let what = if on_preview { "Preview".to_owned() } else { format!("Page {} of {count}", index.map_or(0, |i| i + 1)) };
     let src = if p.name.is_empty() { String::new() } else { format!(" · {}", p.name) };
     let compare_note = match compare {
-        CompareMode::Flip => " · original (before adjustments)",
-        CompareMode::Split => " · split comparison",
-        CompareMode::SideBySide => " · side-by-side comparison",
+        CompareMode::Flip => " · Original",
+        CompareMode::Split => " · Split",
+        CompareMode::SideBySide => " · Side by side",
         CompareMode::Off => "",
     };
     // Embed-sheet live canvas layout is active whenever not flipping to raw, cropping, or reviewing items.
@@ -332,11 +332,47 @@ pub fn refresh_image(s: &mut State, refit: bool) {
     } else {
         None
     };
-    let status = match &img {
-        Some(i) => format!("{what} · {}×{} at {} dpi ({:.1} MP){src}{}{}", i.width, i.height, p.req.resolution, i.megapixels(), p.failover, if !compare_note.is_empty() { compare_note } else if glass { "" } else { &p.note }) + &cropped,
-        None => format!("{what} · preparing…"),
+    let dpi = p.dpi().max(1.0);
+    let (status, detail) = match &img {
+        Some(i) => {
+            let mm_w = i.width as f32 * 25.4 / dpi;
+            let mm_h = i.height as f32 * 25.4 / dpi;
+            let dims = match next_embed {
+                Some(_) => {
+                    let sheet = crate::options::PAPERS[crate::options::paper_index(p.effective_opts().paper)];
+                    format!("{sheet} ({mm_w:.0} × {mm_h:.0} mm)")
+                }
+                None => format!("{mm_w:.0} × {mm_h:.0} mm"),
+            };
+            let warn = if p.outline_uncertain {
+                " · check crop"
+            } else if matches!(p.placement, Some((_, shinscan_image::Placement::TooLarge { .. }))) {
+                " · larger than sheet"
+            } else {
+                ""
+            };
+            let compact = if !compare_note.is_empty() {
+                format!("{what} · {dims}{compare_note}")
+            } else if !cropped.is_empty() {
+                format!("{what} · {dims}{cropped}")
+            } else {
+                format!("{what} · {dims} · {} dpi{warn}", p.req.resolution)
+            };
+            let full = format!(
+                "{what} · {}×{} px at {} dpi ({:.1} MP){src}{}{}{cropped}",
+                i.width,
+                i.height,
+                p.req.resolution,
+                i.megapixels(),
+                p.failover,
+                if glass { "" } else { &p.note },
+            );
+            (compact, full)
+        }
+        None => (format!("{what} · preparing…"), format!("{what} · preparing…")),
     };
     s.status = status;
+    s.status_detail = detail;
     let same_extent = s.image.as_ref().zip(img.as_ref()).is_some_and(|(a, b)| a.size() == b.size()) && s.embed_sheet == next_embed;
     s.embed_sheet = next_embed;
     s.live_size = None;
