@@ -244,13 +244,10 @@ fn scan_primary_button(s: &State, k: &Kit, full_width: bool) -> El {
     let busy = !matches!(s.busy, Busy::Idle);
     let disabled = !scanning && (busy || s.caps.is_none());
     let btn = if scanning {
-        let red = rune::color::hex("#dc2626").unwrap();
-        let skin = rune_kit::ButtonSkin::for_variant(k, ButtonVariant::Contrast)
-            .fill(red)
-            .hover(rune::Color::BLACK.alpha(0.16))
-            .pressed(rune::Color::BLACK.alpha(0.26))
-            .ink(rune::Color::WHITE)
-            .icon(rune::Color::WHITE);
+        let skin = rune_kit::ButtonSkin::for_variant(k, ButtonVariant::Danger)
+            .fill(k.c.danger.bg)
+            .ring(Some((1.0, k.c.danger.border)))
+            .sheen(None);
         Button::new("Stop scan")
             .skin(skin)
             .icon(&glyphs::CLOSE)

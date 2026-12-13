@@ -57,7 +57,7 @@ impl Kind {
             Text => ("text", "Text page", "Books and contracts", "Grayscale · sharpen"),
             Faded => ("faded", "Faded copy", "Light ink and old faxes", "Strong cleanup"),
             Notes => ("notes", "Handwriting", "Pencil and colored notes", "Gentle cleanup"),
-            Receipt => ("receipt", "Receipt", "Detect either roll width", "57–58 or 80 mm"),
+            Receipt => ("receipt", "Receipt", "Thermal and paper receipts", "57–58 or 80 mm roll"),
             Terminal => ("terminal", "Payment slip", "Card terminal receipts", "57–58 mm roll"),
             Store => ("store", "Shop receipt", "Checkout and grocery bills", "80 mm roll"),
             Id => ("id", "ID or bank card", "Licenses and credit cards", "85.6 × 53.98 mm"),
