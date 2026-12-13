@@ -295,12 +295,6 @@ pub(crate) fn set_compare(s: &mut State, mode: CompareMode) {
     }
 }
 
-/// Toggles full-canvas Original ↔ Edited inside Compare without closing the compare bar.
-pub(crate) fn flip_original(s: &mut State) {
-    let next = if s.compare == CompareMode::Flip { CompareMode::Edited } else { CompareMode::Flip };
-    set_compare(s, next);
-}
-
 /// Toggles Compare mode on/off (restoring the last used mode, default Split).
 pub(crate) fn toggle_compare(s: &mut State) {
     let next = if s.compare == CompareMode::Off { s.last_compare } else { CompareMode::Off };

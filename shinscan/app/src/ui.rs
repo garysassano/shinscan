@@ -16,7 +16,7 @@ use shinscan_gpu as gw;
 use shinscan_image::View;
 use shinscan_settings as settings;
 
-use crate::page_state::{ActiveModal, CanvasTool, CompareMode, OpenMenu, open_modal, set_compare, set_tool, toggle_compare};
+use crate::page_state::{ActiveModal, CanvasTool, CompareMode, OpenMenu, set_compare, set_tool, toggle_compare};
 use crate::{Busy, LENS, State, device, doc, gpu, icons, jobs, options, select_device, start_scan, workspace};
 
 /// ShinScan's text is this much larger than the kit's defaults (which suit dense tools), before
@@ -471,14 +471,10 @@ pub(crate) fn scan_body(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             .build(k, layer));
         if let Some(a) = crate::purposes::own_actions(s,k) {body=body.child(a);}
     }
-    let save = Button::new("Save as preset…").variant(ButtonVariant::Ghost)
-        .help("Reuse these scan settings later")
-        .on_press(|s: &mut State| open_modal(s, ActiveModal::SavePreset(rune::TextEdit::new(""))))
-        .build(k).key("save-scan-preset");
-    let mut footer = row().w_full().gap(6.0).child(save);
+    let mut body = body.child(hint(k, details));
     if crate::preview_pays(s) {
         let ready = s.caps.is_some() && s.busy == Busy::Idle;
-        footer = footer.child(col().grow(1.0)).child(
+        body = body.child(row().w_full().child(
             Button::new("Preview")
                 .variant(ButtonVariant::Ghost)
                 .shortcut("Ctrl+P")
@@ -486,9 +482,9 @@ pub(crate) fn scan_body(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 .disabled(!ready)
                 .on_press(|s: &mut State| start_scan(s, true))
                 .build(k),
-        );
+        ));
     }
-    form.child(reveal_form(body.child(hint(k, details)).child(footer)))
+    form.child(reveal_form(body))
 }
 
 /// A scanner choice as a switch with short names ("Flatbed", "ADF", "B&W"), so its segments
@@ -533,71 +529,75 @@ pub(crate) fn settings_menu(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let ctl = |id: &str, layer: &mut Vec<El>| settings::control(p, LENS, id, false, k, layer);
     let next = jobs::next_stem(std::path::Path::new(&p.get::<String>(options::FOLDER).unwrap_or_default()), &p.get::<String>(options::NAME).unwrap_or_default());
 
-    let mut inspector_row = row().w_full().gap(4.0).key("inspector-style-picker");
-    for (style, name) in [
-        (crate::layouts::InspectorStyle::Accordion, "Accordion"),
-        (crate::layouts::InspectorStyle::Tabs, "Tabs"),
-        (crate::layouts::InspectorStyle::Rail, "Rail"),
-    ] {
-        let on = s.inspector_style == style;
-        inspector_row = inspector_row.child(
-            Button::new(name)
-                .control_size(rune_kit::ControlSize::Small)
-                .variant(if on { ButtonVariant::Submit } else { ButtonVariant::Neutral })
-                .pressed(on)
-                .on_press(move |s: &mut State| {
-                    s.inspector_style = style;
-                    s.view.zoom = 0.0;
-                })
-                .build(k)
-                .w(0.0)
-                .grow(1.0),
-        );
-    }
+    let inspector_row = settings::segments(
+        k,
+        "Tools panel",
+        &["List", "Tabs", "Icon bar"],
+        Some(match s.inspector_style {
+            crate::layouts::InspectorStyle::Accordion => 0,
+            crate::layouts::InspectorStyle::Tabs => 1,
+            crate::layouts::InspectorStyle::Rail => 2,
+        }),
+        &[
+            Some("Collapsible list of all editing sections"),
+            Some("Compact tabs across the top of the right panel"),
+            Some("Vertical icon rail along the far right edge"),
+        ],
+        |s: &mut State, i| {
+            s.inspector_style = match i {
+                1 => crate::layouts::InspectorStyle::Tabs,
+                2 => crate::layouts::InspectorStyle::Rail,
+                _ => crate::layouts::InspectorStyle::Accordion,
+            };
+            s.view.zoom = 0.0;
+        },
+    )
+    .key("inspector-style-picker");
 
-    let mut capture_row = row().w_full().gap(4.0).key("capture-place-picker");
-    for (place, name) in [
-        (crate::layouts::CapturePlacement::TopBar, "Top bar"),
-        (crate::layouts::CapturePlacement::LeftDock, "Left dock"),
-    ] {
-        let on = s.capture_place == place;
-        capture_row = capture_row.child(
-            Button::new(name)
-                .control_size(rune_kit::ControlSize::Small)
-                .variant(if on { ButtonVariant::Submit } else { ButtonVariant::Neutral })
-                .pressed(on)
-                .on_press(move |s: &mut State| {
-                    s.capture_place = place;
-                    s.view.zoom = 0.0;
-                })
-                .build(k)
-                .w(0.0)
-                .grow(1.0),
-        );
-    }
+    let capture_row = settings::segments(
+        k,
+        "Scanner bar",
+        &["Top", "Sidebar"],
+        Some(match s.capture_place {
+            crate::layouts::CapturePlacement::TopBar => 0,
+            crate::layouts::CapturePlacement::LeftDock => 1,
+        }),
+        &[
+            Some("Compact scanner bar along the top; full-height Pages strip on the left"),
+            Some("Full scanner capture sidebar above Pages on the left"),
+        ],
+        |s: &mut State, i| {
+            s.capture_place = if i == 1 {
+                crate::layouts::CapturePlacement::LeftDock
+            } else {
+                crate::layouts::CapturePlacement::TopBar
+            };
+            s.view.zoom = 0.0;
+        },
+    )
+    .key("capture-place-picker");
 
-    // Consolidated Appearance switcher (moved out of the bottom status bar into Settings).
     let appearance_row = {
         use rune::ColorScheme::*;
-        let mut r = row().w_full().gap(4.0).key("appearance-picker");
-        for (scheme, name, ic) in [(System, "System", &icons::DISPLAY), (Light, "Light", &icons::SUN), (Dark, "Dark", &icons::MOON)] {
-            let on = s.appearance == scheme;
-            r = r.child(
-                Button::new(name)
-                    .control_size(rune_kit::ControlSize::Small)
-                    .variant(if on { ButtonVariant::Submit } else { ButtonVariant::Neutral })
-                    .icon(ic)
-                    .pressed(on)
-                    .on_press(move |s: &mut State, tx: &mut Tx| {
-                        s.appearance = scheme;
-                        tx.set_color_scheme(scheme);
-                    })
-                    .build(k)
-                    .w(0.0)
-                    .grow(1.0),
-            );
-        }
-        r
+        settings::segments(
+            k,
+            "Appearance",
+            &["System", "Light", "Dark"],
+            Some(match s.appearance {
+                System => 0,
+                Light => 1,
+                Dark => 2,
+            }),
+            &[],
+            |s: &mut State, i| {
+                s.appearance = match i {
+                    1 => Light,
+                    2 => Dark,
+                    _ => System,
+                };
+            },
+        )
+        .key("appearance-picker")
     };
 
     // Whole-app default scan recipe (covers Crop, Clean up, Light & color, and Page layout together).
@@ -641,8 +641,8 @@ pub(crate) fn settings_menu(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let body = col()
         .w_full()
         .gap(12.0)
-        .child(col().w_full().gap(6.0).child(label(k, "Inspector style")).child(inspector_row))
-        .child(col().w_full().gap(6.0).child(label(k, "Capture controls")).child(capture_row))
+        .child(col().w_full().gap(6.0).child(label(k, "Tools panel")).child(inspector_row))
+        .child(col().w_full().gap(6.0).child(label(k, "Scanner bar")).child(capture_row))
         .child(col().w_full().gap(6.0).child(label(k, "Appearance")).child(appearance_row))
         .child(col().w_full().gap(6.0).child(label(k, "Text size")).child(text_size(s, k)))
         .child(col().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
@@ -927,31 +927,31 @@ fn canvas_badge(k: &Kit, label: &str, left: Option<f32>, right: Option<f32>) -> 
         .child(text(label.to_owned()).font(k.ty.text_xsmall_medium).color(k.c.text_base))
 }
 
-/// Floating A/B compare pill at the bottom of the canvas: Split | Side by side | Original | ×.
+/// Floating A/B compare pill at the bottom of the canvas: Split | Side by side | Before | After | ×.
 fn compare_bar(s: &State, k: &Kit) -> Option<El> {
     if s.compare == CompareMode::Off || s.image.is_none() {
         return None;
     }
+    let active_fill = if k.dark { k.c.layer_02 } else { k.c.layer_01 };
     let btn = |mode: CompareMode, title: &'static str, key: &'static str, help: &'static str| {
         let on = s.compare == mode;
-        Button::new(title)
-            .control_size(rune_kit::ControlSize::Small)
-            .variant(if on { ButtonVariant::Neutral } else { ButtonVariant::Ghost })
-            .pressed(on)
+        row()
+            .key(key)
+            .px(10.0)
+            .h(sz(26.0))
+            .center()
+            .radius(6.0)
+            .fill(if on { active_fill } else { rune::Color::TRANSPARENT })
+            .border(1.0, if on { k.c.border_strong } else { rune::Color::TRANSPARENT })
+            .hover_fill(if on { active_fill } else { k.c.hover })
+            .focusable(true)
+            .role("button")
+            .checked(on)
+            .label(title)
             .help(help)
             .on_press(move |s: &mut State| set_compare(s, mode))
-            .build(k)
-            .key(key)
+            .child(text(title).font(k.ty.text_xsmall_medium).color(if on { k.c.text_base } else { k.c.text_muted }))
     };
-    let showing_original = s.compare == CompareMode::Flip;
-    let orig_btn = Button::new("Original")
-        .control_size(rune_kit::ControlSize::Small)
-        .variant(if showing_original { ButtonVariant::Neutral } else { ButtonVariant::Ghost })
-        .pressed(showing_original)
-        .help("Toggle full-screen Original vs Edited (click repeatedly to blink A/B)")
-        .on_press(crate::page_state::flip_original)
-        .build(k)
-        .key("compare-flip");
     let bottom_pad = if s.inspector_style == crate::layouts::InspectorStyle::Rail { 60.0 } else { 14.0 };
     Some(
         row()
@@ -961,17 +961,18 @@ fn compare_bar(s: &State, k: &Kit) -> Option<El> {
             .child(
                 row()
                     .key("compare-bar")
-                    .gap(4.0)
-                    .padding(5.0)
+                    .gap(3.0)
+                    .padding(4.0)
                     .center_y()
                     .radius(10.0)
                     .fill(k.c.bg_base.alpha(0.96))
                     .border(1.0, k.c.border_base)
                     .role("toolbar")
                     .label("Compare")
-                    .child(btn(CompareMode::Split, "Split", "compare-split", "Drag the divider between original (left) and edited (right)"))
-                    .child(btn(CompareMode::SideBySide, "Side by side", "compare-side", "View original and edited side by side"))
-                    .child(orig_btn)
+                    .child(btn(CompareMode::Split, "Split", "compare-split", "Drag the divider between before (left) and after (right)"))
+                    .child(btn(CompareMode::SideBySide, "Side by side", "compare-side", "View before and after side by side"))
+                    .child(btn(CompareMode::Flip, "Before", "compare-flip", "Show the untouched original scan"))
+                    .child(btn(CompareMode::Edited, "After", "compare-after", "Show the edited result"))
                     .child(col().w(1.0).h(sz(16.0)).fill(k.c.border_muted).a11y_hidden())
                     .child(
                         IconButton::new(&glyphs::CLOSE)
@@ -1073,54 +1074,37 @@ pub(crate) fn tool_strip(s: &State, k: &Kit) -> El {
         .child(tool(&icons::COMPARE, "Before and after", "Compare original and edited (\\)", s.compare != CompareMode::Off, toggle_compare).key("tool-compare"))
 }
 
-/// Elegant A4 document loading silhouette shown on the empty canvas while discovering
-/// or connecting to a scanner, or preparing a rendered page.
+/// Minimal centered loading state on the empty canvas while discovering/connecting to a scanner
+/// or preparing a page.
 fn loading_silhouette(k: &Kit, title: &str, subtitle: &str, show_open: bool) -> El {
-    let sheet = col()
+    let badge = col()
         .key("loading-silhouette")
-        .w(sz(220.0))
-        .h(sz(280.0))
-        .padding(22.0)
-        .gap(14.0)
+        .w(sz(48.0))
+        .h(sz(48.0))
         .radius(12.0)
-        .fill(k.c.bg_base.alpha(0.75))
-        .border(1.0, k.c.border_muted)
-        .child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .center_y()
-                .child(rune_kit::Skeleton::new().circle(sz(22.0)).build(k))
-                .child(rune_kit::Skeleton::new().width(sz(108.0)).height(sz(12.0)).radius(4.0).build(k)),
-        )
-        .child(rune_kit::Skeleton::new().height(sz(10.0)).lines(3).radius(4.0).build(k))
-        .child(rune_kit::Skeleton::new().height(sz(64.0)).radius(8.0).build(k))
-        .child(rune_kit::Skeleton::new().height(sz(10.0)).lines(2).radius(4.0).build(k));
-
-    let status_row = row()
-        .gap(8.0)
         .center()
-        .child(rune_kit::Loader::new().size(sz(15.0)).essential(true).build(k))
-        .child(text(title.to_owned()).font(rune::TextStyle::new(sz(15.0), 600.0)).color(k.c.text_base));
+        .fill(k.c.bg_base)
+        .border(1.0, k.c.border_base)
+        .child(rune_kit::Loader::new().size(sz(20.0)).essential(true).build(k));
 
     let mut stack = col()
         .w_full()
         .grow(1.0)
         .center()
-        .gap(16.0)
-        .child(sheet)
+        .gap(14.0)
+        .child(badge)
         .child(
             col()
                 .items_center()
                 .gap(5.0)
-                .child(status_row)
+                .child(text(title.to_owned()).font(rune::TextStyle::new(sz(15.0), 600.0)).color(k.c.text_base))
                 .child(text(subtitle.to_owned()).font(k.ty.text_small).color(k.c.text_muted).align(rune::Align::Center)),
         );
     if show_open {
         stack = stack.child(
             Button::new("Open files…")
                 .control_size(rune_kit::ControlSize::Small)
-                .variant(ButtonVariant::Ghost)
+                .variant(ButtonVariant::Neutral)
                 .icon(&glyphs::FOLDER_OPEN)
                 .shortcut("Ctrl+O")
                 .on_press(|s: &mut State, tx: &mut Tx| doc::open_dialog(s, tx))
@@ -1316,7 +1300,7 @@ pub(crate) fn grip(k: &Kit, key: &'static str, label: &'static str, shown_width:
         })
 }
 
-pub(crate) fn status_bar(s: &State, k: &Kit, _layer: &mut Vec<El>, width: f32) -> El {
+pub(crate) fn status_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32) -> El {
     let progress = match &s.busy {
         Busy::Scanning { fraction, .. } => Some(*fraction),
         Busy::Discovering | Busy::Opening | Busy::Saving => Some(None),
@@ -1325,7 +1309,9 @@ pub(crate) fn status_bar(s: &State, k: &Kit, _layer: &mut Vec<El>, width: f32) -
     let color = if s.error.is_some() { "#ef4444" } else if progress.is_some() { "#a1a1aa" }
         else if s.caps.is_some() || s.image.is_some() { "#10b981" } else { "#71717a" };
     let tip = if s.status_detail.is_empty() { s.status.clone() } else { s.status_detail.clone() };
-    let mut bar = row().key("status-bar").w_full().h(sz(34.0)).gap(10.0).px(14.0).center_y().fill(k.c.bg_base)
+    let mut bar = row().key("status-bar").w_full().h(sz(34.0)).gap(8.0).px(10.0).center_y().fill(k.c.bg_base)
+        .child(settings_menu(s, k, layer))
+        .child(col().w(1.0).h(sz(14.0)).fill(k.c.border_muted).a11y_hidden())
         .child(col().w(7.0).h(7.0).radius(4.0).fill(rune::color::hex(color).unwrap()).a11y_hidden())
         .child(row().grow(1.0).min_w(0.0).center_y().role("status")
             .child(text(s.status.clone()).font(k.ty.text_xsmall).color(k.c.text_base)

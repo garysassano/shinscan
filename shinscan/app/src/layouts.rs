@@ -8,7 +8,7 @@ use rune_kit::{Button, ButtonVariant, Kit, glyphs};
 use crate::panels::{panel_body, pages_panel, recipe_panel};
 use crate::ui::{
     canvas_stage, export_button, grip, label, logo, scan_body, scanner_picker,
-    select_workspace, settings_menu, status_bar, sz, tool_strip,
+    select_workspace, status_bar, sz, tool_strip,
 };
 use crate::{Busy, State, doc, icons, options, start_scan, workspace as ws};
 
@@ -156,7 +156,7 @@ pub(crate) fn build(
     // a slim header with centered tools while Scan sits in LeftDock and Export is sticky bottom-right.
     // Studio Rail floats its canvas tool pill over the bottom of the canvas instead of the header.
     let header = if is_dock {
-        dock_top_bar(s, k, layer, !is_rail)
+        dock_top_bar(s, k, !is_rail)
     } else {
         top_capture_bar(s, k, layer, width, !is_rail)
     };
@@ -236,72 +236,47 @@ pub(crate) fn build(
 // Building blocks
 // ---------------------------------------------------------------------------------------------
 
-/// The single Primary CTA of the main window: crisp high-contrast monochrome (solid white in dark,
-/// solid black in light), switching to semantic red only while actively scanning to Stop.
+/// The single Primary CTA of the main window: native `ButtonVariant::Contrast` (solid white on
+/// dark, solid black on light), switching to a clear Danger `Stop scan` button while scanning.
 fn scan_primary_button(s: &State, k: &Kit, full_width: bool) -> El {
     let connecting = matches!(s.busy, Busy::Discovering | Busy::Opening) && s.caps.is_none();
     let scanning = matches!(s.busy, Busy::Scanning { .. });
     let busy = !matches!(s.busy, Busy::Idle);
     let disabled = !scanning && (busy || s.caps.is_none());
-    let cancel_red = rune::color::hex("#dc2626").unwrap();
-    let fill = if scanning {
-        cancel_red
-    } else if disabled {
-        k.c.layer_01
-    } else {
-        k.c.bg_contrast
-    };
-    let hover = if scanning {
-        cancel_red
-    } else if disabled {
-        fill
-    } else {
-        k.on(k.c.contrast_hover, k.c.bg_contrast)
-    };
-    let fg = if scanning {
-        rune::Color::WHITE
-    } else if disabled {
-        k.c.text_muted
-    } else {
-        k.c.text_contrast
-    };
-    let label_txt = if scanning {
-        "Stop"
+    let btn = if scanning {
+        let red = rune::color::hex("#dc2626").unwrap();
+        let skin = rune_kit::ButtonSkin::for_variant(k, ButtonVariant::Contrast)
+            .fill(red)
+            .hover(rune::Color::BLACK.alpha(0.16))
+            .pressed(rune::Color::BLACK.alpha(0.26))
+            .ink(rune::Color::WHITE)
+            .icon(rune::Color::WHITE);
+        Button::new("Stop scan")
+            .skin(skin)
+            .icon(&glyphs::CLOSE)
+            .shortcut("Esc")
+            .help("Stop the current scan")
+            .on_press(|s: &mut State| s.cancel.store(true, std::sync::atomic::Ordering::Relaxed))
+            .build(k)
     } else if connecting {
-        "Connecting…"
-    } else if full_width {
-        "Scan page"
+        let loader = rune_kit::Loader::new().size(sz(14.0)).essential(true).build(k);
+        Button::new("Connecting…")
+            .variant(ButtonVariant::Loading)
+            .leading(loader)
+            .disabled(true)
+            .build(k)
     } else {
-        "Scan"
+        let label_txt = if full_width { "Scan page" } else { "Scan" };
+        Button::new(label_txt)
+            .variant(ButtonVariant::Contrast)
+            .icon(&icons::SCAN)
+            .shortcut("Ctrl+Enter")
+            .help("Scan a page (Ctrl+Enter)")
+            .disabled(disabled)
+            .on_press(|s: &mut State| start_scan(s, false))
+            .build(k)
     };
-    let leading = if connecting {
-        rune_kit::Loader::new().size(sz(14.0)).essential(true).build(k)
-    } else {
-        rune::icon(&icons::SCAN, sz(15.0)).color(fg)
-    };
-    let mut b = row()
-        .key("primary-scan")
-        .h(sz(32.0))
-        .px(12.0)
-        .gap(6.0)
-        .center()
-        .radius(8.0)
-        .fill(fill)
-        .hover_fill(hover)
-        .opacity(if disabled && !connecting { 0.45 } else { 1.0 })
-        .focusable(!disabled)
-        .role("button")
-        .label(label_txt)
-        .help(if scanning { "Stop the current scan" } else { "Scan a page (Ctrl+Enter)" })
-        .on_press(move |s: &mut State| {
-            if scanning {
-                s.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-            } else if !disabled {
-                start_scan(s, false);
-            }
-        })
-        .child(leading)
-        .child(text(label_txt).font(k.ty.text_small_medium).color(fg));
+    let mut b = btn.key("primary-scan").h(sz(32.0)).radius(sz(8.0));
     if full_width {
         b = b.w_full();
     }
@@ -341,10 +316,10 @@ fn top_capture_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, show_too
     } else {
         bar = bar.child(col().grow(1.0));
     }
-    bar.child(export_button(s, k, layer, false)).child(settings_menu(s, k, layer))
+    bar.child(export_button(s, k, layer, false))
 }
 
-fn dock_top_bar(s: &State, k: &Kit, layer: &mut Vec<El>, show_tools: bool) -> El {
+fn dock_top_bar(s: &State, k: &Kit, show_tools: bool) -> El {
     let mut bar = row()
         .key("top-header")
         .w_full()
@@ -365,7 +340,7 @@ fn dock_top_bar(s: &State, k: &Kit, layer: &mut Vec<El>, show_tools: bool) -> El
     } else {
         bar = bar.child(col().grow(1.0));
     }
-    bar.child(settings_menu(s, k, layer))
+    bar
 }
 
 fn left_capture_dock(

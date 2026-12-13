@@ -251,6 +251,7 @@ pub struct State {
     view: View,
     /// Light, dark, or following the system (also drives the native title bar).
     appearance: rune::ColorScheme,
+    applied_appearance: rune::ColorScheme,
     /// Seconds per megapixel measured per scanner (identity), refined by every scan.
     scan_rate: std::collections::HashMap<String, f32>,
     /// A failed scan, shown on the canvas with Try again.
@@ -340,6 +341,7 @@ fn initial_state() -> State {
         live_tone: Tone::default(),
         view: View::default(),
         appearance: rune::ColorScheme::System,
+        applied_appearance: rune::ColorScheme::System,
         scan_rate: std::collections::HashMap::new(),
         error: None,
         last_saved: None,
@@ -1057,6 +1059,11 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             Selection::Page(id) => tx.scroll_into_view(format!("page-{id}")),
             Selection::None => {}
         }
+    }
+    if s.appearance != s.applied_appearance {
+        s.applied_appearance = s.appearance;
+        tx.set_color_scheme(s.appearance);
+        changed = true;
     }
     prefs::track(s);
     #[cfg(feature = "dev-tools")]
