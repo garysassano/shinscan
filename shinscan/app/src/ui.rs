@@ -182,13 +182,25 @@ fn zoom_to(s: &mut State, z: f32) {
 // Top bar: the logo, and one bar holding Scan, the three adjust workspaces and Export
 // ---------------------------------------------------------------------------------------------
 
-/// One vector master for the workspace and the native taskbar.
-const MARK: &[u8] = include_bytes!("../assets/shinscan.svg");
+/// Single-master Liquid Glass icon: 96 px PNG for the 24 px header (crisp up to 4× DPI)
+/// and 256 px PNG for the native window / taskbar icon.
+const LOGO_96_PNG: &[u8] = include_bytes!("../assets/shinscan-logo-96.png");
+const ICON_256_PNG: &[u8] = include_bytes!("../assets/shinscan-icon.png");
+
+fn decode_rgba_png(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+    let mut reader = decoder.read_info().expect("ShinScan icon PNG header");
+    let mut buf = vec![0; reader.output_buffer_size().expect("ShinScan icon buffer size")];
+    let info = reader.next_frame(&mut buf).expect("ShinScan icon PNG frame");
+    buf.truncate(info.buffer_size());
+    (info.width, info.height, buf)
+}
 
 pub(crate) fn logo() -> rune::Pixels {
     thread_local! {
         static LOGO: rune::Pixels = {
-            let (w, h, rgba) = rune::image::svg_rgba(MARK, 96).expect("ShinScan logo");
+            let (w, h, rgba) = decode_rgba_png(LOGO_96_PNG);
             rune::Pixels::from_rgba(w, h, rgba)
         };
     }
@@ -196,14 +208,7 @@ pub(crate) fn logo() -> rune::Pixels {
 }
 
 pub(crate) fn set_icon() {
-    let (w, h, rgba) = rune::image::svg_rgba(MARK, 256).expect("ShinScan icon");
-    let mut bytes = Vec::new();
-    let mut encoder = png::Encoder::new(&mut bytes, w, h);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let Ok(mut writer) = encoder.write_header() else { return };
-    if writer.write_image_data(&rgba).is_err() || writer.finish().is_err() { return; }
-    let _ = rune::set_app_icon(bytes);
+    let _ = rune::set_app_icon(ICON_256_PNG.to_vec());
 }
 
 pub(crate) fn select_workspace(s: &mut State, index: usize) {
