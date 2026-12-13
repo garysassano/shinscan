@@ -338,6 +338,7 @@ pub fn refresh_image(s: &mut State, refit: bool) {
     let src = if p.name.is_empty() { String::new() } else { format!(" · {}", p.name) };
     let compare_note = match compare {
         CompareMode::Flip => " · Original",
+        CompareMode::Edited => " · Edited",
         CompareMode::Split => " · Split",
         CompareMode::SideBySide => " · Side by side",
         CompareMode::Off => "",

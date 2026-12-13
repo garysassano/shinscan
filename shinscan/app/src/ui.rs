@@ -927,7 +927,7 @@ fn canvas_badge(k: &Kit, label: &str, left: Option<f32>, right: Option<f32>) -> 
         .child(text(label.to_owned()).font(k.ty.text_xsmall_medium).color(k.c.text_base))
 }
 
-/// Floating A/B compare toolbar on the canvas: Flip | Split | Side by side | Done.
+/// Floating A/B compare pill at the bottom of the canvas: Split | Side by side | Original | ×.
 fn compare_bar(s: &State, k: &Kit) -> Option<El> {
     if s.compare == CompareMode::Off || s.image.is_none() {
         return None;
@@ -936,16 +936,26 @@ fn compare_bar(s: &State, k: &Kit) -> Option<El> {
         let on = s.compare == mode;
         Button::new(title)
             .control_size(rune_kit::ControlSize::Small)
-            .variant(if on { ButtonVariant::Submit } else { ButtonVariant::Ghost })
+            .variant(if on { ButtonVariant::Neutral } else { ButtonVariant::Ghost })
             .pressed(on)
             .help(help)
             .on_press(move |s: &mut State| set_compare(s, mode))
             .build(k)
             .key(key)
     };
+    let showing_original = s.compare == CompareMode::Flip;
+    let orig_btn = Button::new("Original")
+        .control_size(rune_kit::ControlSize::Small)
+        .variant(if showing_original { ButtonVariant::Neutral } else { ButtonVariant::Ghost })
+        .pressed(showing_original)
+        .help("Toggle full-screen Original vs Edited (click repeatedly to blink A/B)")
+        .on_press(crate::page_state::flip_original)
+        .build(k)
+        .key("compare-flip");
+    let bottom_pad = if s.inspector_style == crate::layouts::InspectorStyle::Rail { 60.0 } else { 14.0 };
     Some(
         row()
-            .pin(None, Some(12.0), None, None)
+            .pin(None, None, None, Some(bottom_pad))
             .w_full()
             .justify_center()
             .child(
@@ -955,18 +965,18 @@ fn compare_bar(s: &State, k: &Kit) -> Option<El> {
                     .padding(5.0)
                     .center_y()
                     .radius(10.0)
-                    .fill(k.c.bg_base)
+                    .fill(k.c.bg_base.alpha(0.96))
                     .border(1.0, k.c.border_base)
                     .role("toolbar")
                     .label("Compare")
-                    .child(btn(CompareMode::Flip, "Flip", "compare-flip", "Show the untouched original page (\\ toggles)"))
                     .child(btn(CompareMode::Split, "Split", "compare-split", "Drag the divider between original (left) and edited (right)"))
                     .child(btn(CompareMode::SideBySide, "Side by side", "compare-side", "View original and edited side by side"))
+                    .child(orig_btn)
                     .child(col().w(1.0).h(sz(16.0)).fill(k.c.border_muted).a11y_hidden())
                     .child(
-                        Button::new("Done")
-                            .control_size(rune_kit::ControlSize::Small)
-                            .variant(ButtonVariant::Ghost)
+                        IconButton::new(&glyphs::CLOSE)
+                            .label("Close compare")
+                            .shortcut("Esc")
                             .help("Exit compare mode (Esc)")
                             .on_press(|s: &mut State| set_compare(s, CompareMode::Off))
                             .build(k)
@@ -1243,6 +1253,8 @@ pub(crate) fn canvas_stage(s: &State, k: &Kit, dark: bool, stage: f32) -> El {
                 .child(canvas_badge(k, "Edited", None, Some(12.0)));
         } else if s.compare == CompareMode::Flip {
             stage_box = stage_box.child(canvas_badge(k, "Original", Some(12.0), None));
+        } else if s.compare == CompareMode::Edited {
+            stage_box = stage_box.child(canvas_badge(k, "Edited", None, Some(12.0)));
         }
         attach_canvas_input(stage_box, s)
     };

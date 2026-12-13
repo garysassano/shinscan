@@ -14,7 +14,10 @@ pub(crate) const LEVELS_GAP: f32 = 0.02;
 pub(crate) enum CompareMode {
     #[default]
     Off,
+    /// Single-canvas A/B blink showing the untouched Original.
     Flip,
+    /// Single-canvas A/B blink showing the Edited result while keeping the compare pill open.
+    Edited,
     Split,
     SideBySide,
 }
@@ -280,14 +283,22 @@ pub(crate) fn set_tool(s: &mut State, next: CanvasTool) {
 
 /// Switches Compare mode cleanly (closing any active canvas editing tool).
 pub(crate) fn set_compare(s: &mut State, mode: CompareMode) {
-    if mode != CompareMode::Off {
+    if matches!(mode, CompareMode::Split | CompareMode::SideBySide) {
         s.last_compare = mode;
+    }
+    if mode != CompareMode::Off {
         set_tool(s, CanvasTool::Move);
     }
     if s.compare != mode {
         s.compare = mode;
         doc::refresh_image(s, true);
     }
+}
+
+/// Toggles full-canvas Original ↔ Edited inside Compare without closing the compare bar.
+pub(crate) fn flip_original(s: &mut State) {
+    let next = if s.compare == CompareMode::Flip { CompareMode::Edited } else { CompareMode::Flip };
+    set_compare(s, next);
 }
 
 /// Toggles Compare mode on/off (restoring the last used mode, default Split).
