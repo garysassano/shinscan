@@ -25,7 +25,7 @@ $trace = "$Out/pages.jsonl"
 if (Test-Path -LiteralPath $trace) { throw 'Choose a new output directory to keep the previous state log.' }
 $inputPage = if ($Receipt) { (Resolve-Path -LiteralPath $Receipt).Path } else { 'glass' }
 if ($Receipt -and !(Test-Path -LiteralPath $inputPage -PathType Leaf)) { throw 'Expected a receipt image file.' }
-$vars = @{SHINSCAN_DEMO=$inputPage; SHINSCAN_DPI='300'; SHINSCAN_FOLDER="$Out/folder"; RUNE_PREFS_DIR="$Out/prefs"; SHINSCAN_STATE_LOG=$trace; SHINSCAN_TEXT_SIZE='1'}
+$vars = @{SHINSCAN_DEMO=$inputPage; SHINSCAN_DPI='300'; SHINSCAN_FOLDER="$Out/folder"; RUNE_PREFS_DIR="$Out/prefs"; SHINSCAN_STATE_LOG=$trace; SHINSCAN_TEXT_SIZE='1'; SHINSCAN_INSPECTOR='tabs'; SHINSCAN_CAPTURE='top'}
 $old = @{}
 try {
   foreach ($k in $vars.Keys) {

@@ -180,13 +180,13 @@ pub struct State {
     /// When switching from auto-crop to "Adjust boundary on full glass", open the Crop tool
     /// with this rectangle as soon as the uncropped render arrives.
     pub(crate) pending_crop_edit: Option<(u64, shinscan_image::CropRect)>,
-    /// Active UI layout prototype (`Classic` by default, or one of the 5 redesigned layouts).
-    pub(crate) layout_style: layouts::LayoutStyle,
-    /// Prototype 4 (Floating Canvas): collapsible inspector drawer state.
-    pub(crate) inspector_open: bool,
-    /// Prototype 2 (Unified Inspector): open/closed state of each accordion section.
+    /// Right inspector navigation style: Accordion (Unified), Tabs (Workbench), or Rail (Studio Rail).
+    pub(crate) inspector_style: layouts::InspectorStyle,
+    /// Where scanner/capture controls live: Top bar or Left dock.
+    pub(crate) capture_place: layouts::CapturePlacement,
+    /// Accordion inspector: open/closed state of each section.
     pub(crate) accordion: [bool; 5],
-    /// Prototype 3 (Dual Workbench): collapsible left Capture panel.
+    /// Collapsible Capture drawer open state (Left dock & Accordion footer).
     pub(crate) capture_open: bool,
     /// Clean up tab: whether the collapsible Advanced filters & switches section is expanded.
     pub(crate) clean_advanced: bool,
@@ -297,8 +297,8 @@ fn initial_state() -> State {
         show_bounds: true,
         show_detected: true,
         pending_crop_edit: None,
-        layout_style: layouts::LayoutStyle::from_env(),
-        inspector_open: true,
+        inspector_style: layouts::InspectorStyle::from_env(),
+        capture_place: layouts::CapturePlacement::from_env(),
         accordion: [true, false, false, false, false],
         capture_open: true,
         clean_advanced: false,
@@ -370,7 +370,11 @@ fn init() -> State {
         s.restore = Some(saved.clone());
     }
     if let Some(d) = std::env::var_os("SHINSCAN_DEMO") {
-        if std::path::Path::new(&d).is_file() {
+        if d == "loading" {
+            // Headless startup-silhouette demo: stays in Discovering with no scanner yet.
+            s.busy = Busy::Discovering;
+            s.status = "Looking for scanners…".into();
+        } else if std::path::Path::new(&d).is_file() {
             s.busy = Busy::Idle;
             let dpi = std::env::var("SHINSCAN_DPI").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
             if let Err(e) = doc::open_file(&mut s, std::path::Path::new(&d), dpi, true) {

@@ -234,16 +234,16 @@ pub struct Saved {
     pub failed_routes: Vec<FailedRoute>,
     /// The app's own text size factor (`None`: Normal).
     pub text_size: Option<f32>,
-    /// Preferred app layout ("classic", "dual-workbench", etc.; overridden by --layout/SHINSCAN_LAYOUT).
-    pub layout: String,
+    /// Inspector navigation style ("accordion", "tabs", or "rail").
+    pub inspector_style: String,
+    /// Capture controls placement ("top" or "dock").
+    pub capture_place: String,
     /// Show red PDF image-bounds outline across all pages (`None` defaults to `true`).
     pub show_bounds: Option<bool>,
     /// Show detected document boundary on uncropped flatbed scans (`None` defaults to `true`).
     pub show_detected: Option<bool>,
-    /// Dual Workbench left capture drawer open state (`None` defaults to `true`).
+    /// Collapsible capture drawer open state (`None` defaults to `true`).
     pub capture_open: Option<bool>,
-    /// Floating Canvas inspector card open state (`None` defaults to `true`).
-    pub inspector_open: Option<bool>,
     /// Clean up Advanced disclosure expanded state.
     pub clean_advanced: bool,
     /// Saved whole-app default scan recipe applied to newly scanned or opened pages.
@@ -403,11 +403,11 @@ pub fn snapshot(s: &State) -> Saved {
         own_purposes: s.own_purposes.clone(),
         window: s.window_frame,
         text_size: (s.text_size != 1.0).then_some(s.text_size),
-        layout: s.layout_style.key().into(),
+        inspector_style: s.inspector_style.key().into(),
+        capture_place: s.capture_place.key().into(),
         show_bounds: Some(s.show_bounds),
         show_detected: Some(s.show_detected),
         capture_open: Some(s.capture_open),
-        inspector_open: Some(s.inspector_open),
         clean_advanced: s.clean_advanced,
         default_recipe: s.default_recipe.clone(),
         failed_routes: match crate::jobs::registry_if_ready() {
@@ -435,8 +435,11 @@ pub fn apply_start(s: &mut State, saved: &Saved) {
     if let Some(w) = saved.recipe_w {
         s.recipe_w = w.clamp(crate::RECIPE_W_RANGE.0, crate::RECIPE_W_RANGE.1);
     }
-    if crate::layouts::LayoutStyle::from_env_override().is_none() && !saved.layout.is_empty() {
-        s.layout_style = crate::layouts::LayoutStyle::from_name(&saved.layout);
+    if crate::layouts::InspectorStyle::from_env_override().is_none() && !saved.inspector_style.is_empty() {
+        s.inspector_style = crate::layouts::InspectorStyle::from_name(&saved.inspector_style);
+    }
+    if crate::layouts::CapturePlacement::from_env_override().is_none() && !saved.capture_place.is_empty() {
+        s.capture_place = crate::layouts::CapturePlacement::from_name(&saved.capture_place);
     }
     if let Some(b) = saved.show_bounds {
         s.show_bounds = b;
@@ -446,9 +449,6 @@ pub fn apply_start(s: &mut State, saved: &Saved) {
     }
     if let Some(b) = saved.capture_open {
         s.capture_open = b;
-    }
-    if let Some(b) = saved.inspector_open {
-        s.inspector_open = b;
     }
     s.clean_advanced = saved.clean_advanced;
     s.default_recipe = saved.default_recipe.clone();
@@ -607,7 +607,7 @@ mod tests {
         let back: Saved = Prefs::at(&file).get(KEY).unwrap();
         assert_eq!(back.appearance, "light");
         assert!(back.settings.is_empty() && back.pages_w.is_none());
-        assert!(back.show_bounds.is_none() && back.layout.is_empty() && back.default_recipe.is_none());
+        assert!(back.show_bounds.is_none() && back.inspector_style.is_empty() && back.capture_place.is_empty() && back.default_recipe.is_none());
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -634,11 +634,11 @@ mod tests {
         tone.exposure = 0.25;
         let def = DefaultRecipe::from_page(&opts, &tone);
         let saved = Saved {
-            layout: "dual-workbench".into(),
+            inspector_style: "tabs".into(),
+            capture_place: "dock".into(),
             show_bounds: Some(false),
             show_detected: Some(true),
             capture_open: Some(false),
-            inspector_open: Some(true),
             clean_advanced: true,
             default_recipe: Some(def.clone()),
             ..Default::default()
@@ -646,7 +646,8 @@ mod tests {
         Prefs::at(&file).set(KEY, &saved).unwrap();
         let back: Saved = Prefs::at(&file).get(KEY).unwrap();
         assert_eq!(back, saved);
-        assert_eq!(crate::layouts::LayoutStyle::from_name(&back.layout), crate::layouts::LayoutStyle::DualWorkbench);
+        assert_eq!(crate::layouts::InspectorStyle::from_name(&back.inspector_style), crate::layouts::InspectorStyle::Tabs);
+        assert_eq!(crate::layouts::CapturePlacement::from_name(&back.capture_place), crate::layouts::CapturePlacement::LeftDock);
         let rec = back.default_recipe.unwrap();
         let restored = rec.to_page_options().unwrap();
         assert!(restored.crop && restored.straighten && restored.clean && restored.grayscale);

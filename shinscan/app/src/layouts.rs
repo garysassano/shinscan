@@ -1,13 +1,6 @@
-//! Focused desktop layout contenders sharing 100% of ShinScan's live scanning, GPU,
-//! PDF, white-on-white detection, and single-source-of-truth page engine.
-//!
-//! Top 3 directions with Option A (Top-bar Capture + full-height left Pages) and
-//! Option B (Left Capture dock + sticky bottom Export) variants:
-//!   1A. UnifiedInspector (`unified-top` / `unified-inspector`) — Top Capture + Unified Accordion Inspector
-//!   1B. UnifiedDock      (`unified-dock`)                      — Left Capture Dock + Unified Accordion Inspector
-//!   2B. DualWorkbench    (`dual-workbench` / `workbench-dock`) — Left Capture Dock + 5-Tab Right Inspector
-//!   2A. WorkbenchTop     (`workbench-top`)                     — Top Capture + Full-Height Left Pages + 6-Tab Inspector
-//!   3.  StudioRail       (`studio-rail`)                       — Top Capture + Floating Canvas Pill + Far-Right Icon Rail
+//! Unified ShinScan desktop shell parameterized by two orthogonal preferences:
+//!   - [`InspectorStyle`]: `Accordion` (Unified), `Tabs` (Workbench), or `Rail` (Studio Rail)
+//!   - [`CapturePlacement`]: `TopBar` (Top Capture + full-height left Pages) or `LeftDock` (Left Capture Dock + sticky Export)
 
 use rune::{El, ScrollSpec, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Kit, glyphs};
@@ -20,68 +13,120 @@ use crate::ui::{
 use crate::{Busy, State, doc, icons, options, start_scan, workspace as ws};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LayoutStyle {
-    Classic,
-    UnifiedInspector,
-    UnifiedDock,
-    DualWorkbench,
-    WorkbenchTop,
-    StudioRail,
+pub enum InspectorStyle {
+    /// All sections stacked in one continuous accordion with live summary pills.
+    Accordion,
+    /// Compact horizontal pill tabs across the top of the right inspector.
+    Tabs,
+    /// Far-right vertical icon rail + floating bottom canvas tool pill.
+    Rail,
 }
 
-impl LayoutStyle {
+impl InspectorStyle {
     pub fn key(self) -> &'static str {
         match self {
-            Self::Classic => "classic",
-            Self::UnifiedInspector => "unified-top",
-            Self::UnifiedDock => "unified-dock",
-            Self::DualWorkbench => "workbench-dock",
-            Self::WorkbenchTop => "workbench-top",
-            Self::StudioRail => "studio-rail",
+            Self::Accordion => "accordion",
+            Self::Tabs => "tabs",
+            Self::Rail => "rail",
         }
     }
 
     pub fn from_name(name: &str) -> Self {
         match name.trim().to_ascii_lowercase().as_str() {
-            "unified" | "unified-inspector" | "unified-top" | "accordion" | "1" | "1a" => Self::UnifiedInspector,
-            "unified-dock" | "1b" => Self::UnifiedDock,
-            "dual" | "dual-workbench" | "workbench" | "workbench-dock" | "2" | "2b" => Self::DualWorkbench,
-            "workbench-top" | "2a" => Self::WorkbenchTop,
-            "studio" | "studio-rail" | "3" => Self::StudioRail,
-            _ => Self::Classic,
+            "tabs" | "workbench" | "dual" | "dual-workbench" | "workbench-dock" | "workbench-top" | "2" => Self::Tabs,
+            "rail" | "studio" | "studio-rail" | "3" => Self::Rail,
+            _ => Self::Accordion,
         }
     }
 
-    /// Explicit CLI flag (`--layout=...`) or `SHINSCAN_LAYOUT` env override, if set.
+    /// Explicit CLI flag (`--inspector=...` or legacy `--layout=...`) or env override.
     pub fn from_env_override() -> Option<Self> {
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
-            if let Some(v) = arg.strip_prefix("--layout=") {
+            if let Some(v) = arg.strip_prefix("--inspector=").or_else(|| arg.strip_prefix("--layout=")) {
                 return Some(Self::from_name(v));
             }
-            if arg == "--layout" {
+            if arg == "--inspector" || arg == "--layout" {
                 if let Some(v) = args.next() {
                     return Some(Self::from_name(&v));
                 }
             }
         }
-        if let Ok(v) = std::env::var("SHINSCAN_LAYOUT") {
+        if let Ok(v) = std::env::var("SHINSCAN_INSPECTOR").or_else(|_| std::env::var("SHINSCAN_LAYOUT")) {
             return Some(Self::from_name(&v));
         }
         None
     }
 
     pub fn from_env() -> Self {
-        if let Some(l) = Self::from_env_override() {
-            return l;
-        }
-        if let Some(v) = option_env!("SHINSCAN_DEFAULT_LAYOUT") {
-            return Self::from_name(v);
-        }
-        Self::Classic
+        Self::from_env_override().unwrap_or(Self::Accordion)
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapturePlacement {
+    /// Scanner picker + Scan in the top bar; full-height vertical Pages strip on the left.
+    TopBar,
+    /// Collapsible left Input & Capture dock above Pages; sticky Export footer on the right.
+    LeftDock,
+}
+
+impl CapturePlacement {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::TopBar => "top",
+            Self::LeftDock => "dock",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Self {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "dock" | "left" | "left-dock" | "unified-dock" | "workbench-dock" | "dual-workbench" => Self::LeftDock,
+            _ => Self::TopBar,
+        }
+    }
+
+    /// Explicit CLI flag (`--capture=...` or legacy `--layout=...-dock`) or env override.
+    pub fn from_env_override() -> Option<Self> {
+        let mut args = std::env::args().skip(1);
+        while let Some(arg) = args.next() {
+            if let Some(v) = arg.strip_prefix("--capture=") {
+                return Some(Self::from_name(v));
+            }
+            if arg == "--capture" {
+                if let Some(v) = args.next() {
+                    return Some(Self::from_name(&v));
+                }
+            }
+            if let Some(v) = arg.strip_prefix("--layout=") {
+                if v.contains("dock") || v == "dual-workbench" {
+                    return Some(Self::LeftDock);
+                }
+                if v.contains("top") || v == "studio-rail" {
+                    return Some(Self::TopBar);
+                }
+            }
+        }
+        if let Ok(v) = std::env::var("SHINSCAN_CAPTURE") {
+            return Some(Self::from_name(&v));
+        }
+        if let Ok(v) = std::env::var("SHINSCAN_LAYOUT") {
+            if v.contains("dock") || v == "dual-workbench" {
+                return Some(Self::LeftDock);
+            }
+            if v.contains("top") || v == "studio-rail" {
+                return Some(Self::TopBar);
+            }
+        }
+        None
+    }
+
+    pub fn from_env() -> Self {
+        Self::from_env_override().unwrap_or(Self::TopBar)
+    }
+}
+
+/// Builds the single unified ShinScan desktop shell from `s.inspector_style` and `s.capture_place`.
 pub(crate) fn build(
     s: &State,
     k: &Kit,
@@ -92,27 +137,109 @@ pub(crate) fn build(
     recipe_w: f32,
     short: bool,
 ) -> El {
-    match s.layout_style {
-        LayoutStyle::Classic => unreachable!("Classic layout is rendered by ui::view"),
-        LayoutStyle::UnifiedInspector => unified_top(s, k, layer, width, height, dark, recipe_w, short),
-        LayoutStyle::UnifiedDock => unified_dock(s, k, layer, width, height, dark, recipe_w, short),
-        LayoutStyle::DualWorkbench => workbench_dock(s, k, layer, width, height, dark, recipe_w, short),
-        LayoutStyle::WorkbenchTop => workbench_top(s, k, layer, width, height, dark, recipe_w, short),
-        LayoutStyle::StudioRail => studio_rail(s, k, layer, width, height, dark, recipe_w, short),
+    let is_dock = s.capture_place == CapturePlacement::LeftDock;
+    let is_rail = s.inspector_style == InspectorStyle::Rail;
+    let rail_w = if is_rail { sz(64.0) } else { 0.0 };
+    let header_h = sz(if is_dock { 44.0 } else { 48.0 });
+    let body_h = height - header_h - sz(34.0) - 2.0;
+
+    let left_w = if is_dock {
+        sz(260.0).min((width * 0.25).max(210.0))
+    } else {
+        sz(156.0)
+    };
+    let min_insp = if s.inspector_style == InspectorStyle::Accordion { sz(330.0) } else { 260.0 };
+    let insp_w = recipe_w.max(min_insp).min((width - left_w - rail_w - 280.0).max(260.0));
+    let stage_w = (width - left_w - insp_w - rail_w - 10.0).max(260.0);
+
+    // Top bar: TopBar mode puts Scanner + Scan + Export in the header; LeftDock mode keeps
+    // a slim header with centered tools while Scan sits in LeftDock and Export is sticky bottom-right.
+    // Studio Rail floats its canvas tool pill over the bottom of the canvas instead of the header.
+    let header = if is_dock {
+        dock_top_bar(s, k, layer, !is_rail)
+    } else {
+        top_capture_bar(s, k, layer, width, dark, !is_rail)
+    };
+
+    // Left column: either full-height Pages (TopBar) or collapsible Capture + Pages (LeftDock).
+    let left_col = if is_dock {
+        left_capture_dock(s, k, layer, dark, left_w, stage_w, body_h)
+    } else {
+        pages_panel(s, k, Some(left_w), stage_w, body_h)
+    };
+
+    // Center canvas stage (+ floating tool pill when in Rail style).
+    let mut center = col().grow(1.0).h_full().min_w(0.0).child(canvas_stage(s, k, dark, stage_w));
+    if is_rail {
+        let floating_hud = row()
+            .pin(None, None, None, Some(14.0))
+            .w_full()
+            .justify_center()
+            .child(
+                row()
+                    .gap(6.0)
+                    .px(8.0)
+                    .py(5.0)
+                    .center_y()
+                    .radius(12.0)
+                    .fill(k.c.bg_base.alpha(0.95))
+                    .border(1.0, k.c.border_base)
+                    .child(tool_strip(s, k)),
+            );
+        center = center.child(floating_hud);
     }
+
+    // Right inspector: Accordion, Tabs, or Rail drawer (+ sticky Export when LeftDock).
+    let right_col = match s.inspector_style {
+        InspectorStyle::Accordion => unified_accordion_panel(s, k, layer, insp_w, short, !is_dock, is_dock),
+        InspectorStyle::Tabs => tabs_inspector_panel(s, k, layer, dark, insp_w, short, !is_dock, is_dock),
+        InspectorStyle::Rail => {
+            let mut panel = col()
+                .w(insp_w)
+                .h_full()
+                .min_h(0.0)
+                .child(col().w_full().grow(1.0).min_h(0.0).child(recipe_panel(s, k, layer, insp_w, short)));
+            if is_dock {
+                panel = panel.child(sticky_export_footer(s, k));
+            }
+            panel
+        }
+    };
+
+    let mut content = row()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(left_col)
+        .child(col().w(1.0).h_full().fill(k.c.border_muted))
+        .child(center)
+        .child(grip(k, "recipe-grip", "Resize inspector", false, insp_w))
+        .child(right_col);
+
+    if is_rail {
+        content = content
+            .child(col().w(1.0).h_full().fill(k.c.border_muted))
+            .child(vertical_icon_rail(s, k, dark, rail_w, !is_dock));
+    }
+
+    col()
+        .w_full()
+        .h_full()
+        .fill(k.c.page)
+        .child(header)
+        .child(col().w_full().h(1.0).fill(k.c.border_muted))
+        .child(content)
+        .child(status_bar(s, k, layer, width))
 }
 
 // ---------------------------------------------------------------------------------------------
-// Shared building blocks with disciplined visual hierarchy:
-//   - Scan: crisp blue accent (acquire action — distinct from white Export finish button)
-//   - Open files: quiet icon button (Ctrl+O) beside Scan or in the Pages header
-//   - Canvas tools: unified strip (Move, Brush, Redact, Crop | Bounds, Compare)
-//   - Settings (⚙): single consolidated configuration home
+// Building blocks
 // ---------------------------------------------------------------------------------------------
 
 fn scan_accent_button(s: &State, k: &Kit, dark: bool, full_width: bool) -> El {
-    let busy = !matches!(s.busy, Busy::Idle);
+    let connecting = matches!(s.busy, Busy::Discovering | Busy::Opening) && s.caps.is_none();
     let scanning = matches!(s.busy, Busy::Scanning { .. });
+    let busy = !matches!(s.busy, Busy::Idle);
     let disabled = !scanning && (busy || s.caps.is_none());
     let accent = rune::color::hex(if dark { "#2563eb" } else { "#1d4ed8" }).unwrap();
     let accent_hover = rune::color::hex(if dark { "#3b82f6" } else { "#2563eb" }).unwrap();
@@ -126,10 +253,17 @@ fn scan_accent_button(s: &State, k: &Kit, dark: bool, full_width: bool) -> El {
     };
     let label_txt = if scanning {
         "Stop"
+    } else if connecting {
+        "Connecting…"
     } else if full_width {
         "Scan page"
     } else {
         "Scan"
+    };
+    let leading = if connecting {
+        rune_kit::Loader::new().size(sz(14.0)).essential(true).build(k)
+    } else {
+        rune::icon(&icons::SCAN, sz(15.0)).color(if disabled { k.c.text_muted } else { rune::Color::WHITE })
     };
     let mut b = row()
         .key("primary-scan")
@@ -140,7 +274,7 @@ fn scan_accent_button(s: &State, k: &Kit, dark: bool, full_width: bool) -> El {
         .radius(8.0)
         .fill(fill)
         .hover_fill(if scanning { cancel_red } else if disabled { fill } else { accent_hover })
-        .opacity(if disabled { 0.45 } else { 1.0 })
+        .opacity(if disabled && !connecting { 0.45 } else { 1.0 })
         .focusable(!disabled)
         .role("button")
         .label(label_txt)
@@ -152,7 +286,7 @@ fn scan_accent_button(s: &State, k: &Kit, dark: bool, full_width: bool) -> El {
                 start_scan(s, false);
             }
         })
-        .child(rune::icon(&icons::SCAN, sz(15.0)).color(if disabled { k.c.text_muted } else { rune::Color::WHITE }))
+        .child(leading)
         .child(text(label_txt).font(k.ty.text_small_medium).color(if disabled { k.c.text_muted } else { rune::Color::WHITE }));
     if full_width {
         b = b.w_full();
@@ -175,16 +309,8 @@ fn page_badge(s: &State) -> String {
     format!("Page {idx} of {} · {kind} · {paper}", s.pages.len().max(1))
 }
 
-/// Option A top command bar: Scanner + blue Scan + quiet Open on the left,
-/// optional centered Canvas Tool Strip (Move/Brush/Redact/Crop | Bounds/Compare),
-/// and Export + Settings on the right.
-fn top_capture_bar(
-    s: &State,
-    k: &Kit,
-    layer: &mut Vec<El>,
-    dark: bool,
-    show_tools: bool,
-) -> El {
+fn top_capture_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, dark: bool, show_tools: bool) -> El {
+    let picker_w = if width < sz(800.0) { sz(140.0) } else { sz(210.0) };
     let mut bar = row()
         .key("top-header")
         .w_full()
@@ -194,7 +320,7 @@ fn top_capture_bar(
         .center_y()
         .fill(k.c.bg_base)
         .child(el().pixels(&logo()).w(sz(24.0)).h(sz(24.0)))
-        .child(col().w(sz(210.0)).child(scanner_picker(s, k, layer)))
+        .child(col().w(picker_w).child(scanner_picker(s, k, layer)))
         .child(scan_accent_button(s, k, dark, false));
     if show_tools {
         bar = bar.child(col().grow(1.0).center().child(tool_strip(s, k)));
@@ -204,10 +330,8 @@ fn top_capture_bar(
     bar.child(export_button(s, k)).child(settings_menu(s, k, layer))
 }
 
-/// Option B top bar: calm branding left, centered Canvas Tool Strip, Settings right.
-/// (Scan is anchored inside the left Capture dock; Export is anchored bottom-right.)
-fn dock_top_bar(s: &State, k: &Kit, layer: &mut Vec<El>, subtitle: &'static str) -> El {
-    row()
+fn dock_top_bar(s: &State, k: &Kit, layer: &mut Vec<El>, show_tools: bool) -> El {
+    let mut bar = row()
         .key("top-header")
         .w_full()
         .h(sz(44.0))
@@ -220,15 +344,16 @@ fn dock_top_bar(s: &State, k: &Kit, layer: &mut Vec<El>, subtitle: &'static str)
                 .gap(8.0)
                 .center_y()
                 .child(el().pixels(&logo()).w(sz(24.0)).h(sz(24.0)))
-                .child(text("ShinScan").font(rune::TextStyle::new(sz(14.5), 650.0)).color(k.c.text_base))
-                .child(text(subtitle).font(k.caption()).color(k.c.text_muted)),
-        )
-        .child(col().grow(1.0).center().child(tool_strip(s, k)))
-        .child(settings_menu(s, k, layer))
+                .child(text("ShinScan").font(rune::TextStyle::new(sz(14.5), 650.0)).color(k.c.text_base)),
+        );
+    if show_tools {
+        bar = bar.child(col().grow(1.0).center().child(tool_strip(s, k)));
+    } else {
+        bar = bar.child(col().grow(1.0));
+    }
+    bar.child(settings_menu(s, k, layer))
 }
 
-/// Option B left dock: collapsible Input & Capture (with single blue Scan button,
-/// NO competing Open files button) + vertical Pages stack (which has its own quiet Open icon).
 fn left_capture_dock(
     s: &State,
     k: &Kit,
@@ -279,7 +404,6 @@ fn left_capture_dock(
     dock.child(col().w_full().grow(1.0).min_h(0.0).child(pages_panel(s, k, Some(left_w), stage_w, body_h * 0.46)))
 }
 
-/// Sticky bottom Export footer used by Option B (Dock) layouts.
 fn sticky_export_footer(s: &State, k: &Kit) -> El {
     col()
         .w_full()
@@ -296,7 +420,7 @@ fn sticky_export_footer(s: &State, k: &Kit) -> El {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Unified Accordion Inspector shared by 1A (Top Capture) and 1B (Left Dock)
+// Inspector styles: Accordion, Tabs, and Vertical Icon Rail
 // ---------------------------------------------------------------------------------------------
 
 fn accordion_section(
@@ -352,12 +476,10 @@ fn unified_accordion_panel(
     let p = doc::shown(s);
     let id_sum = p.map_or("—".into(), |p| p.kind.title().to_owned());
     let crop_sum = p.map_or("—".into(), |p| {
-        let o = p.effective_opts();
-        if o.crop { "Auto-crop".into() } else { "Full glass".into() }
+        if p.effective_opts().crop { "Auto-crop".into() } else { "Full glass".into() }
     });
     let clean_sum = p.map_or("—".into(), |p| {
-        let o = p.effective_opts();
-        if o.clean { "Paper clean".into() } else { "Raw".into() }
+        if p.effective_opts().clean { "Paper clean".into() } else { "Raw".into() }
     });
     let light_sum = p.map_or("—".into(), |p| {
         if p.tone.levels.is_identity() && p.tone.exposure.abs() < 0.05 { "Default".into() } else { "Adjusted".into() }
@@ -376,9 +498,23 @@ fn unified_accordion_panel(
 
     let mut sections = col().w_full().gap(10.0);
     if p.is_none() {
-        sections = sections
-            .child(label(k, "Capture settings"))
-            .child(scan_body(s, k, layer));
+        if include_capture_drawer {
+            sections = sections
+                .child(label(k, "Capture settings"))
+                .child(scan_body(s, k, layer));
+        } else {
+            sections = sections.child(
+                col()
+                    .w_full()
+                    .padding(12.0)
+                    .gap(6.0)
+                    .radius(8.0)
+                    .fill(k.c.bg_deep)
+                    .border(1.0, k.c.border_muted)
+                    .child(text("No page yet").font(k.ty.ui_medium).color(k.c.text_base))
+                    .child(text("Scan a page from the left panel or drop images and PDFs onto the canvas to inspect and adjust them here.").font(k.caption()).color(k.c.text_muted).wrap().w_full()),
+            );
+        }
     } else {
         sections = sections
             .child(accordion_section(k, 0, ws::IDENTIFY, "Identify", id_sum, s.accordion[0], panel_body(s, k, layer, ws::IDENTIFY, insp_w, short)))
@@ -441,224 +577,42 @@ fn unified_accordion_panel(
     inspector
 }
 
-// =============================================================================================
-// 1A. Unified Inspector · Top Capture (Option A)
-// Top capture bar + centered tool strip + full-height left Pages + Unified Accordion right.
-// =============================================================================================
-
-fn unified_top(
+fn tabs_inspector_panel(
     s: &State,
     k: &Kit,
     layer: &mut Vec<El>,
-    width: f32,
-    height: f32,
     dark: bool,
-    recipe_w: f32,
+    right_w: f32,
     short: bool,
+    include_capture_tab: bool,
+    sticky_export: bool,
 ) -> El {
-    let left_w = sz(156.0);
-    let insp_w = recipe_w.max(sz(340.0)).min((width - left_w - 280.0).max(270.0));
-    let stage_w = (width - left_w - insp_w - 8.0).max(260.0);
-    let body_h = height - sz(48.0 + 34.0) - 2.0;
-
-    let top = top_capture_bar(s, k, layer, dark, true);
-    let center = col().grow(1.0).h_full().min_w(0.0).child(canvas_stage(s, k, dark, stage_w, false));
-    let inspector = unified_accordion_panel(s, k, layer, insp_w, short, true, false);
-
-    col()
-        .w_full()
-        .h_full()
-        .fill(k.c.page)
-        .child(top)
-        .child(col().w_full().h(1.0).fill(k.c.border_muted))
-        .child(
-            row()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .child(pages_panel(s, k, Some(left_w), stage_w, body_h))
-                .child(col().w(1.0).h_full().fill(k.c.border_muted))
-                .child(center)
-                .child(grip(k, "recipe-grip", "Resize inspector", false, insp_w))
-                .child(inspector),
-        )
-        .child(status_bar(s, k, layer, width))
-}
-
-// =============================================================================================
-// 1B. Unified Inspector · Left Capture Dock (Option B)
-// Left Input & Capture + Pages dock, centered tool strip, Unified Accordion + sticky Export right.
-// =============================================================================================
-
-fn unified_dock(
-    s: &State,
-    k: &Kit,
-    layer: &mut Vec<El>,
-    width: f32,
-    height: f32,
-    dark: bool,
-    recipe_w: f32,
-    short: bool,
-) -> El {
-    let left_w = sz(260.0).min((width * 0.25).max(210.0));
-    let insp_w = recipe_w.max(sz(330.0)).min((width - left_w - 290.0).max(260.0));
-    let stage_w = (width - left_w - insp_w - 10.0).max(260.0);
-    let body_h = height - sz(44.0 + 34.0) - 2.0;
-
-    let top = dock_top_bar(s, k, layer, "Unified");
-    let left = left_capture_dock(s, k, layer, dark, left_w, stage_w, body_h);
-    let center = col().grow(1.0).h_full().min_w(0.0).child(canvas_stage(s, k, dark, stage_w, false));
-    let inspector = unified_accordion_panel(s, k, layer, insp_w, short, false, true);
-
-    col()
-        .w_full()
-        .h_full()
-        .fill(k.c.page)
-        .child(top)
-        .child(col().w_full().h(1.0).fill(k.c.border_muted))
-        .child(
-            row()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .child(left)
-                .child(col().w(1.0).h_full().fill(k.c.border_muted))
-                .child(center)
-                .child(grip(k, "recipe-grip", "Resize inspector", false, insp_w))
-                .child(inspector),
-        )
-        .child(status_bar(s, k, layer, width))
-}
-
-// =============================================================================================
-// 2B. Dual Workbench · Left Capture Dock (Option B)
-// Left Input & Capture + Pages dock, centered tool strip, 5-tab right Inspector + sticky Export.
-// =============================================================================================
-
-fn workbench_dock(
-    s: &State,
-    k: &Kit,
-    layer: &mut Vec<El>,
-    width: f32,
-    height: f32,
-    dark: bool,
-    recipe_w: f32,
-    short: bool,
-) -> El {
-    let left_w = sz(260.0).min((width * 0.25).max(210.0));
-    let right_w = recipe_w.min((width - left_w - 290.0).max(260.0));
-    let stage_w = (width - left_w - right_w - 10.0).max(260.0);
-    let body_h = height - sz(44.0 + 34.0) - 2.0;
-
-    let top = dock_top_bar(s, k, layer, "Workbench");
-    let left = left_capture_dock(s, k, layer, dark, left_w, stage_w, body_h);
-    let center = col().grow(1.0).h_full().min_w(0.0).child(canvas_stage(s, k, dark, stage_w, false));
-
-    let edit_tab = if s.panel_tab == ws::SCAN { ws::IDENTIFY } else { ws::index(s.panel_tab) };
-    let edit_tabs: [(usize, &'static str); 5] = [
-        (ws::IDENTIFY, "ID"),
-        (ws::CROP, "Crop"),
-        (ws::CLEAN, "Clean"),
-        (ws::LIGHT, "Color"),
-        (ws::LAYOUT, "Layout"),
-    ];
-    let accent = rune::color::hex(if dark { "#3b82f6" } else { "#2563eb" }).unwrap();
-    let mut tab_row = row().w_full().gap(3.0).padding(4.0).radius(9.0).fill(k.c.bg_deep).border(1.0, k.c.border_muted);
-    for (idx, short_name) in edit_tabs {
-        let on = edit_tab == idx;
-        tab_row = tab_row.child(
-            row()
-                .key(ws::get(idx).key)
-                .w(0.0)
-                .grow(1.0)
-                .h(sz(28.0))
-                .center()
-                .radius(6.0)
-                .fill(if on { accent } else { rune::Color::TRANSPARENT })
-                .hover_fill(if on { accent } else { k.c.surface_raised })
-                .focusable(true)
-                .role("tab")
-                .checked(on)
-                .label(ws::get(idx).name)
-                .on_press(move |s: &mut State| select_workspace(s, idx))
-                .child(text(short_name).font(k.ty.text_xsmall_medium).color(if on { rune::Color::WHITE } else { k.c.text_muted })),
-        );
-    }
-    let w_info = ws::get(edit_tab);
-    let right_dock = col()
-        .key("recipe-panel")
-        .w(right_w)
-        .h_full()
-        .min_h(0.0)
-        .fill(k.c.bg_base)
-        .child(col().w_full().px(14.0).pt(12.0).gap(8.0).child(tab_row).child(text(w_info.name).font(rune::TextStyle::new(sz(15.5), 620.0)).color(k.c.text_base)))
-        .child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .px(16.0)
-                .py(12.0)
-                .scroll(ScrollSpec::default())
-                .child(panel_body(s, k, layer, edit_tab, right_w, short)),
-        )
-        .child(sticky_export_footer(s, k));
-
-    col()
-        .w_full()
-        .h_full()
-        .fill(k.c.page)
-        .child(top)
-        .child(col().w_full().h(1.0).fill(k.c.border_muted))
-        .child(
-            row()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .child(left)
-                .child(col().w(1.0).h_full().fill(k.c.border_muted))
-                .child(center)
-                .child(grip(k, "recipe-grip", "Resize inspector", false, right_w))
-                .child(right_dock),
-        )
-        .child(status_bar(s, k, layer, width))
-}
-
-// =============================================================================================
-// 2A. Dual Workbench · Top Capture (Option A)
-// Top capture bar + centered tool strip + full-height left Pages + compact 6-tab right Inspector.
-// =============================================================================================
-
-fn workbench_top(
-    s: &State,
-    k: &Kit,
-    layer: &mut Vec<El>,
-    width: f32,
-    height: f32,
-    dark: bool,
-    recipe_w: f32,
-    short: bool,
-) -> El {
-    let left_w = sz(156.0);
-    let right_w = recipe_w.min((width - left_w - 280.0).max(270.0));
-    let stage_w = (width - left_w - right_w - 8.0).max(260.0);
-    let body_h = height - sz(48.0 + 34.0) - 2.0;
-
-    let top = top_capture_bar(s, k, layer, dark, true);
-    let center = col().grow(1.0).h_full().min_w(0.0).child(canvas_stage(s, k, dark, stage_w, false));
-
-    let cur = ws::index(s.panel_tab);
-    let tabs: [(usize, &'static str); 6] = [
-        (ws::SCAN, "Cap"),
-        (ws::IDENTIFY, "ID"),
-        (ws::CROP, "Crop"),
-        (ws::CLEAN, "Clean"),
-        (ws::LIGHT, "Color"),
-        (ws::LAYOUT, "Layout"),
-    ];
+    let cur = if !include_capture_tab && s.panel_tab == ws::SCAN {
+        ws::IDENTIFY
+    } else {
+        ws::index(s.panel_tab)
+    };
+    let tabs: &[(usize, &str)] = if include_capture_tab {
+        &[
+            (ws::SCAN, "Cap"),
+            (ws::IDENTIFY, "ID"),
+            (ws::CROP, "Crop"),
+            (ws::CLEAN, "Clean"),
+            (ws::LIGHT, "Color"),
+            (ws::LAYOUT, "Layout"),
+        ]
+    } else {
+        &[
+            (ws::IDENTIFY, "ID"),
+            (ws::CROP, "Crop"),
+            (ws::CLEAN, "Clean"),
+            (ws::LIGHT, "Color"),
+            (ws::LAYOUT, "Layout"),
+        ]
+    };
     let accent = rune::color::hex(if dark { "#3b82f6" } else { "#2563eb" }).unwrap();
     let mut tab_row = row().w_full().gap(2.0).padding(3.0).radius(9.0).fill(k.c.bg_deep).border(1.0, k.c.border_muted);
-    for (idx, short_name) in tabs {
+    for &(idx, short_name) in tabs {
         let on = cur == idx;
         tab_row = tab_row.child(
             row()
@@ -679,7 +633,7 @@ fn workbench_top(
         );
     }
     let w_info = ws::get(cur);
-    let right_dock = col()
+    let mut panel = col()
         .key("recipe-panel")
         .w(right_w)
         .h_full()
@@ -696,74 +650,15 @@ fn workbench_top(
                 .scroll(ScrollSpec::default())
                 .child(panel_body(s, k, layer, cur, right_w, short)),
         );
-
-    col()
-        .w_full()
-        .h_full()
-        .fill(k.c.page)
-        .child(top)
-        .child(col().w_full().h(1.0).fill(k.c.border_muted))
-        .child(
-            row()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .child(pages_panel(s, k, Some(left_w), stage_w, body_h))
-                .child(col().w(1.0).h_full().fill(k.c.border_muted))
-                .child(center)
-                .child(grip(k, "recipe-grip", "Resize inspector", false, right_w))
-                .child(right_dock),
-        )
-        .child(status_bar(s, k, layer, width))
+    if sticky_export {
+        panel = panel.child(sticky_export_footer(s, k));
+    }
+    panel
 }
 
-// =============================================================================================
-// 3. Studio Rail (Option A + Floating Bottom Canvas Pill + Far-Right Vertical Icon Rail)
-// =============================================================================================
-
-fn studio_rail(
-    s: &State,
-    k: &Kit,
-    layer: &mut Vec<El>,
-    width: f32,
-    height: f32,
-    dark: bool,
-    recipe_w: f32,
-    short: bool,
-) -> El {
-    let rail_w = sz(64.0);
-    let left_w = sz(156.0);
-    let insp_w = recipe_w.min((width - rail_w - left_w - 280.0).max(260.0));
-    let stage_w = (width - rail_w - left_w - insp_w - 8.0).max(260.0);
-    let body_h = height - sz(48.0 + 34.0) - 2.0;
+fn vertical_icon_rail(s: &State, k: &Kit, dark: bool, rail_w: f32, include_scan: bool) -> El {
     let accent = rune::color::hex(if dark { "#3b82f6" } else { "#2563eb" }).unwrap();
-
-    let header = top_capture_bar(s, k, layer, dark, false);
-
-    let floating_hud = row()
-        .pin(None, None, None, Some(14.0))
-        .w_full()
-        .justify_center()
-        .child(
-            row()
-                .gap(6.0)
-                .px(8.0)
-                .py(5.0)
-                .center_y()
-                .radius(12.0)
-                .fill(k.c.bg_base.alpha(0.95))
-                .border(1.0, k.c.border_base)
-                .child(tool_strip(s, k)),
-        );
-
-    let center = col()
-        .grow(1.0)
-        .h_full()
-        .min_w(0.0)
-        .child(canvas_stage(s, k, dark, stage_w, false))
-        .child(floating_hud);
-
-    let rail_items: [(usize, &'static str, &'static rune::Icon); 6] = [
+    let all: [(usize, &'static str, &'static rune::Icon); 6] = [
         (ws::SCAN, "Scan", &icons::SCAN),
         (ws::IDENTIFY, "Identify", &glyphs::FILE),
         (ws::CROP, "Crop", &icons::CROP),
@@ -771,7 +666,8 @@ fn studio_rail(
         (ws::LIGHT, "Color", &icons::SUN),
         (ws::LAYOUT, "Layout", &icons::RECTANGLE),
     ];
-    let cur = ws::index(s.panel_tab);
+    let items: &[_] = if include_scan { &all } else { &all[1..] };
+    let cur = if !include_scan && s.panel_tab == ws::SCAN { ws::IDENTIFY } else { ws::index(s.panel_tab) };
     let mut vrail = col()
         .w(rail_w)
         .h_full()
@@ -781,46 +677,27 @@ fn studio_rail(
         .fill(k.c.bg_deep)
         .role("tablist")
         .label("Workspaces");
-    for (idx, name, ic) in rail_items {
+    for &(idx, name, ic) in items {
         let on = cur == idx;
-        let btn = col()
-            .key(ws::get(idx).key)
-            .w_full()
-            .py(9.0)
-            .gap(4.0)
-            .center()
-            .radius(9.0)
-            .fill(if on { accent.alpha(0.18) } else { rune::Color::TRANSPARENT })
-            .border(1.0, if on { accent.alpha(0.7) } else { rune::Color::TRANSPARENT })
-            .hover_fill(if on { accent.alpha(0.22) } else { k.c.surface_raised })
-            .focusable(true)
-            .role("tab")
-            .checked(on)
-            .label(name)
-            .on_press(move |s: &mut State| select_workspace(s, idx))
-            .child(rune::icon(ic, sz(16.0)).color(if on { accent } else { k.c.text_muted }))
-            .child(text(name).font(k.ty.text_xsmall_medium).color(if on { k.c.text_base } else { k.c.text_muted }));
-        vrail = vrail.child(btn);
+        vrail = vrail.child(
+            col()
+                .key(ws::get(idx).key)
+                .w_full()
+                .py(9.0)
+                .gap(4.0)
+                .center()
+                .radius(9.0)
+                .fill(if on { accent.alpha(0.18) } else { rune::Color::TRANSPARENT })
+                .border(1.0, if on { accent.alpha(0.7) } else { rune::Color::TRANSPARENT })
+                .hover_fill(if on { accent.alpha(0.22) } else { k.c.surface_raised })
+                .focusable(true)
+                .role("tab")
+                .checked(on)
+                .label(name)
+                .on_press(move |s: &mut State| select_workspace(s, idx))
+                .child(rune::icon(ic, sz(16.0)).color(if on { accent } else { k.c.text_muted }))
+                .child(text(name).font(k.ty.text_xsmall_medium).color(if on { k.c.text_base } else { k.c.text_muted })),
+        );
     }
-
-    let content = row()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .child(pages_panel(s, k, Some(left_w), stage_w, body_h))
-        .child(col().w(1.0).h_full().fill(k.c.border_muted))
-        .child(center)
-        .child(grip(k, "recipe-grip", "Resize inspector", false, insp_w))
-        .child(recipe_panel(s, k, layer, insp_w, short))
-        .child(col().w(1.0).h_full().fill(k.c.border_muted))
-        .child(vrail);
-
-    col()
-        .w_full()
-        .h_full()
-        .fill(k.c.page)
-        .child(header)
-        .child(col().w_full().h(1.0).fill(k.c.border_muted))
-        .child(content)
-        .child(status_bar(s, k, layer, width))
+    vrail
 }
