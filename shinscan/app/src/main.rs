@@ -408,6 +408,7 @@ fn demo_live(s: &mut State) {
     s.busy = Busy::Scanning { preview: false, fraction: Some(0.6) };
     s.live_tone = s.shown_tone();
     s.live_size = Some(v.size());
+    s.embed_sheet = None;
     s.image = Some(Arc::new(v.snapshot()));
     s.image_rev += 1;
     s.view = View::default();
@@ -699,6 +700,11 @@ impl State {
             doc::shown(self).map_or_else(Tone::default, |p| p.tone)
         }
     }
+
+    /// Active embed-on-sheet layout for the shown page; always `None` while a live scan streams.
+    pub(crate) fn active_embed_sheet(&self) -> Option<EmbedSheetPx> {
+        if self.live_size.is_some() { None } else { self.embed_sheet }
+    }
 }
 
 pub(crate) fn tone_for(source: Option<Source>) -> Tone {
@@ -824,8 +830,11 @@ fn handle(s: &mut State, e: Event) {
             if !matches!(s.busy, Busy::Scanning { .. }) {
                 return;
             }
-            if s.live_size != Some(full) {
+            if s.live_size != Some(full) || s.embed_sheet.is_some() {
                 s.live_size = Some(full);
+                // Clear any previous page's Embed-on-sheet geometry so the streaming scan
+                // fits the full canvas instead of rendering inside the previous item's box.
+                s.embed_sheet = None;
                 s.view = View::default(); // fit the whole page, not the rows so far
             }
             s.image = Some(image);
@@ -854,12 +863,20 @@ fn handle(s: &mut State, e: Event) {
                             }
                         }
                     }
-                    let Some(req) = s.caps.as_ref().and_then(|c| if preview { options::preview_request(&s.panel, c) } else { scan_request(s, c) }) else { return };
+                    let Some(req) = s.caps.as_ref().and_then(|c| if preview { options::preview_request(&s.panel, c) } else { scan_request(s, c) }) else {
+                        if s.live_size.take().is_some() {
+                            doc::refresh_image(s, true);
+                        }
+                        return;
+                    };
                     let mut failover = String::new();
                     for (route, e) in &out.failovers {
                         failover.push_str(&format!(" · {} failed ({}), used {}", route.transport.label(), e.message, out.route.transport.label()));
                     }
                     if out.pages.is_empty() {
+                        if s.live_size.take().is_some() {
+                            doc::refresh_image(s, true);
+                        }
                         s.status = "The scanner sent no pages (is the feeder empty?).".into();
                         return;
                     }
@@ -944,13 +961,13 @@ fn handle(s: &mut State, e: Event) {
                     p.auto_detected = true;
                     p.opts = kind.recipe_in(p, binder_paper);
                     doc::render(s, id);
-                    if shown_id == Some(id) {
+                    if shown_id == Some(id) && s.live_size.is_none() {
                         doc::refresh_image(s, true);
                     }
                     return;
                 }
             }
-            if shown_id == Some(id) {
+            if shown_id == Some(id) && s.live_size.is_none() {
                 if let Some((_, rect)) = s.pending_crop_edit.filter(|(pid, _)| *pid == id) {
                     s.pending_crop_edit = None;
                     doc::refresh_image(s, true);
@@ -1110,5 +1127,78 @@ fn main() {
     })
     .compositor(host)
     .run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shinscan_devices::{ColorMode, Error, ErrorKind, ScanRequest, Source};
+
+    #[test]
+    fn live_scan_clears_previous_embed_sheet_and_cancel_restores_it() {
+        let mut s = initial_state();
+        let req = ScanRequest {
+            source: Source::Flatbed,
+            resolution: 300,
+            color_mode: ColorMode::Color,
+            bit_depth: 8,
+            area_mm: None,
+        };
+        // Page 1: a 57 × 110 mm payment slip embedded on an A4 sheet.
+        let receipt = Image16 { width: 673, height: 1299, data: vec![65535; 673 * 1299 * 4], srgb: true };
+        let mut page = doc::new_page(&mut s, receipt.clone(), req, String::new());
+        page.opts = Some(shinscan_image::PageOptions {
+            paper: Some((210.0, 297.0)),
+            sheet_mode: shinscan_image::SheetMode::Embed,
+            ..Default::default()
+        });
+        let id = page.id;
+        let rev = page.rev;
+        s.pages.push(page);
+        doc::render_now(&mut s, id);
+        doc::select(&mut s, 0);
+        let initial_embed = s.embed_sheet.expect("receipt on A4 Embed must populate embed_sheet");
+        assert!(initial_embed.offset_px.0 > 100.0 && initial_embed.offset_px.1 > 100.0);
+        s.view = View { center: [1240.0, 1754.0], zoom: 0.24 };
+
+        // Start a second scan and stream its first live strip.
+        s.busy = Busy::Scanning { preview: false, fraction: Some(0.15) };
+        let live_strip = Arc::new(Image16 { width: 1455, height: 300, data: vec![60000; 1455 * 300 * 4], srgb: true });
+        handle(&mut s, Event::Live { image: live_strip.clone(), full: (1455, 2000) });
+
+        assert_eq!(s.live_size, Some((1455, 2000)));
+        assert_eq!(s.embed_sheet, None, "live scan must clear previous page's Embed-on-sheet layout");
+        assert_eq!(s.active_embed_sheet(), None);
+        assert_eq!(s.view, View::default(), "live scan must reset view to fit the full streaming page");
+        assert!(s.image.as_ref().is_some_and(|img| Arc::ptr_eq(img, &live_strip)));
+
+        // A background render completing for Page 1 mid-scan must not clobber the live stream.
+        handle(
+            &mut s,
+            Event::Processed {
+                id,
+                rev,
+                image: Arc::new(receipt.clone()),
+                small: Arc::new(receipt),
+                result: jobs::PageResult::default(),
+            },
+        );
+        assert_eq!(s.live_size, Some((1455, 2000)));
+        assert_eq!(s.embed_sheet, None);
+        assert!(s.image.as_ref().is_some_and(|img| Arc::ptr_eq(img, &live_strip)));
+
+        // Cancelling the scan restores Page 1 and its Embed-on-sheet layout cleanly.
+        handle(
+            &mut s,
+            Event::Scanned {
+                preview: false,
+                result: Err(Error::new(ErrorKind::Cancelled, "cancelled")),
+                secs: 2.0,
+            },
+        );
+        assert_eq!(s.busy, Busy::Idle);
+        assert_eq!(s.live_size, None);
+        assert_eq!(s.embed_sheet, Some(initial_embed), "cancelling scan must restore previous page's embed_sheet");
+    }
 }
 

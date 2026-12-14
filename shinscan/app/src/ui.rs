@@ -682,7 +682,7 @@ fn canvas_rect(s: &State, [x0, y0, x1, y1]: [f32; 4]) -> Option<[f32; 4]> {
     if s.rect_px.0 <= 0.0 || s.rect_px.1 <= 0.0 || s.scale <= 0.0 {
         return None;
     }
-    let extent = match s.embed_sheet {
+    let extent = match s.active_embed_sheet() {
         Some(sh) => (sh.sheet_px.0.max(1.0) as u32, sh.sheet_px.1.max(1.0) as u32),
         None => s.live_size.or_else(|| s.image.as_ref().map(|i| i.size()))?,
     };
@@ -703,7 +703,7 @@ fn embed_backdrop(s: &State) -> Option<El> {
     if s.compare == CompareMode::Flip || s.rect_px.0 <= 0.0 || s.rect_px.1 <= 0.0 || s.scale <= 0.0 {
         return None;
     }
-    let sh = s.embed_sheet?;
+    let sh = s.active_embed_sheet()?;
     let [x, y, w, h] = canvas_rect(s, [0.0, 0.0, sh.sheet_px.0, sh.sheet_px.1])?;
     let (sw, sh_pt) = (s.rect_px.0 / s.scale, s.rect_px.1 / s.scale);
     let (x0, y0) = (x.clamp(0.0, sw), y.clamp(0.0, sh_pt));
@@ -1165,7 +1165,7 @@ pub(crate) fn canvas_stage(s: &State, k: &Kit, dark: bool, stage: f32) -> El {
             (_, true, _) => empty("Ready to scan", "Press Scan (Ctrl+Enter) or drop images and PDFs here."),
             _ => empty("No scanner available", "Connect a scanner or press Ctrl+O to open files."),
         }
-    } else if s.compare == CompareMode::SideBySide {
+    } else if s.compare == CompareMode::SideBySide && s.live_size.is_none() {
         let left_pane = col()
             .key("compare-left")
             .w(0.0)
@@ -1203,7 +1203,7 @@ pub(crate) fn canvas_stage(s: &State, k: &Kit, dark: bool, stage: f32) -> El {
                 .w_full()
                 .grow(1.0),
         );
-        if s.compare == CompareMode::Split {
+        if s.compare == CompareMode::Split && s.live_size.is_none() {
             let slot_w = if s.rect_px.0 > 0.0 && s.scale > 0.0 { s.rect_px.0 / s.scale } else { available.max(100.0) };
             let split_x = (slot_w * s.compare_split).clamp(16.0, (slot_w - 16.0).max(16.0));
             let before_clip = gw::slot(s.gpu_ready, gpu::BEFORE_SLOT, "before", || col().fill(grey))
@@ -1338,7 +1338,7 @@ pub(crate) fn status_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32) ->
         let z = match (s.view.zoom, &s.image) {
             (z, _) if z > 0.0 => z,
             (_, Some(i)) if s.rect_px.0 > 0.0 => {
-                let extent = s.embed_sheet.map_or_else(
+                let extent = s.active_embed_sheet().map_or_else(
                     || s.live_size.unwrap_or(i.size()),
                     |sh| (sh.sheet_px.0.max(1.0) as u32, sh.sheet_px.1.max(1.0) as u32),
                 );

@@ -117,7 +117,7 @@ impl GpuWidget<State, Res> for ImageWidget {
         s.fit_changed |= previous != size;
         let Some(img) = s.image.clone() else { return };
         let rev = s.image_rev;
-        let embed = s.embed_sheet;
+        let embed = s.active_embed_sheet();
         let extent = if let Some(sh) = embed {
             (sh.sheet_px.0.max(1.0) as u32, sh.sheet_px.1.max(1.0) as u32)
         } else {
@@ -212,7 +212,7 @@ impl GpuWidget<State, Res> for BeforeWidget {
         let source = doc::shown(s).map(|p| p.req.source);
         let after_size = s.image.as_ref().map(|i| i.size());
         let after_view = s.view;
-        let embed = s.embed_sheet;
+        let embed = s.active_embed_sheet();
         let full = s.rect_px;
         let is_split = s.compare == crate::page_state::CompareMode::Split && full.0 > 0.0;
         let tone = Tone { srgb_input: img.srgb, ..tone_for(source) };
