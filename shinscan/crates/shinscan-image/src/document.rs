@@ -1043,7 +1043,7 @@ pub fn content_bounds(img: &Image16, dpi: f32) -> Option<[usize; 4]> {
     // Ignore the outer 2 mm (scanner edge, lid shadow) and specks smaller than 4 mm².
     let margin = 2;
     let mut seen = vec![false; w * h];
-    let mut bbox: Option<[usize; 4]> = None;
+    let mut comps: Vec<(usize, [usize; 4])> = Vec::new();
     let mut stack = Vec::new();
     for start in 0..w * h {
         if !ink[start] || seen[start] {
@@ -1069,11 +1069,39 @@ pub fn content_bounds(img: &Image16, dpi: f32) -> Option<[usize; 4]> {
         }
         let inside = b[0] >= margin && b[1] >= margin && b[2] + margin < w && b[3] + margin < h;
         if cells >= 4 && inside {
-            bbox = Some(match bbox {
-                None => b,
-                Some(a) => [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])],
-            });
+            comps.push((cells, b));
         }
+    }
+    if comps.is_empty() {
+        return None;
+    }
+    // Exclude tiny isolated dust/lint crumbs on the empty flatbed glass (<= 12 mm², <= 5×5 mm,
+    // sitting >= 15 mm from any substantial content block) when substantial content (>= 80 mm²)
+    // is present elsewhere on the scan. Real footers/words (> 5 mm wide or > 12 mm²) and marks
+    // on sparse pages are always preserved.
+    let substantial: Vec<[usize; 4]> = comps.iter().filter(|&&(c, _)| c >= 16).map(|&(_, b)| b).collect();
+    let substantial_cells: usize = comps.iter().filter(|&&(c, _)| c >= 16).map(|&(c, _)| c).sum();
+    let box_gap = |a: [usize; 4], b: [usize; 4]| -> usize {
+        let gx = if a[2] < b[0] { b[0] - a[2] } else if b[2] < a[0] { a[0] - b[2] } else { 0 };
+        let gy = if a[3] < b[1] { b[1] - a[3] } else if b[3] < a[1] { a[1] - b[3] } else { 0 };
+        gx.max(gy)
+    };
+    let mut bbox: Option<[usize; 4]> = None;
+    for (cells, b) in comps {
+        let bw = b[2] - b[0] + 1;
+        let bh = b[3] - b[1] + 1;
+        let isolated_speck = substantial_cells >= 80
+            && cells <= 12
+            && bw <= 5
+            && bh <= 5
+            && substantial.iter().all(|&s| box_gap(b, s) >= 15);
+        if isolated_speck {
+            continue;
+        }
+        bbox = Some(match bbox {
+            None => b,
+            Some(a) => [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])],
+        });
     }
     let [x0, y0, x1, y1] = bbox?;
     Some([x0 * cell, y0 * cell, ((x1 + 1) * cell).min(fw), ((y1 + 1) * cell).min(fh)])

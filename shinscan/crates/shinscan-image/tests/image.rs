@@ -721,3 +721,53 @@ fn a4_blend_preserves_light_blue_footer_near_bottom_and_deepens_normal_body_text
         .count();
     assert!(blue_footer_px > 200, "light-blue footer must survive A4 Blend without clipping (found {blue_footer_px} px)");
 }
+
+/// Paired positive + do-no-harm test for dust-speck filtering in `content_bounds`:
+/// an isolated 2×2 mm dust crumb on the flatbed glass must not inflate receipt bounds,
+/// while a real distant printed footer and marks on a sparse page are always preserved.
+#[test]
+fn content_bounds_ignores_isolated_glass_dust_speck_but_keeps_distant_footer_and_sparse_notes() {
+    let dpi = 150.0f32;
+    let ppmm = dpi / 25.4;
+    let (w, h) = ((216.0 * ppmm).round() as usize, (297.0 * ppmm).round() as usize);
+    let make_blank = || si::Image16 { width: w as u32, height: h as u32, data: vec![64500u16; w * h * 4], srgb: true };
+    let paint = |img: &mut si::Image16, x0_mm: f32, y0_mm: f32, x1_mm: f32, y1_mm: f32| {
+        let (x0, y0) = ((x0_mm * ppmm).round() as usize, (y0_mm * ppmm).round() as usize);
+        let (x1, y1) = ((x1_mm * ppmm).round() as usize, (y1_mm * ppmm).round() as usize);
+        for y in y0..y1.min(h) {
+            for x in x0..x1.min(w) {
+                let p = &mut img.data[(y * w + x) * 4..];
+                p[..3].fill(8000);
+                p[3] = 65535;
+            }
+        }
+    };
+
+    // 1. Positive: receipt body (80..128 mm, 70..150 mm) + isolated 2×2 mm dust crumb at (20, 30 mm).
+    let mut receipt_with_dust = make_blank();
+    for row in 0..10 {
+        let y = 72.0 + row as f32 * 7.5;
+        paint(&mut receipt_with_dust, 82.0, y, 126.0, y + 3.0);
+    }
+    paint(&mut receipt_with_dust, 20.0, 30.0, 22.0, 32.0); // isolated 2×2 mm lint crumb
+    let cb = si::content_bounds(&receipt_with_dust, dpi).expect("receipt bounds must be found");
+    let left_mm = cb[0] as f32 / ppmm;
+    let top_mm = cb[1] as f32 / ppmm;
+    assert!(left_mm > 75.0 && top_mm > 65.0, "isolated glass dust crumb must be ignored (got left={left_mm:.1} mm, top={top_mm:.1} mm)");
+
+    // 2. Do-no-harm: A4 body + real distant footer (18×3 mm) 55 mm below body must be kept.
+    let mut with_footer = make_blank();
+    for row in 0..8 {
+        let y = 30.0 + row as f32 * 10.0;
+        paint(&mut with_footer, 25.0, y, 185.0, y + 4.0);
+    }
+    paint(&mut with_footer, 95.0, 260.0, 113.0, 263.0); // distant printed footer
+    let cb_f = si::content_bounds(&with_footer, dpi).expect("document with footer must be found");
+    assert!(cb_f[3] as f32 / ppmm >= 261.0, "real distant footer must be preserved (got bottom={:.1} mm)", cb_f[3] as f32 / ppmm);
+
+    // 3. Do-no-harm: sparse page with only a small 3×3 mm mark must still be kept.
+    let mut sparse = make_blank();
+    paint(&mut sparse, 40.0, 50.0, 43.0, 53.0);
+    let cb_s = si::content_bounds(&sparse, dpi).expect("small mark on sparse page must not be dropped");
+    assert!((cb_s[0] as f32 / ppmm - 40.0).abs() <= 2.0);
+}

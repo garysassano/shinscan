@@ -351,7 +351,7 @@ pub fn fit_scan(img: &Image16, dpi: f32, opts: page::PageOptions) -> (PageFit, b
             if opts.crop && let Some(fit) = fit_outline(img, dpi, profile, opts.straighten, ink, measured) {
                 return (fit, true);
             }
-            if compact && measured.abs() >= 0.05 {
+            if (compact || guided) && measured.abs() >= 0.05 {
                 local_angle = Some(measured);
             }
         }

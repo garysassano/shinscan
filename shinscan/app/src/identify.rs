@@ -1264,4 +1264,85 @@ mod tests {
         assert_eq!(s.pages[1].effective_opts().paper, Some((210.0, 297.0)));
         assert_eq!(s.pages[1].effective_opts().sheet_mode, SheetMode::Blend);
     }
+
+    #[test]
+    fn tilted_receipt_with_isolated_glass_dust_speck_detects_straightens_and_classifies() {
+        // Real-world regression: a +4.4° tilted 57 × 118 mm thermal receipt on a 216 × 297 mm
+        // flatbed lid WITH an isolated 2×2 mm dark lint/dust crumb sitting 55 mm away at (20, 30 mm).
+        // Previously the dust crumb inflated content_bounds past 90 mm, disabling receipt outline
+        // fitting and local skew measurement so the scan misclassified as Text page and stayed tilted.
+        let dpi = 150.0f32;
+        let ppmm = dpi / 25.4;
+        let (w, h) = ((216.0 * ppmm).round() as usize, (297.0 * ppmm).round() as usize);
+        let (cx, cy) = (w as f32 * 0.50, h as f32 * 0.42);
+        let (hw, hh) = (28.5 * ppmm, 59.0 * ppmm);
+        let angle = 4.4f32.to_radians();
+        let (cos, sin) = (angle.cos(), angle.sin());
+        let mut data = vec![0u16; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let dx = x as f32 - cx;
+                let dy = y as f32 - cy;
+                let rx = dx * cos + dy * sin;
+                let ry = -dx * sin + dy * cos;
+                let idx = (y * w + x) * 4;
+                if rx.abs() <= hw && ry.abs() <= hh {
+                    let mut rgb = [62000u16, 62600, 64100];
+                    let local_x = rx + hw;
+                    let local_y = ry + hh;
+                    let margin_x = 5.0 * ppmm;
+                    let margin_y = 10.0 * ppmm;
+                    if local_x >= margin_x
+                        && local_x <= 2.0 * hw - margin_x
+                        && local_y >= margin_y
+                        && local_y <= 2.0 * hh - margin_y
+                    {
+                        let line_pitch = 6.0 * ppmm;
+                        let in_line = (local_y - margin_y) % line_pitch;
+                        let line_idx = ((local_y - margin_y) / line_pitch) as usize;
+                        let char_pitch = 2.4 * ppmm;
+                        let in_char = (local_x - margin_x) % char_pitch;
+                        let char_idx = ((local_x - margin_x) / char_pitch) as usize;
+                        let glyph_h = 2.8 * ppmm;
+                        if in_line < glyph_h && in_char < 1.5 * ppmm && (char_idx + line_idx) % 7 != 0 {
+                            if in_char < 0.45 * ppmm || in_char > 1.05 * ppmm || in_line < 0.45 * ppmm || in_line > glyph_h - 0.45 * ppmm {
+                                rgb = [7500, 7500, 7500];
+                            }
+                        }
+                    }
+                    data[idx..idx + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 65535]);
+                } else {
+                    data[idx..idx + 4].copy_from_slice(&[64600, 64200, 62800, 65535]);
+                }
+            }
+        }
+        // Plant an isolated 2×2 mm dark dust crumb far out on the empty scanner glass at (20, 30 mm).
+        let (dx0, dy0) = ((20.0 * ppmm).round() as usize, (30.0 * ppmm).round() as usize);
+        let (dx1, dy1) = ((22.0 * ppmm).round() as usize, (32.0 * ppmm).round() as usize);
+        for y in dy0..dy1 {
+            for x in dx0..dx1 {
+                let idx = (y * w + x) * 4;
+                data[idx..idx + 4].copy_from_slice(&[9000, 9000, 9000, 65535]);
+            }
+        }
+        let raw = shinscan_image::Image16 { width: w as u32, height: h as u32, data, srgb: true };
+        let probe = shinscan_image::PageOptions {
+            crop: true,
+            straighten: true,
+            profile: ItemProfile::Automatic,
+            ..Default::default()
+        };
+        let (fit, outlined) = shinscan_image::fit_scan(&raw, dpi, probe);
+        assert!(outlined, "receipt outline must be found despite isolated glass dust crumb (fit={fit:?})");
+        assert!((fit.angle_deg - 4.4).abs() < 0.6, "tilted receipt must be straightened to ~4.4° (got {:.2}°)", fit.angle_deg);
+        let [l, t, r, b] = fit.crop;
+        let rect = [
+            l as f32 / raw.width as f32,
+            t as f32 / raw.height as f32,
+            r as f32 / raw.width as f32,
+            b as f32 / raw.height as f32,
+        ];
+        let kind = classify(&raw, dpi, Some(rect), shinscan_image::ink(&raw));
+        assert_eq!(kind, Some(Terminal), "receipt with isolated glass dust must auto-classify as Terminal, got {kind:?}");
+    }
 }
