@@ -122,11 +122,11 @@ pub fn keys(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
         (Key::Command('d'), true) | (Key::Text(_), true) if is_char(e, 'd') => doc::duplicate_selected(s),
         (Key::PageUp, _) => step_page(s, -1),
         (Key::PageDown, _) => step_page(s, 1),
-        (Key::Command('0'), true) | (Key::Text(_), true) if is_char(e, '0') => s.view.zoom = 0.0,
-        (Key::Command('1'), true) | (Key::Text(_), true) if is_char(e, '1') => zoom_to(s, 1.0),
-        (Key::Command('='), true) | (Key::Command('+'), true) => zoom_by(s, 1.25),
-        (Key::Text(_), true) if is_char(e, '=') || is_char(e, '+') => zoom_by(s, 1.25),
-        (Key::Command('-'), true) | (Key::Text(_), true) if is_char(e, '-') => zoom_by(s, 0.8),
+        (Key::Command('0'), true) | (Key::Text(_), true) if is_char(e, '0') => { s.view.zoom = 0.0; tx.instant(); }
+        (Key::Command('1'), true) | (Key::Text(_), true) if is_char(e, '1') => { zoom_to(s, 1.0); tx.instant(); }
+        (Key::Command('='), true) | (Key::Command('+'), true) => { zoom_by(s, 1.25); tx.instant(); }
+        (Key::Text(_), true) if is_char(e, '=') || is_char(e, '+') => { zoom_by(s, 1.25); tx.instant(); }
+        (Key::Command('-'), true) | (Key::Text(_), true) if is_char(e, '-') => { zoom_by(s, 0.8); tx.instant(); }
         (Key::Enter, false) if matches!(s.tool, CanvasTool::Crop(_)) => crate::crop::finish(s, true),
         (Key::Command('z'), true) | (Key::Text(_), true) if is_char(e, 'z') && matches!(s.tool, CanvasTool::Redact(_)) => return crate::redact::undo(s),
         (Key::Command('z'), true) | (Key::Text(_), true) if is_char(e, 'z') => return crate::brush::undo(s),
@@ -718,6 +718,7 @@ fn embed_backdrop(s: &State) -> Option<El> {
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .clip_x()
             .clip_y()
+            .instant_changes()
             .inert()
             .a11y_hidden()
             .child(
@@ -831,6 +832,7 @@ fn detected_bounds_overlay(s: &State, k: &Kit) -> Option<El> {
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .clip_x()
             .clip_y()
+            .instant_changes()
             .child(paint)
             .child(chip.absolute(x.max(6.0), top)),
     )
@@ -886,6 +888,7 @@ fn bounds_overlay(s: &State, k: &Kit) -> Option<El> {
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .clip_x()
         .clip_y()
+        .instant_changes()
         .inert()
         .a11y_hidden();
     if let Some(([sx, sy, _, _], label_text)) = sheet_tag {
@@ -997,19 +1000,19 @@ fn attach_canvas_input(el: El, s: &State) -> El {
         .role("img")
         .label(s.status.clone())
         .focusable(true)
-        .on_key(|s: &mut State, e: &KeyEvent, _: &mut Tx| {
+        .on_key(|s: &mut State, e: &KeyEvent, tx: &mut Tx| {
             let step = 64.0 / s.view.zoom.max(1e-3);
             match &e.key {
-                Key::Left => s.view.center[0] -= step,
-                Key::Right => s.view.center[0] += step,
-                Key::Up => s.view.center[1] -= step,
-                Key::Down => s.view.center[1] += step,
+                Key::Left => { s.view.center[0] -= step; tx.instant(); }
+                Key::Right => { s.view.center[0] += step; tx.instant(); }
+                Key::Up => { s.view.center[1] -= step; tx.instant(); }
+                Key::Down => { s.view.center[1] += step; tx.instant(); }
                 Key::Text(t) if t.as_str() == "\\" => toggle_compare(s),
                 _ => return false,
             }
             true
         })
-        .on_drag(|s: &mut State, d: &mut Drag, _: &mut Tx| {
+        .on_drag(|s: &mut State, d: &mut Drag, tx: &mut Tx| {
             match &s.tool {
                 CanvasTool::Crop(_) => return crate::crop::drag(s, d),
                 CanvasTool::Brush(_) => return crate::brush::drag(s, d),
@@ -1024,7 +1027,7 @@ fn attach_canvas_input(el: El, s: &State) -> El {
                 CanvasTool::Move => {}
             }
             match d.phase {
-                Phase::Down if d.clicks == 2 => s.view.zoom = 0.0,
+                Phase::Down if d.clicks == 2 => { s.view.zoom = 0.0; tx.instant(); }
                 Phase::Down => s.drag_center = s.view.center,
                 Phase::Move => {
                     s.view.center = [s.drag_center[0] - d.dx * s.scale / s.view.zoom, s.drag_center[1] - d.dy * s.scale / s.view.zoom];
@@ -1032,9 +1035,12 @@ fn attach_canvas_input(el: El, s: &State) -> El {
                 _ => {}
             }
         })
-        .on_wheel(|s: &mut State, e: WheelEvent, _: &mut Tx| {
+        .on_wheel(|s: &mut State, e: WheelEvent, tx: &mut Tx| {
             let p = [e.x * s.scale, e.y * s.scale];
             s.view.zoom_at(p, s.rect_px, (e.dy * 0.004).exp());
+            // Keep image-space overlays (white sheet, red PDF bounds, crop/tool overlays)
+            // locked frame-for-frame to the GPU shader view with zero layout-spring lag.
+            tx.instant();
             true
         });
     if !matches!(s.tool, CanvasTool::Move) {
@@ -1283,7 +1289,7 @@ pub(crate) fn canvas_stage(s: &State, k: &Kit, dark: bool, stage: f32) -> El {
         .grow(1.0)
         .min_h(0.0)
         .fill(grey)
-        .child(col().key("canvas-slot").grow(1.0).h_full().min_w(0.0).padding(16.0).child(area))
+        .child(col().key("canvas-slot").grow(1.0).h_full().min_w(0.0).padding(16.0).instant_changes().child(area))
 }
 
 /// Inspector resize grip (double-click resets to the default width).
@@ -1342,10 +1348,10 @@ pub(crate) fn status_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32) ->
         };
         let pct = if z > 0.0 { format!("{:.0}%", z * 100.0) } else { "–".into() };
         zoom = zoom
-            .child(IconButton::new(&glyphs::MINUS).label("Zoom out").shortcut("Ctrl+-").on_press(|s: &mut State| zoom_by(s, 0.8)).build(k).key("zoom-out"))
+            .child(IconButton::new(&glyphs::MINUS).label("Zoom out").shortcut("Ctrl+-").on_press(|s: &mut State, tx: &mut Tx| { zoom_by(s, 0.8); tx.instant(); }).build(k).key("zoom-out"))
             .child(text(pct).font(k.ty.text_small).color(k.c.text_base).w(sz(44.0)).align(rune::Align::Center).label("Zoom"))
-            .child(IconButton::new(&glyphs::PLUS).label("Zoom in").shortcut("Ctrl+=").on_press(|s: &mut State| zoom_by(s, 1.25)).build(k).key("zoom-in"))
-            .child(Button::new("Fit").variant(ButtonVariant::Ghost).shortcut("Ctrl+0").help("Fit the page in the window").on_press(|s: &mut State| s.view.zoom = 0.0).build(k));
+            .child(IconButton::new(&glyphs::PLUS).label("Zoom in").shortcut("Ctrl+=").on_press(|s: &mut State, tx: &mut Tx| { zoom_by(s, 1.25); tx.instant(); }).build(k).key("zoom-in"))
+            .child(Button::new("Fit").variant(ButtonVariant::Ghost).shortcut("Ctrl+0").help("Fit the page in the window").on_press(|s: &mut State, tx: &mut Tx| { s.view.zoom = 0.0; tx.instant(); }).build(k));
     }
     if s.image.is_some() || progress.is_some() {
         bar = bar.child(zoom);
