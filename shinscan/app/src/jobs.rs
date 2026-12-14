@@ -69,11 +69,15 @@ pub fn registry_if_ready() -> Option<&'static Registry> {
     REGISTRY.get()
 }
 
-fn send(e: Event) {
-    INBOX.lock().unwrap().push(e);
+pub fn wake() {
     if let Some(h) = HANDLE.get() {
         h.wake();
     }
+}
+
+fn send(e: Event) {
+    INBOX.lock().unwrap().push(e);
+    wake();
 }
 
 pub fn drain() -> Vec<Event> {

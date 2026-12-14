@@ -493,7 +493,7 @@ pub fn duplicate_selected(s: &mut State) {
         tone: p.tone,
         rendered: p.rendered.clone(),
         small: p.small.clone(),
-        thumb: p.thumb.clone(),
+        thumb: None,
         note: p.note.clone(),
         auto_turns: p.auto_turns,
         placement: p.placement,
@@ -685,7 +685,8 @@ pub fn update_thumbs(s: &mut State) -> bool {
             break;
         }
         let Some(small) = &p.small else { continue };
-        if p.thumb.as_ref().is_some_and(|(t, _)| *t == p.tone) {
+        let needs_reload = p.thumb.as_ref().is_some_and(|(_, px)| px.take_reload_requested());
+        if !needs_reload && p.thumb.as_ref().is_some_and(|(t, _)| *t == p.tone) {
             continue;
         }
         let healed;
@@ -707,7 +708,14 @@ pub fn update_thumbs(s: &mut State) -> bool {
         };
         let rgb = shinscan_image::develop_rgb16(small, &p.tone);
         let rgba: Vec<u8> = rgb.chunks_exact(3).flat_map(|c| [(c[0] >> 8) as u8, (c[1] >> 8) as u8, (c[2] >> 8) as u8, 255]).collect();
-        p.thumb = Some((p.tone, rune::Pixels::from_rgba(small.width, small.height, rgba)));
+        if let Some((tone, px)) = &mut p.thumb {
+            *tone = p.tone;
+            px.set_gpu_only(small.width, small.height, rgba);
+        } else {
+            let px = rune::Pixels::from_rgba_gpu_only(small.width, small.height, rgba);
+            px.on_reload(|_| crate::jobs::wake());
+            p.thumb = Some((p.tone, px));
+        }
         built += 1;
     }
     built > 0

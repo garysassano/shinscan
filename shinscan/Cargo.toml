@@ -12,8 +12,19 @@ shinscan-image = { path = "crates/shinscan-image" }
 shinscan-gpu = { path = "crates/shinscan-gpu" }
 shinscan-settings = { path = "crates/shinscan-settings" }
 shinscan-devices = { path = "crates/shinscan-devices" }
-rune = { path = "../third_party/rune/crates/rune", features = ["native-file-dialog"] }
-rune-kit = { path = "../third_party/rune/crates/rune-kit" }
+rune = { path = "../third_party/rune/crates/rune", default-features = false, features = [
+    "accessibility",
+    "dbus",
+    "embedded-fonts",
+    "metal-backend",
+    "native-file-dialog",
+    "png",
+    "svg",
+    "wayland-csd-frame",
+    "wayland-csd-title",
+    "x11",
+] }
+rune-kit = { path = "../third_party/rune/crates/rune-kit", default-features = false }
 wgpu = { version = "~30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl", "dx12"] }
 naga = { version = "30.0.1", features = ["wgsl-in"] }
 bytemuck = { version = "1", features = ["derive"] }

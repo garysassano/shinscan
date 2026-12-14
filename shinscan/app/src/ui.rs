@@ -945,7 +945,7 @@ fn compare_bar(s: &State, k: &Kit) -> Option<El> {
         let on = s.compare == mode;
         row()
             .key(key)
-            .px(10.0)
+            .px(8.0)
             .h(sz(26.0))
             .center()
             .radius(6.0)
@@ -969,7 +969,7 @@ fn compare_bar(s: &State, k: &Kit) -> Option<El> {
             .child(
                 row()
                     .key("compare-bar")
-                    .gap(3.0)
+                    .gap(2.0)
                     .padding(4.0)
                     .center_y()
                     .radius(10.0)

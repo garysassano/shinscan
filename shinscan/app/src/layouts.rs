@@ -438,9 +438,9 @@ fn accordion_section(
             }
         })
         .child(text(chev).font(k.ty.ui_medium).color(k.c.text_muted))
-        .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
-        .child(col().grow(1.0))
-        .child(text(summary).font(k.caption()).color(k.c.text_muted).truncate());
+        .child(text(title).font(k.ty.ui_medium).color(k.c.text_base).truncate().min_w(0.0))
+        .child(col().grow(1.0).min_w(0.0))
+        .child(text(summary).font(k.caption()).color(k.c.text_muted).truncate().min_w(0.0));
     let mut card = col().w_full().gap(10.0).child(header);
     if open {
         card = card.child(col().w_full().px(4.0).pb(6.0).child(body));
@@ -530,9 +530,9 @@ fn unified_accordion_panel(
                 .label("Scanner & capture")
                 .on_press(|s: &mut State| s.capture_open = !s.capture_open)
                 .child(text(cap_chev).font(k.ty.ui_medium).color(k.c.text_muted))
-                .child(text("Scanner & capture").font(k.ty.ui_medium).color(k.c.text_base))
-                .child(col().grow(1.0))
-                .child(text("Next scan").font(k.caption()).color(k.c.text_muted));
+                .child(text("Scanner & capture").font(k.ty.ui_medium).color(k.c.text_base).truncate().min_w(0.0))
+                .child(col().grow(1.0).min_w(0.0))
+                .child(text("Next scan").font(k.caption()).color(k.c.text_muted).truncate().min_w(0.0));
             let mut cap_card = col().w_full().gap(10.0).child(cap_hdr);
             if s.capture_open {
                 cap_card = cap_card.child(col().w_full().px(4.0).pb(6.0).child(scan_body(s, k, layer)));
@@ -638,7 +638,7 @@ fn tabs_inspector_panel(
                 .px(16.0)
                 .py(12.0)
                 .scroll(ScrollSpec::default())
-                .child(panel_body(s, k, layer, cur, right_w, short)),
+                .child(col().key(format!("ws-body-{}", w_info.key)).w_full().child(panel_body(s, k, layer, cur, right_w, short))),
         );
     if sticky_export {
         panel = panel.child(sticky_export_footer(s, k, layer));

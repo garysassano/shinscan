@@ -99,6 +99,14 @@ function Find-Key($tree, [string]$key) {
   @($tree.elements | Where-Object { $_.key -eq $key })
 }
 
+function Check-TreeWarnings($tree, [string]$label) {
+  $w = @($tree.warnings | Where-Object { $_ })
+  Check ($w.Count -eq 0) "[$label] zero Rune layout/key warnings ($($w.Count))"
+  foreach ($msg in $w) {
+    Write-Host "       warning: $msg" -ForegroundColor Yellow
+  }
+}
+
 $matrix = @(
   @{ Name = 'accordion-top';  Inspector = 'accordion'; Capture = 'top'  },
   @{ Name = 'accordion-dock'; Inspector = 'accordion'; Capture = 'dock' },
@@ -151,6 +159,8 @@ foreach ($m in $matrix) {
 
   $tZoom = Get-Content -Raw (Join-Path $tmp "$tag.tree.0.json") | ConvertFrom-Json -Depth 200
   $tClean = Get-Content -Raw (Join-Path $tmp "$tag.tree.1.json") | ConvertFrom-Json -Depth 200
+  Check-TreeWarnings $tZoom "$tag-zoom"
+  Check-TreeWarnings $tClean "$tag-clean"
 
   $slot = (Find-Key $tZoom 'canvas-slot') | Select-Object -First 1
   $stage = (Find-Key $tZoom 'canvas-stage') | Select-Object -First 1
@@ -208,6 +218,7 @@ foreach ($cap in 'top', 'dock') {
   Check ($code -eq 0) "[startup-$cap] rendered cleanly (exit $code)"
   if ($code -eq 0) {
     $lt = Get-Content -Raw $loadTree | ConvertFrom-Json -Depth 200
+    Check-TreeWarnings $lt "startup-$cap"
     Check ($null -ne ((Find-Key $lt 'loading-silhouette') | Select-Object -First 1)) "[startup-$cap] canvas loading silhouette shown"
     Check ($null -ne ((Find-Key $lt 'scanner-loading') | Select-Object -First 1)) "[startup-$cap] scanner connecting pill shown"
     Check ($null -ne ((Find-Key $lt 'capture-skeleton') | Select-Object -First 1)) "[startup-$cap] capture control skeletons shown"
@@ -238,6 +249,7 @@ Remove-Item Env:SHINSCAN_DEMO, Env:SHINSCAN_FOLDER, Env:RUNE_PREFS_DIR, Env:SHIN
 Check ($code -eq 0) "[narrow-split] ran cleanly (exit $code)"
 if ($code -eq 0) {
   $st = Get-Content -Raw $splitTree | ConvertFrom-Json -Depth 200
+  Check-TreeWarnings $st 'narrow-split'
   $div = (Find-Key $st 'compare-divider') | Select-Object -First 1
   $slot = (Find-Key $st 'canvas-slot') | Select-Object -First 1
   Check ($null -ne $div -and $null -ne $slot -and (Rect-Inside $div.rect $slot.rect 4.0)) '[narrow-split] compare-divider stays inside canvas-slot at 900x600'
@@ -257,6 +269,7 @@ Remove-Item Env:SHINSCAN_DEMO, Env:SHINSCAN_FOLDER, Env:RUNE_PREFS_DIR, Env:SHIN
 Check ($code -eq 0) "[min-720x500] ran cleanly (exit $code)"
 if ($code -eq 0) {
   $mt = Get-Content -Raw $minTree | ConvertFrom-Json -Depth 200
+  Check-TreeWarnings $mt 'min-720x500'
   $win = (Find-Key $mt 'kit-root') | Select-Object -First 1
   $bar = (Find-Key $mt 'status-bar') | Select-Object -First 1
   $zin = (Find-Key $mt 'zoom-in') | Select-Object -First 1
