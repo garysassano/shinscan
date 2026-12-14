@@ -466,8 +466,7 @@ fn unified_accordion_panel(
         let o = p.effective_opts();
         let mode = match o.color {
             shinscan_image::OutputColor::Color => "Color",
-            shinscan_image::OutputColor::Gray => "Gray",
-            shinscan_image::OutputColor::BlackAndWhite => "B&W",
+            shinscan_image::OutputColor::Gray | shinscan_image::OutputColor::BlackAndWhite => "Grayscale",
         };
         if o.clean { format!("{mode} · Clean") } else { mode.into() }
     });

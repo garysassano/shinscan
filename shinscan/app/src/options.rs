@@ -5,7 +5,6 @@ use shinscan_devices::{Capabilities, ColorMode, ScanRequest, Source, SourceCaps,
 use shinscan_settings::{Kind, Schema, Setting, SettingsPanel, Value};
 
 pub const SOURCE: &str = "input.source";
-pub const MODE: &str = "input.mode";
 pub const RES: &str = "input.resolution";
 pub const BITS: &str = "input.bits";
 pub const FOLDER: &str = "output.folder";
@@ -79,7 +78,6 @@ pub fn default_folder() -> String {
 pub fn schema() -> Schema {
     Schema::new(vec![
         Setting::new(SOURCE, "Source", "Input", "Scanner", choice(&["(no scanner)"])),
-        Setting::new(MODE, "Color mode", "Input", "Scanner", choice(&["Color"])),
         Setting::new(RES, "Resolution", "Input", "Scanner", choice(&["300 dpi"])),
         Setting::new(BITS, "Bits per sample", "Input", "Scanner", choice(&["8"])),
         Setting::new(AUTO_FEED, "Start when paper is loaded", "Input", "Scanner", Kind::Bool).default(Value::Bool(false)),
@@ -90,16 +88,15 @@ pub fn schema() -> Schema {
     ])
 }
 
-/// One line for tooltips: "Flatbed · 300 dpi · Color".
+/// One line for tooltips: "Flatbed · 300 dpi".
 pub fn summary(p: &SettingsPanel) -> String {
     let src = p.choice_label(SOURCE).unwrap_or("");
     let src = match src {
         s if s.starts_with("Film") => "Film",
         s => s,
     };
-    let mode = p.choice_label(MODE).unwrap_or("");
     let bits = p.choice_label(BITS).filter(|b| *b == "16").map(|_| " · 16-bit").unwrap_or("");
-    format!("{src} · {} · {mode}{bits}", p.choice_label(RES).unwrap_or(""))
+    format!("{src} · {}{bits}", p.choice_label(RES).unwrap_or(""))
 }
 
 /// The source the panel has selected, among the device's.
@@ -114,12 +111,10 @@ pub fn apply_caps(p: &mut SettingsPanel, caps: &Capabilities) {
     apply_source(p, caps);
 }
 
-/// Fills mode, resolution and bit depth for the selected source.
+/// Fills resolution and bit depth for the selected source.
 pub fn apply_source(p: &mut SettingsPanel, caps: &Capabilities) {
     let Some(sc) = current_source(p, caps).cloned() else { return };
     let film = sc.source == Source::Film;
-    let modes: Vec<String> = sc.color_modes.iter().map(|m| m.label().to_owned()).collect();
-    p.set_choices(MODE, modes, None);
     let res: Vec<String> = sc.resolutions.iter().map(|r| format!("{r} dpi")).collect();
     // Film wants detail; documents and prints are fine at 300.
     let want = if film { 2400 } else { 300 };
@@ -134,11 +129,18 @@ fn leading_number(label: &str) -> Option<u32> {
     label.split_whitespace().next()?.parse().ok()
 }
 
-/// The scan the panel describes.
+/// The scan the panel describes. Always captures in full Color when the scanner supports it
+/// so originals keep full RGB data for non-destructive Color / Grayscale switching and chroma detection.
 pub fn request(p: &SettingsPanel, caps: &Capabilities) -> Option<ScanRequest> {
     let sc = current_source(p, caps)?;
     let area_mm = None;
-    let mode = p.choice_label(MODE).and_then(|l| sc.color_modes.iter().copied().find(|m| m.label() == l)).unwrap_or(ColorMode::Color);
+    let mode = if sc.color_modes.contains(&ColorMode::Color) {
+        ColorMode::Color
+    } else if sc.color_modes.contains(&ColorMode::Gray) {
+        ColorMode::Gray
+    } else {
+        sc.color_modes.first().copied().unwrap_or(ColorMode::Color)
+    };
     Some(ScanRequest {
         source: sc.source,
         resolution: p.choice_label(RES).and_then(leading_number).unwrap_or(sc.resolutions[0]),

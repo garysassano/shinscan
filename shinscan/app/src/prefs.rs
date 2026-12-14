@@ -99,11 +99,10 @@ impl DefaultRecipe {
             stains: o.stains,
             color_mode: match o.color {
                 shinscan_image::OutputColor::Color => "color",
-                shinscan_image::OutputColor::Gray => "gray",
-                shinscan_image::OutputColor::BlackAndWhite => "bw",
+                shinscan_image::OutputColor::Gray | shinscan_image::OutputColor::BlackAndWhite => "gray",
             }
             .into(),
-            grayscale: o.color == shinscan_image::OutputColor::Gray,
+            grayscale: o.color != shinscan_image::OutputColor::Color,
             strength: match o.strength {
                 Strength::Gentle => "gentle",
                 Strength::Normal => "normal",
@@ -149,8 +148,7 @@ impl DefaultRecipe {
             despeckle: self.despeckle,
             stains: self.stains,
             color: match self.color_mode.as_str() {
-                "gray" => shinscan_image::OutputColor::Gray,
-                "bw" => shinscan_image::OutputColor::BlackAndWhite,
+                "gray" | "bw" => shinscan_image::OutputColor::Gray,
                 "color" => shinscan_image::OutputColor::Color,
                 _ if self.grayscale => shinscan_image::OutputColor::Gray,
                 _ => shinscan_image::OutputColor::Color,
@@ -204,8 +202,7 @@ impl DefaultRecipe {
             parts.push("Clean paper".into());
         }
         match self.color_mode.as_str() {
-            "gray" => parts.push("Grayscale".into()),
-            "bw" => parts.push("B&W".into()),
+            "gray" | "bw" => parts.push("Grayscale".into()),
             "" if self.grayscale => parts.push("Grayscale".into()),
             _ => {}
         }
@@ -345,7 +342,7 @@ fn scheme_name(c: rune::ColorScheme) -> &'static str {
 }
 
 /// The capture options, whose labels come from the scanner: restored once its list is known.
-const CAPTURE: [&str; 4] = [options::SOURCE, options::MODE, options::RES, options::BITS];
+const CAPTURE: [&str; 3] = [options::SOURCE, options::RES, options::BITS];
 
 /// What the app would save now.
 /// One option's value as saved (choices by label); `None` when unset.
@@ -630,7 +627,7 @@ mod tests {
             straighten: true,
             clean: true,
             despeckle: true,
-            color: shinscan_image::OutputColor::BlackAndWhite,
+            color: shinscan_image::OutputColor::Gray,
             strength: Strength::Strong,
             filters: Filters { descreen: true, grain: 2, sharpen: 1, negative: false },
             paper: Some((210.0, 297.0)),
@@ -659,7 +656,7 @@ mod tests {
         assert_eq!(crate::layouts::CapturePlacement::from_name(&back.capture_place), crate::layouts::CapturePlacement::LeftDock);
         let rec = back.default_recipe.unwrap();
         let restored = rec.to_page_options().unwrap();
-        assert!(restored.crop && restored.straighten && restored.clean && restored.color == shinscan_image::OutputColor::BlackAndWhite);
+        assert!(restored.crop && restored.straighten && restored.clean && restored.color == shinscan_image::OutputColor::Gray);
         assert_eq!(restored.strength, Strength::Strong);
         assert!(restored.filters.descreen && restored.filters.grain == 2 && restored.filters.sharpen == 1);
         assert_eq!(restored.paper, Some((210.0, 297.0)));

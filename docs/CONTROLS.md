@@ -5,7 +5,7 @@ Rule: **Every setting or action has ONE canonical UI home and ONE state mutation
 | Control / Action | State Owned By | Canonical Location | Notes / Shortcuts |
 |---|---|---|---|
 | Scanner picker & Refresh | `State.device` / `jobs::discover` | **Scan** (top) | — |
-| Source, Color mode, Resolution, Bit depth, Auto-feed, Skip blank | `State.panel` (`input.*`) | **Scan** | Acquisition only; never mutates pages |
+| Source, Resolution, Bit depth, Auto-feed, Skip blank | `State.panel` (`input.*`) | **Scan** | Acquisition only (always captures Color when supported); never mutates pages |
 | Capture presets (select / save / update / remove) | `State.purpose`, `State.own_purposes` | **Scan** | Acquisition settings only |
 | Scan page / Cancel / Open files / Preview | `State.busy` / `jobs` | **Scan** (bottom) | `Ctrl+Enter`, `Esc`, `Ctrl+O`, `Ctrl+P` |
 | Export | `doc::export` | **Top bar** (right of tabs) | `Ctrl+E` / `Ctrl+S` |

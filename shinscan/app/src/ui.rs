@@ -424,9 +424,6 @@ pub(crate) fn scan_body(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(area_readout(s, k));
     let source = p.choice_label(options::SOURCE).unwrap_or_default();
     let mut body = col().key(format!("source-{source}")).w_full().gap(10.0)
-        .child(col().w_full().gap(4.0)
-            .child(short_switch(s, k, options::MODE, "Hardware capture mode (next scan)", layer))
-            .child(hint(k, "For the next scan — keep Color so each page can switch Color / Gray / B&W anytime.")))
         .child(ctl(options::RES, false, layer));
     if p.schema().index_of(options::BITS).is_some_and(|i| matches!(&p.schema().settings[i].kind, settings::Kind::Choice(n) if n.len() > 1)) {
         body = body.child(short_switch(s, k, options::BITS, "Bit depth", layer));

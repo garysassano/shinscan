@@ -789,7 +789,7 @@ pub(crate) fn layout_tab(s: &State, k: &Kit) -> El {
         .child(sheet_section)
 }
 
-/// The Clean up workspace's primary settings: per-page output Color / Gray / B&W mode,
+/// The Clean up workspace's primary settings: per-page output Color / Grayscale mode,
 /// paper/ink clean-up, strength, and dust/specks.
 /// Specialist switches (stains, descreen, grain, sharpen) live in the collapsible Advanced group.
 fn clean_group(s: &State, k: &Kit) -> El {
@@ -797,24 +797,22 @@ fn clean_group(s: &State, k: &Kit) -> El {
     let o = page.effective_opts();
     let color_idx = match o.color {
         shinscan_image::OutputColor::Color => 0,
-        shinscan_image::OutputColor::Gray => 1,
-        shinscan_image::OutputColor::BlackAndWhite => 2,
+        shinscan_image::OutputColor::Gray | shinscan_image::OutputColor::BlackAndWhite => 1,
     };
     let color_ctl = settings::segments(
         k,
         "Color mode",
-        &["Color", "Gray", "B&W"],
+        &["Color", "Grayscale"],
         Some(color_idx),
         &[
             Some("Full color output (preserves logos, stamps, signatures and photos)"),
             Some("Neutral grayscale output (smooth anti-aliased text and shading)"),
-            Some("Crisp high-contrast black & white document output"),
         ],
         |s: &mut State, x| {
-            let c = match x {
-                1 => shinscan_image::OutputColor::Gray,
-                2 => shinscan_image::OutputColor::BlackAndWhite,
-                _ => shinscan_image::OutputColor::Color,
+            let c = if x == 1 {
+                shinscan_image::OutputColor::Gray
+            } else {
+                shinscan_image::OutputColor::Color
             };
             edit_page(s, PageEdit::SetColor(c));
         },
@@ -822,7 +820,7 @@ fn clean_group(s: &State, k: &Kit) -> El {
     .key(PageField::ColorMode.key());
     let mut color_block = col().w_full().gap(6.0).child(label(k, "Color mode")).child(color_ctl);
     if page.req.color_mode != shinscan_devices::ColorMode::Color {
-        color_block = color_block.child(hint(k, "This page was captured in monochrome. Scan in Color to keep full color."));
+        color_block = color_block.child(hint(k, "This page was captured in monochrome."));
     }
     let mut body = col().clip_y().w_full().gap(10.0)
         .child(color_block)

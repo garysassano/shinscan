@@ -107,7 +107,7 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<rune::El>) {
     } else if replaces {
         "Saving will replace the preset with this name."
     } else {
-        "Save the source, color, resolution and feeder settings for future scans."
+        "Save the source, resolution and feeder settings for future scans."
     };
     let ok = !name.is_empty() && !clash;
     let field = TextInput::new(edit)

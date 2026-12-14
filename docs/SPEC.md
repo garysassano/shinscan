@@ -8,7 +8,7 @@ Single source of truth for **what ShinScan is today**. Historical research, spik
 - **Scan first, identify & adjust afterward:** New scans/files open as `Kind::Raw` (`opts: None`) in the **Identify** workspace. Scanner capture settings never mutate existing pages.
 
 ## 2. Workspaces (Top Bar, Left to Right)
-1. **Scan** (`ws-scan`): Scanner picker, source, color mode, resolution, bit depth, feeder options, capture presets, and Scan / Preview / Open actions.
+1. **Scan** (`ws-scan`): Scanner picker, source, resolution, bit depth, feeder options, capture presets, and Scan / Preview / Open actions (always captures Color when supported so every page keeps its full RGB original).
 2. **Identify** (`ws-identify`): Document type gallery (sets size priors and suggested defaults while preserving manual overrides) and multi-item flatbed splitting ("One item" vs "Several").
 3. **Crop and rotate** (`ws-crop`): Input extent readout and item geometry (Turn pages upright, Crop to page edges, Straighten pages, unframed Center content). Rotation always runs before sheet placement.
 4. **Clean up** (`ws-clean`): Manual cleanup tools (Heal, Eraser, Rectangle, 4 corners), Paper switches (Clean up, Dust & specks, Rust & stains, Grayscale, Clean-up strength), and Filters (Descreen, Grain, Sharpen).
