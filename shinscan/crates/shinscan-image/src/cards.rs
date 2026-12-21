@@ -9,7 +9,7 @@
 
 use rayon::prelude::*;
 
-use crate::items::find_items_above;
+use crate::items::Glass;
 use crate::{Image16, Item};
 
 /// ID-1 card size, long side first (mm).
@@ -42,10 +42,11 @@ pub fn find_cards(img: &Image16, dpi: f32) -> Vec<Card> {
     if !(75.0..=4800.0).contains(&dpi) {
         return Vec::new();
     }
+    let Some(glass) = Glass::new(img, dpi) else { return Vec::new() };
     let mut cards: Vec<Card> = Vec::new();
     // Colored cards show at the first limit, white ones on a white lid only by faint shadows.
     for (light, color) in [(0.06, 0.08), (0.02, 0.03), (0.008, 0.015)] {
-        for it in find_items_above(img, dpi, light, color).iter().flat_map(|it| within(it, dpi / 25.4)) {
+        for it in glass.items(light, color).iter().flat_map(|it| within(it, dpi / 25.4)) {
             let known = |cards: &[Card], at: [f32; 2]| {
                 cards.iter().any(|c| (c.item.center[0] - at[0]).hypot(c.item.center[1] - at[1]) < 20.0 * dpi / 25.4)
             };

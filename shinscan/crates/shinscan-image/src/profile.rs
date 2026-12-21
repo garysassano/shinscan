@@ -1,6 +1,8 @@
 //! Fit one item on the glass before cleanup can erase faint paper shadows.
 //! The profile validates an outline. It never sets the scan area or changes scale.
 
+use rayon::prelude::*;
+
 use crate::{Image16, PageFit, Strength, content_bounds, page};
 
 /// Deepen thermal ink after paper cleanup. Keep intermediate tones at the
@@ -11,14 +13,17 @@ pub fn deepen_receipt(img: &mut Image16, strength: Strength) {
         Strength::Normal => 0.18,
         Strength::Strong => 0.25,
     };
-    for pixel in img.data.chunks_exact_mut(4) {
-        for channel in &mut pixel[..3] {
-            if *channel != u16::MAX {
-                let v = ((*channel as f32 / 65535.0 - black) / (1.0 - black)).max(0.0);
-                *channel = (v.powf(1.06) * 65535.0).round() as u16;
-            }
+    let deeper: Vec<u16> = (0..=u16::MAX)
+        .map(|v| match v {
+            u16::MAX => v,
+            _ => (((v as f32 / 65535.0 - black) / (1.0 - black)).max(0.0).powf(1.06) * 65535.0).round() as u16,
+        })
+        .collect();
+    img.data.par_chunks_mut(1 << 16).for_each(|part| {
+        for p in part.as_chunks_mut::<4>().0 {
+            p[..3].iter_mut().for_each(|v| *v = deeper[*v as usize]);
         }
-    }
+    });
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -64,6 +64,15 @@ impl<T: Send + Copy> Runs<T> {
 
     /// For each run the first run of its mark. Pixels touch at corners too.
     pub fn marks(&self) -> Vec<u32> {
+        self.joined(1)
+    }
+
+    /// For each run the first run of its part, where pixels touch only at their sides.
+    pub fn parts(&self) -> Vec<u32> {
+        self.joined(0)
+    }
+
+    fn joined(&self, reach: u32) -> Vec<u32> {
         let mut first: Vec<u32> = (0..self.runs.len() as u32).collect();
         fn find(first: &mut [u32], mut i: u32) -> u32 {
             while first[i as usize] != i {
@@ -76,11 +85,11 @@ impl<T: Send + Copy> Runs<T> {
             let (mut above, end) = (self.row(y - 1).start, self.row(y - 1).end);
             for i in self.row(y) {
                 let run = self.runs[i];
-                while above < end && self.runs[above].to < run.from {
+                while above < end && self.runs[above].to + reach <= run.from {
                     above += 1;
                 }
                 let mut j = above;
-                while j < end && self.runs[j].from <= run.to {
+                while j < end && self.runs[j].from < run.to + reach {
                     let (a, b) = (find(&mut first, i as u32), find(&mut first, j as u32));
                     first[a.max(b) as usize] = a.min(b);
                     j += 1;

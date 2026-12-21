@@ -58,13 +58,12 @@ pub use filters::{Filters, apply_filters};
 pub use items::{Item, cut_item, find_items, item_corners, suggest_area};
 pub use marks::{Mark, apply_marks, burn_boxes};
 pub use orient::{Upright, upright};
-pub use page::{OutputColor, PageFit, PageOptions, SheetAlign, SheetMode, SheetOrientation, find_page, find_page_with, resolve_sheet_mm, sheet_offset_mm, straighten, to_black_and_white};
+pub use page::{OutputColor, PageFit, PageOptions, SheetAlign, SheetMode, SheetOrientation, find_page, find_page_with, resolve_sheet_mm, sheet_offset_mm, straighten, to_black_and_white, to_gray};
 
 use rayon::prelude::*;
 use std::path::Path;
 
 /// A 16-bit RGBA image (alpha is reserved for the infrared channel later).
-#[derive(Clone)]
 pub struct Image16 {
     pub width: u32,
     pub height: u32,
@@ -73,6 +72,16 @@ pub struct Image16 {
     /// Samples are sRGB-encoded (what scanners and image files deliver); `false` means linear
     /// light (the synthetic scans, raw film data).
     pub srgb: bool,
+}
+
+impl Clone for Image16 {
+    /// On all cores: most of the time goes into the system handing out the memory.
+    fn clone(&self) -> Self {
+        const PART: usize = 1 << 17;
+        let mut data = vec![0u16; self.data.len()];
+        data.par_chunks_mut(PART).zip(self.data.par_chunks(PART)).for_each(|(to, from)| to.copy_from_slice(from));
+        Self { width: self.width, height: self.height, data, srgb: self.srgb }
+    }
 }
 
 impl Image16 {
@@ -118,10 +127,10 @@ pub fn crop_pixels(f: CropRect, w: u32, h: u32) -> [u32; 4] {
 pub fn crop_fraction(img: &Image16, f: CropRect) -> Image16 {
     let [x0, y0, x1, y1] = crop_pixels(f, img.width, img.height);
     let (w, sw) = ((x1 - x0) as usize, img.width as usize);
-    let mut data = Vec::with_capacity(w * (y1 - y0) as usize * 4);
-    for y in y0 as usize..y1 as usize {
-        data.extend_from_slice(&img.data[(y * sw + x0 as usize) * 4..(y * sw + x1 as usize) * 4]);
-    }
+    let mut data = vec![0u16; w * (y1 - y0) as usize * 4];
+    data.par_chunks_mut((w * 4).max(1)).zip(y0 as usize..y1 as usize).for_each(|(out, y)| {
+        out.copy_from_slice(&img.data[(y * sw + x0 as usize) * 4..(y * sw + x1 as usize) * 4]);
+    });
     Image16 { width: w as u32, height: y1 - y0, data, srgb: img.srgb }
 }
 
@@ -165,28 +174,47 @@ pub fn reduce(img: &Image16, max: u32) -> Image16 {
     if f == 1 {
         return img.clone();
     }
-    let (w, h) = (img.width as usize, img.height as usize);
+    let w = img.width as usize * 4;
+    reduce_rows(img.size(), f, img.srgb, |y, row| row.copy_from_slice(&img.data[y * w..][..w]))
+}
+
+/// Means over `f` × `f` pixels; `read` gives the rows as RGBA.
+pub(crate) fn reduce_rows((w, h): (u32, u32), f: usize, srgb: bool, read: impl Fn(usize, &mut [u16]) + Sync) -> Image16 {
+    let (w, h) = (w as usize, h as usize);
     let (rw, rh) = (w.div_ceil(f), h.div_ceil(f));
     let mut data = vec![0u16; rw * rh * 4];
-    data.par_chunks_mut(rw * 4).enumerate().for_each(|(ry, row)| {
-        for rx in 0..rw {
-            let mut acc = [0u64; 4];
-            let mut n = 0u64;
-            for y in ry * f..((ry + 1) * f).min(h) {
-                for x in rx * f..((rx + 1) * f).min(w) {
-                    let p = &img.data[(y * w + x) * 4..][..4];
-                    for c in 0..4 {
-                        acc[c] += p[c] as u64;
-                    }
-                    n += 1;
+    data.par_chunks_mut(rw * 4).enumerate().for_each_init(
+        || (vec![0u16; w * 4], vec![[0u64; 4]; rw]),
+        |(row, sums), (ry, out)| {
+            sums.fill([0; 4]);
+            let ys = ry * f..((ry + 1) * f).min(h);
+            for y in ys.clone() {
+                read(y, row);
+                add_cells(row, f, sums);
+            }
+            for (rx, (o, sum)) in out.as_chunks_mut::<4>().0.iter_mut().zip(sums).enumerate() {
+                let n = (ys.len() * (f.min(w - rx * f))) as u64;
+                *o = sum.map(|s| (s / n) as u16);
+            }
+        },
+    );
+    Image16 { width: rw as u32, height: rh as u32, data, srgb }
+}
+
+wide::wide! {
+    fn add_cells(rgba: &[u16], f: usize, sums: &mut [[u64; 4]]) {
+        for (px, sum) in rgba.as_chunks::<4>().0.chunks(f).zip(sums) {
+            let mut s = [0u64; 4];
+            for p in px {
+                for c in 0..4 {
+                    s[c] += p[c] as u64;
                 }
             }
             for c in 0..4 {
-                row[rx * 4 + c] = (acc[c] / n) as u16;
+                sum[c] += s[c];
             }
         }
-    });
-    Image16 { width: rw as u32, height: rh as u32, data, srgb: img.srgb }
+    }
 }
 
 /// Orange film mask of the synthetic negative (raw transmittance of unexposed film).

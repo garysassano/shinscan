@@ -1,6 +1,7 @@
 //! Work off the UI thread: discovery, opening devices, scanning and saving. Workers post
 //! [`Event`]s and wake the app; `poll` drains them.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -772,12 +773,13 @@ pub fn render_page_axes(
     turns: u8, dpi: f32, axes: (f32, f32),
 ) -> (Image16, PageResult) {
     let is_card = opts.is_some_and(|o| o.profile == shinscan_image::ItemProfile::Card);
+    // Copied when it is first written to: a straightened page needs no copy before.
     let mut img = match region {
-        Some(it) => match shinscan_image::card_at(original, dpi, &it).filter(|_| is_card) {
+        Some(it) => Cow::Owned(match shinscan_image::card_at(original, dpi, &it).filter(|_| is_card) {
             Some(card) => shinscan_image::cut_card(original, dpi, &card),
             None => shinscan_image::cut_item(original, &it),
-        },
-        None => original.clone(),
+        }),
+        None => Cow::Borrowed(original),
     };
     let mut fitted = region.is_some();
     let mut item_hint: Option<[usize; 4]> = None;
@@ -803,7 +805,7 @@ pub fn render_page_axes(
         None
     };
     if let Some(o) = opts.filter(|o| o.filters.any()) {
-        shinscan_image::apply_filters(&mut img, o.filters, dpi);
+        shinscan_image::apply_filters(img.to_mut(), o.filters, dpi);
     }
     if opts.is_some_and(|o| o.upright) {
         result.upright = if is_card {
@@ -815,7 +817,7 @@ pub fn render_page_axes(
     let total_turns = (result.upright + turns) % 4;
     if total_turns != 0 {
         let (ow, oh) = (img.width as usize, img.height as usize);
-        img = shinscan_image::rotate_quarters(&img, total_turns);
+        img = Cow::Owned(shinscan_image::rotate_quarters(&img, total_turns));
         item_hint = item_hint.map(|r| rotate_rect(r, ow, oh, total_turns));
         detected_rect = detected_rect.map(|r| rotate_frac_rect(r, total_turns));
     }
@@ -835,7 +837,7 @@ pub fn render_page_axes(
             if !fitted && !o.fed && o.sheet_mode == shinscan_image::SheetMode::Embed {
                 if let Some([x0, y0, x1, y1]) = item_hint.filter(|r| r[2] > r[0] && r[3] > r[1]) {
                     let (w, h) = (img.width as f32, img.height as f32);
-                    img = shinscan_image::crop_fraction(&img, [x0 as f32 / w, y0 as f32 / h, x1 as f32 / w, y1 as f32 / h]);
+                    img = Cow::Owned(shinscan_image::crop_fraction(&img, [x0 as f32 / w, y0 as f32 / h, x1 as f32 / w, y1 as f32 / h]));
                     fitted = true;
                 }
             }
@@ -851,17 +853,17 @@ pub fn render_page_axes(
                 }
                 shinscan_image::SheetMode::Blend => {
                     if fitted {
-                        shinscan_image::place_on_sheet_axes(&mut img, (dx, dy), sheet_mm, o.sheet_align)
+                        shinscan_image::place_on_sheet_axes(img.to_mut(), (dx, dy), sheet_mm, o.sheet_align)
                     } else {
-                        shinscan_image::place_on_paper_axes(&mut img, (dx, dy), sheet_mm, item_hint, o.fed)
+                        shinscan_image::place_on_paper_axes(img.to_mut(), (dx, dy), sheet_mm, item_hint, o.fed)
                     }
                 }
             });
         } else if o.center {
-            result.moved = shinscan_image::center_content(&mut img, dpi);
+            result.moved = shinscan_image::center_content(img.to_mut(), dpi);
         }
     }
-    (img, result)
+    (img.into_owned(), result)
 }
 
 fn rotate_rect([l, t, r, b]: [usize; 4], w: usize, h: usize, quarters: u8) -> [usize; 4] {
@@ -886,7 +888,7 @@ fn fix_pages(pages: &mut [Image16], opts: PageOptions, dpi: f32) -> Vec<PageResu
         .collect()
 }
 
-fn fix_item(img: &mut Image16, opts: PageOptions, dpi: f32, separate_item: bool) -> (PageResult, bool, Option<[usize; 4]>) {
+fn fix_item(img: &mut Cow<Image16>, opts: PageOptions, dpi: f32, separate_item: bool) -> (PageResult, bool, Option<[usize; 4]>) {
     let mut r = PageResult::default();
     r.ink = shinscan_image::ink(img);
     if let Some((_, h_mm)) = opts.paper.filter(|_| opts.fed) {
@@ -902,43 +904,38 @@ fn fix_item(img: &mut Image16, opts: PageOptions, dpi: f32, separate_item: bool)
     let guided = opts.crop && !opts.fed && opts.profile != shinscan_image::ItemProfile::Automatic;
     r.matched_profile = guided.then_some(outlined);
     if let Some(card) = card {
-        *img = shinscan_image::cut_card(img, dpi, &card);
+        *img = Cow::Owned(shinscan_image::cut_card(img, dpi, &card));
     } else if !fit.is_noop(img) {
-        *img = shinscan_image::straighten(img, &fit);
+        *img = Cow::Owned(shinscan_image::straighten(img, &fit));
     }
     r.fit = Some(fit);
     // A small item's edges are measured before cleaning whitens their faint shadows.
     let fitted = separate_item || outlined;
     let item = opts.paper.filter(|_| !fitted).and_then(|_| shinscan_image::find_item(img, dpi)).map(|i| i.rect);
     if opts.stains {
-        r.stains = shinscan_image::remove_stains(img, dpi);
+        r.stains = shinscan_image::remove_stains(img.to_mut(), dpi);
     }
     if opts.clean && opts.profile != shinscan_image::ItemProfile::Card {
-        shinscan_image::clean_borders(img, dpi);
+        shinscan_image::clean_borders(img.to_mut(), dpi);
     }
     if opts.clean {
         // Faint print on the glass is faded ink (a feeder's faint page is more likely
         // the back of a sheet, which is warned about instead).
         r.faded = r.ink == shinscan_image::Ink::FaintOnly && !opts.fed;
-        r.cleaned = shinscan_image::clean_document_at(img, r.faded, opts.strength).is_some();
+        r.cleaned = shinscan_image::clean_document_at(img.to_mut(), r.faded, opts.strength).is_some();
     }
     if opts.despeckle {
-        r.specks = shinscan_image::remove_specks_at(img, dpi, opts.strength);
+        r.specks = shinscan_image::remove_specks_at(img.to_mut(), dpi, opts.strength);
     }
     match opts.color {
         shinscan_image::OutputColor::Color => {}
-        shinscan_image::OutputColor::Gray => {
-            for pixel in img.data.chunks_exact_mut(4) {
-                let gray = (54 * pixel[0] as u32 + 183 * pixel[1] as u32 + 19 * pixel[2] as u32 + 128) / 256;
-                pixel[..3].fill(gray as u16);
-            }
-        }
+        shinscan_image::OutputColor::Gray => shinscan_image::to_gray(img.to_mut()),
         shinscan_image::OutputColor::BlackAndWhite => {
-            shinscan_image::to_black_and_white(img, dpi);
+            shinscan_image::to_black_and_white(img.to_mut(), dpi);
         }
     }
     if r.cleaned && opts.profile.receipt() {
-        shinscan_image::deepen_receipt(img, opts.strength);
+        shinscan_image::deepen_receipt(img.to_mut(), opts.strength);
     }
     (r, fitted, item)
 }
@@ -1004,7 +1001,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 /// Feeders pad each sheet to their longest page (14 in on the HP): rows past the paper's
 /// length that hold nothing (near-white across the whole row) are dropped. Content is never cut.
-fn trim_padding(img: &mut Image16, paper_h: u32) {
+fn trim_padding(img: &mut Cow<Image16>, paper_h: u32) {
     let (w, h) = (img.width as usize, img.height as usize);
     let keep = paper_h as usize + paper_h as usize / 100; // 1% for feed slack
     if h <= keep {
@@ -1018,6 +1015,7 @@ fn trim_padding(img: &mut Image16, paper_h: u32) {
         None => paper_h as usize,
     };
     if cut < h {
+        let img = img.to_mut();
         img.height = cut as u32;
         img.data.truncate(cut * w * 4);
     }
@@ -1996,7 +1994,7 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         let img = shinscan_devices::decode(&bytes).unwrap();
         let opts = shinscan_image::PageOptions { straighten: false, crop: true, paper: Some((210.0, 297.0)), stains: false, despeckle: true, clean: true, center: false, fed: true, upright: true, ..Default::default() };
-        let mut trimmed = img.clone();
+        let mut trimmed = std::borrow::Cow::Borrowed(&img);
         super::trim_padding(&mut trimmed, 3508);
         eprintln!("size {}x{} trimmed to {}", img.width, img.height, trimmed.height);
         let mut fit = shinscan_image::find_page_with(&trimmed, opts);
@@ -2046,13 +2044,13 @@ mod tests {
             }
             img
         };
-        let mut blank = page(140, Some(10));
+        let mut blank = std::borrow::Cow::Owned(page(140, Some(10)));
         super::trim_padding(&mut blank, 100);
         assert_eq!(blank.height, 100, "blank rows past the paper go");
-        let mut long = page(140, Some(120));
+        let mut long = std::borrow::Cow::Owned(page(140, Some(120)));
         super::trim_padding(&mut long, 100);
         assert_eq!(long.height, 121, "a mark past the paper stays");
-        let mut short = page(90, None);
+        let mut short = std::borrow::Cow::Owned(page(90, None));
         super::trim_padding(&mut short, 100);
         assert_eq!(short.height, 90);
     }

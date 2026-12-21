@@ -10,6 +10,10 @@
 use rayon::prelude::*;
 
 use crate::Image16;
+use crate::document::nth;
+use crate::planes::brightness;
+use crate::runs::Runs;
+use crate::wide::wide;
 
 /// One item: a rectangle in the scan's pixels, turned `angle_deg` clockwise.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -26,115 +30,162 @@ const MIN_SIDE_MM: f32 = 12.0;
 const MIN_AREA_MM2: f32 = 400.0;
 
 pub fn find_items(img: &Image16, dpi: f32) -> Vec<Item> {
-    find_items_above(img, dpi, 0.06, 0.08)
+    Glass::new(img, dpi).map_or(Vec::new(), |g| g.items(0.06, 0.08))
 }
 
-/// [`find_items`] with its own limits for how far from the lid an item must be, in brightness and
-/// in color (0–1). Low limits also find a white card by its faint shadows.
-pub(crate) fn find_items_above(img: &Image16, dpi: f32, min_l: f32, min_c: f32) -> Vec<Item> {
-    let k = (dpi / 75.0).round().max(1.0) as usize;
-    let (fw, fh) = (img.width as usize, img.height as usize);
-    let (w, h) = (fw / k, fh / k);
-    if w < 8 || h < 8 {
-        return Vec::new();
-    }
-    // Reduced luminance and chroma (0–1).
-    let px: Vec<[f32; 2]> = (0..w * h)
-        .into_par_iter()
-        .map(|i| {
-            let (x, y) = (i % w * k, i / w * k);
-            let mut s = [0.0f32; 3];
-            for yy in y..y + k {
-                for xx in x..x + k {
-                    let p = &img.data[(yy * fw + xx) * 4..];
-                    for c in 0..3 {
-                        s[c] += p[c] as f32;
-                    }
+/// A scan reduced to about 75 dpi, and what its lid looks like.
+pub(crate) struct Glass {
+    w: usize,
+    h: usize,
+    /// Pixels of the scan along each side of one of these.
+    k: usize,
+    dpi: f32,
+    /// Luminance and chroma (0–1).
+    light: Vec<f32>,
+    color: Vec<f32>,
+    lid: [f32; 2],
+    /// Median distance of the frame's luminance from the lid's.
+    noise: f32,
+}
+
+impl Glass {
+    pub(crate) fn new(img: &Image16, dpi: f32) -> Option<Glass> {
+        let k = (dpi / 75.0).round().max(1.0) as usize;
+        let fw = img.width as usize;
+        let (w, h) = (fw / k, img.height as usize / k);
+        if w < 8 || h < 8 {
+            return None;
+        }
+        let (mut light, mut color) = (vec![0f32; w * h], vec![0f32; w * h]);
+        light.par_chunks_mut(w).zip(color.par_chunks_mut(w)).enumerate().for_each_init(
+            || vec![[0f32; 4]; w],
+            |sums, (y, (light, color))| {
+                sums.fill([0.0; 4]);
+                for row in img.data[y * k * fw * 4..].chunks_exact(fw * 4).take(k) {
+                    add_cells(&row[..w * k * 4], k, sums);
                 }
-            }
-            let n = (k * k) as f32 * 65535.0;
-            let [r, g, b] = [s[0] / n, s[1] / n, s[2] / n];
-            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            [lum, r.max(g).max(b) - r.min(g).min(b)]
-        })
-        .collect();
-    // The lid: the median of a thin frame round the scan (items rarely touch every edge).
-    let mut frame: Vec<[f32; 2]> = Vec::new();
-    let m = (w.min(h) / 50).max(1);
-    for y in 0..h {
-        for x in 0..w {
-            if x < m || y < m || x >= w - m || y >= h - m {
-                frame.push(px[y * w + x]);
+                shades(sums, (k * k) as f32 * 65535.0, light, color);
+            },
+        );
+        // The lid: the median of a thin frame round the scan (items rarely touch every edge).
+        let m = (w.min(h) / 50).max(1);
+        let frame = |of: &[f32]| -> Vec<f32> {
+            let row = |y: usize| &of[y * w..][..w];
+            (0..h)
+                .flat_map(|y| if y < m || y >= h - m { [row(y), &[]] } else { [&row(y)[..m], &row(y)[w - m..]] })
+                .flatten()
+                .copied()
+                .collect()
+        };
+        let median = |v: &mut Vec<f32>| {
+            let mid = v.len() / 2;
+            *v.select_nth_unstable_by(mid, f32::total_cmp).1
+        };
+        let mut around = frame(&light);
+        let lid = [median(&mut around), median(&mut frame(&color))];
+        around.iter_mut().for_each(|v| *v = (*v - lid[0]).abs());
+        let noise = median(&mut around);
+        Some(Glass { w, h, k, dpi, light, color, lid, noise })
+    }
+
+    /// [`find_items`] with its own limits for how far from the lid an item must be, in brightness
+    /// and in color (0–1). Low limits also find a white card by its faint shadows.
+    pub(crate) fn items(&self, min_l: f32, min_c: f32) -> Vec<Item> {
+        let &Glass { w, h, k, dpi, .. } = self;
+        // Noise in the frame sets how far from the lid counts as an item.
+        let t_l = (self.noise * 6.0).max(min_l);
+        let mut fg = vec![0u8; w * h];
+        for ((out, light), color) in fg.chunks_exact_mut(w).zip(self.light.chunks_exact(w)).zip(self.color.chunks_exact(w)) {
+            unlike_lid(light, color, self.lid, [t_l, min_c], out);
+        }
+        // Close gaps (pale areas inside a photo) by 1.5 mm, then fill holes: what is left out is
+        // what the background reaches from the border.
+        let r = ((1.5 * dpi / 25.4) / k as f32).round().max(1.0) as usize;
+        fg = dilate(&fg, w, r);
+        fg.iter_mut().for_each(|v| *v ^= 1);
+        fg = dilate(&fg, w, r);
+        let off = Runs::new(w, h, |y, out| out.copy_from_slice(&fg[y * w..][..w]), |_| ());
+        let part = off.parts();
+        let mut outside = vec![false; off.runs.len()];
+        for y in 0..h {
+            for i in off.row(y) {
+                if y == 0 || y == h - 1 || off.runs[i].from == 0 || off.runs[i].to as usize == w {
+                    outside[part[i] as usize] = true;
+                }
             }
         }
-    }
-    let median = |c: usize, v: &mut Vec<[f32; 2]>| {
-        let mid = v.len() / 2;
-        v.select_nth_unstable_by(mid, |a, b| a[c].total_cmp(&b[c]));
-        v[mid][c]
-    };
-    let (bg_l, bg_c) = (median(0, &mut frame), median(1, &mut frame));
-    // Noise in the frame sets how far from the lid counts as an item.
-    let mut dev: Vec<f32> = frame.iter().map(|p| (p[0] - bg_l).abs()).collect();
-    let mid = dev.len() / 2;
-    let noise = *dev.select_nth_unstable_by(mid, f32::total_cmp).1;
-    let t_l = (noise * 6.0).max(min_l);
-    let mut fg: Vec<bool> = px.iter().map(|p| (p[0] - bg_l).abs() > t_l || p[1] - bg_c > min_c).collect();
-    // Close gaps (pale areas inside a photo) by 1.5 mm, then fill holes.
-    let r = ((1.5 * dpi / 25.4) / k as f32).round().max(1.0) as usize;
-    fg = erode(&dilate(&fg, w, h, r), w, h, r);
-    fill_holes(&mut fg, w, h);
-    // Connected parts.
-    let mm = 25.4 / dpi * k as f32; // mm per reduced pixel
-    let mut seen = vec![false; w * h];
-    let mut items = Vec::new();
-    for start in 0..w * h {
-        if !fg[start] || seen[start] {
-            continue;
-        }
-        let mut stack = vec![start];
-        seen[start] = true;
-        let mut edge: Vec<[f32; 2]> = Vec::new();
-        let mut count = 0usize;
-        while let Some(i) = stack.pop() {
-            count += 1;
-            let (x, y) = (i % w, i / w);
-            let mut boundary = false;
-            for (dx, dy) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
-                let (nx, ny) = (x as i32 + dx, y as i32 + dy);
-                if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
-                    boundary = true;
-                    continue;
-                }
-                let j = ny as usize * w + nx as usize;
-                if !fg[j] {
-                    boundary = true;
-                } else if !seen[j] {
-                    seen[j] = true;
-                    stack.push(j);
-                }
+        fg.fill(1);
+        for y in 0..h {
+            for i in off.row(y).filter(|&i| outside[part[i] as usize]) {
+                fg[y * w..][off.runs[i].from as usize..off.runs[i].to as usize].fill(0);
             }
-            if boundary {
+        }
+        // Connected parts, in the order of their first pixels.
+        let mm = 25.4 / dpi * k as f32; // mm per reduced pixel
+        let on = Runs::new(w, h, |y, out| out.copy_from_slice(&fg[y * w..][..w]), |_| ());
+        let part = on.parts();
+        let mut count = vec![0usize; on.runs.len()];
+        for (run, &p) in on.runs.iter().zip(&part) {
+            count[p as usize] += (run.to - run.from) as usize;
+        }
+        let large = |p: usize| (count[p] as f32) * mm * mm >= MIN_AREA_MM2;
+        let mut edges: std::collections::BTreeMap<u32, Vec<[f32; 2]>> = Default::default();
+        for y in 0..h {
+            for i in on.row(y).filter(|&i| large(part[i] as usize)) {
                 // Pixel corners, so the rectangle covers whole pixels.
-                for (cx, cy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
-                    edge.push([x as f32 + cx, y as f32 + cy]);
+                let (x0, x1, y) = (on.runs[i].from as f32, on.runs[i].to as f32, y as f32);
+                edges.entry(part[i]).or_default().extend([[x0, y], [x1, y], [x0, y + 1.0], [x1, y + 1.0]]);
+            }
+        }
+        let mut items = Vec::new();
+        for edge in edges.into_values() {
+            let Some((c, s, a)) = min_rect(&hull(edge)) else { continue };
+            if s[0].min(s[1]) * mm < MIN_SIDE_MM {
+                continue;
+            }
+            // Back to full resolution, a quarter pixel in from each side (the reduced edge is soft).
+            let kf = k as f32;
+            let inset = 0.5 * kf;
+            let angle_deg = if a.to_degrees().abs() < 0.3 { 0.0 } else { a.to_degrees() };
+            items.push(Item { center: [c[0] * kf, c[1] * kf], size: [(s[0] * kf - inset).max(1.0), (s[1] * kf - inset).max(1.0)], angle_deg });
+        }
+        in_reading_order(items)
+    }
+}
+
+wide! {
+    /// Adds every `k` pixels of a row to one sum each, one after the other.
+    fn add_cells(rgba: &[u16], k: usize, sums: &mut [[f32; 4]]) {
+        for (px, sum) in rgba.as_chunks::<4>().0.chunks(k).zip(sums) {
+            for p in px {
+                for c in 0..4 {
+                    sum[c] += p[c] as f32;
                 }
             }
         }
-        if (count as f32) * mm * mm < MIN_AREA_MM2 {
-            continue;
-        }
-        let Some((c, s, a)) = min_rect(&hull(edge)) else { continue };
-        if s[0].min(s[1]) * mm < MIN_SIDE_MM {
-            continue;
-        }
-        // Back to full resolution, a quarter pixel in from each side (the reduced edge is soft).
-        let kf = k as f32;
-        let inset = 0.5 * kf;
-        let angle_deg = if a.to_degrees().abs() < 0.3 { 0.0 } else { a.to_degrees() };
-        items.push(Item { center: [c[0] * kf, c[1] * kf], size: [(s[0] * kf - inset).max(1.0), (s[1] * kf - inset).max(1.0)], angle_deg });
     }
-    // Reading order: rows top to bottom (items whose centres are within half a height), then left to right.
+}
+
+wide! {
+    fn shades(sums: &[[f32; 4]], n: f32, light: &mut [f32], color: &mut [f32]) {
+        for ((s, light), color) in sums.iter().zip(light).zip(color) {
+            let [r, g, b] = [s[0] / n, s[1] / n, s[2] / n];
+            *light = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            *color = r.max(g).max(b) - r.min(g).min(b);
+        }
+    }
+}
+
+wide! {
+    fn unlike_lid(light: &[f32], color: &[f32], lid: [f32; 2], limits: [f32; 2], out: &mut [u8]) {
+        for ((o, l), c) in out.iter_mut().zip(light).zip(color) {
+            *o = ((l - lid[0]).abs() > limits[0]) as u8 | (c - lid[1] > limits[1]) as u8;
+        }
+    }
+}
+
+/// Rows top to bottom (items whose centres are within half a height), then left to right.
+fn in_reading_order(mut items: Vec<Item>) -> Vec<Item> {
     items.sort_by(|a, b| a.center[1].total_cmp(&b.center[1]));
     let mut rows: Vec<Vec<Item>> = Vec::new();
     for it in items {
@@ -151,49 +202,28 @@ pub(crate) fn find_items_above(img: &Image16, dpi: f32, min_l: f32, min_c: f32) 
         .collect()
 }
 
-fn dilate(m: &[bool], w: usize, h: usize, r: usize) -> Vec<bool> {
-    // Separable square: rows, then columns.
-    let rows: Vec<bool> = (0..w * h).into_par_iter().map(|i| {
-        let (x, y) = (i % w, i / w);
-        (x.saturating_sub(r)..=(x + r).min(w - 1)).any(|xx| m[y * w + xx])
-    }).collect();
-    (0..w * h).into_par_iter().map(|i| {
-        let (x, y) = (i % w, i / w);
-        (y.saturating_sub(r)..=(y + r).min(h - 1)).any(|yy| rows[yy * w + x])
-    }).collect()
+wide! {
+    fn or(into: &mut [u8], other: &[u8]) {
+        into.iter_mut().zip(other).for_each(|(a, b)| *a |= b);
+    }
 }
 
-fn erode(m: &[bool], w: usize, h: usize, r: usize) -> Vec<bool> {
-    let inv: Vec<bool> = m.iter().map(|v| !v).collect();
-    dilate(&inv, w, h, r).into_iter().map(|v| !v).collect()
-}
-
-/// Marks as foreground everything the background can't reach from the border.
-fn fill_holes(m: &mut [bool], w: usize, h: usize) {
-    let mut outside = vec![false; w * h];
-    let mut stack: Vec<usize> = (0..w * h).filter(|&i| {
-        let (x, y) = (i % w, i / w);
-        (x == 0 || y == 0 || x == w - 1 || y == h - 1) && !m[i]
-    }).collect();
-    for &i in &stack {
-        outside[i] = true;
-    }
-    while let Some(i) = stack.pop() {
-        let (x, y) = (i % w, i / w);
-        let mut go = |j: usize| {
-            if !m[j] && !outside[j] {
-                outside[j] = true;
-                stack.push(j);
-            }
-        };
-        if x > 0 { go(i - 1) }
-        if x + 1 < w { go(i + 1) }
-        if y > 0 { go(i - w) }
-        if y + 1 < h { go(i + w) }
-    }
-    for (v, o) in m.iter_mut().zip(outside) {
-        *v = !o;
-    }
+/// Sets everything within a (2r+1)² square of what is set.
+fn dilate(m: &[u8], w: usize, r: usize) -> Vec<u8> {
+    let mut along = m.to_vec();
+    along.par_chunks_mut(w).zip(m.par_chunks(w)).with_min_len(16).for_each(|(out, row)| {
+        for d in 1..=r.min(w - 1) {
+            or(out, &row[d..]);
+            or(&mut out[d..], row);
+        }
+    });
+    let (h, mut out) = (m.len() / w, along.clone());
+    out.par_chunks_mut(w).with_min_len(16).enumerate().for_each(|(y, out)| {
+        for yy in (y.saturating_sub(r)..=(y + r).min(h - 1)).filter(|&yy| yy != y) {
+            or(out, &along[yy * w..][..w]);
+        }
+    });
+    out
 }
 
 /// Convex hull (Andrew's monotone chain), counter-clockwise in y-down coordinates' mirror.
@@ -294,31 +324,43 @@ fn ink_box(img: &Image16, dpi: f32) -> Option<[f32; 4]> {
     let (w, h) = (img.width as usize, img.height as usize);
     let cell = ((dpi / 25.4).round() as usize).max(1);
     let edge = 2 * cell;
-    let lum = |x: usize, y: usize| {
-        let p = &img.data[(y * w + x) * 4..][..3];
-        (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0
-    };
+    let rgba = |y: usize| &img.data[y * w * 4..][..w * 4];
     // Paper: the 95th percentile of a sparse sample.
-    let mut sample: Vec<f32> = (0..h).step_by(cell).flat_map(|y| (0..w).step_by(cell).map(move |x| (x, y))).map(|(x, y)| lum(x, y)).collect();
+    let sample: Vec<f32> = (0..h.div_ceil(cell))
+        .into_par_iter()
+        .flat_map_iter(|y| {
+            rgba(y * cell).as_chunks::<4>().0.iter().step_by(cell).map(|p| {
+                let mut v = [0.0];
+                brightness(p, &mut v);
+                v[0]
+            })
+        })
+        .collect();
     if sample.is_empty() {
         return None;
     }
-    sample.sort_by(f32::total_cmp);
-    let paper = sample[(sample.len() * 95 / 100).min(sample.len() - 1)];
+    let paper = nth(&sample, (sample.len() * 95 / 100).min(sample.len() - 1));
     let (cw, ch) = (w.div_ceil(cell), h.div_ceil(cell));
     let marked: Vec<(usize, usize)> = (0..ch)
         .into_par_iter()
-        .flat_map_iter(|cy| {
-            (0..cw).filter_map(move |cx| {
-                let (x0, y0) = (cx * cell, cy * cell);
-                let (x1, y1) = ((x0 + cell).min(w), (y0 + cell).min(h));
-                if x0 < edge || y0 < edge || x1 + edge > w || y1 + edge > h {
-                    return None;
+        .map_init(
+            || (vec![0f32; w], vec![0u8; cw]),
+            |(light, dark), cy| {
+                let (y0, y1) = (cy * cell, ((cy + 1) * cell).min(h));
+                if y0 < edge || y1 + edge > h {
+                    return Vec::new();
                 }
-                let dark = (y0..y1).any(|y| (x0..x1).any(|x| lum(x, y) < paper - 0.3));
-                dark.then_some((cx, cy))
-            })
-        })
+                dark.fill(0);
+                for y in y0..y1 {
+                    brightness(rgba(y), light);
+                    for (dark, light) in dark.iter_mut().zip(light.chunks(cell)) {
+                        *dark |= light.iter().fold(0, |d, &l| d | (l < paper - 0.3) as u8);
+                    }
+                }
+                (0..cw).filter(|&cx| dark[cx] != 0 && cx * cell >= edge && ((cx + 1) * cell).min(w) + edge <= w).map(|cx| (cx, cy)).collect()
+            },
+        )
+        .flatten_iter()
         .collect();
     let first = marked.first()?;
     let b = marked.iter().fold([first.0, first.1, first.0, first.1], |b, &(x, y)| [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)]);

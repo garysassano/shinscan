@@ -332,6 +332,20 @@ wide! {
     }
 }
 
+/// Gives every pixel its brightness as its color.
+pub fn to_gray(img: &mut Image16) {
+    img.data.par_chunks_mut(1 << 16).for_each(gray);
+}
+
+wide! {
+    fn gray(rgba: &mut [u16]) {
+        for p in rgba.as_chunks_mut::<4>().0 {
+            let gray = ((54 * p[0] as u32 + 183 * p[1] as u32 + 19 * p[2] as u32 + 128) / 256) as u16;
+            *p = [gray, gray, gray, p[3]];
+        }
+    }
+}
+
 /// Converts `img` in place to crisp high-contrast black & white, normalizing against local
 /// illumination so folded or slightly shaded paper stays clean white while text stays sharp.
 pub fn to_black_and_white(img: &mut Image16, dpi: f32) {

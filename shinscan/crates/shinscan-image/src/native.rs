@@ -8,6 +8,7 @@
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::wide::wide;
 use crate::{Image16, SourceColorModel, SourceFacts};
 
 /// Native storage layout of a capture's pixel buffer.
@@ -63,6 +64,119 @@ impl NativePixelLayout {
             Self::Rgba16 => "RGBA16",
         }
     }
+}
+
+/// Pixels converted at a time.
+const PART: usize = 1 << 14;
+
+wide! {
+    /// Bits set where samples stand in the way of a smaller layout: alpha that isn't opaque,
+    /// color, and more than 8 bits.
+    fn unlike(rgba: &[u16]) -> [u16; 3] {
+        let (mut alpha, mut color, mut fine) = (0, 0, 0);
+        for p in rgba.as_chunks::<4>().0 {
+            alpha |= !p[3];
+            color |= (p[0] ^ p[1]) | (p[1] ^ p[2]);
+            // Multiples of 257 have two equal bytes.
+            fine |= ((p[0] >> 8) ^ (p[0] & 255)) | ((p[1] >> 8) ^ (p[1] & 255)) | ((p[2] >> 8) ^ (p[2] & 255));
+        }
+        [alpha, color, fine]
+    }
+}
+
+wide! {
+    /// Of samples that are multiples of 257.
+    fn to_gray8(rgba: &[u16], out: &mut [u8]) {
+        for (p, o) in rgba.as_chunks::<4>().0.iter().zip(out) {
+            *o = p[0] as u8;
+        }
+    }
+}
+
+wide! {
+    fn to_gray16(rgba: &[u16], out: &mut [u8]) {
+        for (p, o) in rgba.as_chunks::<4>().0.iter().zip(out.as_chunks_mut::<2>().0) {
+            *o = p[0].to_ne_bytes();
+        }
+    }
+}
+
+wide! {
+    /// Of samples that are multiples of 257.
+    fn to_rgb8(rgba: &[u16], out: &mut [u8]) {
+        for (p, o) in rgba.as_chunks::<4>().0.iter().zip(out.as_chunks_mut::<3>().0) {
+            *o = [p[0] as u8, p[1] as u8, p[2] as u8];
+        }
+    }
+}
+
+wide! {
+    fn to_rgb16(rgba: &[u16], out: &mut [u8]) {
+        for (p, o) in rgba.as_chunks::<4>().0.iter().zip(out.as_chunks_mut::<6>().0) {
+            let ([a, b], [c, d], [e, f]) = (p[0].to_ne_bytes(), p[1].to_ne_bytes(), p[2].to_ne_bytes());
+            *o = [a, b, c, d, e, f];
+        }
+    }
+}
+
+wide! {
+    fn from_gray8(src: &[u8], out: &mut [u16]) {
+        for (o, &g) in out.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+            let v = g as u16 * 257;
+            *o = [v, v, v, u16::MAX];
+        }
+    }
+}
+
+wide! {
+    fn from_gray16(src: &[u8], out: &mut [u16]) {
+        for (o, g) in out.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<2>().0) {
+            let v = u16::from_ne_bytes(*g);
+            *o = [v, v, v, u16::MAX];
+        }
+    }
+}
+
+wide! {
+    fn from_rgb8(src: &[u8], out: &mut [u16]) {
+        for (o, p) in out.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<3>().0) {
+            *o = [p[0] as u16 * 257, p[1] as u16 * 257, p[2] as u16 * 257, u16::MAX];
+        }
+    }
+}
+
+wide! {
+    fn from_rgb16(src: &[u8], out: &mut [u16]) {
+        for (o, p) in out.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<6>().0) {
+            *o = [u16::from_ne_bytes([p[0], p[1]]), u16::from_ne_bytes([p[2], p[3]]), u16::from_ne_bytes([p[4], p[5]]), u16::MAX];
+        }
+    }
+}
+
+impl NativePixelLayout {
+    /// Expands packed pixels to RGBA16.
+    fn widen(self, src: &[u8], out: &mut [u16]) {
+        match self {
+            Self::Gray8 => from_gray8(src, out),
+            Self::Gray16 => from_gray16(src, out),
+            Self::Rgb8 => from_rgb8(src, out),
+            Self::Rgb16 => from_rgb16(src, out),
+            Self::Rgba16 => bytemuck::cast_slice_mut(out).copy_from_slice(src),
+        }
+    }
+}
+
+/// `len` zeros, or `None` when there is no memory for them. The system hands out zeroed pages,
+/// so nothing is written here.
+fn zeroed(len: usize) -> Option<Vec<u16>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    let layout = std::alloc::Layout::array::<u16>(len).ok()?;
+    // SAFETY: the layout isn't empty.
+    let p = unsafe { std::alloc::alloc_zeroed(layout) } as *mut u16;
+    // SAFETY: allocated just now by the global allocator with this very layout, and all zeros.
+    (!p.is_null()).then(|| unsafe { Vec::from_raw_parts(p, len, len) })
 }
 
 /// Checked pixel count (`width * height`), rejecting zero dimensions and arithmetic overflow.
@@ -171,21 +285,10 @@ impl NativeImage {
 
         // Verify in one pass whether alpha is uniformly opaque and whether requested
         // 8-bit / grayscale compaction is 100% lossless on every sample.
-        let mut opaque_alpha = true;
-        let mut exact_8 = want_8;
-        let mut exact_gray = want_gray;
-        for px in img.data.chunks_exact(4) {
-            if px[3] != u16::MAX {
-                opaque_alpha = false;
-                break;
-            }
-            if exact_gray && (px[0] != px[1] || px[1] != px[2]) {
-                exact_gray = false;
-            }
-            if exact_8 && (px[0] % 257 != 0 || px[1] % 257 != 0 || px[2] % 257 != 0) {
-                exact_8 = false;
-            }
-        }
+        let [alpha, color, fine] = img.data.par_chunks(PART * 4).map(unlike).reduce(|| [0; 3], |a, b| [a[0] | b[0], a[1] | b[1], a[2] | b[2]]);
+        let opaque_alpha = alpha == 0;
+        let exact_8 = want_8 && fine == 0;
+        let exact_gray = want_gray && color == 0;
 
         let layout = if !opaque_alpha {
             NativePixelLayout::Rgba16
@@ -201,44 +304,14 @@ impl NativeImage {
 
         let n = w as usize * h as usize;
         let mut bytes = vec![0u8; n * layout.bytes_per_pixel()];
-        match layout {
-            NativePixelLayout::Gray8 => {
-                bytes.par_iter_mut().zip(img.data.par_chunks_exact(4)).for_each(|(dst, px)| {
-                    *dst = (px[0] / 257) as u8;
-                });
-            }
-            NativePixelLayout::Gray16 => {
-                bytes
-                    .par_chunks_exact_mut(2)
-                    .zip(img.data.par_chunks_exact(4))
-                    .for_each(|(dst, px)| {
-                        dst.copy_from_slice(&px[0].to_ne_bytes());
-                    });
-            }
-            NativePixelLayout::Rgb8 => {
-                bytes
-                    .par_chunks_exact_mut(3)
-                    .zip(img.data.par_chunks_exact(4))
-                    .for_each(|(dst, px)| {
-                        dst[0] = (px[0] / 257) as u8;
-                        dst[1] = (px[1] / 257) as u8;
-                        dst[2] = (px[2] / 257) as u8;
-                    });
-            }
-            NativePixelLayout::Rgb16 => {
-                bytes
-                    .par_chunks_exact_mut(6)
-                    .zip(img.data.par_chunks_exact(4))
-                    .for_each(|(dst, px)| {
-                        dst[0..2].copy_from_slice(&px[0].to_ne_bytes());
-                        dst[2..4].copy_from_slice(&px[1].to_ne_bytes());
-                        dst[4..6].copy_from_slice(&px[2].to_ne_bytes());
-                    });
-            }
-            NativePixelLayout::Rgba16 => {
-                bytes.copy_from_slice(bytemuck::cast_slice(&img.data));
-            }
-        }
+        let narrow = match layout {
+            NativePixelLayout::Gray8 => to_gray8,
+            NativePixelLayout::Gray16 => to_gray16,
+            NativePixelLayout::Rgb8 => to_rgb8,
+            NativePixelLayout::Rgb16 => to_rgb16,
+            NativePixelLayout::Rgba16 => |px: &[u16], out: &mut [u8]| out.copy_from_slice(bytemuck::cast_slice(px)),
+        };
+        bytes.par_chunks_mut(PART * layout.bytes_per_pixel()).zip(img.data.par_chunks(PART * 4)).for_each(|(out, px)| narrow(px, out));
         Self { width: w, height: h, layout, srgb: img.srgb, bytes }
     }
 
@@ -258,59 +331,11 @@ impl NativeImage {
         let pixels = checked_pixel_count(self.width, self.height)?;
         let len_u16 = usize::try_from(pixels.checked_mul(4).ok_or("RGBA16 sample count overflow")?)
             .map_err(|_| "RGBA16 sample count exceeds addressable memory".to_string())?;
-        let mut data = Vec::new();
-        data.try_reserve_exact(len_u16)
-            .map_err(|e| format!("cannot allocate RGBA16 buffer ({}×{}): {e}", self.width, self.height))?;
-        data.resize(len_u16, u16::MAX);
-
-        match self.layout {
-            NativePixelLayout::Gray8 => {
-                data.par_chunks_exact_mut(4)
-                    .zip(self.bytes.par_iter())
-                    .for_each(|(dst, &g)| {
-                        let v = g as u16 * 257;
-                        dst[0] = v;
-                        dst[1] = v;
-                        dst[2] = v;
-                        dst[3] = u16::MAX;
-                    });
-            }
-            NativePixelLayout::Gray16 => {
-                data.par_chunks_exact_mut(4)
-                    .zip(self.bytes.par_chunks_exact(2))
-                    .for_each(|(dst, src)| {
-                        let v = u16::from_ne_bytes([src[0], src[1]]);
-                        dst[0] = v;
-                        dst[1] = v;
-                        dst[2] = v;
-                        dst[3] = u16::MAX;
-                    });
-            }
-            NativePixelLayout::Rgb8 => {
-                data.par_chunks_exact_mut(4)
-                    .zip(self.bytes.par_chunks_exact(3))
-                    .for_each(|(dst, src)| {
-                        dst[0] = src[0] as u16 * 257;
-                        dst[1] = src[1] as u16 * 257;
-                        dst[2] = src[2] as u16 * 257;
-                        dst[3] = u16::MAX;
-                    });
-            }
-            NativePixelLayout::Rgb16 => {
-                data.par_chunks_exact_mut(4)
-                    .zip(self.bytes.par_chunks_exact(6))
-                    .for_each(|(dst, src)| {
-                        dst[0] = u16::from_ne_bytes([src[0], src[1]]);
-                        dst[1] = u16::from_ne_bytes([src[2], src[3]]);
-                        dst[2] = u16::from_ne_bytes([src[4], src[5]]);
-                        dst[3] = u16::MAX;
-                    });
-            }
-            NativePixelLayout::Rgba16 => {
-                let src: &[u16] = bytemuck::cast_slice(&self.bytes);
-                data.copy_from_slice(src);
-            }
-        }
+        let mut data = zeroed(len_u16)
+            .ok_or_else(|| format!("cannot allocate RGBA16 buffer ({}×{})", self.width, self.height))?;
+        data.par_chunks_mut(PART * 4)
+            .zip(self.bytes.par_chunks(PART * self.layout.bytes_per_pixel()))
+            .for_each(|(out, src)| self.layout.widen(src, out));
         Ok(Image16 { width: self.width, height: self.height, data, srgb: self.srgb })
     }
 
@@ -376,28 +401,8 @@ impl NativeImage {
                 srgb: self.srgb,
             });
         }
-        let (w, h) = (self.width as usize, self.height as usize);
-        let (rw, rh) = (w.div_ceil(f), h.div_ceil(f));
-        let mut data = vec![0u16; rw * rh * 4];
-        data.par_chunks_mut(rw * 4).enumerate().for_each(|(ry, row)| {
-            for rx in 0..rw {
-                let mut acc = [0u64; 4];
-                let mut n = 0u64;
-                for y in ry * f..((ry + 1) * f).min(h) {
-                    for x in rx * f..((rx + 1) * f).min(w) {
-                        let p = self.pixel_rgba16(x, y);
-                        for c in 0..4 {
-                            acc[c] += p[c] as u64;
-                        }
-                        n += 1;
-                    }
-                }
-                for c in 0..4 {
-                    row[rx * 4 + c] = (acc[c] / n) as u16;
-                }
-            }
-        });
-        Image16 { width: rw as u32, height: rh as u32, data, srgb: self.srgb }
+        let stride = self.row_stride();
+        crate::reduce_rows(self.size(), f, self.srgb, |y, row| self.layout.widen(&self.bytes[y * stride..][..stride], row))
     }
 }
 
