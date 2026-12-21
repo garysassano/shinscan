@@ -23,6 +23,7 @@ pub mod orient;
 pub mod page;
 mod planes;
 pub mod resample;
+mod runs;
 pub mod sampler;
 
 pub use sampler::auto as auto_levels;

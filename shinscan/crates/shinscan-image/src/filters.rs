@@ -23,7 +23,7 @@ use rayon::prelude::*;
 
 use crate::Image16;
 use crate::planes::{box_blur, brightness, channel, dilate, extremes_along, higher, lower};
-use crate::wide::wide;
+use crate::wide::{to_u16, wide};
 
 /// The filters a page asks for. `sharpen` and `grain`: 0 off, 1 light, 2 medium, 3 strong.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -202,7 +202,7 @@ wide! {
             if *m > 0.0 {
                 let orig = p[c] as f32 / 65535.0;
                 let v = orig * (1.0 - m) + b * m;
-                p[c] = (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
+                p[c] = to_u16(v.clamp(0.0, 1.0) * 65535.0);
             }
         }
     }
@@ -290,7 +290,7 @@ wide! {
     fn guide(px: &mut [u16], c: usize, p: &[f32], a: &[f32], b: &[f32]) {
         let c = c & 3;
         for (((px, v), a), b) in px.as_chunks_mut::<4>().0.iter_mut().zip(p).zip(a).zip(b) {
-            px[c] = ((a * v + b).clamp(0.0, 1.0) * 65535.0).round() as u16;
+            px[c] = to_u16((a * v + b).clamp(0.0, 1.0) * 65535.0);
         }
     }
 }
@@ -334,7 +334,7 @@ wide! {
             let d = d * (d.abs() / threshold).min(1.0);
             let delta = (l + amount * d).clamp(lo - MARGIN, hi + MARGIN) - l;
             let alpha = p[3];
-            *p = p.map(|v| ((v as f32 / 65535.0 + delta).clamp(0.0, 1.0) * 65535.0).round() as u16);
+            *p = p.map(|v| to_u16((v as f32 / 65535.0 + delta).clamp(0.0, 1.0) * 65535.0));
             p[3] = alpha;
         }
     }

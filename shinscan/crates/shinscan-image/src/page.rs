@@ -9,6 +9,7 @@
 use rayon::prelude::*;
 
 use crate::Image16;
+use crate::wide::{to_u16, wide};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PageFit {
@@ -40,66 +41,102 @@ struct Work {
     lum: Vec<f32>,
 }
 
+wide! {
+    /// Adds the brightness of every `f` pixels of a row to one sum each.
+    fn add_brightness(rgba: &[u16], f: usize, sums: &mut [u64]) {
+        for (px, sum) in rgba.as_chunks::<4>().0.chunks_exact(f).zip(sums) {
+            // Thirty pixels at 1200 dpi: far from overflowing.
+            let s: u32 = px.iter().map(|p| (2126 * p[0] as u32 + 7152 * p[1] as u32 + 722 * p[2] as u32) / 10000).sum();
+            *sum += s as u64;
+        }
+    }
+}
+
 fn work(img: &Image16) -> Work {
     let (fw, fh) = (img.width as usize, img.height as usize);
     let f = fw.max(fh).div_ceil(1000).max(1);
     let (w, h) = (fw / f, fh / f);
-    let lum = (0..w * h)
-        .into_par_iter()
-        .map(|i| {
-            let (x, y) = (i % w, i / w);
-            let mut s = 0u64;
-            for yy in y * f..(y + 1) * f {
-                for xx in x * f..(x + 1) * f {
-                    let p = &img.data[(yy * fw + xx) * 4..];
-                    s += (2126 * p[0] as u64 + 7152 * p[1] as u64 + 722 * p[2] as u64) / 10000;
-                }
-            }
-            s as f32 / (f * f) as f32 / 65535.0
-        })
-        .collect();
+    let mut lum = vec![0f32; w * h];
+    lum.par_chunks_mut(w.max(1)).enumerate().for_each_init(
+        || vec![0u64; w],
+        |sums, (y, out)| {
+            sums.fill(0);
+            (y * f..(y + 1) * f).for_each(|yy| add_brightness(&img.data[yy * fw * 4..][..w * f * 4], f, sums));
+            out.iter_mut().zip(sums).for_each(|(o, s)| *o = *s as f32 / (f * f) as f32 / 65535.0);
+        },
+    );
     Work { w, h, f, lum }
 }
 
 /// Edge pixels: position and whether the edge is horizontal (a step in y).
 fn edges(wk: &Work) -> Vec<(f32, f32, bool)> {
     let (w, h, l) = (wk.w, wk.h, &wk.lum);
-    let mut out = Vec::new();
-    for y in 2..h.saturating_sub(2) {
-        for x in 2..w.saturating_sub(2) {
-            let p = |dx: isize, dy: isize| l[(y as isize + dy) as usize * w + (x as isize + dx) as usize];
-            let gx = (p(1, -1) + 2.0 * p(1, 0) + p(1, 1)) - (p(-1, -1) + 2.0 * p(-1, 0) + p(-1, 1));
-            let gy = (p(-1, 1) + 2.0 * p(0, 1) + p(1, 1)) - (p(-1, -1) + 2.0 * p(0, -1) + p(1, -1));
-            if gx * gx + gy * gy > 0.15 * 0.15 {
-                out.push((x as f32 + 0.5, y as f32 + 0.5, gy.abs() > gx.abs()));
+    let rows: Vec<Vec<(f32, f32, bool)>> = (2..h.saturating_sub(2))
+        .into_par_iter()
+        .with_min_len(16)
+        .map(|y| {
+            let row = |y: usize| &l[y * w..][..w];
+            let (a, b, c) = (row(y - 1), row(y), row(y + 1));
+            let mut out = Vec::new();
+            for x in 2..w.saturating_sub(2) {
+                let gx = (a[x + 1] + 2.0 * b[x + 1] + c[x + 1]) - (a[x - 1] + 2.0 * b[x - 1] + c[x - 1]);
+                let gy = (c[x - 1] + 2.0 * c[x] + c[x + 1]) - (a[x - 1] + 2.0 * a[x] + a[x + 1]);
+                if gx * gx + gy * gy > 0.15 * 0.15 {
+                    out.push((x as f32 + 0.5, y as f32 + 0.5, gy.abs() > gx.abs()));
+                }
+            }
+            out
+        })
+        .collect();
+    rows.concat()
+}
+
+/// Edge pixels as offsets from the centre: those of horizontal edges, then of vertical ones.
+struct Offsets([(Vec<f32>, Vec<f32>); 2]);
+
+impl Offsets {
+    fn new(pts: &[(f32, f32, bool)], (cx, cy): (f32, f32)) -> Self {
+        Self([true, false].map(|kind| pts.iter().filter(|p| p.2 == kind).map(|&(x, y, _)| (x - cx, y - cy)).unzip()))
+    }
+}
+
+wide! {
+    /// Counts points by `x·a + y·b`, from the middle of `bins`.
+    fn project(xs: &[f32], ys: &[f32], a: f32, b: f32, bins: &mut [u32]) {
+        let middle = bins.len() as f32 / 2.0;
+        for (xs, ys) in xs.chunks(64).zip(ys.chunks(64)) {
+            let mut at = [0i32; 64];
+            for ((at, x), y) in at.iter_mut().zip(xs).zip(ys) {
+                *at = (x * a + y * b + middle) as i32;
+            }
+            for &i in &at[..xs.len()] {
+                if let Some(n) = bins.get_mut(i.max(0) as usize) {
+                    *n += 1;
+                }
             }
         }
     }
-    out
 }
 
-fn score(pts: &[(f32, f32, bool)], deg: f32, (cx, cy): (f32, f32), n: usize) -> f64 {
+/// How sharply edges line up when turned back by `deg`.
+fn score(Offsets([level, upright]): &Offsets, deg: f32, n: usize) -> f64 {
     let (s, c) = deg.to_radians().sin_cos();
-    let (mut hb, mut vb) = (vec![0u32; n], vec![0u32; n]);
-    for &(x, y, horiz) in pts {
-        let (dx, dy) = (x - cx, y - cy);
-        let (u, v) = (dx * c + dy * s, -dx * s + dy * c);
-        let (b, bins) = if horiz { (v, &mut hb) } else { (u, &mut vb) };
-        let i = (b + n as f32 / 2.0) as usize;
-        if i < n {
-            bins[i] += 1;
-        }
+    let mut sum = 0;
+    for ((xs, ys), a, b) in [(level, -s, c), (upright, c, s)] {
+        let mut bins = vec![0u32; n];
+        project(xs, ys, a, b, &mut bins);
+        sum += bins.iter().map(|&k| k as u64 * k as u64).sum::<u64>();
     }
-    hb.iter().chain(&vb).map(|&k| (k as f64).powi(2)).sum()
+    sum as f64
 }
 
 fn skew(pts: &[(f32, f32, bool)], wk: &Work) -> f32 {
     if pts.len() < 30 { return 0.0; }
-    let centre = (wk.w as f32 / 2.0, wk.h as f32 / 2.0);
+    let pts = Offsets::new(pts, (wk.w as f32 / 2.0, wk.h as f32 / 2.0));
     let n = ((wk.w * wk.w + wk.h * wk.h) as f32).sqrt() as usize + 2;
     let best = |from: f32, to: f32, step: f32| {
         let k = ((to - from) / step).round() as i32;
-        (0..=k).into_par_iter().map(|i| from + i as f32 * step).map(|d| (score(pts, d, centre, n), d)).reduce(|| (f64::MIN, 0.0), |a, b| if b.0 > a.0 { b } else { a }).1
+        (0..=k).into_par_iter().map(|i| from + i as f32 * step).map(|d| (score(&pts, d, n), d)).reduce(|| (f64::MIN, 0.0), |a, b| if b.0 > a.0 { b } else { a }).1
     };
     let coarse = best(-MAX_SKEW, MAX_SKEW, 0.2);
     let fine = best(coarse - 0.25, coarse + 0.25, 0.01);
@@ -206,6 +243,95 @@ pub enum OutputColor {
     BlackAndWhite,
 }
 
+/// Brightness of the paper around each cell of `stride`² pixels, bridging thick black text over
+/// about 10 mm. `row` gives the brightness of a row of pixels.
+pub(crate) struct LocalPaper {
+    stride: usize,
+    w: usize,
+    level: Vec<f32>,
+}
+
+wide! {
+    /// Sums the values above 0.35 within `r` of each place, and counts them.
+    fn bright_along(row: &[f32], r: usize, sum: &mut [f32], count: &mut [f32]) {
+        // Beyond the ends nothing is added.
+        let mut wide = vec![0f32; row.len() + 2 * r];
+        wide[r..r + row.len()].copy_from_slice(row);
+        sum.fill(0.0);
+        count.fill(0.0);
+        for d in 0..=2 * r {
+            for ((s, n), v) in sum.iter_mut().zip(&mut *count).zip(&wide[d..]) {
+                let on = *v > 0.35;
+                *s += if on { *v } else { 0.0 };
+                *n += if on { 1.0 } else { 0.0 };
+            }
+        }
+    }
+}
+
+wide! {
+    fn add(sum: &mut [f32], row: &[f32]) {
+        sum.iter_mut().zip(row).for_each(|(s, v)| *s += v);
+    }
+}
+
+impl LocalPaper {
+    pub fn new(w: usize, h: usize, dpi: f32, row: impl Fn(usize, &mut [f32]) + Sync) -> Self {
+        // Downsample luminance to about 75 dpi: the brightest pixel of each cell.
+        let stride = ((dpi / 75.0).round() as usize).clamp(1, 8);
+        let (sw, sh) = (w.div_ceil(stride), h.div_ceil(stride));
+        let r = (((10.0 * dpi / 25.4) / stride as f32).round() as usize).clamp(2, 24);
+        let mut along = vec![0f32; sw * sh];
+        along.par_chunks_mut(sw).enumerate().for_each_init(
+            || (vec![0f32; w], vec![0f32; w], vec![0f32; sw], vec![0f32; sw]),
+            |(line, most, cells, count), (sy, out)| {
+                most.fill(0.0);
+                for y in sy * stride..((sy + 1) * stride).min(h) {
+                    row(y, line);
+                    crate::planes::higher(most, line);
+                }
+                for (cell, px) in cells.iter_mut().zip(most.chunks(stride)) {
+                    *cell = px.iter().fold(0.0, |a: f32, &b| if b > a { b } else { a });
+                }
+                bright_along(cells, r, out, count);
+                out.iter_mut().zip(count).for_each(|(s, n)| *s = if *n > 0.0 { *s / *n } else { 0.85 });
+            },
+        );
+        let mut level = vec![0f32; sw * sh];
+        level.par_chunks_mut(sw).enumerate().for_each(|(y, out)| {
+            let (a, b) = (y.saturating_sub(r), (y + r).min(sh - 1));
+            (a..=b).for_each(|y| add(out, &along[y * sw..][..sw]));
+            out.iter_mut().for_each(|v| *v = (*v / (b - a + 1) as f32).clamp(0.45, 1.0));
+        });
+        Self { stride, w: sw, level }
+    }
+
+    /// The level for every pixel of row `y`.
+    pub fn row(&self, y: usize, out: &mut [f32]) {
+        let cells = &self.level[y / self.stride * self.w..][..self.w];
+        out.chunks_mut(self.stride).zip(cells).for_each(|(px, v)| px.fill(*v));
+    }
+}
+
+wide! {
+    /// The brightness black and white goes by, of pixels of `N` samples.
+    pub(crate) fn weigh<const N: usize>(px: &[u16], out: &mut [f32]) {
+        for (p, out) in px.as_chunks::<N>().0.iter().zip(out) {
+            *out = (54.0 * p[0] as f32 + 183.0 * p[1] as f32 + 19.0 * p[2] as f32) / (256.0 * 65535.0);
+        }
+    }
+}
+
+wide! {
+    fn black_or_white(px: &mut [u16], light: &[f32], paper: &[f32]) {
+        for ((p, l), paper) in px.as_chunks_mut::<4>().0.iter_mut().zip(light).zip(paper) {
+            let out = ((l / paper - 0.56) / (0.72 - 0.56)).clamp(0.0, 1.0);
+            let v = to_u16(out * 65535.0);
+            *p = [v, v, v, p[3]];
+        }
+    }
+}
+
 /// Converts `img` in place to crisp high-contrast black & white, normalizing against local
 /// illumination so folded or slightly shaded paper stays clean white while text stays sharp.
 pub fn to_black_and_white(img: &mut Image16, dpi: f32) {
@@ -213,75 +339,16 @@ pub fn to_black_and_white(img: &mut Image16, dpi: f32) {
     if w == 0 || h == 0 {
         return;
     }
-    // Downsample luminance by ~4x (min 1) to estimate smooth local paper background quickly.
-    let stride = ((dpi / 75.0).round() as usize).clamp(1, 8);
-    let (sw, sh) = (w.div_ceil(stride), h.div_ceil(stride));
-    let mut bg = vec![1.0f32; sw * sh];
-    for sy in 0..sh {
-        let y0 = sy * stride;
-        let y1 = (y0 + stride).min(h);
-        for sx in 0..sw {
-            let x0 = sx * stride;
-            let x1 = (x0 + stride).min(w);
-            let mut max_l = 0.0f32;
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    let p = &img.data[(y * w + x) * 4..];
-                    let l = (54.0 * p[0] as f32 + 183.0 * p[1] as f32 + 19.0 * p[2] as f32) / (256.0 * 65535.0);
-                    if l > max_l {
-                        max_l = l;
-                    }
-                }
-            }
-            bg[sy * sw + sx] = max_l;
-        }
-    }
-    // Separable ~10 mm window max/mean blur on downsampled background to bridge thick black text.
-    let rad = (((10.0 * dpi / 25.4) / stride as f32).round() as usize).clamp(2, 24);
-    let mut tmp = vec![1.0f32; sw * sh];
-    for y in 0..sh {
-        let row = &bg[y * sw..(y + 1) * sw];
-        let out = &mut tmp[y * sw..(y + 1) * sw];
-        for x in 0..sw {
-            let (a, b) = (x.saturating_sub(rad), (x + rad).min(sw - 1));
-            let mut sum = 0.0f32;
-            let mut cnt = 0usize;
-            for &v in &row[a..=b] {
-                if v > 0.35 {
-                    sum += v;
-                    cnt += 1;
-                }
-            }
-            out[x] = if cnt > 0 { sum / cnt as f32 } else { 0.85 };
-        }
-    }
-    let mut smooth = vec![1.0f32; sw * sh];
-    for y in 0..sh {
-        let (a, b) = (y.saturating_sub(rad), (y + rad).min(sh - 1));
-        for x in 0..sw {
-            let mut sum = 0.0f32;
-            for yy in a..=b {
-                sum += tmp[yy * sw + x];
-            }
-            smooth[y * sw + x] = (sum / (b - a + 1) as f32).clamp(0.45, 1.0);
-        }
-    }
+    let paper = LocalPaper::new(w, h, dpi, |y, out| weigh::<4>(&img.data[y * w * 4..][..w * 4], out));
     // Crisp soft-knee threshold: ink below 0.56 of local paper -> pure black, above 0.72 -> pure white.
-    for y in 0..h {
-        let sy = (y / stride).min(sh - 1);
-        for x in 0..w {
-            let sx = (x / stride).min(sw - 1);
-            let local_paper = smooth[sy * sw + sx];
-            let p = &mut img.data[(y * w + x) * 4..];
-            let l = (54.0 * p[0] as f32 + 183.0 * p[1] as f32 + 19.0 * p[2] as f32) / (256.0 * 65535.0);
-            let rel = l / local_paper;
-            let out = ((rel - 0.56) / (0.72 - 0.56)).clamp(0.0, 1.0);
-            let v = (out * 65535.0).round() as u16;
-            p[0] = v;
-            p[1] = v;
-            p[2] = v;
-        }
-    }
+    img.data.par_chunks_mut(w * 4).enumerate().for_each_init(
+        || (vec![0f32; w], vec![0f32; w]),
+        |(light, level), (y, row)| {
+            weigh::<4>(row, light);
+            paper.row(y, level);
+            black_or_white(row, light, level);
+        },
+    );
 }
 
 /// What to fix: either part can be turned off.
@@ -480,58 +547,173 @@ pub fn straighten(img: &Image16, fit: &PageFit) -> Image16 {
         });
         return Image16 { width: w as u32, height: h as u32, data, srgb: img.srgb };
     }
-    let fill_paper = (crate::document::paper_level(img) >= 0.55).then(|| crate::document::paper_rgb(img));
+    let (level, color) = crate::document::paper(img);
+    let fill_paper = (level >= 0.55).then_some(color);
     let (cx, cy) = (fw as f32 / 2.0, fh as f32 / 2.0);
     let (s, c) = fit.angle_deg.to_radians().sin_cos();
-    // Catmull-Rom weights for the four taps around a fractional position.
-    let weights = |t: f32| {
-        let (t2, t3) = (t * t, t * t * t);
-        [(-t3 + 2.0 * t2 - t) / 2.0, (3.0 * t3 - 5.0 * t2 + 2.0) / 2.0, (-3.0 * t3 + 4.0 * t2 + t) / 2.0, (t3 - t2) / 2.0]
-    };
-    let (fw_f, fh_f) = (fw as f32 - 1.0, fh as f32 - 1.0);
-    data.par_chunks_mut(w * 4).enumerate().for_each(|(v, row)| {
-        for u in 0..w {
+    let place = Turned { x0, y0, cx, cy, s, c };
+    data.par_chunks_mut(w * 4).enumerate().for_each(|(v, row)| turned_row(&img.data, fw, fh, &place, v, fill_paper, row));
+    Image16 { width: w as u32, height: h as u32, data, srgb: img.srgb }
+}
+
+/// Where the pixels of a straightened page come from: its corner in the straightened frame, the
+/// centre of the turn, and its sine and cosine.
+struct Turned {
+    x0: f32,
+    y0: f32,
+    cx: f32,
+    cy: f32,
+    s: f32,
+    c: f32,
+}
+
+/// Pixels worked on together.
+const STEP: usize = 16;
+
+type Four = [f32; 4];
+
+#[inline(always)]
+fn four(f: impl Fn(usize) -> f32) -> Four {
+    [f(0), f(1), f(2), f(3)]
+}
+
+/// Catmull-Rom weights for the four taps around a fractional position:
+/// `(−t³ + 2t² − t) / 2`, `(3t³ − 5t² + 2) / 2`, `(−3t³ + 4t² + t) / 2` and `(t³ − t²) / 2`.
+#[inline(always)]
+fn taps(t: f32) -> Four {
+    const CUBE: Four = [-1.0, 3.0, -3.0, 1.0];
+    const SQUARE: Four = [2.0, -5.0, 4.0, -1.0];
+    let (t2, t3) = (t * t, t * t * t);
+    let rest = [-t, 2.0, t, 0.0];
+    let sum = four(|i| CUBE[i] * t3 + SQUARE[i] * t2);
+    four(|i| (sum[i] + rest[i]) / 2.0)
+}
+
+/// Adds four neighbouring pixels of a row, one after the other: the order decides the last bit.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn add_taps(acc: Four, px: &[u16; 16], k: Four) -> Four {
+    use std::arch::x86_64::*;
+    // SAFETY: SSE2 is part of x86-64, and the loads stay inside `px`.
+    unsafe {
+        let (a, b, z) = (_mm_loadu_si128(px.as_ptr().cast()), _mm_loadu_si128(px.as_ptr().add(8).cast()), _mm_setzero_si128());
+        let mut acc = _mm_loadu_ps(acc.as_ptr());
+        acc = _mm_add_ps(acc, _mm_mul_ps(_mm_cvtepi32_ps(_mm_unpacklo_epi16(a, z)), _mm_set1_ps(k[0])));
+        acc = _mm_add_ps(acc, _mm_mul_ps(_mm_cvtepi32_ps(_mm_unpackhi_epi16(a, z)), _mm_set1_ps(k[1])));
+        acc = _mm_add_ps(acc, _mm_mul_ps(_mm_cvtepi32_ps(_mm_unpacklo_epi16(b, z)), _mm_set1_ps(k[2])));
+        acc = _mm_add_ps(acc, _mm_mul_ps(_mm_cvtepi32_ps(_mm_unpackhi_epi16(b, z)), _mm_set1_ps(k[3])));
+        std::mem::transmute(acc)
+    }
+}
+
+/// Adds four neighbouring pixels of a row, one after the other: the order decides the last bit.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+fn add_taps(mut acc: Four, px: &[u16; 16], k: Four) -> Four {
+    for t in 0..4 {
+        acc = four(|c| acc[c] + px[t * 4 + c] as f32 * k[t]);
+    }
+    acc
+}
+
+wide! {
+    /// Row `v` of the straightened page.
+    fn turned_row(data: &[u16], fw: usize, fh: usize, at: &Turned, v: usize, fill: Option<[u16; 3]>, row: &mut [u16]) {
+        let &Turned { x0, y0, cx, cy, s, c } = at;
+        let (fw_f, fh_f) = (fw as f32 - 1.0, fh as f32 - 1.0);
+        let dv = y0 + v as f32 + 0.5 - cy;
+        for (k, out) in row.as_chunks_mut::<4>().0.chunks_mut(STEP).enumerate() {
             // Straightened-frame point → scan point (inverse of the forward rotation).
-            let (du, dv) = (x0 + u as f32 + 0.5 - cx, y0 + v as f32 + 0.5 - cy);
-            let (x, y) = (cx + du * c - dv * s - 0.5, cy + du * s + dv * c - 0.5);
-            // Distance inside the valid source scan (negative when in a rotated empty corner wedge).
-            let inset = x.min(y).min(fw_f - x).min(fh_f - y);
-            if let Some(fill) = fill_paper {
-                if inset <= 0.0 {
-                    row[u * 4] = fill[0];
-                    row[u * 4 + 1] = fill[1];
-                    row[u * 4 + 2] = fill[2];
-                    row[u * 4 + 3] = 65535;
-                    continue;
-                }
+            let mut xs = [0f32; STEP];
+            let mut ys = [0f32; STEP];
+            for i in 0..STEP {
+                let du = x0 + (k * STEP + i) as f32 + 0.5 - cx;
+                xs[i] = cx + du * c - dv * s - 0.5;
+                ys[i] = cy + du * s + dv * c - 0.5;
             }
-            let (xi, yi) = (x.floor() as isize, y.floor() as isize);
-            let (wx, wy) = (weights(x - xi as f32), weights(y - yi as f32));
-            let mut acc = [0f32; 4];
-            for (j, wyj) in wy.iter().enumerate() {
-                let sy = (yi - 1 + j as isize).clamp(0, fh as isize - 1) as usize;
-                for (i, wxi) in wx.iter().enumerate() {
-                    let sx = (xi - 1 + i as isize).clamp(0, fw as isize - 1) as usize;
-                    let p = &img.data[(sy * fw + sx) * 4..][..4];
-                    let k = wxi * wyj;
-                    for ch in 0..4 {
-                        acc[ch] += p[ch] as f32 * k;
+            let mut left = [0f32; STEP];
+            let mut top = [0f32; STEP];
+            for i in 0..STEP {
+                left[i] = xs[i].floor();
+                top[i] = ys[i].floor();
+            }
+            // Positions only ever grow or shrink along a row, so its ends speak for a whole step.
+            let inside = |i: usize| xs[i] >= 1.5 && ys[i] >= 1.5 && xs[i] <= fw_f - 2.0 && ys[i] <= fh_f - 2.0;
+            if out.len() == STEP && inside(0) && inside(STEP - 1) {
+                let mut wx = [[0f32; STEP]; 4];
+                let mut wy = [[0f32; STEP]; 4];
+                for i in 0..STEP {
+                    let (a, b) = (taps(xs[i] - left[i]), taps(ys[i] - top[i]));
+                    for t in 0..4 {
+                        wx[t][i] = a[t];
+                        wy[t][i] = b[t];
                     }
                 }
+                let mut k = [[[0f32; STEP]; 4]; 4];
+                for (k, wy) in k.iter_mut().zip(&wy) {
+                    for (k, wx) in k.iter_mut().zip(&wx) {
+                        for i in 0..STEP {
+                            k[i] = wx[i] * wy[i];
+                        }
+                    }
+                }
+                let mut sums = [[0f32; 4]; STEP];
+                for i in 0..STEP {
+                    // Both are small positive whole numbers here.
+                    let from = ((top[i] as i32 as usize - 1) * fw + left[i] as i32 as usize - 1) * 4;
+                    let near: [&[u16; 16]; 4] = std::array::from_fn(|j| data[from + j * fw * 4..][..16].try_into().unwrap());
+                    let mut acc = [0f32; 4];
+                    for j in 0..4 {
+                        acc = add_taps(acc, near[j], [k[j][0][i], k[j][1][i], k[j][2][i], k[j][3][i]]);
+                    }
+                    sums[i] = acc;
+                }
+                let mut whole = [0u16; STEP * 4];
+                for (o, v) in whole.iter_mut().zip(sums.as_flattened()) {
+                    *o = to_u16(*v);
+                }
+                out.as_flattened_mut().copy_from_slice(&whole);
+                continue;
             }
-            if let Some(fill) = fill_paper {
-                if inset < 1.5 {
+            for (i, out) in out.iter_mut().enumerate() {
+                let (x, y) = (xs[i], ys[i]);
+                // Distance inside the valid source scan (negative in a rotated empty corner wedge).
+                let inset = x.min(y).min(fw_f - x).min(fh_f - y);
+                if let Some([r, g, b]) = fill.filter(|_| inset <= 0.0) {
+                    *out = [r, g, b, 65535];
+                    continue;
+                }
+                let (xi, yi) = (left[i] as isize, top[i] as isize);
+                let (wx, wy) = (taps(x - left[i]), taps(y - top[i]));
+                let mut acc = [0f32; 4];
+                if xi >= 1 && yi >= 1 && xi + 2 < fw as isize && yi + 2 < fh as isize {
+                    let from = ((yi as usize - 1) * fw + xi as usize - 1) * 4;
+                    for j in 0..4 {
+                        let near: &[u16; 16] = data[from + j * fw * 4..][..16].try_into().unwrap();
+                        acc = add_taps(acc, near, four(|t| wx[t] * wy[j]));
+                    }
+                } else {
+                    for j in 0..4 {
+                        let mut near = [0u16; 16];
+                        let sy = (yi - 1 + j as isize).clamp(0, fh as isize - 1) as usize;
+                        for (t, px) in near.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                            let sx = (xi - 1 + t as isize).clamp(0, fw as isize - 1) as usize;
+                            px.copy_from_slice(&data[(sy * fw + sx) * 4..][..4]);
+                        }
+                        acc = add_taps(acc, &near, four(|t| wx[t] * wy[j]));
+                    }
+                }
+                if let Some(fill) = fill.filter(|_| inset < 1.5) {
                     let t = (inset / 1.5).clamp(0.0, 1.0);
                     let smooth = t * t * (3.0 - 2.0 * t);
                     for ch in 0..3 {
                         acc[ch] = acc[ch] * smooth + fill[ch] as f32 * (1.0 - smooth);
                     }
                 }
-            }
-            for ch in 0..4 {
-                row[u * 4 + ch] = acc[ch].round().clamp(0.0, 65535.0) as u16;
+                for ch in 0..4 {
+                    out[ch] = to_u16(acc[ch]);
+                }
             }
         }
-    });
-    Image16 { width: w as u32, height: h as u32, data, srgb: img.srgb }
+    }
 }

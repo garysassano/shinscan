@@ -4,6 +4,8 @@
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::page::{LocalPaper, weigh};
+use crate::wide::wide;
 use crate::{CropRect, JPEG_QUALITY};
 
 /// Authoritative export file format (replaces raw numeric indices).
@@ -864,6 +866,15 @@ pub fn rgb16_to_gray_in_place(rgb16: &mut [u16]) {
     });
 }
 
+wide! {
+    /// One bit per pixel, set where it is at least `thresh` as bright as the paper.
+    fn pack_white(light: &[f32], paper: &[f32], thresh: f32, out: &mut [u8]) {
+        for ((bits, l), p) in out.iter_mut().zip(light.chunks(8)).zip(paper.chunks(8)) {
+            *bits = l.iter().zip(p).enumerate().fold(0, |b, (i, (l, p))| b | ((l / p >= thresh) as u8) << (7 - i));
+        }
+    }
+}
+
 /// Converts developed RGB16 at `out_dpi` into 1-bit packed black-and-white rows (MSB first,
 /// 0 = black ink, 1 = white paper, padded to byte boundary per row).
 ///
@@ -876,72 +887,16 @@ pub fn threshold_to_bw1_packed(rgb16: &[u16], width: u32, height: u32, out_dpi: 
         return Vec::new();
     }
     let thresh = threshold.clamp(0.25, 0.90);
-    let stride = ((out_dpi / 75.0).round() as usize).clamp(1, 8);
-    let (sw, sh) = (w.div_ceil(stride), h.div_ceil(stride));
-    let mut bg = vec![1.0f32; sw * sh];
-    for sy in 0..sh {
-        let y0 = sy * stride;
-        let y1 = (y0 + stride).min(h);
-        for sx in 0..sw {
-            let x0 = sx * stride;
-            let x1 = (x0 + stride).min(w);
-            let mut max_l = 0.0f32;
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    let p = &rgb16[(y * w + x) * 3..];
-                    let l = (54.0 * p[0] as f32 + 183.0 * p[1] as f32 + 19.0 * p[2] as f32) / (256.0 * 65535.0);
-                    if l > max_l {
-                        max_l = l;
-                    }
-                }
-            }
-            bg[sy * sw + sx] = max_l;
-        }
-    }
-    let rad = (((10.0 * out_dpi / 25.4) / stride as f32).round() as usize).clamp(2, 24);
-    let mut tmp = vec![1.0f32; sw * sh];
-    for y in 0..sh {
-        let row = &bg[y * sw..(y + 1) * sw];
-        let out = &mut tmp[y * sw..(y + 1) * sw];
-        for x in 0..sw {
-            let (a, b) = (x.saturating_sub(rad), (x + rad).min(sw - 1));
-            let mut sum = 0.0f32;
-            let mut cnt = 0usize;
-            for &v in &row[a..=b] {
-                if v > 0.35 {
-                    sum += v;
-                    cnt += 1;
-                }
-            }
-            out[x] = if cnt > 0 { sum / cnt as f32 } else { 0.85 };
-        }
-    }
-    let mut smooth = vec![1.0f32; sw * sh];
-    for y in 0..sh {
-        let (a, b) = (y.saturating_sub(rad), (y + rad).min(sh - 1));
-        for x in 0..sw {
-            let mut sum = 0.0f32;
-            for yy in a..=b {
-                sum += tmp[yy * sw + x];
-            }
-            smooth[y * sw + x] = (sum / (b - a + 1) as f32).clamp(0.45, 1.0);
-        }
-    }
-
+    let paper = LocalPaper::new(w, h, out_dpi, |y, out| weigh::<3>(&rgb16[y * w * 3..][..w * 3], out));
     let mut packed = vec![0u8; h * row_bytes];
-    packed.par_chunks_mut(row_bytes).enumerate().for_each(|(y, out_row)| {
-        let sy = (y / stride).min(sh - 1);
-        for x in 0..w {
-            let sx = (x / stride).min(sw - 1);
-            let local_paper = smooth[sy * sw + sx];
-            let p = &rgb16[(y * w + x) * 3..];
-            let l = (54.0 * p[0] as f32 + 183.0 * p[1] as f32 + 19.0 * p[2] as f32) / (256.0 * 65535.0);
-            let white = (l / local_paper) >= thresh;
-            if white {
-                out_row[x / 8] |= 1u8 << (7 - (x % 8));
-            }
-        }
-    });
+    packed.par_chunks_mut(row_bytes).enumerate().for_each_init(
+        || (vec![0f32; w], vec![0f32; w]),
+        |(light, level), (y, out)| {
+            weigh::<3>(&rgb16[y * w * 3..][..w * 3], light);
+            paper.row(y, level);
+            pack_white(light, level, thresh, out);
+        },
+    );
     packed
 }
 

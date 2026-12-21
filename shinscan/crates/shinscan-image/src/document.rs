@@ -14,6 +14,9 @@
 use rayon::prelude::*;
 
 use crate::Image16;
+use crate::planes::{brightness, higher};
+use crate::runs::Runs;
+use crate::wide::{to_u16, wide};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Cleanup {
@@ -91,10 +94,8 @@ pub fn ink(img: &Image16) -> Ink {
     let lum = |p: &[u16]| (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0;
     // Paper: the 90th percentile of a sample.
     let step = (n / 200_000).max(1);
-    let mut sample: Vec<f32> = img.data.chunks_exact(4).step_by(step).map(lum).collect();
-    let k = sample.len() * 9 / 10;
-    sample.select_nth_unstable_by(k, f32::total_cmp);
-    let paper = sample[k].max(0.05);
+    let sample: Vec<f32> = (0..n.div_ceil(step)).into_par_iter().with_min_len(4096).map(|i| lum(&img.data[i * step * 4..])).collect();
+    let paper = nth(&sample, sample.len() * 9 / 10).max(0.05);
     let (dark, faint) = img
         .data
         .par_chunks(4 * 4096)
@@ -137,18 +138,24 @@ pub fn clean_document_at(img: &mut Image16, faded: bool, strength: Strength) -> 
     let (w, h) = (fw.div_ceil(f), fh.div_ceil(f));
     let mut grid = vec![[0f32; 3]; w * h];
     grid.par_chunks_mut(w).enumerate().for_each(|(gy, row)| {
-        for (gx, cell) in row.iter_mut().enumerate() {
-            let (mut s, mut n) = ([0f32; 3], 0f32);
-            for y in gy * f..((gy + 1) * f).min(fh) {
-                for x in gx * f..((gx + 1) * f).min(fw) {
-                    let p = &img.data[(y * fw + x) * 4..];
-                    for c in 0..3 {
-                        s[c] += p[c] as f32;
-                    }
-                    n += 1.0;
+        let ys = gy * f..((gy + 1) * f).min(fh);
+        // Up to 16² samples of 16 bits add up exactly in single precision too.
+        let mut sums = vec![[0u32; 3]; w];
+        let mut inexact = vec![[0f32; 3]; if f > 16 { w } else { 0 }];
+        for y in ys.clone() {
+            let px = &img.data[y * fw * 4..][..fw * 4];
+            if f <= 16 {
+                add_cells(px, f, &mut sums);
+            } else {
+                for (px, sum) in px.as_chunks::<4>().0.chunks(f).zip(&mut inexact) {
+                    px.iter().for_each(|p| (0..3).for_each(|c| sum[c] += p[c] as f32));
                 }
             }
-            *cell = s.map(|v| v / n / 65535.0);
+        }
+        for (gx, cell) in row.iter_mut().enumerate() {
+            let n = (ys.len() * f.min(fw - gx * f)) as f32;
+            let sum = if f <= 16 { sums[gx].map(|v| v as f32) } else { inexact[gx] };
+            *cell = sum.map(|v| v / n / 65535.0);
         }
     });
     let lum = |p: [f32; 3]| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
@@ -158,10 +165,8 @@ pub fn clean_document_at(img: &mut Image16, faded: bool, strength: Strength) -> 
     let mut bg = grid.clone();
     max_filter(&mut bg, w, h, r);
     // The page's paper level: the typical local maximum.
-    let mut lums: Vec<f32> = bg.iter().map(|&p| lum(p)).collect();
-    let k = lums.len() * 3 / 4;
-    lums.select_nth_unstable_by(k, f32::total_cmp);
-    let paper_lum = lums[k];
+    let lums: Vec<f32> = bg.iter().map(|&p| lum(p)).collect();
+    let paper_lum = nth(&lums, lums.len() * 3 / 4);
     if paper_lum < 0.2 {
         return None; // a dark page (or nothing on the glass): leave it alone
     }
@@ -197,90 +202,138 @@ pub fn clean_document_at(img: &mut Image16, faded: bool, strength: Strength) -> 
     // Paper noise and faint marks above this become clean white.
     let white = strength.white();
 
-    let data = &mut img.data;
-    data.par_chunks_mut(fw * 4).enumerate().for_each(|(y, row)| {
-        let gy = ((y as f32 + 0.5) / f as f32 - 0.5).clamp(0.0, (h - 1) as f32);
-        let (y0, ty) = (gy as usize, gy.fract());
-        let y1 = (y0 + 1).min(h - 1);
-        for x in 0..fw {
-            let gx = ((x as f32 + 0.5) / f as f32 - 0.5).clamp(0.0, (w - 1) as f32);
-            let (x0, tx) = (gx as usize, gx.fract());
-            let x1 = (x0 + 1).min(w - 1);
-            for c in 0..3 {
-                let b = |xx: usize, yy: usize| bg[yy * w + xx][c];
-                let level = (b(x0, y0) * (1.0 - tx) + b(x1, y0) * tx) * (1.0 - ty) + (b(x0, y1) * (1.0 - tx) + b(x1, y1) * tx) * ty;
-                let v = row[x * 4 + c] as f32 / 65535.0 / level.max(1e-3);
-                let out = ((v - black) / (white - black)).clamp(0.0, 1.0);
-                row[x * 4 + c] = (out * 65535.0).round() as u16;
+    // Where each pixel lies between the grid's columns.
+    let between = |i: usize, n: usize| {
+        let g = ((i as f32 + 0.5) / f as f32 - 0.5).clamp(0.0, (n - 1) as f32);
+        (g as usize, g.fract())
+    };
+    let columns: Vec<(u32, f32)> = (0..fw).map(|x| between(x, w)).map(|(x, t)| (x as u32, t)).collect();
+    img.data.par_chunks_mut(fw * 4 * 16).enumerate().for_each(|(part, rows)| {
+        // The grid row above and below, spread out over the page's columns.
+        let mut near = [(usize::MAX, vec![[0f32; 4]; fw]), (usize::MAX, vec![[0f32; 4]; fw])];
+        for (y, row) in rows.chunks_exact_mut(fw * 4).enumerate() {
+            let (y0, ty) = between(part * 16 + y, h);
+            let y1 = (y0 + 1).min(h - 1);
+            if near[1].0 == y0 {
+                near.swap(0, 1);
             }
+            for ((has, line), want) in near.iter_mut().zip([y0, y1]) {
+                if *has != want {
+                    spread(&bg[want * w..][..w], &columns, line);
+                    *has = want;
+                }
+            }
+            flatten(row, &near[0].1, &near[1].1, ty, black, white);
         }
     });
     Some(Cleanup { paper, black })
 }
 
-/// Separable sliding maximum with radius `r` (clamped at the borders), per channel.
-fn max_filter(m: &mut [[f32; 3]], w: usize, h: usize, r: usize) {
-    let pass = |src: &[[f32; 3]], n: usize, at: &dyn Fn(usize, usize) -> usize, lines: usize| -> Vec<(usize, [f32; 3])> {
-        let mut out = Vec::with_capacity(src.len());
-        for l in 0..lines {
-            for c in 0..3 {
-                // Monotonic deque of indices along the line.
-                let mut dq: std::collections::VecDeque<usize> = Default::default();
-                let mut vals = vec![0f32; n];
-                for i in 0..n + r {
-                    if i < n {
-                        let v = src[at(l, i)][c];
-                        while dq.back().is_some_and(|&j| src[at(l, j)][c] <= v) {
-                            dq.pop_back();
-                        }
-                        dq.push_back(i);
-                    }
-                    if i >= r {
-                        let centre = i - r;
-                        while dq.front().is_some_and(|&j| j + r < centre) {
-                            dq.pop_front();
-                        }
-                        vals[centre] = src[at(l, *dq.front().unwrap())][c];
-                    }
-                }
-                for (i, v) in vals.into_iter().enumerate() {
-                    out.push((at(l, i) * 3 + c, [v, 0.0, 0.0]));
+wide! {
+    /// Adds every `f` pixels of a row to one sum each.
+    fn add_cells(rgba: &[u16], f: usize, sums: &mut [[u32; 3]]) {
+        for (px, sum) in rgba.as_chunks::<4>().0.chunks(f).zip(sums) {
+            for p in px {
+                for c in 0..3 {
+                    sum[c] += p[c] as u32;
                 }
             }
         }
-        out
-    };
-    for horizontal in [true, false] {
-        let src = m.to_vec();
-        let (n, lines) = if horizontal { (w, h) } else { (h, w) };
-        let at = |l: usize, i: usize| if horizontal { l * w + i } else { i * w + l };
-        for (slot, v) in pass(&src, n, &at, lines) {
-            m[slot / 3][slot % 3] = v[0];
+    }
+}
+
+wide! {
+    fn spread(grid: &[[f32; 3]], columns: &[(u32, f32)], out: &mut [[f32; 4]]) {
+        for (out, &(x0, tx)) in out.iter_mut().zip(columns) {
+            let (a, b) = (grid[x0 as usize], grid[(x0 as usize + 1).min(grid.len() - 1)]);
+            for c in 0..3 {
+                out[c] = a[c] * (1.0 - tx) + b[c] * tx;
+            }
+        }
+    }
+}
+
+wide! {
+    /// Divides a row by the paper level between two lines, then puts `black` at 0 and `white` at 1.
+    fn flatten(row: &mut [u16], above: &[[f32; 4]], below: &[[f32; 4]], ty: f32, black: f32, white: f32) {
+        for ((p, a), b) in row.as_chunks_mut::<4>().0.iter_mut().zip(above).zip(below) {
+            let alpha = p[3];
+            for c in 0..4 {
+                let level = a[c] * (1.0 - ty) + b[c] * ty;
+                let v = p[c] as f32 / 65535.0 / level.max(1e-3);
+                let out = ((v - black) / (white - black)).clamp(0.0, 1.0);
+                p[c] = to_u16(out * 65535.0);
+            }
+            p[3] = alpha;
+        }
+    }
+}
+
+/// Separable sliding maximum with radius `r` (clamped at the borders), per channel.
+fn max_filter(m: &mut [[f32; 3]], w: usize, h: usize, r: usize) {
+    let mut along = vec![0f32; w * h * 3];
+    along.par_chunks_mut(w * 3).zip(m.par_chunks(w)).for_each(|(out, row)| {
+        let row = row.as_flattened();
+        out.copy_from_slice(row);
+        for d in (1..=r.min(w - 1)).map(|d| d * 3) {
+            let n = row.len() - d;
+            higher(&mut out[..n], &row[d..]);
+            higher(&mut out[d..], &row[..n]);
+        }
+    });
+    m.par_chunks_mut(w).enumerate().for_each(|(y, out)| {
+        let out = out.as_flattened_mut();
+        out.fill(f32::MIN);
+        for y in y.saturating_sub(r)..(y + r + 1).min(h) {
+            higher(out, &along[y * w * 3..][..w * 3]);
+        }
+    });
+}
+
+wide! {
+    fn running(above: &[f32], row: &[f32], out: &mut [f32]) {
+        for ((o, a), v) in out.iter_mut().zip(above).zip(row) {
+            *o = a + v;
+        }
+    }
+}
+
+wide! {
+    fn mean_of(from: &[f32], to: &[f32], n: f32, out: &mut [f32]) {
+        for ((o, a), b) in out.iter_mut().zip(from).zip(to) {
+            *o = (b - a) / n;
         }
     }
 }
 
 /// Separable box blur with radius `r` (clamped at the borders), per channel.
 fn box_blur(m: &mut [[f32; 3]], w: usize, h: usize, r: usize) {
-    for horizontal in [true, false] {
-        let src = m.to_vec();
-        let (n, lines) = if horizontal { (w, h) } else { (h, w) };
-        let at = |l: usize, i: usize| if horizontal { l * w + i } else { i * w + l };
-        for l in 0..lines {
-            let mut prefix = vec![[0f32; 3]; n + 1];
-            for i in 0..n {
+    m.par_chunks_mut(w).for_each_init(
+        || vec![[0f32; 3]; w + 1],
+        |prefix, row| {
+            for i in 0..w {
                 for c in 0..3 {
-                    prefix[i + 1][c] = prefix[i][c] + src[at(l, i)][c];
+                    prefix[i + 1][c] = prefix[i][c] + row[i][c];
                 }
             }
-            for i in 0..n {
-                let (a, b) = (i.saturating_sub(r), (i + r + 1).min(n));
+            for (i, out) in row.iter_mut().enumerate() {
+                let (a, b) = (i.saturating_sub(r), (i + r + 1).min(w));
                 for c in 0..3 {
-                    m[at(l, i)][c] = (prefix[b][c] - prefix[a][c]) / (b - a) as f32;
+                    out[c] = (prefix[b][c] - prefix[a][c]) / (b - a) as f32;
                 }
             }
-        }
+        },
+    );
+    let line = w * 3;
+    let mut prefix = vec![0f32; (h + 1) * line];
+    for y in 0..h {
+        let (above, out) = prefix[y * line..(y + 2) * line].split_at_mut(line);
+        running(above, m[y * w..][..w].as_flattened(), out);
     }
+    m.par_chunks_mut(w).enumerate().for_each(|(y, out)| {
+        let (a, b) = (y.saturating_sub(r), (y + r + 1).min(h));
+        mean_of(&prefix[a * line..][..line], &prefix[b * line..][..line], (b - a) as f32, out.as_flattened_mut());
+    });
 }
 
 /// Moves everything printed to the middle of the page. `dpi` sizes the dust filter and the
@@ -309,21 +362,61 @@ pub fn center_content(img: &mut Image16, dpi: f32) -> Option<(i64, i64)> {
     Some((dx, dy))
 }
 
-/// Typical paper brightness (luminance, 0..1): the 90th percentile of a sparse sample.
-pub(crate) fn paper_level(img: &Image16) -> f32 {
-    let mut l: Vec<f32> = img.data.chunks_exact(4).step_by(97).map(|p| (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0).collect();
-    if l.is_empty() {
-        return 1.0;
+/// The value that `k` others are not above, as sorting would give it, on all cores.
+pub(crate) fn nth(values: &[f32], k: usize) -> f32 {
+    const BINS: usize = 1024;
+    // A bin never holds a value above one in a later bin, so only one has to be sorted.
+    let bin = |v: f32| (v * BINS as f32) as usize & (BINS * 2 - 1);
+    debug_assert!(values.iter().all(|v| (0.0..1.9).contains(v)));
+    let counts = values
+        .par_chunks(1 << 15)
+        .map(|part| {
+            let mut n = vec![0u32; BINS * 2];
+            part.iter().for_each(|&v| n[bin(v)] += 1);
+            n
+        })
+        .reduce(|| vec![0; BINS * 2], |mut a, b| {
+            a.iter_mut().zip(b).for_each(|(a, b)| *a += b);
+            a
+        });
+    let (mut at, mut k) = (0, k);
+    while k >= counts[at] as usize {
+        k -= counts[at] as usize;
+        at += 1;
     }
-    let k = l.len() * 9 / 10;
-    *l.select_nth_unstable_by(k, f32::total_cmp).1
+    let mut near: Vec<f32> = values.par_chunks(1 << 15).flat_map_iter(|part| part.iter().copied().filter(|&v| bin(v) == at)).collect();
+    *near.select_nth_unstable_by(k, f32::total_cmp).1
 }
 
-pub(crate) fn paper_rgb(img: &Image16) -> [u16; 3] {
-    let level = paper_level(img);
+/// Every 97th pixel, and its brightness.
+fn sample(img: &Image16) -> (Vec<[u16; 4]>, Vec<f32>) {
+    let px = img.data.as_chunks::<4>().0;
+    let n = px.len().div_ceil(97);
+    (0..n)
+        .into_par_iter()
+        .with_min_len(4096)
+        .map(|i| {
+            let p = px[i * 97];
+            (p, (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0)
+        })
+        .unzip()
+}
+
+fn level_of(lum: &[f32]) -> f32 {
+    if lum.is_empty() { 1.0 } else { nth(lum, lum.len() * 9 / 10) }
+}
+
+/// Typical paper brightness (luminance, 0..1): the 90th percentile of a sparse sample.
+pub(crate) fn paper_level(img: &Image16) -> f32 {
+    level_of(&sample(img).1)
+}
+
+/// [`paper_level`], and the mean colour of the samples about that bright.
+pub(crate) fn paper(img: &Image16) -> (f32, [u16; 3]) {
+    let (px, lum) = sample(img);
+    let level = level_of(&lum);
     let (mut s, mut n) = ([0u64; 3], 0u64);
-    for p in img.data.chunks_exact(4).step_by(97) {
-        let l = (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0;
+    for (p, l) in px.iter().zip(&lum) {
         if (l - level).abs() < 0.02 {
             for c in 0..3 {
                 s[c] += p[c] as u64;
@@ -331,7 +424,20 @@ pub(crate) fn paper_rgb(img: &Image16) -> [u16; 3] {
             n += 1;
         }
     }
-    if n == 0 { [65535; 3] } else { s.map(|v| (v / n) as u16) }
+    (level, if n == 0 { [65535; 3] } else { s.map(|v| (v / n) as u16) })
+}
+
+pub(crate) fn paper_rgb(img: &Image16) -> [u16; 3] {
+    paper(img).1
+}
+
+wide! {
+    /// Sets where a row is darker than `t`.
+    fn darker(rgba: &[u16], t: f32, out: &mut [u8]) {
+        for (p, out) in rgba.as_chunks::<4>().0.iter().zip(out) {
+            *out = ((0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0 < t) as u8;
+        }
+    }
 }
 
 /// Whitens dust and specks: small dark marks (under 0.5 mm²) with no larger ink within
@@ -348,137 +454,40 @@ pub fn remove_specks_at(img: &mut Image16, dpi: f32, strength: Strength) -> usiz
     let (area_mm2, reach_mm) = strength.speck();
     let max_area = (area_mm2 * ppmm * ppmm).max(2.0) as usize;
     let reach = (reach_mm * ppmm).ceil().max(2.0) as usize;
-    let paper = paper_level(img);
+    let (paper, fill) = paper(img);
     let lum = |p: &[u16]| (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0;
     let ink_thresh = paper * 0.55;
-    // Bit-packed ink & visited masks (1 bit/px each = 8× smaller than Vec<bool>) plus
-    // scanline-run connected components so solid black pages and checkerboards never blow up
-    // the traversal stack while strictly preserving 8-connectivity and speck/dash rules.
-    let n_px = w * h;
-    let words = n_px.div_ceil(64);
-    let mut ink = vec![0u64; words];
-    ink.par_iter_mut().enumerate().for_each(|(wi, word)| {
-        let base = wi * 64;
-        let end = (base + 64).min(n_px);
-        let mut bits = 0u64;
-        for idx in base..end {
-            let p = &img.data[idx * 4..idx * 4 + 4];
-            if lum(p) < ink_thresh {
-                bits |= 1u64 << (idx - base);
-            }
-        }
-        *word = bits;
-    });
-    let is_bit = |v: &[u64], idx: usize| (v[idx >> 6] & (1u64 << (idx & 63))) != 0;
-    let set_bit = |v: &mut [u64], idx: usize| v[idx >> 6] |= 1u64 << (idx & 63);
+    let runs = Runs::new(w, h, |y, out| darker(&img.data[y * w * 4..][..w * 4], ink_thresh, out), |_| ());
+    let marks = runs.marks();
 
+    // Marks in the order of their first pixel: how large, and where. Those too large for a speck
+    // are text or pictures.
     let cell = reach.max(1);
     let (gw, gh) = (w.div_ceil(cell), h.div_ceil(cell));
+    let mut area = vec![0u32; marks.len()];
+    marks.iter().zip(&runs.runs).for_each(|(&m, r)| area[m as usize] += r.to - r.from);
     let mut big = vec![false; gw * gh];
-    let mut visited = vec![0u64; words];
-    let mut specks: Vec<(Vec<usize>, [usize; 4])> = Vec::new();
-    // Bounded scanline-run queue: each entry is (y, x0, x1) for a maximal horizontal ink run.
-    let mut run_stack: Vec<(usize, usize, usize)> = Vec::new();
-    for sy in 0..h {
-        let row_off = sy * w;
-        let mut sx = 0usize;
-        while sx < w {
-            let start = row_off + sx;
-            if !is_bit(&ink, start) || is_bit(&visited, start) {
-                sx += 1;
+    // For the first run of a small mark, its number.
+    let mut number = vec![u32::MAX; marks.len()];
+    let mut specks: Vec<(Vec<(usize, crate::runs::Run)>, [usize; 4])> = Vec::new();
+    for y in 0..h {
+        for i in runs.row(y) {
+            let (run, m) = (runs.runs[i], marks[i] as usize);
+            let (x0, x1) = (run.from as usize, run.to as usize - 1);
+            if area[m] as usize > max_area {
+                big[y / cell * gw + x0 / cell..=y / cell * gw + x1 / cell].fill(true);
                 continue;
             }
-            // Expand maximal unvisited ink run on row `sy`.
-            let mut rx1 = sx + 1;
-            set_bit(&mut visited, start);
-            while rx1 < w {
-                let idx = row_off + rx1;
-                if !is_bit(&ink, idx) || is_bit(&visited, idx) {
-                    break;
-                }
-                set_bit(&mut visited, idx);
-                rx1 += 1;
+            if m == i {
+                number[m] = specks.len() as u32;
+                specks.push((Vec::new(), [usize::MAX, usize::MAX, 0, 0]));
             }
-            run_stack.push((sy, sx, rx1));
-            sx = rx1;
-
-            let mut pixels = Vec::new();
-            let mut b = [usize::MAX, usize::MAX, 0, 0];
-            let mut too_big = false;
-            while let Some((y, x0, x1)) = run_stack.pop() {
-                b[0] = b[0].min(x0);
-                b[1] = b[1].min(y);
-                b[2] = b[2].max(x1 - 1);
-                b[3] = b[3].max(y);
-                let run_len = x1 - x0;
-                if too_big {
-                    let cy = y / cell;
-                    let cx0 = x0 / cell;
-                    let cx1 = (x1 - 1) / cell;
-                    for cx in cx0..=cx1 {
-                        big[cy * gw + cx] = true;
-                    }
-                } else if pixels.len() + run_len > max_area {
-                    too_big = true;
-                    for &j in &pixels {
-                        big[(j / w / cell) * gw + (j % w) / cell] = true;
-                    }
-                    pixels.clear();
-                    let cy = y / cell;
-                    let cx0 = x0 / cell;
-                    let cx1 = (x1 - 1) / cell;
-                    for cx in cx0..=cx1 {
-                        big[cy * gw + cx] = true;
-                    }
-                } else {
-                    for x in x0..x1 {
-                        pixels.push(y * w + x);
-                    }
-                }
-                // Check 8-connected neighbor spans on row y-1 and y+1 (x0-1 .. x1+1).
-                let nx_lo = x0.saturating_sub(1);
-                let nx_hi = (x1 + 1).min(w);
-                for ny in [y.checked_sub(1), (y + 1 < h).then_some(y + 1)].into_iter().flatten() {
-                    let nrow = ny * w;
-                    let mut x = nx_lo;
-                    while x < nx_hi {
-                        let idx = nrow + x;
-                        if !is_bit(&ink, idx) || is_bit(&visited, idx) {
-                            x += 1;
-                            continue;
-                        }
-                        // Expand left to capture the entire contiguous horizontal run on `ny`.
-                        let mut lx = x;
-                        while lx > 0 {
-                            let prev = nrow + lx - 1;
-                            if !is_bit(&ink, prev) || is_bit(&visited, prev) {
-                                break;
-                            }
-                            lx -= 1;
-                        }
-                        // Expand right to capture the entire contiguous horizontal run on `ny`.
-                        let mut rx = x + 1;
-                        while rx < w {
-                            let next = nrow + rx;
-                            if !is_bit(&ink, next) || is_bit(&visited, next) {
-                                break;
-                            }
-                            rx += 1;
-                        }
-                        for mx in lx..rx {
-                            set_bit(&mut visited, nrow + mx);
-                        }
-                        run_stack.push((ny, lx, rx));
-                        x = rx;
-                    }
-                }
-            }
-            if !too_big {
-                specks.push((pixels, b));
-            }
+            let (pixels, b) = &mut specks[number[m] as usize];
+            pixels.push((y, run));
+            *b = [b[0].min(x0), b[1].min(y), b[2].max(x1), b[3].max(y)];
         }
     }
-    drop((ink, visited));
+    drop((runs, marks, area, number));
     // A speck sits on clean paper: nearly all of a margin around it is paper-bright. Halftone
     // dots in printed greys and colours, and texture in photos, have darker surroundings.
     let light_thresh = paper * 0.85;
@@ -524,14 +533,14 @@ pub fn remove_specks_at(img: &mut Image16, dpi: f32, strength: Strength) -> usiz
         }
         out
     };
-    let near_count: Vec<usize> = (0..centres.len()).map(|i| neighbours(i).len()).collect();
+    let near_count: Vec<usize> = (0..centres.len()).into_par_iter().with_min_len(256).map(|i| neighbours(i).len()).collect();
     // In a pattern: two neighbours, or the end of a run (its neighbour has two). A lone pair of
     // dust specks is not a pattern.
     let in_pattern = |i: usize| near_count[i] >= 2 || neighbours(i).iter().any(|&j| near_count[j] >= 2);
-    let fill = paper_rgb(img);
+    let pattern: Vec<bool> = (0..centres.len()).into_par_iter().with_min_len(256).map(in_pattern).collect();
     let mut removed = 0;
-    for (k, (pixels, b)) in specks.into_iter().enumerate() {
-        if in_pattern(k) {
+    for ((pixels, b), pattern) in specks.into_iter().zip(pattern) {
+        if pattern {
             continue;
         }
         // Any big ink in the cells within `reach` of the speck keeps it.
@@ -543,16 +552,10 @@ pub fn remove_specks_at(img: &mut Image16, dpi: f32, strength: Strength) -> usiz
         }
         removed += 1;
         // The mark and its soft edge (one pixel around it).
-        for &i in &pixels {
-            let (x, y) = ((i % w) as i64, (i / w) as i64);
-            for dy in -1..=1 {
-                for dx in -1..=1 {
-                    let (nx, ny) = (x + dx, y + dy);
-                    if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
-                        let j = (ny as usize * w + nx as usize) * 4;
-                        img.data[j..j + 3].copy_from_slice(&fill);
-                    }
-                }
+        for (y, run) in pixels {
+            for y in y.saturating_sub(1)..(y + 2).min(h) {
+                let (x0, x1) = ((run.from as usize).saturating_sub(1), (run.to as usize + 1).min(w));
+                img.data[(y * w + x0) * 4..(y * w + x1) * 4].as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[..3].copy_from_slice(&fill));
             }
         }
     }
@@ -580,11 +583,10 @@ pub fn remove_staple_marks(img: &mut Image16, dpi: f32) -> usize {
     if (w as f32 / ppmm) < 80.0 || (h as f32 / ppmm) < 80.0 {
         return 0;
     }
-    let paper = paper_level(img);
+    let (paper, fill) = paper(img);
     if paper < 0.65 {
         return 0;
     }
-    let fill = paper_rgb(img);
     let lum = |p: &[u16]| (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0;
     let mark_thr = paper * 0.90;
     let halo_thr = paper * 0.95;
@@ -609,6 +611,8 @@ pub fn remove_staple_marks(img: &mut Image16, dpi: f32) -> usize {
     let mut removed = 0usize;
     for (rx0, ry0, rx1, ry1, cx0, cy0, cx1, cy1) in corners {
         let (rw, rh) = (rx1 - rx0, ry1 - ry0);
+        let mut light = vec![0f32; rw * rh];
+        light.par_chunks_mut(rw).enumerate().for_each(|(y, out)| brightness(&img.data[((ry0 + y) * w + rx0) * 4..][..rw * 4], out));
         let mut seen = vec![false; rw * rh];
         let mut stack = Vec::new();
         // Raw connected components inside the 55×55 mm corner search zone.
@@ -618,7 +622,7 @@ pub fn remove_staple_marks(img: &mut Image16, dpi: f32) -> usize {
             for lx in 0..rw {
                 let x = rx0 + lx;
                 let li = ly * rw + lx;
-                if seen[li] || lum(&img.data[(y * w + x) * 4..]) >= mark_thr {
+                if light[li] >= mark_thr || seen[li] {
                     continue;
                 }
                 seen[li] = true;
@@ -642,7 +646,7 @@ pub fn remove_staple_marks(img: &mut Image16, dpi: f32) -> usize {
                             if nx < 0 || nx >= rw as i64 { continue; }
                             let (nx, ny) = (nx as usize, ny as usize);
                             let nli = ny * rw + nx;
-                            if !seen[nli] && lum(&img.data[((ry0 + ny) * w + (rx0 + nx)) * 4..]) < halo_thr {
+                            if !seen[nli] && light[nli] < halo_thr {
                                 seen[nli] = true;
                                 stack.push((nx, ny));
                             }
@@ -799,64 +803,63 @@ pub fn remove_stains(img: &mut Image16, dpi: f32) -> usize {
     let (w, h) = (img.width as usize, img.height as usize);
     let ppmm = dpi / 25.4;
     let max_area = (400.0 * ppmm * ppmm) as usize;
-    let paper = paper_level(img);
-    let fill = paper_rgb(img);
-    // Per pixel: 0 = paper, 1 = grey (stain shading or text), 2 = muted warm tint, 3 = ink
-    // (dark and neutral: text strokes, never touched even inside a stain).
-    let class: Vec<u8> = img
-        .data
-        .par_chunks(4)
-        .map(|p| {
-            let [r, g, b] = [p[0], p[1], p[2]].map(|v| v as f32 / 65535.0);
-            let chroma = r.max(g).max(b) - r.min(g).min(b);
-            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            if chroma >= 0.05 && chroma < 0.4 && r >= g && g >= b {
-                2
-            } else if lum < paper * 0.4 {
-                3
-            } else if lum < paper * 0.92 {
-                1
-            } else {
-                0
-            }
+    let (paper, fill) = paper(img);
+    // Of each run: how many pixels are tinted, and how many are ink.
+    let runs = Runs::new(w, h, |y, out| tints(&img.data[y * w * 4..][..w * 4], paper, out), |classes| {
+        classes.iter().fold((0u32, 0u32), |(warm, ink), &c| (warm + (c == TINT) as u32, ink + (c == INK) as u32))
+    });
+    let marks = runs.marks();
+    let mut sums = vec![(0u32, 0u32, 0u32); marks.len()];
+    for ((&m, run), (warm, ink)) in marks.iter().zip(&runs.runs).zip(&runs.notes) {
+        let s = &mut sums[m as usize];
+        *s = (s.0 + run.to - run.from, s.1 + warm, s.2 + ink);
+    }
+    // Mostly tinted (text joined to a stain doesn't count against it); ink pixels stay.
+    let stain: Vec<bool> = sums
+        .iter()
+        .map(|&(all, warm, ink)| {
+            let light = (all - ink) as usize;
+            light <= max_area && light > 0 && warm as usize * 10 >= light * 3
         })
         .collect();
-    let mut seen = vec![false; w * h];
-    let mut stack = Vec::new();
-    let mut removed = 0;
-    for start in 0..w * h {
-        if class[start] == 0 || seen[start] {
-            continue;
-        }
-        seen[start] = true;
-        stack.push(start);
-        let (mut pixels, mut warm, mut ink) = (Vec::new(), 0usize, 0usize);
-        while let Some(i) = stack.pop() {
-            pixels.push(i);
-            warm += (class[i] == 2) as usize;
-            ink += (class[i] == 3) as usize;
-            let (x, y) = (i % w, i / w);
-            for (dx, dy) in [(-1i64, -1i64), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
-                let (nx, ny) = (x as i64 + dx, y as i64 + dy);
-                if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
-                    let j = ny as usize * w + nx as usize;
-                    if class[j] != 0 && !seen[j] {
-                        seen[j] = true;
-                        stack.push(j);
+    let removed = marks.iter().enumerate().filter(|&(i, &m)| m as usize == i && stain[i]).count();
+    if removed > 0 {
+        img.data.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+            for i in runs.row(y).filter(|&i| stain[marks[i] as usize]) {
+                let run = runs.runs[i];
+                for p in row[run.from as usize * 4..run.to as usize * 4].as_chunks_mut::<4>().0 {
+                    if tint(p, paper) != INK {
+                        p[..3].copy_from_slice(&fill);
                     }
                 }
             }
-        }
-        // Mostly tinted (text joined to a stain doesn't count against it); ink pixels stay.
-        let light = pixels.len() - ink;
-        if light <= max_area && light > 0 && warm * 10 >= light * 3 {
-            removed += 1;
-            for &i in pixels.iter().filter(|&&i| class[i] != 3) {
-                img.data[i * 4..i * 4 + 3].copy_from_slice(&fill);
-            }
-        }
+        });
     }
     removed
+}
+
+const SHADE: u8 = 1;
+const TINT: u8 = 2;
+const INK: u8 = 3;
+
+/// 0 is paper, [`SHADE`] grey (stain shading or text), [`TINT`] a muted warm tint, and [`INK`]
+/// dark and neutral: text strokes, never touched even inside a stain.
+#[inline(always)]
+fn tint(p: &[u16; 4], paper: f32) -> u8 {
+    let [r, g, b] = [p[0] as f32 / 65535.0, p[1] as f32 / 65535.0, p[2] as f32 / 65535.0];
+    let chroma = r.max(g).max(b) - r.min(g).min(b);
+    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let warm = (chroma >= 0.05) & (chroma < 0.4) & (r >= g) & (g >= b);
+    let neutral = if lum < paper * 0.4 { INK } else if lum < paper * 0.92 { SHADE } else { 0 };
+    if warm { TINT } else { neutral }
+}
+
+wide! {
+    fn tints(rgba: &[u16], paper: f32, out: &mut [u8]) {
+        for (p, out) in rgba.as_chunks::<4>().0.iter().zip(out) {
+            *out = tint(p, paper);
+        }
+    }
 }
 
 /// Automatically cleans scan border defects (dark scanner rim lines, edge shadows,
@@ -881,11 +884,10 @@ pub fn clean_borders(img: &mut Image16, dpi: f32) -> usize {
     if max_depth < 2 {
         return 0;
     }
-    let paper = paper_level(img);
+    let (paper, fill) = paper(img);
     if paper < 0.65 {
         return 0;
     }
-    let fill = paper_rgb(img);
     let lum_at = |data: &[u16], x: usize, y: usize| -> f32 {
         let p = &data[(y * w + x) * 4..];
         (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0
@@ -897,17 +899,10 @@ pub fn clean_borders(img: &mut Image16, dpi: f32) -> usize {
             return false;
         }
         let step = ((x1 - x0) * (y1 - y0) / 4000).max(1);
-        let (mut ok, mut total, mut idx) = (0usize, 0usize, 0usize);
-        for y in y0..y1 {
-            for x in x0..x1 {
-                idx += 1;
-                if idx % step == 0 {
-                    total += 1;
-                    if lum_at(&img.data, x, y) >= paper * 0.85 {
-                        ok += 1;
-                    }
-                }
-            }
+        let (mut ok, mut total) = (0usize, 0usize);
+        for i in (step - 1..(x1 - x0) * (y1 - y0)).step_by(step) {
+            total += 1;
+            ok += (lum_at(&img.data, x0 + i % (x1 - x0), y0 + i / (x1 - x0)) >= paper * 0.85) as usize;
         }
         total > 0 && ok * 10 >= total * 7
     };
@@ -1096,6 +1091,18 @@ pub fn keep_printing(fit: &mut crate::PageFit, img: &Image16, dpi: f32) {
     }
 }
 
+wide! {
+    /// Sets where a row is clearly darker than paper, or a little darker and coloured.
+    fn inked(rgba: &[u16], paper: f32, out: &mut [u8]) {
+        for (p, out) in rgba.as_chunks::<4>().0.iter().zip(out) {
+            let [r, g, b] = [p[0] as f32 / 65535.0, p[1] as f32 / 65535.0, p[2] as f32 / 65535.0];
+            let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            let chroma = r.max(g).max(b) - r.min(g).min(b);
+            *out = ((l < paper * 0.83) | ((chroma >= 0.08) & (l < paper * 0.95))) as u8;
+        }
+    }
+}
+
 /// The rectangle holding everything visible on the page, in pixels `[x0, y0, x1, y1)`, found on a
 /// 1 mm grid: marks smaller than 4 mm² and anything within 2 mm of the scan's edge are ignored.
 pub fn content_bounds(img: &Image16, dpi: f32) -> Option<[usize; 4]> {
@@ -1106,19 +1113,15 @@ pub fn content_bounds(img: &Image16, dpi: f32) -> Option<[usize; 4]> {
     let paper = paper_level(img);
     let mut ink = vec![false; w * h];
     ink.par_chunks_mut(w).enumerate().for_each(|(gy, row)| {
+        let ys = gy * cell..((gy + 1) * cell).min(fh);
+        let (mut dark, mut line) = (vec![0u32; w], vec![0u8; fw]);
+        for y in ys.clone() {
+            inked(&img.data[y * fw * 4..][..fw * 4], paper, &mut line);
+            line.chunks(cell).zip(&mut dark).for_each(|(px, n)| *n += px.iter().map(|&v| v as u32).sum::<u32>());
+        }
         for (gx, on) in row.iter_mut().enumerate() {
-            let (mut dark, mut n) = (0, 0);
-            for y in gy * cell..((gy + 1) * cell).min(fh) {
-                for x in gx * cell..((gx + 1) * cell).min(fw) {
-                    let p = &img.data[(y * fw + x) * 4..];
-                    let [r, g, b] = [p[0] as f32 / 65535.0, p[1] as f32 / 65535.0, p[2] as f32 / 65535.0];
-                    let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                    let chroma = r.max(g).max(b) - r.min(g).min(b);
-                    dark += (l < paper * 0.83 || (chroma >= 0.08 && l < paper * 0.95)) as usize;
-                    n += 1;
-                }
-            }
-            *on = dark * 33 >= n; // ≥ 3 % of the cell (catches fine light-blue footers too)
+            let n = ys.len() * cell.min(fw - gx * cell);
+            *on = dark[gx] as usize * 33 >= n; // ≥ 3 % of the cell (catches fine light-blue footers too)
         }
     });
     // Ignore the outer 2 mm (scanner edge, lid shadow) and specks smaller than 4 mm².
