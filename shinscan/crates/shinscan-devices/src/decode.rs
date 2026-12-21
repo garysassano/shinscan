@@ -2,48 +2,125 @@
 
 use std::io::Cursor;
 
-use shinscan_image::{Image16, Samples};
+use shinscan_image::{
+    DEFAULT_ASSUMED_DPI, DepthProvenance, DpiProvenance, Image16, Samples, SourceColorModel,
+    SourceFacts,
+};
 
 use crate::{Error, ErrorKind};
 
 /// Decodes a PNG, JPEG or BMP page to RGBA16, keeping 16-bit samples.
 pub fn decode(bytes: &[u8]) -> Result<Image16, Error> {
+    decode_with_meta(bytes).map(|(img, _)| img)
+}
+
+/// Decodes a PNG, JPEG or BMP page to RGBA16 together with header resolution, sample depth,
+/// and native color model metadata.
+pub fn decode_with_meta(bytes: &[u8]) -> Result<(Image16, SourceFacts), Error> {
     let bad = |e: String| Error::new(ErrorKind::Protocol, format!("page image: {e}"));
     if bytes.starts_with(b"\x89PNG") {
         let mut dec = png::Decoder::new(Cursor::new(bytes));
         dec.set_transformations(png::Transformations::EXPAND);
         let mut reader = dec.read_info().map_err(|e| bad(e.to_string()))?;
+        let ihdr = reader.info();
+        let src_bits = match ihdr.bit_depth {
+            png::BitDepth::One => 1,
+            png::BitDepth::Two => 2,
+            png::BitDepth::Four => 4,
+            png::BitDepth::Eight => 8,
+            png::BitDepth::Sixteen => 16,
+        };
+        let color_model = match (ihdr.color_type, src_bits) {
+            (png::ColorType::Grayscale | png::ColorType::GrayscaleAlpha, 1) => SourceColorModel::BlackWhite,
+            (png::ColorType::Grayscale | png::ColorType::GrayscaleAlpha, _) => SourceColorModel::Gray,
+            _ => SourceColorModel::Rgb,
+        };
+        let (dpi_x, dpi_y, dpi_provenance, mut source_note) = match ihdr.pixel_dims {
+            Some(pd) if pd.unit == png::Unit::Meter && pd.xppu > 0 && pd.yppu > 0 => {
+                let dx = pd.xppu as f32 * 0.0254;
+                let dy = pd.yppu as f32 * 0.0254;
+                match (SourceFacts::valid_dpi(dx), SourceFacts::valid_dpi(dy)) {
+                    (Some(x), Some(y)) => (x, y, DpiProvenance::Header, None),
+                    _ => (DEFAULT_ASSUMED_DPI, DEFAULT_ASSUMED_DPI, DpiProvenance::Assumed, Some("invalid PNG pHYs density".into())),
+                }
+            }
+            _ => (DEFAULT_ASSUMED_DPI, DEFAULT_ASSUMED_DPI, DpiProvenance::Assumed, None),
+        };
+        if (dpi_x - dpi_y).abs() > 0.5 && source_note.is_none() {
+            source_note = Some(format!("unequal axes ({dpi_x:.0}×{dpi_y:.0} dpi)"));
+        }
+        let pixels = (ihdr.width as u64).checked_mul(ihdr.height as u64).ok_or_else(|| bad("dimensions overflow".into()))?;
+        if pixels == 0 || pixels > 250_000_000 {
+            return Err(bad(format!("unsupported PNG dimensions {}×{}", ihdr.width, ihdr.height)));
+        }
         let mut buf = vec![0; reader.output_buffer_size().ok_or_else(|| bad("too large".into()))?];
         let info = reader.next_frame(&mut buf).map_err(|e| bad(e.to_string()))?;
         let channels = info.color_type.samples();
         let (w, h) = (info.width, info.height);
         let buf = &buf[..info.buffer_size()];
-        if info.bit_depth == png::BitDepth::Sixteen {
+        let img = if info.bit_depth == png::BitDepth::Sixteen {
             let s: Vec<u16> = buf.chunks_exact(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect();
-            Image16::from_samples(w, h, channels, Samples::U16(&s)).map_err(bad)
+            Image16::from_samples(w, h, channels, Samples::U16(&s)).map_err(bad)?
         } else {
-            Image16::from_samples(w, h, channels, Samples::U8(buf)).map_err(bad)
-        }
+            Image16::from_samples(w, h, channels, Samples::U8(buf)).map_err(bad)?
+        };
+        let meta = SourceFacts {
+            dpi_x,
+            dpi_y,
+            dpi_provenance,
+            requested_dpi: None,
+            bits_per_sample: src_bits,
+            depth_provenance: DepthProvenance::Header,
+            requested_bits: None,
+            color_model,
+            route: Some("PNG".into()),
+            lossy_transport: false,
+            source_note,
+            pdf_page_mm: None,
+        };
+        Ok((img, meta))
     } else if bytes.starts_with(&[0xFF, 0xD8]) {
+        let (parsed_dpi, mut source_note) = shinscan_image::meta::parse_jpeg_dpi(bytes);
+        let (dpi_x, dpi_y, dpi_provenance) = match parsed_dpi {
+            Some((x, y)) => (x, y, DpiProvenance::Header),
+            None => (DEFAULT_ASSUMED_DPI, DEFAULT_ASSUMED_DPI, DpiProvenance::Assumed),
+        };
+        if (dpi_x - dpi_y).abs() > 0.5 && source_note.is_none() {
+            source_note = Some(format!("unequal axes ({dpi_x:.0}×{dpi_y:.0} dpi)"));
+        }
         let mut dec = jpeg_decoder::Decoder::new(Cursor::new(bytes));
         let px = dec.decode().map_err(|e| bad(e.to_string()))?;
         let info = dec.info().ok_or_else(|| bad("no JPEG info".into()))?;
         let (w, h) = (info.width as u32, info.height as u32);
-        match info.pixel_format {
-            jpeg_decoder::PixelFormat::L8 => Image16::from_samples(w, h, 1, Samples::U8(&px)),
-            jpeg_decoder::PixelFormat::RGB24 => Image16::from_samples(w, h, 3, Samples::U8(&px)),
+        let (img, bits_per_sample, color_model) = match info.pixel_format {
+            jpeg_decoder::PixelFormat::L8 => (Image16::from_samples(w, h, 1, Samples::U8(&px)).map_err(bad)?, 8, SourceColorModel::Gray),
+            jpeg_decoder::PixelFormat::RGB24 => (Image16::from_samples(w, h, 3, Samples::U8(&px)).map_err(bad)?, 8, SourceColorModel::Rgb),
             jpeg_decoder::PixelFormat::L16 => {
                 let s: Vec<u16> = px.chunks_exact(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect();
-                Image16::from_samples(w, h, 1, Samples::U16(&s))
+                (Image16::from_samples(w, h, 1, Samples::U16(&s)).map_err(bad)?, 16, SourceColorModel::Gray)
             }
             jpeg_decoder::PixelFormat::CMYK32 => {
                 let rgb: Vec<u8> = px.chunks_exact(4).flat_map(|p| { let k = 255 - p[3] as u32; [p[0], p[1], p[2]].map(|c| ((255 - c as u32) * k / 255) as u8) }).collect();
-                Image16::from_samples(w, h, 3, Samples::U8(&rgb))
+                (Image16::from_samples(w, h, 3, Samples::U8(&rgb)).map_err(bad)?, 8, SourceColorModel::Rgb)
             }
-        }
-        .map_err(bad)
+        };
+        let meta = SourceFacts {
+            dpi_x,
+            dpi_y,
+            dpi_provenance,
+            requested_dpi: None,
+            bits_per_sample,
+            depth_provenance: DepthProvenance::Header,
+            requested_bits: None,
+            color_model,
+            route: Some("JPEG".into()),
+            lossy_transport: true,
+            source_note,
+            pdf_page_mm: None,
+        };
+        Ok((img, meta))
     } else if bytes.starts_with(b"BM") {
-        bmp(bytes).map_err(bad)
+        bmp_with_meta(bytes).map_err(bad)
     } else {
         Err(bad(format!("unknown format (starts {:02x?})", &bytes[..bytes.len().min(4)])))
     }
@@ -61,6 +138,8 @@ pub(crate) struct BmpLayout {
     /// Byte offset of the first stored row.
     pub offset: usize,
     palette: Vec<[u8; 3]>,
+    pub x_ppm: i32,
+    pub y_ppm: i32,
 }
 
 impl BmpLayout {
@@ -73,6 +152,14 @@ impl BmpLayout {
         let (offset, header) = (u32le(10) as usize, u32le(14) as usize);
         let (w, h_raw) = (u32le(18) as i32, u32le(22) as i32);
         let (bpp, compression) = (u16le(28) as usize, u32le(30));
+        let (x_ppm, y_ppm) = if header >= 40 {
+            (u32le(38) as i32, u32le(42) as i32)
+        } else {
+            (0, 0)
+        };
+        if bpp == 16 {
+            return Err("16-bit BMP (e.g. WIA 16-bit grayscale BMP) is not supported by the BMP decoder".into());
+        }
         if w <= 0 || h_raw == 0 || !matches!(compression, 0 | 3) || !matches!(bpp, 1 | 8 | 24 | 32 | 48) {
             return Err(format!("unsupported BMP ({w}x{h_raw}, {bpp} bits, compression {compression})"));
         }
@@ -87,7 +174,46 @@ impl BmpLayout {
         } else {
             Vec::new()
         };
-        Ok(BmpLayout { w, h, top_down, bpp, stride: (w * bpp).div_ceil(32) * 4, offset, palette })
+        Ok(BmpLayout { w, h, top_down, bpp, stride: (w * bpp).div_ceil(32) * 4, offset, palette, x_ppm, y_ppm })
+    }
+
+    pub(crate) fn source_facts(&self) -> SourceFacts {
+        let (bits_per_sample, color_model) = match self.bpp {
+            1 => (1, SourceColorModel::BlackWhite),
+            8 => {
+                let gray = !self.palette.is_empty() && self.palette.iter().all(|p| p[0] == p[1] && p[1] == p[2]);
+                (8, if gray { SourceColorModel::Gray } else { SourceColorModel::Rgb })
+            }
+            48 => (16, SourceColorModel::Rgb),
+            _ => (8, SourceColorModel::Rgb),
+        };
+        let (dpi_x, dpi_y, dpi_provenance, mut source_note) = if self.x_ppm > 0 && self.y_ppm > 0 {
+            let dx = self.x_ppm as f32 * 0.0254;
+            let dy = self.y_ppm as f32 * 0.0254;
+            match (SourceFacts::valid_dpi(dx), SourceFacts::valid_dpi(dy)) {
+                (Some(x), Some(y)) => (x, y, DpiProvenance::Header, None),
+                _ => (DEFAULT_ASSUMED_DPI, DEFAULT_ASSUMED_DPI, DpiProvenance::Assumed, Some("invalid BMP pixels-per-metre header".into())),
+            }
+        } else {
+            (DEFAULT_ASSUMED_DPI, DEFAULT_ASSUMED_DPI, DpiProvenance::Assumed, None)
+        };
+        if (dpi_x - dpi_y).abs() > 0.5 && source_note.is_none() {
+            source_note = Some(format!("unequal axes ({dpi_x:.0}×{dpi_y:.0} dpi)"));
+        }
+        SourceFacts {
+            dpi_x,
+            dpi_y,
+            dpi_provenance,
+            requested_dpi: None,
+            bits_per_sample,
+            depth_provenance: DepthProvenance::Header,
+            requested_bits: None,
+            color_model,
+            route: Some("BMP".into()),
+            lossy_transport: false,
+            source_note,
+            pdf_page_mm: None,
+        }
     }
 
     /// Image row (0 = top) held in stored row `r`.
@@ -134,13 +260,14 @@ impl BmpLayout {
     }
 }
 
-fn bmp(b: &[u8]) -> Result<Image16, String> {
+fn bmp_with_meta(b: &[u8]) -> Result<(Image16, SourceFacts), String> {
     let l = BmpLayout::parse(b)?;
     let end = l.offset + l.stride * l.h;
     if b.len() < end {
         return Err(format!("BMP truncated at {end}"));
     }
-    Ok(l.rows(&b[l.offset..end], 0, l.h)?.1)
+    let img = l.rows(&b[l.offset..end], 0, l.h)?.1;
+    Ok((img, l.source_facts()))
 }
 
 #[cfg(test)]
@@ -197,5 +324,46 @@ mod tests {
         let img = super::decode(&b).unwrap();
         let px = |i: usize| [img.data[i * 4] / 257, img.data[i * 4 + 1] / 257, img.data[i * 4 + 2] / 257];
         assert_eq!([px(0), px(1), px(2), px(3)], [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]]);
+    }
+
+    #[test]
+    fn decode_with_meta_reads_bmp_dpi_and_rejects_16bit_bmp_cleanly() {
+        let mut b = ramp(true);
+        // 600 dpi ≈ 23622 px/m
+        let ppm: i32 = 23622;
+        b[38..42].copy_from_slice(&ppm.to_le_bytes());
+        b[42..46].copy_from_slice(&ppm.to_le_bytes());
+        let (_img, meta) = super::decode_with_meta(&b).unwrap();
+        assert!((meta.dpi() - 600.0).abs() < 0.5, "BMP dpi {}", meta.dpi());
+        assert_eq!(meta.dpi_provenance, shinscan_image::DpiProvenance::Header);
+        assert_eq!(meta.bits_per_sample, 8);
+
+        // 16-bit BMP must return an explicit protocol error rather than misinterpreting samples.
+        b[28..30].copy_from_slice(&16u16.to_le_bytes());
+        let err = super::decode_with_meta(&b).err().unwrap();
+        assert_eq!(err.kind, crate::ErrorKind::Protocol);
+        assert!(err.message.contains("16-bit BMP"));
+    }
+
+    #[test]
+    fn decode_with_meta_reads_png_phys_depth_and_marks_missing_as_assumed() {
+        let dir = std::env::temp_dir().join(format!("shinscan-dec-meta-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rgb = [1001u16, 2003, 3005, 4007, 5009, 6011];
+        let p600 = dir.join("six.png");
+        shinscan_image::save_png16_dpi(&p600, 2, 1, &rgb, Some(600.0)).unwrap();
+        let (img, meta) = super::decode_with_meta(&std::fs::read(&p600).unwrap()).unwrap();
+        assert_eq!(meta.bits_per_sample, 16);
+        assert!((meta.dpi() - 600.0).abs() < 0.5);
+        assert_eq!(meta.dpi_provenance, shinscan_image::DpiProvenance::Header);
+        assert_eq!(&img.data[..3], &[1001, 2003, 3005]);
+
+        let pnodpi = dir.join("nodpi.png");
+        shinscan_image::save_png8(&pnodpi, 2, 1, &rgb).unwrap();
+        let (_img2, meta2) = super::decode_with_meta(&std::fs::read(&pnodpi).unwrap()).unwrap();
+        assert_eq!(meta2.dpi_provenance, shinscan_image::DpiProvenance::Assumed);
+        assert_eq!(meta2.dpi(), 300.0);
+        assert!(meta2.dpi_label().contains("assumed"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

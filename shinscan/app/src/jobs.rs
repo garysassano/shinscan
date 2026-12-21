@@ -31,8 +31,8 @@ pub enum Event {
     /// Page `id`'s original was written.
     SavedOriginal { id: u64, result: Result<PathBuf, String> },
     Saved(Result<Vec<PathBuf>, String>),
-    /// Page `index` of `count` of an opened PDF, rendered (image and its dpi), or why not.
-    PdfPage { path: PathBuf, index: usize, count: usize, result: Result<(Image16, f32), String> },
+    /// Page `index` of `count` of an opened PDF, rendered (image and its source facts), or why not.
+    PdfPage { path: PathBuf, index: usize, count: usize, result: Result<(Image16, shinscan_image::SourceFacts), String> },
     /// What an opened PDF holds besides its pages' look (before its pages).
     PdfHidden { path: PathBuf, hidden: crate::pdf::Hidden },
     /// An opened PDF could not be read at all.

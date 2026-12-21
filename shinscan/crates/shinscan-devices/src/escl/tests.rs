@@ -174,3 +174,36 @@ fn reads_the_feeder_state_from_scanner_status() {
     assert_eq!(adf_loaded(&doc("ScannerAdfJam")), None);
     assert_eq!(adf_loaded("<scan:ScannerStatus><pwg:State>Idle</pwg:State></scan:ScannerStatus>"), None);
 }
+
+#[test]
+fn rgb24_plus_grayscale16_does_not_imply_rgb48() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<scan:ScannerCapabilities xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03" xmlns:pwg="http://www.pwg.org/schemas/2010/12/sm">
+  <pwg:MakeAndModel>Mixed Depth Scanner</pwg:MakeAndModel>
+  <scan:Platen>
+    <scan:PlatenInputCaps>
+      <scan:MaxWidth>2550</scan:MaxWidth>
+      <scan:MaxHeight>3508</scan:MaxHeight>
+      <scan:SettingProfiles>
+        <scan:SettingProfile>
+          <scan:ColorModes><scan:ColorMode>RGB24</scan:ColorMode><scan:ColorMode>Grayscale16</scan:ColorMode></scan:ColorModes>
+          <scan:DocumentFormats><pwg:DocumentFormat>image/png</pwg:DocumentFormat></scan:DocumentFormats>
+          <scan:SupportedResolutions><scan:DiscreteResolutions>
+            <scan:DiscreteResolution><scan:XResolution>300</scan:XResolution><scan:YResolution>300</scan:YResolution></scan:DiscreteResolution>
+            <scan:DiscreteResolution><scan:XResolution>600</scan:XResolution><scan:YResolution>600</scan:YResolution></scan:DiscreteResolution>
+          </scan:DiscreteResolutions></scan:SupportedResolutions>
+        </scan:SettingProfile>
+      </scan:SettingProfiles>
+    </scan:PlatenInputCaps>
+  </scan:Platen>
+</scan:ScannerCapabilities>"#;
+    let parsed = parse_caps(xml).unwrap();
+    let platen = &parsed.sources[0];
+    assert_eq!(platen.caps.bit_depths_for(ColorMode::Color), vec![8]);
+    assert_eq!(platen.caps.bit_depths_for(ColorMode::Gray), vec![16]);
+    let rgb48 = ScanRequest { source: Source::Flatbed, resolution: 300, color_mode: ColorMode::Color, bit_depth: 16, area_mm: None };
+    assert!(!platen.caps.allows(&rgb48), "RGB24 + Grayscale16 must not allow RGB48");
+    assert_eq!(scan_settings(&rgb48, platen).err().unwrap().kind, ErrorKind::Rejected);
+    let gray16 = ScanRequest { source: Source::Flatbed, resolution: 600, color_mode: ColorMode::Gray, bit_depth: 16, area_mm: None };
+    assert!(platen.caps.allows(&gray16));
+}

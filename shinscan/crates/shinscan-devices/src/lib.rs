@@ -18,9 +18,9 @@ use std::fmt;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-pub use decode::decode;
+pub use decode::{decode, decode_with_meta};
 pub use registry::{FAILURE_KEPT_SECS, Registry, RouteFailure, ScanOutcome};
-pub use shinscan_image::Image16;
+pub use shinscan_image::{DepthProvenance, DpiProvenance, Image16, SourceColorModel, SourceFacts};
 
 /// How a route reaches a device. Declared in the default ranking order (§5): earlier is
 /// preferred when a device has several routes.
@@ -146,6 +146,14 @@ impl ColorMode {
     }
 }
 
+/// Valid combinations of resolutions and `(color_mode, bit_depth)` pairs offered together
+/// by a source (e.g. one eSCL `SettingProfile` or per-mode WIA/TWAIN probe).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureProfile {
+    pub resolutions: Vec<u32>,
+    pub mode_depths: Vec<(ColorMode, u8)>,
+}
+
 /// What one input source can do.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SourceCaps {
@@ -153,12 +161,77 @@ pub struct SourceCaps {
     /// Supported resolutions in dpi, ascending.
     pub resolutions: Vec<u32>,
     pub color_modes: Vec<ColorMode>,
-    /// Bits per sample the device can deliver, ascending (8, 16).
+    /// Bits per sample the device can deliver, ascending (8, 16). Empty for B&W-only sources.
     pub bit_depths: Vec<u8>,
     /// Scan area in millimetres (width, height).
     pub max_area_mm: (f32, f32),
     /// Delivers an infrared channel for dust cleaning.
     pub infrared: bool,
+    /// Explicit valid `(resolution, color_mode, bit_depth)` profiles when known; empty means
+    /// every combination of `resolutions × color_modes × bit_depths` (1-bit for `BlackWhite`).
+    pub profiles: Vec<CaptureProfile>,
+}
+
+impl SourceCaps {
+    /// Profiles governing valid `(resolution, color_mode, bit_depth)` combinations.
+    pub fn effective_profiles(&self) -> Vec<CaptureProfile> {
+        if !self.profiles.is_empty() {
+            return self.profiles.clone();
+        }
+        let mut mode_depths = Vec::new();
+        for &m in &self.color_modes {
+            if m == ColorMode::BlackWhite {
+                mode_depths.push((m, 1));
+            } else {
+                for &b in &self.bit_depths {
+                    mode_depths.push((m, b));
+                }
+            }
+        }
+        vec![CaptureProfile { resolutions: self.resolutions.clone(), mode_depths }]
+    }
+
+    /// Valid bit depths for a specific color mode (returns `[1]` for `BlackWhite` if supported).
+    pub fn bit_depths_for(&self, mode: ColorMode) -> Vec<u8> {
+        let mut out = Vec::new();
+        for p in self.effective_profiles() {
+            for &(m, b) in &p.mode_depths {
+                if m == mode && !out.contains(&b) {
+                    out.push(b);
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Valid resolutions for a specific `(mode, bit_depth)` pair.
+    pub fn resolutions_for(&self, mode: ColorMode, bit_depth: u8) -> Vec<u32> {
+        let want_bits = if mode == ColorMode::BlackWhite { 1 } else { bit_depth };
+        let mut out = Vec::new();
+        for p in self.effective_profiles() {
+            if p.mode_depths.contains(&(mode, want_bits)) {
+                for &r in &p.resolutions {
+                    if !out.contains(&r) {
+                        out.push(r);
+                    }
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Whether `req` is a valid combination for this source.
+    pub fn allows(&self, req: &ScanRequest) -> bool {
+        if req.source != self.source {
+            return false;
+        }
+        let want_bits = if req.color_mode == ColorMode::BlackWhite { 1 } else { req.bit_depth };
+        self.effective_profiles()
+            .iter()
+            .any(|p| p.resolutions.contains(&req.resolution) && p.mode_depths.contains(&(req.color_mode, want_bits)))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -173,12 +246,11 @@ impl Capabilities {
 
     /// Whether `req` is within these capabilities (the area is not checked: routes clip it).
     pub fn allows(&self, req: &ScanRequest) -> bool {
-        self.source(req.source).is_some_and(|s| {
-            s.resolutions.contains(&req.resolution) && s.color_modes.contains(&req.color_mode) && (req.color_mode == ColorMode::BlackWhite || s.bit_depths.contains(&req.bit_depth))
-        })
+        self.source(req.source).is_some_and(|s| s.allows(req))
     }
 
-    /// Everything any of `all` can do (one device's routes), in the order first seen.
+    /// Everything any of `all` can do (one device's routes), in the order first seen,
+    /// preserving per-route combination profiles so invalid cross-route combinations are never invented.
     pub fn union<'a>(all: impl IntoIterator<Item = &'a Capabilities>) -> Capabilities {
         fn add<T: PartialEq + Copy>(to: &mut Vec<T>, from: &[T]) {
             for v in from {
@@ -190,15 +262,28 @@ impl Capabilities {
         let mut out = Capabilities::default();
         for c in all {
             for s in &c.sources {
+                let s_profiles = s.effective_profiles();
                 match out.sources.iter_mut().find(|o| o.source == s.source) {
                     Some(o) => {
+                        if o.profiles.is_empty() {
+                            o.profiles = o.effective_profiles();
+                        }
                         add(&mut o.resolutions, &s.resolutions);
                         add(&mut o.color_modes, &s.color_modes);
                         add(&mut o.bit_depths, &s.bit_depths);
                         o.max_area_mm = (o.max_area_mm.0.max(s.max_area_mm.0), o.max_area_mm.1.max(s.max_area_mm.1));
                         o.infrared |= s.infrared;
+                        for p in s_profiles {
+                            if !o.profiles.contains(&p) {
+                                o.profiles.push(p);
+                            }
+                        }
                     }
-                    None => out.sources.push(s.clone()),
+                    None => {
+                        let mut cloned = s.clone();
+                        cloned.profiles = s_profiles;
+                        out.sources.push(cloned);
+                    }
                 }
             }
         }
@@ -313,6 +398,20 @@ pub trait Scanner: Send {
     fn capabilities(&mut self) -> Result<Capabilities, Error>;
     /// Scans every page the source yields (one for a flatbed). Checks `cancel` between steps.
     fn scan(&mut self, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Vec<Image16>, Error>;
+    /// Scans every page together with trustworthy per-page [`SourceFacts`].
+    fn scan_with_meta(&mut self, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Vec<(Image16, SourceFacts)>, Error> {
+        let color = match req.color_mode {
+            ColorMode::Color => SourceColorModel::Rgb,
+            ColorMode::Gray => SourceColorModel::Gray,
+            ColorMode::BlackWhite => SourceColorModel::BlackWhite,
+        };
+        let bits = if req.color_mode == ColorMode::BlackWhite { 1 } else { req.bit_depth };
+        let pages = self.scan(req, cancel, progress)?;
+        Ok(pages
+            .into_iter()
+            .map(|img| (img, SourceFacts::from_request(req.resolution, bits, color, "")))
+            .collect())
+    }
     /// Whether the feeder holds paper, from its sensor; `None` when the device can't tell.
     fn feeder_loaded(&mut self) -> Option<bool> {
         None

@@ -150,7 +150,7 @@ mod tests {
         let caps = Capabilities {
             sources: [Source::Flatbed, Source::Adf, Source::AdfDuplex].map(|source| SourceCaps {
                 source, resolutions: vec![150, 300, 600], color_modes: vec![ColorMode::Color, ColorMode::Gray],
-                bit_depths: vec![8], max_area_mm: (216.0, 355.6), infrared: false,
+                bit_depths: vec![8], max_area_mm: (216.0, 355.6), infrared: false, profiles: Vec::new(),
             }).to_vec(),
         };
         options::apply_caps(&mut s.panel, &caps);

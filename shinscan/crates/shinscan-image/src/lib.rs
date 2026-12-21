@@ -11,13 +11,15 @@ mod profile;
 pub use profile::{ItemProfile, deepen_receipt, fit_profile, fit_scan};
 mod marks;
 mod io;
+pub mod meta;
 pub mod orient;
 pub mod page;
 pub mod sampler;
 
 pub use sampler::auto as auto_levels;
 pub use develop::{develop_pre_levels, develop_px, develop_rgb16, histogram};
-pub use io::{JPEG_QUALITY, PdfPage, PdfSheet, save_jpeg, save_pdf, save_pdf_pages, save_pdf_pages_with_info, save_png8, save_png8_dpi, save_tiff16, save_tiff16_dpi};
+pub use io::{JPEG_QUALITY, PdfPage, PdfSheet, save_jpeg, save_pdf, save_pdf_pages, save_pdf_pages_with_info, save_png16_dpi, save_png8, save_png8_dpi, save_tiff16, save_tiff16_dpi};
+pub use meta::{DEFAULT_ASSUMED_DPI, DepthProvenance, DpiProvenance, SourceColorModel, SourceFacts};
 pub use document::{Cleanup, Ink, ItemEdges, Placement, Strength, center_content, clean_borders, clean_document, clean_document_at, clean_document_with, remove_specks_at, remove_staple_marks, place_on_paper_fed, place_on_sheet_aligned, content_bounds, find_item, place_on_paper, ink, keep_printing, remove_specks, remove_stains};
 pub use curve::{CURVE_MAX, Curve};
 pub use filters::{Filters, apply_filters};
@@ -161,17 +163,73 @@ pub const SYNTH_BASE: [f32; 3] = [0.86, 0.55, 0.31];
 pub const SYNTH_DMAX: f32 = 5.0;
 
 pub fn load_tiff(path: &Path) -> Result<Image16, String> {
+    load_tiff_with_meta(path).map(|(img, _)| img)
+}
+
+/// Loads a TIFF image together with its header resolution, bit depth, and color model.
+pub fn load_tiff_with_meta(path: &Path) -> Result<(Image16, SourceFacts), String> {
     use tiff::decoder::{Decoder, DecodingResult};
+    use tiff::tags::Tag;
+
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut dec = Decoder::new(std::io::BufReader::new(file)).map_err(|e| e.to_string())?;
     let (w, h) = dec.dimensions().map_err(|e| e.to_string())?;
+    if w == 0 || h == 0 {
+        return Err("TIFF has zero dimensions".into());
+    }
+    let pixels = (w as u64).checked_mul(h as u64).ok_or_else(|| "TIFF dimensions overflow".to_string())?;
+    if pixels > 250_000_000 {
+        return Err(format!("TIFF is too large ({w}×{h} px)"));
+    }
+
     let ct = dec.colortype().map_err(|e| e.to_string())?;
-    let channels = match ct {
-        tiff::ColorType::RGB(_) => 3,
-        tiff::ColorType::RGBA(_) => 4,
-        tiff::ColorType::Gray(_) => 1,
+    let (channels, bits, color_model) = match ct {
+        tiff::ColorType::RGB(b) => (3, b, SourceColorModel::Rgb),
+        tiff::ColorType::RGBA(b) => (4, b, SourceColorModel::Rgb),
+        tiff::ColorType::Gray(1) => (1, 1, SourceColorModel::BlackWhite),
+        tiff::ColorType::Gray(b) => (1, b, SourceColorModel::Gray),
         other => return Err(format!("unsupported colour type {other:?}")),
     };
+
+    let tag_f32 = |dec: &mut Decoder<_>, tag: Tag| -> Option<f32> {
+        match dec.get_tag(tag).ok()? {
+            tiff::decoder::ifd::Value::Rational(n, d) if d > 0 => Some(n as f32 / d as f32),
+            tiff::decoder::ifd::Value::SRational(n, d) if d != 0 => Some(n as f32 / d as f32),
+            tiff::decoder::ifd::Value::Unsigned(v) => Some(v as f32),
+            tiff::decoder::ifd::Value::Short(v) => Some(v as f32),
+            tiff::decoder::ifd::Value::Float(v) => Some(v),
+            tiff::decoder::ifd::Value::Double(v) => Some(v as f32),
+            _ => None,
+        }
+    };
+    let unit = dec.get_tag_u32(Tag::ResolutionUnit).ok().unwrap_or(2);
+    let scale = match unit {
+        2 => Some(1.0f32),  // Inch
+        3 => Some(2.54f32), // Centimeter -> DPI
+        _ => None,          // 1 = No absolute unit
+    };
+    let xres = tag_f32(&mut dec, Tag::XResolution);
+    let yres = tag_f32(&mut dec, Tag::YResolution);
+
+    let (dpi_x, dpi_y, dpi_provenance, mut source_note) = match (scale, xres, yres) {
+        (Some(s), Some(x), Some(y)) => match (SourceFacts::valid_dpi(x * s), SourceFacts::valid_dpi(y * s)) {
+            (Some(dx), Some(dy)) => (dx, dy, DpiProvenance::Header, None),
+            _ => (DEFAULT_ASSUMED_DPI, DEFAULT_ASSUMED_DPI, DpiProvenance::Assumed, Some("invalid TIFF resolution tag".into())),
+        },
+        (Some(s), Some(x), None) => match SourceFacts::valid_dpi(x * s) {
+            Some(dx) => (dx, dx, DpiProvenance::Header, None),
+            None => (DEFAULT_ASSUMED_DPI, DEFAULT_ASSUMED_DPI, DpiProvenance::Assumed, Some("invalid TIFF XResolution tag".into())),
+        },
+        (Some(s), None, Some(y)) => match SourceFacts::valid_dpi(y * s) {
+            Some(dy) => (dy, dy, DpiProvenance::Header, None),
+            None => (DEFAULT_ASSUMED_DPI, DEFAULT_ASSUMED_DPI, DpiProvenance::Assumed, Some("invalid TIFF YResolution tag".into())),
+        },
+        _ => (DEFAULT_ASSUMED_DPI, DEFAULT_ASSUMED_DPI, DpiProvenance::Assumed, None),
+    };
+    if (dpi_x - dpi_y).abs() > 0.5 && source_note.is_none() {
+        source_note = Some(format!("unequal axes ({dpi_x:.0}×{dpi_y:.0} dpi)"));
+    }
+
     let raw: Vec<u16> = match dec.read_image().map_err(|e| e.to_string())? {
         DecodingResult::U16(v) => v,
         DecodingResult::U8(v) => v.into_iter().map(|x| x as u16 * 257).collect(),
@@ -189,7 +247,21 @@ pub fn load_tiff(path: &Path) -> Result<Image16, String> {
             _ => px[..3].copy_from_slice(&s[..3]),
         }
     });
-    Ok(Image16 { width: w, height: h, data, srgb: true })
+    let meta = SourceFacts {
+        dpi_x,
+        dpi_y,
+        dpi_provenance,
+        requested_dpi: None,
+        bits_per_sample: bits,
+        depth_provenance: DepthProvenance::Header,
+        requested_bits: None,
+        color_model,
+        route: Some("TIFF".into()),
+        lossy_transport: false,
+        source_note,
+        pdf_page_mm: None,
+    };
+    Ok((Image16 { width: w, height: h, data, srgb: true }, meta))
 }
 
 fn hash(x: u32, y: u32) -> f32 {

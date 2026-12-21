@@ -18,6 +18,8 @@ pub struct Page {
     /// Stable across duplication, reordering and splitting a single scan.
     pub(crate) capture_id: u64,
     pub(crate) original: Arc<Image16>,
+    /// Trustworthy source facts (DPI + provenance, native depth, color model, route); shared across duplicates/splits.
+    pub(crate) source_meta: Arc<shinscan_image::SourceFacts>,
     pub(crate) req: ScanRequest,
     /// Where it came from, for the status line: a file name, or empty for a scan.
     pub(crate) name: String,
@@ -70,7 +72,7 @@ pub struct Page {
 
 impl Page {
     pub fn dpi(&self) -> f32 {
-        self.req.resolution as f32
+        self.source_meta.dpi()
     }
     pub(crate) fn update_measurements(&mut self, result: &jobs::PageResult) {
         self.pending = false;
@@ -134,12 +136,39 @@ pub fn remark(p: &mut Page) {
     };
 }
 
+fn default_meta_for(req: &ScanRequest) -> shinscan_image::SourceFacts {
+    let color = match req.color_mode {
+        shinscan_devices::ColorMode::Color => shinscan_image::SourceColorModel::Rgb,
+        shinscan_devices::ColorMode::Gray => shinscan_image::SourceColorModel::Gray,
+        shinscan_devices::ColorMode::BlackWhite => shinscan_image::SourceColorModel::BlackWhite,
+    };
+    let bits = if req.color_mode == shinscan_devices::ColorMode::BlackWhite { 1 } else { req.bit_depth };
+    shinscan_image::SourceFacts::from_request(req.resolution, bits, color, "")
+}
+
 pub fn new_page(s: &mut State, original: Image16, req: ScanRequest, name: String) -> Page {
-    new_page_shared(s, Arc::new(original), req, name)
+    let meta = Arc::new(default_meta_for(&req));
+    new_page_shared_with_meta(s, Arc::new(original), req, meta, name)
+}
+
+pub fn new_page_with_meta(s: &mut State, original: Image16, req: ScanRequest, source_meta: shinscan_image::SourceFacts, name: String) -> Page {
+    new_page_shared_with_meta(s, Arc::new(original), req, Arc::new(source_meta), name)
 }
 
 /// A page on an original other pages may share (the items of one scan).
 pub fn new_page_shared(s: &mut State, original: Arc<Image16>, req: ScanRequest, name: String) -> Page {
+    let meta = Arc::new(default_meta_for(&req));
+    new_page_shared_with_meta(s, original, req, meta, name)
+}
+
+/// A page on a shared original and shared source facts (the items of one scan or duplicate).
+pub fn new_page_shared_with_meta(
+    s: &mut State,
+    original: Arc<Image16>,
+    req: ScanRequest,
+    source_meta: Arc<shinscan_image::SourceFacts>,
+    name: String,
+) -> Page {
     s.next_id += 1;
     let opts = s.default_recipe.as_ref().and_then(|d| d.to_page_options());
     let mut tone = tone_for(Some(req.source));
@@ -150,6 +179,7 @@ pub fn new_page_shared(s: &mut State, original: Arc<Image16>, req: ScanRequest, 
         id: s.next_id,
         capture_id: s.next_id,
         original,
+        source_meta,
         region: None,
         opts,
         kind: crate::identify::Kind::Raw,
@@ -368,18 +398,19 @@ pub fn refresh_image(s: &mut State, refit: bool) {
             } else {
                 ""
             };
+            let dpi_text = p.source_meta.dpi_label();
             let compact = if !compare_note.is_empty() {
                 format!("{what} · {dims}{compare_note}")
             } else if !cropped.is_empty() {
                 format!("{what} · {dims}{cropped}")
             } else {
-                format!("{what} · {dims} · {} dpi{warn}", p.req.resolution)
+                format!("{what} · {dims} · {dpi_text}{warn}")
             };
             let full = format!(
-                "{what} · {}×{} px at {} dpi ({:.1} MP){src}{}{}{cropped}",
+                "{what} · {}×{} px · {} ({:.1} MP){src}{}{}{cropped}",
                 i.width,
                 i.height,
-                p.req.resolution,
+                p.source_meta.detail_label(),
                 i.megapixels(),
                 p.failover,
                 if glass { "" } else { &p.note },
@@ -422,7 +453,7 @@ pub fn delete_selected(s: &mut State) {
             if let Some(i) = s.pages.iter().position(|p| p.id == id) {
                 s.pages.remove(i);
                 s.selection = Selection::None;
-                (!s.pages.is_empty()).then_some(i.min(s.pages.len() - 1))
+                s.pages.len().checked_sub(1).map(|last| i.min(last))
             } else {
                 s.selection = Selection::None;
                 (!s.pages.is_empty()).then_some(0)
@@ -477,6 +508,7 @@ pub fn duplicate_selected(s: &mut State) {
         id: s.next_id,
         capture_id: p.capture_id,
         original: p.original.clone(),
+        source_meta: p.source_meta.clone(),
         region: p.region,
         req: p.req.clone(),
         name: p.name.clone(),
@@ -661,6 +693,40 @@ mod tests {
         assert_eq!(s.pages.len(), 2, "binder pages must remain untouched after single-page export");
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn opening_600_dpi_png_and_tiff_preserves_physical_dimensions_and_flags_assumed_dpi() {
+        let dir = std::env::temp_dir().join(format!("shinscan-open-meta-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 600 × 600 px at 600 dpi = 25.4 × 25.4 mm (1 × 1 inch)
+        let rgb = vec![30_001u16; 600 * 600 * 3];
+        let png600 = dir.join("page600.png");
+        let tif600 = dir.join("page600.tif");
+        let png_nodpi = dir.join("nodpi.png");
+        shinscan_image::save_png16_dpi(&png600, 600, 600, &rgb, Some(600.0)).unwrap();
+        shinscan_image::save_tiff16_dpi(&tif600, 600, 600, &rgb, Some(600.0)).unwrap();
+        shinscan_image::save_png8(&png_nodpi, 300, 300, &rgb[..300 * 300 * 3]).unwrap();
+
+        let mut s = crate::initial_state();
+        open_file(&mut s, &png600, None, true).unwrap();
+        assert!((s.pages[0].dpi() - 600.0).abs() < 0.5);
+        assert_eq!(s.pages[0].source_meta.bits_per_sample, 16);
+        assert_eq!(s.pages[0].source_meta.dpi_provenance, shinscan_image::DpiProvenance::Header);
+        let ext = s.pages[0].source_meta.extent_mm(600, 600);
+        assert!((ext.0 - 25.4).abs() < 0.1 && (ext.1 - 25.4).abs() < 0.1);
+
+        open_file(&mut s, &tif600, None, true).unwrap();
+        assert!((s.pages[1].dpi() - 600.0).abs() < 0.5);
+        assert_eq!(s.pages[1].source_meta.bits_per_sample, 16);
+        assert_eq!(s.pages[1].source_meta.dpi_provenance, shinscan_image::DpiProvenance::Header);
+
+        open_file(&mut s, &png_nodpi, None, true).unwrap();
+        assert_eq!(s.pages[2].dpi(), 300.0);
+        assert_eq!(s.pages[2].source_meta.dpi_provenance, shinscan_image::DpiProvenance::Assumed);
+        assert!(s.status.contains("assumed"), "missing DPI must be visibly assumed in status: {}", s.status);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 /// Turns the shown page by `quarters` × 90° (lossless; part of its recipe).
@@ -842,23 +908,30 @@ pub fn open_dialog(s: &mut State, tx: &mut Tx) {
     });
 }
 
-/// Adds an image file (PNG, JPEG, BMP or TIFF) as a page, as if scanned at `dpi`; `now` renders
-/// it on this thread (headless demos).
-pub fn open_file(s: &mut State, path: &Path, dpi: u32, now: bool) -> Result<(), String> {
+/// Adds an image file (PNG, JPEG, BMP or TIFF) as a page, reading its header DPI, bit depth,
+/// and color model. When `override_dpi` is `Some(d)`, it overrides the file header (used for
+/// `SHINSCAN_DPI` test runs); otherwise missing/conflicting metadata falls back to 300 dpi
+/// labeled as assumed. `now` renders on this thread (headless demos).
+pub fn open_file(s: &mut State, path: &Path, override_dpi: Option<u32>, now: bool) -> Result<(), String> {
     if is_pdf(path) {
         s.status = format!("Opening {}…", path.file_name().unwrap_or_default().to_string_lossy());
         jobs::open_pdf(path.to_path_buf());
         return Ok(());
     }
     let is_tiff = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff"));
-    let original = if is_tiff {
-        shinscan_image::load_tiff(path)?
+    let (original, mut meta) = if is_tiff {
+        shinscan_image::load_tiff_with_meta(path)?
     } else {
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        shinscan_devices::decode(&bytes).map_err(|e| format!("{}: {}", path.display(), e.message))?
+        shinscan_devices::decode_with_meta(&bytes).map_err(|e| format!("{}: {}", path.display(), e.message))?
     };
+    if let Some(d) = override_dpi.filter(|&d| d > 0) {
+        meta.dpi_x = d as f32;
+        meta.dpi_y = d as f32;
+        meta.dpi_provenance = shinscan_image::DpiProvenance::Confirmed;
+    }
     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    add_opened(s, original, dpi, path, name, now);
+    add_opened_with_meta(s, original, meta, path, name, now);
     Ok(())
 }
 
@@ -872,16 +945,27 @@ pub fn is_pdf(path: &Path) -> bool {
 /// Opens several files in order (Open, or files dropped on the window).
 pub fn open_files(s: &mut State, paths: &[std::path::PathBuf]) {
     for p in paths {
-        if let Err(e) = open_file(s, p, 300, false) {
+        if let Err(e) = open_file(s, p, None, false) {
             s.status = e;
         }
     }
 }
 
-/// Adds an opened image (a file, or a rendered PDF page) as a page and shows it.
-pub fn add_opened(s: &mut State, original: Image16, dpi: u32, path: &Path, name: String, now: bool) {
-    let req = ScanRequest { source: Source::Flatbed, resolution: dpi, color_mode: shinscan_devices::ColorMode::Color, bit_depth: 8, area_mm: None };
-    let mut page = new_page(s, original, req, name);
+/// Adds an opened image (a file, or a rendered PDF page) with its trustworthy [`SourceFacts`].
+pub fn add_opened_with_meta(s: &mut State, original: Image16, meta: shinscan_image::SourceFacts, path: &Path, name: String, now: bool) {
+    let color_mode = match meta.color_model {
+        shinscan_image::SourceColorModel::Rgb => shinscan_devices::ColorMode::Color,
+        shinscan_image::SourceColorModel::Gray => shinscan_devices::ColorMode::Gray,
+        shinscan_image::SourceColorModel::BlackWhite => shinscan_devices::ColorMode::BlackWhite,
+    };
+    let req = ScanRequest {
+        source: Source::Flatbed,
+        resolution: meta.dpi().round().max(1.0) as u32,
+        color_mode,
+        bit_depth: meta.bits_per_sample,
+        area_mm: None,
+    };
+    let mut page = new_page_with_meta(s, original, req, meta, name);
     page.original_file = Some(path.to_path_buf());
     let id = page.id;
     s.pages.push(page);

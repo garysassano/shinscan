@@ -78,7 +78,7 @@ pub fn default_folder() -> String {
 pub fn schema() -> Schema {
     Schema::new(vec![
         Setting::new(SOURCE, "Source", "Input", "Scanner", choice(&["(no scanner)"])),
-        Setting::new(RES, "Resolution", "Input", "Scanner", choice(&["300 dpi"])),
+        Setting::new(RES, "Scan resolution", "Input", "Scanner", choice(&["300 dpi"])),
         Setting::new(BITS, "Bits per sample", "Input", "Scanner", choice(&["8"])),
         Setting::new(AUTO_FEED, "Start when paper is loaded", "Input", "Scanner", Kind::Bool).default(Value::Bool(false)),
         Setting::new(SKIP_BLANK, "Leave out blank pages", "Input", "Scanner", Kind::Bool).default(Value::Bool(false)),
@@ -111,18 +111,55 @@ pub fn apply_caps(p: &mut SettingsPanel, caps: &Capabilities) {
     apply_source(p, caps);
 }
 
-/// Fills resolution and bit depth for the selected source.
+/// Preferred capture color mode for a source (always Color when supported so every page keeps
+/// full RGB for non-destructive editing).
+pub fn preferred_color_mode(sc: &SourceCaps) -> ColorMode {
+    if sc.color_modes.contains(&ColorMode::Color) {
+        ColorMode::Color
+    } else if sc.color_modes.contains(&ColorMode::Gray) {
+        ColorMode::Gray
+    } else {
+        sc.color_modes.first().copied().unwrap_or(ColorMode::Color)
+    }
+}
+
+/// Fills resolution and bit depth for the selected source, honoring valid `(mode, depth, dpi)` combinations.
 pub fn apply_source(p: &mut SettingsPanel, caps: &Capabilities) {
     let Some(sc) = current_source(p, caps).cloned() else { return };
     let film = sc.source == Source::Film;
-    let res: Vec<String> = sc.resolutions.iter().map(|r| format!("{r} dpi")).collect();
-    // Film wants detail; documents and prints are fine at 300.
-    let want = if film { 2400 } else { 300 };
-    let pick = sc.resolutions.iter().position(|&r| r >= want).unwrap_or(sc.resolutions.len().saturating_sub(1));
+    let mode = preferred_color_mode(&sc);
+    let mut avail_bits = sc.bit_depths_for(mode);
+    if avail_bits.is_empty() {
+        avail_bits.push(if mode == ColorMode::BlackWhite { 1 } else { 8 });
+    }
+    let bits_labels: Vec<String> = avail_bits.iter().map(|b| b.to_string()).collect();
+    let deepest = avail_bits.len().saturating_sub(1);
+    let pick_bits_idx = if film { deepest } else { 0 };
+    p.set_choices(BITS, bits_labels, Some(pick_bits_idx));
+    apply_bit_depth(p, caps);
+}
+
+/// Refreshes available scan resolutions for the currently selected `(source, bit_depth)` combination.
+pub fn apply_bit_depth(p: &mut SettingsPanel, caps: &Capabilities) {
+    let Some(sc) = current_source(p, caps).cloned() else { return };
+    let film = sc.source == Source::Film;
+    let mode = preferred_color_mode(&sc);
+    let chosen_bits = p
+        .choice_label(BITS)
+        .and_then(|b| b.parse::<u8>().ok())
+        .unwrap_or(if mode == ColorMode::BlackWhite { 1 } else { 8 });
+    let mut avail_res = sc.resolutions_for(mode, chosen_bits);
+    if avail_res.is_empty() {
+        avail_res = sc.resolutions.clone();
+    }
+    if avail_res.is_empty() {
+        avail_res.push(300);
+    }
+    let prev_res = p.choice_label(RES).and_then(leading_number);
+    let want = prev_res.filter(|r| avail_res.contains(r)).unwrap_or(if film { 2400 } else { 300 });
+    let pick = avail_res.iter().position(|&r| r >= want).unwrap_or(avail_res.len().saturating_sub(1));
+    let res: Vec<String> = avail_res.iter().map(|r| format!("{r} dpi")).collect();
     p.set_choices(RES, res, Some(pick));
-    let bits: Vec<String> = sc.bit_depths.iter().map(|b| b.to_string()).collect();
-    let deepest = sc.bit_depths.len().saturating_sub(1);
-    p.set_choices(BITS, bits, Some(if film { deepest } else { 0 }));
 }
 
 fn leading_number(label: &str) -> Option<u32> {
@@ -134,18 +171,27 @@ fn leading_number(label: &str) -> Option<u32> {
 pub fn request(p: &SettingsPanel, caps: &Capabilities) -> Option<ScanRequest> {
     let sc = current_source(p, caps)?;
     let area_mm = None;
-    let mode = if sc.color_modes.contains(&ColorMode::Color) {
-        ColorMode::Color
-    } else if sc.color_modes.contains(&ColorMode::Gray) {
-        ColorMode::Gray
-    } else {
-        sc.color_modes.first().copied().unwrap_or(ColorMode::Color)
-    };
+    let mode = preferred_color_mode(sc);
+    let avail_bits = sc.bit_depths_for(mode);
+    let default_bits = avail_bits.first().copied().unwrap_or(if mode == ColorMode::BlackWhite { 1 } else { 8 });
+    let bit_depth = p
+        .choice_label(BITS)
+        .and_then(|b| b.parse::<u8>().ok())
+        .filter(|b| avail_bits.is_empty() || avail_bits.contains(b))
+        .unwrap_or(default_bits);
+    let avail_res = sc.resolutions_for(mode, bit_depth);
+    let res_list = if avail_res.is_empty() { &sc.resolutions } else { &avail_res };
+    let default_res = res_list.first().copied().unwrap_or(300);
+    let resolution = p
+        .choice_label(RES)
+        .and_then(leading_number)
+        .filter(|r| res_list.is_empty() || res_list.contains(r))
+        .unwrap_or(default_res);
     Some(ScanRequest {
         source: sc.source,
-        resolution: p.choice_label(RES).and_then(leading_number).unwrap_or(sc.resolutions[0]),
+        resolution,
         color_mode: mode,
-        bit_depth: p.choice_label(BITS).and_then(|b| b.parse().ok()).unwrap_or(8),
+        bit_depth,
         area_mm,
     })
 }
@@ -157,16 +203,22 @@ pub fn paper_index(paper: Option<(f32, f32)>) -> usize {
     PAPER_SIZES.iter().position(|s| s.1 == a && s.2 == b).unwrap_or(CUSTOM)
 }
 
-/// A quick preview: the lowest resolution that still gives ~1,500 px on the long side, 8-bit.
+/// A quick preview: the lowest resolution that still gives ~1,500 px on the long side, at lowest depth.
 pub fn preview_request(p: &SettingsPanel, caps: &Capabilities) -> Option<ScanRequest> {
     let mut req = request(p, caps)?;
     let sc = current_source(p, caps)?;
-    req.resolution = sc.resolutions.iter().copied().find(|&r| {
-        let (w, h) = pixels(sc.max_area_mm, r);
-        w.max(h) >= 1500
-    })
-    .unwrap_or(*sc.resolutions.last()?);
-    req.bit_depth = sc.bit_depths[0];
+    let avail_bits = sc.bit_depths_for(req.color_mode);
+    req.bit_depth = avail_bits.first().copied().unwrap_or(if req.color_mode == ColorMode::BlackWhite { 1 } else { 8 });
+    let avail_res = sc.resolutions_for(req.color_mode, req.bit_depth);
+    let res_list = if avail_res.is_empty() { &sc.resolutions } else { &avail_res };
+    req.resolution = res_list
+        .iter()
+        .copied()
+        .find(|&r| {
+            let (w, h) = pixels(sc.max_area_mm, r);
+            w.max(h) >= 1500
+        })
+        .or_else(|| res_list.last().copied())?;
     Some(req)
 }
 
@@ -187,5 +239,56 @@ mod tests {
             assert!(s.1 <= s.2, "{} is not portrait", s.0);
             assert_eq!(paper_index(Some((s.1, s.2))), i, "{} found as another size", s.0);
         }
+    }
+
+    #[test]
+    fn bw_only_source_with_empty_bit_depths_handles_apply_and_preview() {
+        let caps = Capabilities {
+            sources: vec![SourceCaps {
+                source: Source::Flatbed,
+                resolutions: vec![150, 300],
+                color_modes: vec![ColorMode::BlackWhite],
+                bit_depths: vec![],
+                max_area_mm: (215.9, 297.0),
+                infrared: false,
+                profiles: vec![],
+            }],
+        };
+        let mut p = SettingsPanel::new(schema());
+        apply_caps(&mut p, &caps);
+        let req = request(&p, &caps).unwrap();
+        assert_eq!(req.color_mode, ColorMode::BlackWhite);
+        assert_eq!(req.bit_depth, 1);
+        assert!(caps.allows(&req));
+        let pre = preview_request(&p, &caps).unwrap();
+        assert_eq!(pre.color_mode, ColorMode::BlackWhite);
+        assert_eq!(pre.bit_depth, 1);
+        assert!(caps.allows(&pre));
+    }
+
+    #[test]
+    fn color_mode_never_offers_gray_only_16_bit_depth() {
+        let caps = Capabilities {
+            sources: vec![SourceCaps {
+                source: Source::Flatbed,
+                resolutions: vec![300, 600],
+                color_modes: vec![ColorMode::Color, ColorMode::Gray],
+                bit_depths: vec![8, 16],
+                max_area_mm: (215.9, 297.0),
+                infrared: false,
+                profiles: vec![shinscan_devices::CaptureProfile {
+                    resolutions: vec![300, 600],
+                    mode_depths: vec![(ColorMode::Color, 8), (ColorMode::Gray, 16)],
+                }],
+            }],
+        };
+        let mut p = SettingsPanel::new(schema());
+        apply_caps(&mut p, &caps);
+        let req = request(&p, &caps).unwrap();
+        assert_eq!(req.color_mode, ColorMode::Color);
+        assert_eq!(req.bit_depth, 8);
+        assert!(caps.allows(&req));
+        // 16-bit must not be in BITS choices for Color capture.
+        assert!(!p.set_choice_label(BITS, "16"));
     }
 }

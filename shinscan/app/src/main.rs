@@ -89,7 +89,7 @@ pub(crate) fn short_path(p: &std::path::Path) -> String {
         return full;
     }
     let parts: Vec<&str> = full.split(['\\', '/']).filter(|c| !c.is_empty()).collect();
-    let sep = std::path::MAIN_SEPARATOR;
+    let sep = if full.contains('\\') && !full.contains('/') { '\\' } else { std::path::MAIN_SEPARATOR };
     match parts.as_slice() {
         [first, second, .., last] => format!("{first}{sep}{second}{sep}…{sep}{last}"),
         _ => full,
@@ -377,7 +377,7 @@ fn init() -> State {
             s.status = "Looking for scanners…".into();
         } else if std::path::Path::new(&d).is_file() {
             s.busy = Busy::Idle;
-            let dpi = std::env::var("SHINSCAN_DPI").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
+            let dpi = std::env::var("SHINSCAN_DPI").ok().and_then(|v| v.parse().ok());
             if let Err(e) = doc::open_file(&mut s, std::path::Path::new(&d), dpi, true) {
                 s.status = e;
             }
@@ -443,7 +443,10 @@ fn demo(s: &mut State, real: bool, glass: bool) {
     match jobs::registry().scan(&dev, &req, &AtomicBool::new(false), &mut |_| {}) {
         Ok(out) => {
             let original = out.pages.into_iter().next().unwrap();
-            let page = doc::new_page(s, original, req, String::new());
+            let meta = out.page_meta.into_iter().next().unwrap_or_else(|| {
+                shinscan_image::SourceFacts::from_request(req.resolution, req.bit_depth, shinscan_image::SourceColorModel::Rgb, out.route.transport.label())
+            });
+            let page = doc::new_page_with_meta(s, original, req, meta, String::new());
             let id = page.id;
             // SHINSCAN_DEMO=preview: the scan is the preview (for preview-only tools).
             if std::env::var_os("SHINSCAN_DEMO").is_some_and(|d| d == "preview") {
@@ -881,7 +884,10 @@ fn handle(s: &mut State, e: Event) {
                         return;
                     }
                     if preview {
-                        let mut page = doc::new_page(s, out.pages.into_iter().next().unwrap(), req, String::new());
+                        let meta = out.page_meta.into_iter().next().unwrap_or_else(|| {
+                            shinscan_image::SourceFacts::from_request(req.resolution, req.bit_depth, shinscan_image::SourceColorModel::Rgb, out.route.transport.label())
+                        });
+                        let mut page = doc::new_page_with_meta(s, out.pages.into_iter().next().unwrap(), req, meta, String::new());
                         page.failover = failover;
                         let id = page.id;
                         s.preview = Some(page);
@@ -890,13 +896,20 @@ fn handle(s: &mut State, e: Event) {
                     } else {
                         let keep = s.panel.get::<bool>(options::KEEP).unwrap_or(true);
                         let n = out.pages.len();
+                        let route_label = out.route.transport.label().to_owned();
+                        let mut metas = out.page_meta.into_iter();
                         for img in out.pages {
-                            let mut page = doc::new_page(s, img, req.clone(), String::new());
+                            let meta = metas.next().unwrap_or_else(|| {
+                                shinscan_image::SourceFacts::from_request(req.resolution, req.bit_depth, shinscan_image::SourceColorModel::Rgb, route_label.clone())
+                            });
+                            let save_bits = meta.bits_per_sample;
+                            let save_dpi = meta.dpi();
+                            let mut page = doc::new_page_with_meta(s, img, req.clone(), meta, String::new());
                             page.failover = failover.clone();
                             page.auto_identify = req.source != Source::Film;
                             let id = page.id;
                             if keep {
-                                jobs::save_original(id, page.original.clone(), req.bit_depth, req.resolution as f32, save_plan(s));
+                                jobs::save_original(id, page.original.clone(), save_bits, save_dpi, save_plan(s));
                             }
                             s.pages.push(page);
                             doc::render(s, id);
@@ -992,9 +1005,9 @@ fn handle(s: &mut State, e: Event) {
         Event::PdfPage { path, index, count, result } => {
             let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
             match result {
-                Ok((img, dpi)) => {
+                Ok((img, meta)) => {
                     let name = if count == 1 { file.clone() } else { format!("{file} · page {} of {count}", index + 1) };
-                    doc::add_opened(s, img, dpi.round() as u32, &path, name, false);
+                    doc::add_opened_with_meta(s, img, meta, &path, name, false);
                     s.status = if index + 1 == count { format!("Opened {file}: {count} page{}.", if count == 1 { "" } else { "s" }) } else { format!("Opening {file}: page {} of {count}…", index + 1) };
                 }
                 Err(e) => s.status = format!("{file}: {e}"),
@@ -1055,12 +1068,16 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         }
     }
     let changes = s.panel.take_changes();
-    // A new source changes the resolutions, modes and depths on offer.
+    // A new source or bit depth changes the valid resolution/depth combinations on offer.
     if let Some(caps) = s.caps.clone() {
         if changes.iter().any(|&i| s.panel.schema().settings[i].id == options::SOURCE) {
             options::apply_source(&mut s.panel, &caps);
             s.panel.take_changes();
             watch_feeder(s);
+            changed = true;
+        } else if changes.iter().any(|&i| s.panel.schema().settings[i].id == options::BITS) {
+            options::apply_bit_depth(&mut s.panel, &caps);
+            s.panel.take_changes();
             changed = true;
         }
     }
@@ -1111,8 +1128,10 @@ fn main() {
     }
     let mut backends: Vec<Arc<dyn shinscan_devices::Backend>> = vec![Arc::new(EsclBackend::default()), Arc::new(SyntheticBackend::default())];
     #[cfg(windows)]
-    backends.push(Arc::new(shinscan_devices::twain::TwainBackend));
-    backends.push(Arc::new(shinscan_devices::wia::WiaBackend));
+    {
+        backends.push(Arc::new(shinscan_devices::twain::TwainBackend));
+        backends.push(Arc::new(shinscan_devices::wia::WiaBackend));
+    }
     jobs::init(app.handle(), Registry::new(backends));
     prefs::remember_failures(&failures);
     let host = GpuHost::new(gpu::build)

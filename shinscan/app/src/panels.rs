@@ -622,11 +622,18 @@ fn crop_group(s: &State, k: &Kit, dpi: f32) -> El {
             .help("Straightening resamples the image. Turn it off to keep the captured angle.")));
     }
     let (w, h) = page.original.size();
+    let (in_w_mm, in_h_mm) = page.source_meta.extent_mm(w, h);
     let mm = |px: u32| px as f32 * 25.4 / dpi.max(1.0);
     let source = if page.name.is_empty() { page.req.source.label() } else { "File" };
-    let capture = format!("{source} · {:.1} × {:.1} mm\n{w} × {h} px at {dpi:.0} dpi", mm(w), mm(h));
+    let mut capture = format!(
+        "{source} · {in_w_mm:.1} × {in_h_mm:.1} mm\n{w} × {h} px · {}",
+        page.source_meta.detail_label()
+    );
+    if let Some((pw, ph)) = page.source_meta.pdf_page_mm {
+        capture.push_str(&format!("\nPDF page box · {pw:.1} × {ph:.1} mm"));
+    }
     let mut input = col().w_full().gap(6.0).child(hint(k, capture).key("input-extent")
-        .help("Dimensions of the complete input image, including any background."));
+        .help("Dimensions and source metadata of the complete input image, including any background."));
     let estimate = if size.is_none() {
         match page.output_pixels().filter(|_| page.placement.is_none()) {
             Some((w, h)) => format!("Unframed · {:.1} × {:.1} mm", mm(w), mm(h)),

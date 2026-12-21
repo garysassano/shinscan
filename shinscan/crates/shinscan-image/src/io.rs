@@ -42,6 +42,40 @@ pub fn save_png8_dpi(path: &Path, width: u32, height: u32, rgb16: &[u16], dpi: O
     w.write_image_data(&samples).map_err(|e| e.to_string())
 }
 
+/// 16-bit RGB or grayscale PNG from 16-bit RGB samples, recording resolution (pHYs) when given.
+/// Uses exact channel compaction (only writes Gray16 when every pixel has R == G == B).
+pub fn save_png16_dpi(path: &Path, width: u32, height: u32, rgb16: &[u16], dpi: Option<f32>) -> Result<(), String> {
+    let file = BufWriter::new(File::create(path).map_err(|e| format!("{}: {e}", path.display()))?);
+    let mut enc = png::Encoder::new(file, width, height);
+    let gray = rgb16.chunks_exact(3).all(|p| p[0] == p[1] && p[1] == p[2]);
+    enc.set_color(if gray { png::ColorType::Grayscale } else { png::ColorType::Rgb });
+    enc.set_depth(png::BitDepth::Sixteen);
+    if let Some(dpi) = dpi.filter(|d| d.is_finite() && *d > 0.0) {
+        let ppm = (dpi / 0.0254).round() as u32;
+        enc.set_pixel_dims(Some(png::PixelDimensions { xppu: ppm, yppu: ppm, unit: png::Unit::Meter }));
+    }
+    let mut w = enc.write_header().map_err(|e| e.to_string())?;
+    let mut sw = w.stream_writer().map_err(|e| e.to_string())?;
+    use std::io::Write;
+    let row_px = width as usize;
+    let row_bytes = if gray { row_px * 2 } else { row_px * 6 };
+    let mut row_buf = vec![0u8; row_bytes];
+    for y in 0..height as usize {
+        let src = &rgb16[y * row_px * 3..(y + 1) * row_px * 3];
+        if gray {
+            for (x, p) in src.chunks_exact(3).enumerate() {
+                row_buf[x * 2..x * 2 + 2].copy_from_slice(&p[0].to_be_bytes());
+            }
+        } else {
+            for (x, &v) in src.iter().enumerate() {
+                row_buf[x * 2..x * 2 + 2].copy_from_slice(&v.to_be_bytes());
+            }
+        }
+        sw.write_all(&row_buf).map_err(|e| e.to_string())?;
+    }
+    sw.finish().map_err(|e| e.to_string())
+}
+
 /// JPEG quality for exports: high enough that text edges and paper stay clean.
 pub const JPEG_QUALITY: u8 = 92;
 

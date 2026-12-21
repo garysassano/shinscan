@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 
 use shinscan_image::Image16;
 
-use crate::decode::decode;
+use crate::decode::decode_with_meta;
 
-use crate::{Backend, Capabilities, ColorMode, Error, ErrorKind, Found, Progress, Route, ScanRequest, Scanner, Source, SourceCaps, Transport};
+use crate::{Backend, Capabilities, CaptureProfile, ColorMode, Error, ErrorKind, Found, Progress, Route, ScanRequest, Scanner, Source, SourceCaps, SourceFacts, Transport};
 
 const SERVICE: &str = "_uscan._tcp.local.";
 /// eSCL measures lengths in 1/300 inch.
@@ -166,23 +166,87 @@ pub fn parse_caps(xml: &str) -> Result<EsclCaps, Error> {
     let root = doc.root_element();
     let mut sources = Vec::new();
     let inputs = [("Platen", "PlatenInputCaps", Source::Flatbed), ("Adf", "AdfSimplexInputCaps", Source::Adf), ("Adf", "AdfDuplexInputCaps", Source::AdfDuplex)];
-    for (holder, caps_name, source) in inputs {
-        let Some(input) = child(root, holder).and_then(|h| child(h, caps_name)) else { continue };
-        let (mut modes, mut formats, mut res) = (Vec::<String>::new(), Vec::<String>::new(), Vec::<u32>::new());
-        for d in input.descendants() {
+    let parse_mode = |m: &str| -> Option<(ColorMode, u8)> {
+        match m {
+            "RGB24" => Some((ColorMode::Color, 8)),
+            "RGB48" => Some((ColorMode::Color, 16)),
+            "Grayscale8" => Some((ColorMode::Gray, 8)),
+            "Grayscale16" => Some((ColorMode::Gray, 16)),
+            "BlackAndWhite1" => Some((ColorMode::BlackWhite, 1)),
+            _ => None,
+        }
+    };
+    let extract_res = |node: roxmltree::Node<'_, '_>| -> Vec<u32> {
+        let mut r = Vec::new();
+        for d in node.descendants() {
             match d.tag_name().name() {
-                "ColorMode" => modes.extend(d.text().map(|t| t.trim().to_owned())),
-                "DocumentFormat" | "DocumentFormatExt" => formats.extend(d.text().map(|t| t.trim().to_owned())),
-                "DiscreteResolution" => res.extend(num(d, "XResolution")),
+                "DiscreteResolution" => r.extend(num(d, "XResolution")),
                 "XResolutionRange" => {
                     if let (Some(min), Some(max)) = (num(d, "Min"), num(d, "Max")) {
                         let step = num(d, "Step").unwrap_or(1).max(1);
-                        res.extend(STANDARD_DPI.iter().copied().filter(|&v| v >= min && v <= max && (v - min) % step == 0));
+                        r.extend(STANDARD_DPI.iter().copied().filter(|&v| v >= min && v <= max && (v - min) % step == 0));
                     }
                 }
                 _ => {}
             }
         }
+        r.sort();
+        r.dedup();
+        r
+    };
+    for (holder, caps_name, source) in inputs {
+        let Some(input) = child(root, holder).and_then(|h| child(h, caps_name)) else { continue };
+        let (mut modes, mut formats, mut res) = (Vec::<String>::new(), Vec::<String>::new(), Vec::<u32>::new());
+        let mut profiles = Vec::<CaptureProfile>::new();
+
+        for sp in input.descendants().filter(|d| d.tag_name().name() == "SettingProfile") {
+            let mut sp_modes = Vec::new();
+            for d in sp.descendants() {
+                match d.tag_name().name() {
+                    "ColorMode" => {
+                        if let Some(t) = d.text().map(|t| t.trim().to_owned()) {
+                            if let Some(pair) = parse_mode(&t) {
+                                if !sp_modes.contains(&pair) {
+                                    sp_modes.push(pair);
+                                }
+                            }
+                            modes.push(t);
+                        }
+                    }
+                    "DocumentFormat" | "DocumentFormatExt" => formats.extend(d.text().map(|t| t.trim().to_owned())),
+                    _ => {}
+                }
+            }
+            let sp_res = extract_res(sp);
+            res.extend(sp_res.iter().copied());
+            if !sp_modes.is_empty() && !sp_res.is_empty() {
+                profiles.push(CaptureProfile { resolutions: sp_res, mode_depths: sp_modes });
+            }
+        }
+        // Fallback for non-standard XML without <SettingProfile> wrappers.
+        if profiles.is_empty() {
+            for d in input.descendants() {
+                match d.tag_name().name() {
+                    "ColorMode" => modes.extend(d.text().map(|t| t.trim().to_owned())),
+                    "DocumentFormat" | "DocumentFormatExt" => formats.extend(d.text().map(|t| t.trim().to_owned())),
+                    _ => {}
+                }
+            }
+            res = extract_res(input);
+            let mut mode_depths = Vec::new();
+            for m in &modes {
+                if let Some(pair) = parse_mode(m) {
+                    if !mode_depths.contains(&pair) {
+                        mode_depths.push(pair);
+                    }
+                }
+            }
+            if !mode_depths.is_empty() && !res.is_empty() {
+                profiles.push(CaptureProfile { resolutions: res.clone(), mode_depths });
+            }
+        }
+
+        modes.sort();
         modes.dedup();
         formats.sort();
         formats.dedup();
@@ -190,26 +254,24 @@ pub fn parse_caps(xml: &str) -> Result<EsclCaps, Error> {
         res.dedup();
         let mut color_modes = Vec::new();
         let mut bits = Vec::new();
-        for m in &modes {
-            let (cm, b) = match m.as_str() {
-                "RGB24" => (ColorMode::Color, 8),
-                "RGB48" => (ColorMode::Color, 16),
-                "Grayscale8" => (ColorMode::Gray, 8),
-                "Grayscale16" => (ColorMode::Gray, 16),
-                "BlackAndWhite1" => (ColorMode::BlackWhite, 1),
-                _ => continue,
-            };
-            if !color_modes.contains(&cm) {
-                color_modes.push(cm);
-            }
-            if b > 1 && !bits.contains(&b) {
-                bits.push(b);
+        for p in &profiles {
+            for &(cm, b) in &p.mode_depths {
+                if !color_modes.contains(&cm) {
+                    color_modes.push(cm);
+                }
+                if b > 1 && !bits.contains(&b) {
+                    bits.push(b);
+                }
             }
         }
         bits.sort();
         let w = num(input, "MaxWidth").unwrap_or(2550) as f32 / UNITS_PER_MM;
         let h = num(input, "MaxHeight").unwrap_or(3508) as f32 / UNITS_PER_MM;
-        sources.push(EsclSource { caps: SourceCaps { source, resolutions: res, color_modes, bit_depths: bits, max_area_mm: (w, h), infrared: false }, modes, formats });
+        sources.push(EsclSource {
+            caps: SourceCaps { source, resolutions: res, color_modes, bit_depths: bits, max_area_mm: (w, h), infrared: false, profiles },
+            modes,
+            formats,
+        });
     }
     if sources.is_empty() {
         return Err(Error::new(ErrorKind::Protocol, "capabilities list no input source"));
@@ -217,8 +279,14 @@ pub fn parse_caps(xml: &str) -> Result<EsclCaps, Error> {
     Ok(EsclCaps { make_and_model: text_of(root, "MakeAndModel").unwrap_or_default(), uuid: text_of(root, "UUID"), sources })
 }
 
-/// The `ScanSettings` document for a request.
-pub fn scan_settings(req: &ScanRequest, src: &EsclSource) -> Result<String, Error> {
+/// The `ScanSettings` document for a request, plus the negotiated MIME format.
+pub fn scan_settings_with_format(req: &ScanRequest, src: &EsclSource) -> Result<(String, &'static str), Error> {
+    if !src.caps.allows(req) {
+        return Err(Error::new(
+            ErrorKind::Rejected,
+            format!("{} {} dpi {}-bit not offered together by this source", req.color_mode.label(), req.resolution, req.bit_depth),
+        ));
+    }
     let mode = match (req.color_mode, req.bit_depth) {
         (ColorMode::Color, 16) => "RGB48",
         (ColorMode::Color, _) => "RGB24",
@@ -239,7 +307,7 @@ pub fn scan_settings(req: &ScanRequest, src: &EsclSource) -> Result<String, Erro
         Source::AdfDuplex => ("Feeder", "\n  <scan:Duplex>true</scan:Duplex>"),
         Source::Film => return Err(Error::new(ErrorKind::Rejected, "eSCL has no film source")),
     };
-    Ok(format!(
+    let xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <scan:ScanSettings xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03" xmlns:pwg="http://www.pwg.org/schemas/2010/12/sm">
   <pwg:Version>2.6</pwg:Version>
@@ -265,7 +333,13 @@ pub fn scan_settings(req: &ScanRequest, src: &EsclSource) -> Result<String, Erro
         u(w),
         u(h),
         res = req.resolution
-    ))
+    );
+    Ok((xml, format))
+}
+
+/// The `ScanSettings` document for a request.
+pub fn scan_settings(req: &ScanRequest, src: &EsclSource) -> Result<String, Error> {
+    scan_settings_with_format(req, src).map(|(xml, _)| xml)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -306,8 +380,12 @@ impl Scanner for Escl {
     }
 
     fn scan(&mut self, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Vec<Image16>, Error> {
+        self.scan_with_meta(req, cancel, progress).map(|v| v.into_iter().map(|(img, _)| img).collect())
+    }
+
+    fn scan_with_meta(&mut self, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Vec<(Image16, SourceFacts)>, Error> {
         let src = self.caps()?.sources.iter().find(|s| s.caps.source == req.source).cloned().ok_or_else(|| Error::new(ErrorKind::Rejected, format!("no {} on this device", req.source.label())))?;
-        let settings = scan_settings(req, &src)?;
+        let (settings, negotiated_format) = scan_settings_with_format(req, &src)?;
         let http = agent(Duration::from_secs(120));
         let resp = http.post(&format!("{}/ScanJobs", self.base)).set("Content-Type", "text/xml").send_string(&settings).map_err(|e| http_err(e, "scan job"))?;
         let location = resp.header("Location").ok_or_else(|| Error::new(ErrorKind::Protocol, "scan job created without a Location"))?.to_owned();
@@ -323,7 +401,13 @@ impl Scanner for Escl {
                 Ok(r) => {
                     let mut bytes = Vec::new();
                     r.into_reader().read_to_end(&mut bytes).map_err(|e| Error::new(ErrorKind::Unreachable, format!("page download: {e}")))?;
-                    pages.push(decode(&bytes)?);
+                    let (img, mut meta) = decode_with_meta(&bytes)?;
+                    if negotiated_format == "image/jpeg" {
+                        meta.lossy_transport = true;
+                    }
+                    let req_bits = if req.color_mode == ColorMode::BlackWhite { 1 } else { req.bit_depth };
+                    meta.reconcile_request(req.resolution, req_bits, Transport::EsclNetwork.label());
+                    pages.push((img, meta));
                     progress(Progress::Page(pages.len()));
                     if req.source == Source::Flatbed {
                         break;

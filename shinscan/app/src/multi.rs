@@ -53,10 +53,10 @@ pub(crate) fn split(s: &mut State) {
     }
     let paper = p.opts.and_then(|o| o.paper).or_else(|| doc::binder_paper(s, p.id));
     let capture_id = p.capture_id;
-    let (req, original, path, name) = (p.req.clone(), p.original.clone(), p.original_file.clone(), p.name.clone());
+    let (req, original, source_meta, path, name) = (p.req.clone(), p.original.clone(), p.source_meta.clone(), p.original_file.clone(), p.name.clone());
     let mut pages = Vec::new();
     for it in items {
-        let mut item = doc::new_page_shared(s, original.clone(), req.clone(), name.clone());
+        let mut item = doc::new_page_shared_with_meta(s, original.clone(), req.clone(), source_meta.clone(), name.clone());
         item.capture_id = capture_id;
         item.region = Some(it.region);
         item.kind = it.kind;

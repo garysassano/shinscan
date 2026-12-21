@@ -16,7 +16,7 @@ use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoC
 use windows::Win32::System::Variant::{VT_BSTR, VT_I4, VT_UI4, VT_VECTOR};
 use windows::core::{BSTR, GUID, Interface, implement};
 
-use crate::{Backend, Capabilities, ColorMode, Error, ErrorKind, Found, Progress, Route, ScanRequest, Scanner, Source, SourceCaps, Transport, decode};
+use crate::{Backend, Capabilities, CaptureProfile, ColorMode, DepthProvenance, DpiProvenance, Error, ErrorKind, Found, Progress, Route, ScanRequest, Scanner, Source, SourceCaps, SourceColorModel, SourceFacts, Transport, decode_with_meta};
 
 const MM_PER_THOUSANDTH_INCH: f32 = 25.4 / 1000.0;
 /// `WIA_DPS_DOCUMENT_HANDLING_STATUS` (root item) and its "paper in the feeder" bit. The HP
@@ -248,15 +248,36 @@ fn source_caps(src: Source, item: &IWiaItem2, root: &IWiaItem2) -> Result<Source
             color_modes.push(m);
         }
     }
-    // Depths depend on the data type: ask in colour (or the first mode) and note 16-bit support.
-    let mut bit_depths = vec![8];
-    let probe = if color_modes.contains(&ColorMode::Color) { WIA_DATA_COLOR } else { WIA_DATA_GRAYSCALE };
-    if write_i32(&ps, WIA_IPA_DATATYPE, probe as i32, "data type").is_ok() {
-        let depths = values(valid(&ps, WIA_IPA_DEPTH), &[]);
-        if depths.iter().any(|&d| d == 48 || d == 16) {
-            bit_depths.push(16);
+    // Depths depend on the data type: probe each supported mode so e.g. Gray16 never implies RGB48.
+    let mut bit_depths = Vec::new();
+    let mut mode_depths = Vec::new();
+    for &m in &color_modes {
+        if m == ColorMode::BlackWhite {
+            mode_depths.push((m, 1));
+            continue;
+        }
+        let wia_type = if m == ColorMode::Color { WIA_DATA_COLOR } else { WIA_DATA_GRAYSCALE };
+        let mut found_for_mode = Vec::new();
+        if write_i32(&ps, WIA_IPA_DATATYPE, wia_type as i32, "data type").is_ok() {
+            let depths = values(valid(&ps, WIA_IPA_DEPTH), &[]);
+            let (d8, d16) = if m == ColorMode::Color { (24, 48) } else { (8, 16) };
+            if depths.contains(&d8) || depths.is_empty() {
+                found_for_mode.push(8);
+            }
+            if depths.contains(&d16) {
+                found_for_mode.push(16);
+            }
+        } else {
+            found_for_mode.push(8);
+        }
+        for b in found_for_mode {
+            mode_depths.push((m, b));
+            if !bit_depths.contains(&b) {
+                bit_depths.push(b);
+            }
         }
     }
+    bit_depths.sort();
     let rps = storage(root)?;
     let size = |id: u32| read_i32(&ps, id).or_else(|| read_i32(&rps, id)).unwrap_or(0) as f32 * MM_PER_THOUSANDTH_INCH;
     let mut max_area_mm = (size(WIA_IPS_MAX_HORIZONTAL_SIZE), size(WIA_IPS_MAX_VERTICAL_SIZE));
@@ -266,7 +287,8 @@ fn source_caps(src: Source, item: &IWiaItem2, root: &IWiaItem2) -> Result<Source
     if resolutions.is_empty() {
         return Err(Error::new(ErrorKind::Protocol, format!("{} lists no resolutions", src.label())));
     }
-    Ok(SourceCaps { source: src, resolutions, color_modes, bit_depths, max_area_mm, infrared: false })
+    let profiles = vec![CaptureProfile { resolutions: resolutions.clone(), mode_depths }];
+    Ok(SourceCaps { source: src, resolutions, color_modes, bit_depths, max_area_mm, infrared: false, profiles })
 }
 
 struct Wia {
@@ -297,6 +319,10 @@ impl Scanner for Wia {
     }
 
     fn scan(&mut self, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Vec<Image16>, Error> {
+        self.scan_with_meta(req, cancel, progress).map(|v| v.into_iter().map(|(img, _)| img).collect())
+    }
+
+    fn scan_with_meta(&mut self, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Vec<(Image16, SourceFacts)>, Error> {
         let (tx, rx) = mpsc::channel::<Msg>();
         let (id, req2) = (self.id.clone(), req.clone());
         // The transfer blocks; it runs on its own thread while this one relays progress and
@@ -331,8 +357,8 @@ impl Scanner for Wia {
             }
             match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(Msg::Status(p)) => progress(Progress::Fraction(p)),
-                Ok(Msg::Page(img)) => {
-                    pages.push(img);
+                Ok(Msg::Page(img, meta)) => {
+                    pages.push((img, meta));
                     progress(Progress::Page(pages.len()));
                 }
                 Ok(Msg::Rows(s)) => progress(Progress::Rows(s)),
@@ -370,7 +396,7 @@ unsafe impl Send for SendTransfer {}
 enum Msg {
     Started,
     Status(f32),
-    Page(Image16),
+    Page(Image16, SourceFacts),
     Rows(crate::Strip),
     Done(Result<(), Error>),
 }
@@ -392,6 +418,10 @@ fn transfer(id: &str, req: &ScanRequest, tx: mpsc::Sender<Msg>) -> Result<(), Er
     write_i32(&ps, WIA_IPA_DEPTH, depth, "bit depth")?;
     write_i32(&ps, WIA_IPS_XRES, req.resolution as i32, "horizontal resolution")?;
     write_i32(&ps, WIA_IPS_YRES, req.resolution as i32, "vertical resolution")?;
+    let applied_xres = read_i32(&ps, WIA_IPS_XRES).filter(|&v| v > 0).map(|v| v as f32);
+    let applied_yres = read_i32(&ps, WIA_IPS_YRES).filter(|&v| v > 0).map(|v| v as f32);
+    let applied_depth = read_i32(&ps, WIA_IPA_DEPTH);
+    let applied_type = read_i32(&ps, WIA_IPA_DATATYPE);
     // Area: millimetres to pixels at the scan resolution, clamped to what the device allows
     // at that resolution (it rejects even one pixel past the bed).
     let px = |mm: f32| (mm / 25.4 * req.resolution as f32).floor().max(0.0) as i32;
@@ -443,9 +473,39 @@ fn transfer(id: &str, req: &ScanRequest, tx: mpsc::Sender<Msg>) -> Result<(), Er
         r => r.map_err(|e| err(e, "scanning"))?,
     }
     let streams: Vec<StreamBox> = streams.into_iter().filter(|s| stream_len(&s.0) > 0).collect();
+    let req_bits = if req.color_mode == ColorMode::BlackWhite { 1 } else { req.bit_depth };
     for s in streams {
         let bytes = read_all(&s.0)?;
-        let _ = tx.send(Msg::Page(decode(&bytes)?));
+        let (img, mut meta) = decode_with_meta(&bytes)?;
+        // When the BMP/PNG header lacked DPI, prefer WIA's confirmed applied XRES/YRES.
+        if meta.dpi_provenance == DpiProvenance::Assumed {
+            if let (Some(dx), Some(dy)) = (applied_xres.and_then(SourceFacts::valid_dpi), applied_yres.and_then(SourceFacts::valid_dpi)) {
+                meta.dpi_x = dx;
+                meta.dpi_y = dy;
+                meta.dpi_provenance = DpiProvenance::Confirmed;
+            }
+        }
+        if let (Some(dt), Some(dp)) = (applied_type, applied_depth) {
+            let confirmed_bits = match (dt as u32, dp) {
+                (WIA_DATA_COLOR, 48) => Some(16),
+                (WIA_DATA_COLOR, 24) => Some(8),
+                (WIA_DATA_GRAYSCALE, 16) => Some(16),
+                (WIA_DATA_GRAYSCALE, 8) => Some(8),
+                (WIA_DATA_THRESHOLD, 1) => Some(1),
+                _ => None,
+            };
+            if let Some(b) = confirmed_bits {
+                if meta.depth_provenance == DepthProvenance::Assumed {
+                    meta.bits_per_sample = b;
+                    meta.depth_provenance = DepthProvenance::Confirmed;
+                }
+            }
+            if dt as u32 == WIA_DATA_GRAYSCALE && meta.color_model == SourceColorModel::Rgb {
+                meta.color_model = SourceColorModel::Gray;
+            }
+        }
+        meta.reconcile_request(req.resolution, req_bits, Transport::Wia.label());
+        let _ = tx.send(Msg::Page(img, meta));
     }
     Ok(())
 }

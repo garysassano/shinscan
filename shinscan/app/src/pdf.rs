@@ -21,7 +21,7 @@ use hayro::kurbo::Affine;
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 use hayro::{RenderCache, RenderSettings, render_into};
-use shinscan_image::{Image16, Samples};
+use shinscan_image::{DepthProvenance, DpiProvenance, Image16, Samples, SourceColorModel, SourceFacts};
 
 /// Born-digital pages, and the fallback.
 pub const DEFAULT_DPI: f32 = 300.0;
@@ -60,12 +60,16 @@ fn picture_dpi(page: &Page<'_>) -> Option<f32> {
     best
 }
 
-/// The dpi a page is rendered at, kept to a range and under JPEG/PDF-friendly sizes.
-fn render_dpi(page: &Page<'_>) -> f32 {
+/// The dpi a page is rendered at, whether it came from a single full-page image, and its original
+/// page size in millimetres.
+fn page_geometry(page: &Page<'_>) -> (f32, bool, (f32, f32)) {
     let (pw, ph) = page.render_dimensions();
-    let dpi = picture_dpi(page).unwrap_or(DEFAULT_DPI).round().clamp(MIN_DPI, MAX_DPI);
+    let pic = picture_dpi(page);
+    let dpi = pic.unwrap_or(DEFAULT_DPI).round().clamp(MIN_DPI, MAX_DPI);
     let longest_in = pw.max(ph) / 72.0;
-    dpi.min(65_000.0 / longest_in.max(0.01)).floor()
+    let clamped = dpi.min(65_000.0 / longest_in.max(0.01)).floor();
+    let page_mm = (pw / 72.0 * 25.4, ph / 72.0 * 25.4);
+    (clamped, pic.is_some(), page_mm)
 }
 
 /// `hayro::render` with the canvas size **rounded** rather than truncated: a 75 dpi A4 scan is
@@ -194,13 +198,12 @@ pub fn inspect(pdf: &Pdf, bytes: &[u8]) -> Hidden {
     h
 }
 
-pub fn render_pages(bytes: Vec<u8>, hidden: impl FnOnce(Hidden), mut each: impl FnMut(usize, usize, Result<(Image16, f32), String>)) -> Result<(), String> {
-    let pdf = Pdf::new(bytes.clone()).map_err(|e| match e {
+pub fn render_pages(bytes: Vec<u8>, hidden: impl FnOnce(Hidden), mut each: impl FnMut(usize, usize, Result<(Image16, SourceFacts), String>)) -> Result<(), String> {
+    let pdf = Pdf::new(bytes).map_err(|e| match e {
         hayro::hayro_syntax::LoadPdfError::Decryption(_) => "it is password-protected".to_string(),
         other => format!("it isn't a PDF ShinScan can read ({other})"),
     })?;
-    hidden(inspect(&pdf, &bytes));
-    drop(bytes);
+    hidden(inspect(&pdf, pdf.data().as_ref()));
     let pages = pdf.pages();
     let count = pages.len();
     if count == 0 {
@@ -210,16 +213,36 @@ pub fn render_pages(bytes: Vec<u8>, hidden: impl FnOnce(Hidden), mut each: impl 
     let interp = InterpreterSettings::default();
     let settings = RenderSettings::default();
     for (i, page) in pages.iter().enumerate() {
-        let dpi = render_dpi(page);
+        let (dpi, from_picture, page_mm) = page_geometry(page);
         let scale = dpi / 72.0;
         let px = render_page(page, &cache, &interp, &settings, scale);
         let (w, h) = (px.width() as u32, px.height() as u32);
         let result = if w == 0 || h == 0 {
             Err(format!("page {} is empty", i + 1))
         } else {
-            // Opaque over white, so premultiplied equals straight colour.
-            let rgb: Vec<u8> = px.data().iter().flat_map(|p| [p.r, p.g, p.b]).collect();
-            Image16::from_samples(w, h, 3, Samples::U8(&rgb)).map(|img| (img, dpi)).map_err(|e| format!("page {}: {e}", i + 1))
+            // Convert rendered RGBA8 pixmap directly into RGBA16 without an extra RGB8 intermediate.
+            let mut data = Vec::with_capacity(w as usize * h as usize * 4);
+            for p in px.data() {
+                data.push(p.r as u16 * 257);
+                data.push(p.g as u16 * 257);
+                data.push(p.b as u16 * 257);
+                data.push(65535);
+            }
+            let meta = SourceFacts {
+                dpi_x: dpi,
+                dpi_y: dpi,
+                dpi_provenance: if from_picture { DpiProvenance::Confirmed } else { DpiProvenance::Assumed },
+                requested_dpi: None,
+                bits_per_sample: 8,
+                depth_provenance: DepthProvenance::Confirmed,
+                requested_bits: None,
+                color_model: SourceColorModel::Rgb,
+                route: Some("PDF".into()),
+                lossy_transport: false,
+                source_note: (!from_picture).then(|| "rendered born-digital PDF page".into()),
+                pdf_page_mm: Some(page_mm),
+            };
+            Ok((Image16 { width: w, height: h, data, srgb: true }, meta))
         };
         each(i, count, result);
     }
@@ -250,8 +273,10 @@ mod tests {
         assert_eq!(hidden, Some(Hidden::default()));
         std::fs::remove_file(&path).ok();
         assert_eq!(got.len(), 1);
-        let (img, dpi) = got.remove(0).2.unwrap();
-        assert_eq!(dpi, 75.0);
+        let (img, meta) = got.remove(0).2.unwrap();
+        assert_eq!(meta.dpi(), 75.0);
+        assert_eq!(meta.dpi_provenance, DpiProvenance::Confirmed);
+        assert!(meta.pdf_page_mm.is_some());
         assert_eq!((img.width, img.height), (w, h));
         let px = |x: u32, y: u32| { let i = ((y * w + x) * 4) as usize; [img.data[i] / 257, img.data[i + 1] / 257, img.data[i + 2] / 257] };
         let near = |a: [u16; 3], b: [u16; 3]| a.iter().zip(b).all(|(p, q)| (*p as i32 - q as i32).abs() <= 3);

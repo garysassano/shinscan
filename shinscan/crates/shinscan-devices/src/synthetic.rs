@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use shinscan_image::{Image16, synthetic_negative, synthetic_print};
 
-use crate::{Backend, Capabilities, ColorMode, Error, ErrorKind, Found, Progress, Route, ScanRequest, Scanner, Source, SourceCaps, Transport, pixels};
+use crate::{Backend, Capabilities, ColorMode, Error, ErrorKind, Found, Progress, Route, ScanRequest, Scanner, Source, SourceCaps, SourceColorModel, SourceFacts, Transport, pixels};
 
 const ADDRESS: &str = "shinscan-test-scanner";
 
@@ -56,6 +56,7 @@ pub fn capabilities() -> Capabilities {
                 bit_depths: vec![8, 16],
                 max_area_mm: (216.0, 297.0),
                 infrared: false,
+                profiles: Vec::new(),
             },
             SourceCaps {
                 source: Source::Film,
@@ -64,6 +65,7 @@ pub fn capabilities() -> Capabilities {
                 bit_depths: vec![8, 16],
                 max_area_mm: (36.0, 24.0),
                 infrared: false,
+                profiles: Vec::new(),
             },
         ],
     }
@@ -119,6 +121,20 @@ impl Scanner for Synthetic {
         }
         progress(Progress::Page(1));
         Ok(vec![img])
+    }
+
+    fn scan_with_meta(&mut self, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Vec<(Image16, SourceFacts)>, Error> {
+        let pages = self.scan(req, cancel, progress)?;
+        let color = match req.color_mode {
+            ColorMode::Color => SourceColorModel::Rgb,
+            ColorMode::Gray => SourceColorModel::Gray,
+            ColorMode::BlackWhite => SourceColorModel::BlackWhite,
+        };
+        let bits = if req.color_mode == ColorMode::BlackWhite { 1 } else { req.bit_depth };
+        Ok(pages
+            .into_iter()
+            .map(|img| (img, SourceFacts::confirmed(req.resolution as f32, bits, color, Transport::Synthetic.label())))
+            .collect())
     }
 }
 

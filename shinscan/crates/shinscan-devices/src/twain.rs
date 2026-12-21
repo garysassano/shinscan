@@ -15,7 +15,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use crate::{Backend, Capabilities, ColorMode, Error, ErrorKind, Found, Image16, Progress, Route, ScanRequest, Scanner, Source, SourceCaps, Transport};
+use crate::{
+    Backend, Capabilities, ColorMode, DepthProvenance, DpiProvenance, Error, ErrorKind, Found,
+    Image16, Progress, Route, ScanRequest, Scanner, Source, SourceCaps, SourceColorModel,
+    SourceFacts, Transport,
+};
 
 /// Caps and listing open the driver; a healthy one answers well within this.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(45);
@@ -165,6 +169,7 @@ fn parse_caps(lines: &[String]) -> Capabilities {
                 bit_depths: if bit_depths.is_empty() { vec![8] } else { bit_depths.clone() },
                 max_area_mm: (w, h),
                 infrared: false,
+                profiles: Vec::new(),
             })
             .collect(),
     }
@@ -173,7 +178,7 @@ fn parse_caps(lines: &[String]) -> Capabilities {
 /// What the scan's reader thread passes on.
 enum Msg {
     Progress(f32),
-    Page(Result<Image16, String>),
+    Page(Result<(Image16, SourceFacts), String>),
     Error(String),
     Done,
 }
@@ -195,7 +200,7 @@ fn read_scan(out: impl Read, tx: mpsc::Sender<Msg>) {
             let _ = tx.send(Msg::Progress(p.parse().unwrap_or(0.0)));
         } else if let Some(h) = l.strip_prefix("I ") {
             let v: Vec<f64> = h.split(' ').filter_map(|x| x.parse().ok()).collect();
-            let [w, hh, ch, bits, _dpi, n] = v[..] else {
+            let [w, hh, ch, bits, dpi, n] = v[..] else {
                 let _ = tx.send(Msg::Error("bad image header from the TWAIN helper".into()));
                 return;
             };
@@ -204,14 +209,37 @@ fn read_scan(out: impl Read, tx: mpsc::Sender<Msg>) {
                 let _ = tx.send(Msg::Error("the TWAIN helper stopped mid-page".into()));
                 return;
             }
-            let (w, hh, ch) = (w as u32, hh as u32, ch as usize);
-            let img = if bits as u32 == 16 {
+            let (w, hh, ch, bits_u8) = (w as u32, hh as u32, ch as usize, bits.round().clamp(1.0, 16.0) as u8);
+            let img = if bits_u8 == 16 {
                 let s: Vec<u16> = data.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
                 Image16::from_samples(w, hh, ch, shinscan_image::Samples::U16(&s))
             } else {
                 Image16::from_samples(w, hh, ch, shinscan_image::Samples::U8(&data))
             };
-            let _ = tx.send(Msg::Page(img));
+            let color_model = match (ch, bits_u8) {
+                (1, 1) => SourceColorModel::BlackWhite,
+                (1, _) => SourceColorModel::Gray,
+                _ => SourceColorModel::Rgb,
+            };
+            let (dpi_val, dpi_provenance) = match SourceFacts::valid_dpi(dpi as f32) {
+                Some(d) => (d, DpiProvenance::Confirmed),
+                None => (shinscan_image::DEFAULT_ASSUMED_DPI, DpiProvenance::Assumed),
+            };
+            let meta = SourceFacts {
+                dpi_x: dpi_val,
+                dpi_y: dpi_val,
+                dpi_provenance,
+                requested_dpi: None,
+                bits_per_sample: bits_u8,
+                depth_provenance: DepthProvenance::Confirmed,
+                requested_bits: None,
+                color_model,
+                route: Some(Transport::Twain.label().into()),
+                lossy_transport: false,
+                source_note: None,
+                pdf_page_mm: None,
+            };
+            let _ = tx.send(Msg::Page(img.map(|im| (im, meta))));
         } else if let Some(e) = l.strip_prefix("E ") {
             let _ = tx.send(Msg::Error(e.to_owned()));
             return;
@@ -228,6 +256,10 @@ impl Scanner for TwainScanner {
     }
 
     fn scan(&mut self, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Vec<Image16>, Error> {
+        self.scan_with_meta(req, cancel, progress).map(|v| v.into_iter().map(|(img, _)| img).collect())
+    }
+
+    fn scan_with_meta(&mut self, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Vec<(Image16, SourceFacts)>, Error> {
         let source = match req.source {
             Source::Flatbed => "flatbed",
             Source::Adf => "adf",
@@ -250,6 +282,7 @@ impl Scanner for TwainScanner {
         progress(Progress::Started);
         let mut pages = Vec::new();
         let mut last = Instant::now();
+        let req_bits = if req.color_mode == ColorMode::BlackWhite { 1 } else { req.bit_depth };
         let result = loop {
             if cancel.load(Ordering::Relaxed) {
                 break Err(Error::new(ErrorKind::Cancelled, "Cancelled"));
@@ -259,9 +292,10 @@ impl Scanner for TwainScanner {
                     last = Instant::now();
                     progress(Progress::Fraction(f));
                 }
-                Ok(Msg::Page(Ok(img))) => {
+                Ok(Msg::Page(Ok((img, mut meta)))) => {
                     last = Instant::now();
-                    pages.push(img);
+                    meta.reconcile_request(req.resolution, req_bits, Transport::Twain.label());
+                    pages.push((img, meta));
                     progress(Progress::Page(pages.len()));
                 }
                 Ok(Msg::Page(Err(e))) => break Err(Error::new(ErrorKind::Protocol, format!("TWAIN: {e}"))),

@@ -36,6 +36,10 @@ rayon = "1"
 tiff = "0.10"
 png = "0.18"
 
+# Keep local dev/test binaries small and fast to link.
+[profile.dev.package."*"]
+debug = false
+
 # Day-to-day optimised builds (benchmarks, manual testing).
 [profile.release]
 debug = 1

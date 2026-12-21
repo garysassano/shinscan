@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::{Backend, Capabilities, Device, Error, ErrorKind, Found, Image16, Progress, Route, ScanRequest, Transport};
+use crate::{Backend, Capabilities, Device, Error, ErrorKind, Found, Image16, Progress, Route, ScanRequest, SourceFacts, Transport};
 
 pub struct Registry {
     backends: Vec<Arc<dyn Backend>>,
@@ -36,6 +36,8 @@ fn now_secs() -> u64 {
 /// A finished scan and how it got there.
 pub struct ScanOutcome {
     pub pages: Vec<Image16>,
+    /// Per-page delivered source metadata (aligned 1:1 with `pages`).
+    pub page_meta: Vec<SourceFacts>,
     pub route: Route,
     /// Routes tried first that failed, with why.
     pub failovers: Vec<(Route, Error)>,
@@ -172,11 +174,12 @@ impl Registry {
             if cancel.load(Ordering::Relaxed) {
                 return Err(Error::new(ErrorKind::Cancelled, "cancelled"));
             }
-            let result = self.backend(route.transport).and_then(|b| b.open(&route)).and_then(|mut s| s.scan(req, cancel, progress));
+            let result = self.backend(route.transport).and_then(|b| b.open(&route)).and_then(|mut s| s.scan_with_meta(req, cancel, progress));
             match result {
-                Ok(pages) => {
+                Ok(items) => {
                     self.note_success(device, &route);
-                    return Ok(ScanOutcome { pages, route, failovers });
+                    let (pages, page_meta): (Vec<_>, Vec<_>) = items.into_iter().unzip();
+                    return Ok(ScanOutcome { pages, page_meta, route, failovers });
                 }
                 Err(e) if e.retry_elsewhere() => {
                     self.note_failure(device, &route);
@@ -295,7 +298,7 @@ mod tests {
             vec![found("uuid:1", self.0, "a")]
         }
         fn open(&self, _: &Route) -> Result<Box<dyn Scanner>, Error> {
-            let sc = crate::SourceCaps { source: crate::Source::Flatbed, resolutions: vec![300], color_modes: vec![crate::ColorMode::Color], bit_depths: self.1.clone(), max_area_mm: (216.0, 297.0), infrared: false };
+            let sc = crate::SourceCaps { source: crate::Source::Flatbed, resolutions: vec![300], color_modes: vec![crate::ColorMode::Color], bit_depths: self.1.clone(), max_area_mm: (216.0, 297.0), infrared: false, profiles: Vec::new() };
             Ok(Box::new(DepthScanner(Capabilities { sources: vec![sc] })))
         }
     }
