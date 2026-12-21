@@ -38,10 +38,16 @@ pub fn write_atomic(dest: &Path, f: impl FnOnce(&Path) -> Result<(), String>) ->
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    if let Ok(file) = File::open(&tmp) {
-        if let Err(e) = file.sync_all() {
+    match std::fs::OpenOptions::new().write(true).open(&tmp) {
+        Ok(file) => {
+            if let Err(e) = file.sync_all() {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("{}: sync failed: {e}", dest.display()));
+            }
+        }
+        Err(e) => {
             let _ = std::fs::remove_file(&tmp);
-            return Err(format!("{}: sync failed: {e}", dest.display()));
+            return Err(format!("{}: sync open failed: {e}", dest.display()));
         }
     }
     if let Err(e) = std::fs::rename(&tmp, dest) {

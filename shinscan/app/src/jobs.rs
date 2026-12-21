@@ -1251,7 +1251,7 @@ mod tests {
             ..shinscan_image::PageOptions::default()
         };
         let region = shinscan_image::Item { center: [118.0, 197.0], size: [236.0, 394.0], angle_deg: 0.0 };
-        let (out, res) = super::render_page(&receipt, Some(region), Some(opts), 0, dpi);
+        let (out, _res) = super::render_page(&receipt, Some(region), Some(opts), 0, dpi);
         assert_eq!(out.width, 236);
         assert_eq!(out.height, 394);
     }
