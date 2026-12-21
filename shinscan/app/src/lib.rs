@@ -1841,7 +1841,7 @@ pub mod bench_api {
                 _ => None,
             }))
             .collect();
-        let policy = crate::jobs::ExportPolicy { protected, confirmed: None };
+        let policy = crate::jobs::ExportPolicy { protected, confirmed: None, memory: Some(s.budgets.cpu.clone()) };
         crate::jobs::write_export_protected(&pages, dest, opts, &[], &AtomicBool::new(false), &policy)
     }
 
@@ -1906,6 +1906,52 @@ pub mod bench_api {
             })
             .collect();
         crate::jobs::write_export_protected(&pages, dest, opts, &[], &AtomicBool::new(false), &Default::default())
+    }
+
+    /// Exports pages that are no longer in memory: each is reloaded from its checked original
+    /// and rendered. `budget` is what the export may hold for the next page, in bytes.
+    pub fn export_scans(
+        originals: &[(PathBuf, u32)],
+        size: (u32, u32),
+        dpi: f32,
+        page: Option<shinscan_image::PageOptions>,
+        dest: &Path,
+        opts: shinscan_image::ExportOptions,
+        budget: u64,
+    ) -> Result<Vec<PathBuf>, String> {
+        let pages: Vec<_> = originals
+            .iter()
+            .map(|(path, crc32)| crate::jobs::ExportPage {
+                source: crate::jobs::ExportSource::Deferred {
+                    resident: None,
+                    backing: crate::capture::BackingState::VerifiedMaster {
+                        path: path.clone(),
+                        format: shinscan_image::MasterFormat::Png8Rgb,
+                        bytes: 0,
+                        crc32: *crc32,
+                    },
+                    size,
+                    srgb: true,
+                    region: None,
+                    opts: page,
+                    turns: 0,
+                    dpi,
+                    axes: (dpi, dpi),
+                    marks: Vec::new(),
+                    invert: false,
+                },
+                crop: None,
+                tone: shinscan_image::Tone { invert: false, srgb_input: true, ..Default::default() },
+                dpi_x: dpi,
+                dpi_y: dpi,
+                blended_sheet_mm: None,
+                sheet: None,
+                redactions: Vec::new(),
+                source_path: None,
+            })
+            .collect();
+        let policy = crate::jobs::ExportPolicy { memory: Some(crate::memory::CpuBudget::new(budget)), ..Default::default() };
+        crate::jobs::write_export_protected(&pages, dest, opts, &[], &AtomicBool::new(false), &policy)
     }
 
     /// Tracked CPU pixel-buffer bytes by owner, counted once per shared allocation via

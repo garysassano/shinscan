@@ -1284,7 +1284,7 @@ fn export_with_consent(
             crate::OriginalSaveState::Verified(receipt) => Some(receipt.path.clone()),
             _ => None,
         })).collect();
-    let policy = jobs::ExportPolicy { protected, confirmed };
+    let policy = jobs::ExportPolicy { protected, confirmed, memory: Some(s.budgets.cpu.clone()) };
     s.cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     s.workers.export = Some(jobs::export(pages, path, opts, std::mem::take(&mut s.export_keep), policy, s.cancel.clone()));
 }

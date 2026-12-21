@@ -1242,6 +1242,9 @@ pub struct ExportPolicy {
     pub protected: Vec<PathBuf>,
     /// Only the exact filename returned by the native Save dialog may replace a file.
     pub confirmed: Option<PathBuf>,
+    /// Grants the memory for making the next page while one is written; without it pages are
+    /// made one after the other.
+    pub memory: Option<Arc<crate::memory::CpuBudget>>,
 }
 
 pub fn export(
@@ -1379,6 +1382,36 @@ fn resolve_export_base<'a>(p: &'a ExportPage) -> Result<ResolvedExportBase<'a>, 
     }
 }
 
+/// Hands out the pixels of the pages in order. While one page is written the next is reloaded and
+/// rendered, when the budget has room for it. Scans without fixes gain too little from that.
+struct Ahead<'scope, 'env, 'a> {
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    pages: std::slice::Iter<'a, ExportPage>,
+    memory: Option<&'a Arc<crate::memory::CpuBudget>>,
+    coming: Option<std::thread::ScopedJoinHandle<'scope, Result<HeldBase<'a>, String>>>,
+}
+
+type HeldBase<'a> = (ResolvedExportBase<'a>, Option<crate::memory::ByteLease>);
+
+impl<'scope, 'a: 'scope> Ahead<'scope, '_, 'a> {
+    fn next(&mut self) -> Result<HeldBase<'a>, String> {
+        let page = self.pages.next().ok_or("no pages left")?;
+        let base = match self.coming.take() {
+            Some(made) => made.join().unwrap_or_else(|_| Err("Export worker stopped unexpectedly".into()))?,
+            None => (resolve_export_base(page)?, None),
+        };
+        if let Some(next) = self.pages.as_slice().first()
+            && let ExportSource::Deferred { size, opts, region, .. } = &next.source
+            && (opts.is_some() || region.is_some())
+            // The scan, the page made from it, and what the fixes need meanwhile.
+            && let Some(lease) = self.memory.and_then(|m| m.try_reserve(crate::memory::MemoryOwner::Render, size.0 as u64 * size.1 as u64 * 24).ok())
+        {
+            self.coming = Some(self.scope.spawn(move || resolve_export_base(next).map(|base| (base, Some(lease)))));
+        }
+        Ok(base)
+    }
+}
+
 fn prepare_export_page_materialized(
     base: &Image16,
     p: &ExportPage,
@@ -1428,7 +1461,7 @@ pub(crate) fn write_export_protected(
     cancel: &AtomicBool,
     policy: &ExportPolicy,
 ) -> Result<Vec<PathBuf>, String> {
-    use shinscan_image::{ExportEncoding, ExportFormat, PdfColorSpace};
+    use shinscan_image::{ExportEncoding, ExportFormat};
     if pages.is_empty() {
         return Err("no pages".into());
     }
@@ -1464,145 +1497,197 @@ pub(crate) fn write_export_protected(
         }
     }
     let staged = planned_files.iter().map(|dest| StagedFile::new(dest)).collect::<Result<Vec<_>, _>>()?;
-    if opts.format == ExportFormat::Pdf {
-        let mut writer = shinscan_image::PdfStreamWriter::new(&staged[0].0)?;
-        for p in pages {
-            writer.check_cancel(cancel)?;
-            let resolved = resolve_export_base(p)?;
-            let base = resolved.as_ref();
-            let crop_px = p.crop.map_or([0, 0, base.width, base.height], |c| shinscan_image::crop_pixels(c, base.width, base.height));
-            let (cw, ch) = (crop_px[2] - crop_px[0], crop_px[3] - crop_px[1]);
-            let ((dst_w, dst_h), phys_mm, out_dpi) =
-                opts.dpi.target_geometry(cw, ch, p.dpi_x, p.dpi_y, p.blended_sheet_mm);
-            match opts.encoding {
-                ExportEncoding::MatchPage | ExportEncoding::Rgb8 | ExportEncoding::Gray8 => {
-                    let force_gray = opts.encoding == ExportEncoding::Gray8;
-                    let analysis = shinscan_image::analyze_developed_crop_8bit(
-                        base,
-                        crop_px,
-                        &p.tone,
-                        &p.redactions,
-                        force_gray,
-                    );
-                    let gray = match opts.encoding {
-                        ExportEncoding::Gray8 => true,
-                        ExportEncoding::Rgb8 => false,
-                        ExportEncoding::MatchPage => analysis.is_gray8,
-                        _ => unreachable!(),
-                    };
-                    if analysis.non_white_bounds.is_none() {
-                        // Exact all-white page: omit image XObject while preserving exact MediaBox.
-                        writer.write_page_blank(phys_mm, p.sheet)?;
-                    } else if let Some([tx0, ty0, tx1, ty1]) = analysis.non_white_bounds.filter(|&[x0, y0, x1, y1]| {
-                        // Sparse Blend / white-margin omission at 1:1 (exact pixel identity,
-                        // preserves MediaBox and physical offsets via PDF `cm` matrix).
-                        dst_w == cw
-                            && dst_h == ch
-                            && (x1 - x0) as u64 * (y1 - y0) as u64 * 10 < cw as u64 * ch as u64 * 9
-                    }) {
-                        let sub_px = [crop_px[0] + tx0, crop_px[1] + ty0, crop_px[0] + tx1, crop_px[1] + ty1];
-                        let sub_w = tx1 - tx0;
-                        let sub_h = ty1 - ty0;
-                        let item_mm = (
-                            phys_mm.0 * (sub_w as f32 / cw as f32),
-                            phys_mm.1 * (sub_h as f32 / ch as f32),
-                        );
-                        let dx_mm = phys_mm.0 * (tx0 as f32 / cw as f32);
-                        let dy_mm = phys_mm.1 * (ty0 as f32 / ch as f32);
-                        let sheet = match p.sheet {
-                            Some(sh) => shinscan_image::PdfSheet {
-                                size_mm: sh.size_mm,
-                                offset_mm: (sh.offset_mm.0 + dx_mm, sh.offset_mm.1 + dy_mm),
-                            },
-                            None => shinscan_image::PdfSheet { size_mm: phys_mm, offset_mm: (dx_mm, dy_mm) },
-                        };
-                        writer.write_page_rgb16_streamed(
-                            sub_w,
-                            sub_h,
-                            item_mm,
-                            Some(sheet),
-                            gray,
-                            |sink| {
-                                shinscan_image::stream_export_rgb16_bands_exact_px(
-                                    base,
-                                    sub_px,
-                                    &p.tone,
-                                    &p.redactions,
-                                    force_gray,
-                                    cancel,
-                                    sink,
-                                )
-                            },
-                        )?;
-                    } else {
-                        writer.write_page_rgb16_streamed(
-                            dst_w,
-                            dst_h,
-                            phys_mm,
-                            p.sheet,
-                            gray,
-                            |sink| {
-                                shinscan_image::stream_export_rgb16_bands(
-                                    base,
-                                    p.crop,
-                                    &p.tone,
-                                    dst_w,
-                                    dst_h,
-                                    shinscan_image::ResampleMethod::Lanczos3AntiRing,
-                                    &p.redactions,
-                                    force_gray,
-                                    cancel,
-                                    sink,
-                                )
-                            },
-                        )?;
-                    }
-                }
-                ExportEncoding::Bw1 => {
-                    let (dw, dh, rgb16, phys, _) = prepare_export_page_materialized(base, p, opts, cancel)?;
-                    let eff_dpi = out_dpi.0.min(out_dpi.1);
-                    let packed = shinscan_image::threshold_to_bw1_packed(&rgb16, dw, dh, eff_dpi, opts.bw_threshold);
-                    drop(rgb16);
-                    writer.write_page_bw1(dw, dh, &packed, phys, p.sheet)?;
-                }
-                ExportEncoding::Rgb16 | ExportEncoding::Gray16 => {
-                    return Err("16-bit PDF image streams are not enabled in this release".into());
-                }
-            }
-        }
-        writer.check_cancel(cancel)?;
-        let info_refs: Vec<(&str, &str)> = info.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        writer.finish(&info_refs)?;
-    } else {
-        for (p, stage) in pages.iter().zip(&staged) {
-            let file = &stage.0;
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                return Err("Export cancelled.".into());
-            }
-            let resolved = resolve_export_base(p)?;
-            let base = resolved.as_ref();
-            let crop_px = p.crop.map_or([0, 0, base.width, base.height], |c| shinscan_image::crop_pixels(c, base.width, base.height));
-            let (cw, ch) = (crop_px[2] - crop_px[0], crop_px[3] - crop_px[1]);
-            let ((dst_w, dst_h), _phys_mm, out_dpi) =
-                opts.dpi.target_geometry(cw, ch, p.dpi_x, p.dpi_y, p.blended_sheet_mm);
-            let dpi = Some(out_dpi);
-            match opts.format {
-                ExportFormat::Png => match opts.encoding {
+    std::thread::scope(|scope| {
+        let mut ahead = Ahead { scope, pages: pages.iter(), memory: policy.memory.as_ref(), coming: None };
+        if opts.format == ExportFormat::Pdf {
+            let mut writer = shinscan_image::PdfStreamWriter::new(&staged[0].0)?;
+            for p in pages {
+                writer.check_cancel(cancel)?;
+                let (resolved, _memory) = ahead.next()?;
+                let base = resolved.as_ref();
+                let crop_px = p.crop.map_or([0, 0, base.width, base.height], |c| shinscan_image::crop_pixels(c, base.width, base.height));
+                let (cw, ch) = (crop_px[2] - crop_px[0], crop_px[3] - crop_px[1]);
+                let ((dst_w, dst_h), phys_mm, out_dpi) =
+                    opts.dpi.target_geometry(cw, ch, p.dpi_x, p.dpi_y, p.blended_sheet_mm);
+                match opts.encoding {
                     ExportEncoding::MatchPage | ExportEncoding::Rgb8 | ExportEncoding::Gray8 => {
+                        let force_gray = opts.encoding == ExportEncoding::Gray8;
+                        let analysis = shinscan_image::analyze_developed_crop_8bit(
+                            base,
+                            crop_px,
+                            &p.tone,
+                            &p.redactions,
+                            force_gray,
+                        );
                         let gray = match opts.encoding {
                             ExportEncoding::Gray8 => true,
                             ExportEncoding::Rgb8 => false,
-                            ExportEncoding::MatchPage => shinscan_image::is_developed_crop_gray8(base, crop_px, &p.tone),
+                            ExportEncoding::MatchPage => analysis.is_gray8,
                             _ => unreachable!(),
                         };
-                        let force_gray = opts.encoding == ExportEncoding::Gray8;
-                        shinscan_image::save_png8_streamed(
-                            file,
-                            dst_w,
-                            dst_h,
-                            dpi,
-                            gray,
-                            |sink| {
+                        if analysis.non_white_bounds.is_none() {
+                            // Exact all-white page: omit image XObject while preserving exact MediaBox.
+                            writer.write_page_blank(phys_mm, p.sheet)?;
+                        } else if let Some([tx0, ty0, tx1, ty1]) = analysis.non_white_bounds.filter(|&[x0, y0, x1, y1]| {
+                            // Sparse Blend / white-margin omission at 1:1 (exact pixel identity,
+                            // preserves MediaBox and physical offsets via PDF `cm` matrix).
+                            dst_w == cw
+                                && dst_h == ch
+                                && (x1 - x0) as u64 * (y1 - y0) as u64 * 10 < cw as u64 * ch as u64 * 9
+                        }) {
+                            let sub_px = [crop_px[0] + tx0, crop_px[1] + ty0, crop_px[0] + tx1, crop_px[1] + ty1];
+                            let sub_w = tx1 - tx0;
+                            let sub_h = ty1 - ty0;
+                            let item_mm = (
+                                phys_mm.0 * (sub_w as f32 / cw as f32),
+                                phys_mm.1 * (sub_h as f32 / ch as f32),
+                            );
+                            let dx_mm = phys_mm.0 * (tx0 as f32 / cw as f32);
+                            let dy_mm = phys_mm.1 * (ty0 as f32 / ch as f32);
+                            let sheet = match p.sheet {
+                                Some(sh) => shinscan_image::PdfSheet {
+                                    size_mm: sh.size_mm,
+                                    offset_mm: (sh.offset_mm.0 + dx_mm, sh.offset_mm.1 + dy_mm),
+                                },
+                                None => shinscan_image::PdfSheet { size_mm: phys_mm, offset_mm: (dx_mm, dy_mm) },
+                            };
+                            writer.write_page_rgb16_streamed(
+                                sub_w,
+                                sub_h,
+                                item_mm,
+                                Some(sheet),
+                                gray,
+                                |sink| {
+                                    shinscan_image::stream_export_rgb16_bands_exact_px(
+                                        base,
+                                        sub_px,
+                                        &p.tone,
+                                        &p.redactions,
+                                        force_gray,
+                                        cancel,
+                                        sink,
+                                    )
+                                },
+                            )?;
+                        } else {
+                            writer.write_page_rgb16_streamed(
+                                dst_w,
+                                dst_h,
+                                phys_mm,
+                                p.sheet,
+                                gray,
+                                |sink| {
+                                    shinscan_image::stream_export_rgb16_bands(
+                                        base,
+                                        p.crop,
+                                        &p.tone,
+                                        dst_w,
+                                        dst_h,
+                                        shinscan_image::ResampleMethod::Lanczos3AntiRing,
+                                        &p.redactions,
+                                        force_gray,
+                                        cancel,
+                                        sink,
+                                    )
+                                },
+                            )?;
+                        }
+                    }
+                    ExportEncoding::Bw1 => {
+                        let (dw, dh, rgb16, phys, _) = prepare_export_page_materialized(base, p, opts, cancel)?;
+                        let eff_dpi = out_dpi.0.min(out_dpi.1);
+                        let packed = shinscan_image::threshold_to_bw1_packed(&rgb16, dw, dh, eff_dpi, opts.bw_threshold);
+                        drop(rgb16);
+                        writer.write_page_bw1(dw, dh, &packed, phys, p.sheet)?;
+                    }
+                    ExportEncoding::Rgb16 | ExportEncoding::Gray16 => {
+                        return Err("16-bit PDF image streams are not enabled in this release".into());
+                    }
+                }
+            }
+            writer.check_cancel(cancel)?;
+            let info_refs: Vec<(&str, &str)> = info.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            writer.finish(&info_refs)?;
+        } else {
+            for (p, stage) in pages.iter().zip(&staged) {
+                let file = &stage.0;
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err("Export cancelled.".into());
+                }
+                let (resolved, _memory) = ahead.next()?;
+                let base = resolved.as_ref();
+                let crop_px = p.crop.map_or([0, 0, base.width, base.height], |c| shinscan_image::crop_pixels(c, base.width, base.height));
+                let (cw, ch) = (crop_px[2] - crop_px[0], crop_px[3] - crop_px[1]);
+                let ((dst_w, dst_h), _phys_mm, out_dpi) =
+                    opts.dpi.target_geometry(cw, ch, p.dpi_x, p.dpi_y, p.blended_sheet_mm);
+                let dpi = Some(out_dpi);
+                match opts.format {
+                    ExportFormat::Png => match opts.encoding {
+                        ExportEncoding::MatchPage | ExportEncoding::Rgb8 | ExportEncoding::Gray8 => {
+                            let gray = match opts.encoding {
+                                ExportEncoding::Gray8 => true,
+                                ExportEncoding::Rgb8 => false,
+                                ExportEncoding::MatchPage => shinscan_image::is_developed_crop_gray8(base, crop_px, &p.tone),
+                                _ => unreachable!(),
+                            };
+                            let force_gray = opts.encoding == ExportEncoding::Gray8;
+                            shinscan_image::save_png8_streamed(
+                                file,
+                                dst_w,
+                                dst_h,
+                                dpi,
+                                gray,
+                                |sink| {
+                                    shinscan_image::stream_export_rgb16_bands(
+                                        base,
+                                        p.crop,
+                                        &p.tone,
+                                        dst_w,
+                                        dst_h,
+                                        shinscan_image::ResampleMethod::Lanczos3AntiRing,
+                                        &p.redactions,
+                                        force_gray,
+                                        cancel,
+                                        sink,
+                                    )
+                                },
+                            )?;
+                        }
+                        ExportEncoding::Rgb16 | ExportEncoding::Gray16 => {
+                            let gray = opts.encoding == ExportEncoding::Gray16;
+                            shinscan_image::save_png16_streamed(file, dst_w, dst_h, dpi, gray, |sink| {
+                                shinscan_image::stream_export_rgb16_bands(
+                                    base,
+                                    p.crop,
+                                    &p.tone,
+                                    dst_w,
+                                    dst_h,
+                                    shinscan_image::ResampleMethod::Lanczos3AntiRing,
+                                    &p.redactions,
+                                    gray,
+                                    cancel,
+                                    sink,
+                                )
+                            })?;
+                        }
+                        ExportEncoding::Bw1 => {
+                            let (dw, dh, rgb16, _, od) = prepare_export_page_materialized(base, p, opts, cancel)?;
+                            let eff_dpi = od.0.min(od.1);
+                            let packed = shinscan_image::threshold_to_bw1_packed(&rgb16, dw, dh, eff_dpi, opts.bw_threshold);
+                            drop(rgb16);
+                            shinscan_image::save_png1_bw_dpi(file, dw, dh, &packed, dpi)?;
+                        }
+                    },
+                    ExportFormat::Tiff => match opts.encoding {
+                        ExportEncoding::MatchPage | ExportEncoding::Rgb16 | ExportEncoding::Gray16 => {
+                            let gray = match opts.encoding {
+                                ExportEncoding::Gray16 => true,
+                                ExportEncoding::Rgb16 => false,
+                                ExportEncoding::MatchPage => shinscan_image::is_developed_crop_gray16(base, crop_px, &p.tone),
+                                _ => unreachable!(),
+                            };
+                            let force_gray = opts.encoding == ExportEncoding::Gray16;
+                            shinscan_image::save_tiff_streamed(file, dst_w, dst_h, dpi, true, gray, |sink| {
                                 shinscan_image::stream_export_rgb16_bands(
                                     base,
                                     p.crop,
@@ -1615,105 +1700,57 @@ pub(crate) fn write_export_protected(
                                     cancel,
                                     sink,
                                 )
-                            },
-                        )?;
-                    }
-                    ExportEncoding::Rgb16 | ExportEncoding::Gray16 => {
-                        let gray = opts.encoding == ExportEncoding::Gray16;
-                        shinscan_image::save_png16_streamed(file, dst_w, dst_h, dpi, gray, |sink| {
-                            shinscan_image::stream_export_rgb16_bands(
-                                base,
-                                p.crop,
-                                &p.tone,
-                                dst_w,
-                                dst_h,
-                                shinscan_image::ResampleMethod::Lanczos3AntiRing,
-                                &p.redactions,
-                                gray,
-                                cancel,
-                                sink,
-                            )
-                        })?;
-                    }
-                    ExportEncoding::Bw1 => {
-                        let (dw, dh, rgb16, _, od) = prepare_export_page_materialized(base, p, opts, cancel)?;
-                        let eff_dpi = od.0.min(od.1);
-                        let packed = shinscan_image::threshold_to_bw1_packed(&rgb16, dw, dh, eff_dpi, opts.bw_threshold);
-                        drop(rgb16);
-                        shinscan_image::save_png1_bw_dpi(file, dw, dh, &packed, dpi)?;
-                    }
-                },
-                ExportFormat::Tiff => match opts.encoding {
-                    ExportEncoding::MatchPage | ExportEncoding::Rgb16 | ExportEncoding::Gray16 => {
-                        let gray = match opts.encoding {
-                            ExportEncoding::Gray16 => true,
-                            ExportEncoding::Rgb16 => false,
-                            ExportEncoding::MatchPage => shinscan_image::is_developed_crop_gray16(base, crop_px, &p.tone),
-                            _ => unreachable!(),
-                        };
-                        let force_gray = opts.encoding == ExportEncoding::Gray16;
-                        shinscan_image::save_tiff_streamed(file, dst_w, dst_h, dpi, true, gray, |sink| {
-                            shinscan_image::stream_export_rgb16_bands(
-                                base,
-                                p.crop,
-                                &p.tone,
-                                dst_w,
-                                dst_h,
-                                shinscan_image::ResampleMethod::Lanczos3AntiRing,
-                                &p.redactions,
-                                force_gray,
-                                cancel,
-                                sink,
-                            )
-                        })?;
-                    }
-                    ExportEncoding::Rgb8 | ExportEncoding::Gray8 => {
-                        let gray = opts.encoding == ExportEncoding::Gray8;
-                        shinscan_image::save_tiff_streamed(file, dst_w, dst_h, dpi, false, gray, |sink| {
-                            shinscan_image::stream_export_rgb16_bands(
-                                base,
-                                p.crop,
-                                &p.tone,
-                                dst_w,
-                                dst_h,
-                                shinscan_image::ResampleMethod::Lanczos3AntiRing,
-                                &p.redactions,
-                                gray,
-                                cancel,
-                                sink,
-                            )
-                        })?;
-                    }
-                    ExportEncoding::Bw1 => {
-                        return Err("1-bit packed TIFF is not enabled in this release".into());
-                    }
-                },
-                ExportFormat::Jpeg => match opts.encoding {
-                    ExportEncoding::MatchPage | ExportEncoding::Rgb8 | ExportEncoding::Gray8 => {
-                        let gray = opts.encoding == ExportEncoding::Gray8;
-                        shinscan_image::save_jpeg_streamed(file, dst_w, dst_h, dpi, opts.jpeg_quality, gray, |sink| {
-                            shinscan_image::stream_export_rgb16_bands(
-                                base,
-                                p.crop,
-                                &p.tone,
-                                dst_w,
-                                dst_h,
-                                shinscan_image::ResampleMethod::Lanczos3AntiRing,
-                                &p.redactions,
-                                gray,
-                                cancel,
-                                sink,
-                            )
-                        })?;
-                    }
-                    ExportEncoding::Rgb16 | ExportEncoding::Gray16 | ExportEncoding::Bw1 => {
-                        return Err("JPEG supports only 8-bit RGB or Gray".into());
-                    }
-                },
-                ExportFormat::Pdf => unreachable!(),
+                            })?;
+                        }
+                        ExportEncoding::Rgb8 | ExportEncoding::Gray8 => {
+                            let gray = opts.encoding == ExportEncoding::Gray8;
+                            shinscan_image::save_tiff_streamed(file, dst_w, dst_h, dpi, false, gray, |sink| {
+                                shinscan_image::stream_export_rgb16_bands(
+                                    base,
+                                    p.crop,
+                                    &p.tone,
+                                    dst_w,
+                                    dst_h,
+                                    shinscan_image::ResampleMethod::Lanczos3AntiRing,
+                                    &p.redactions,
+                                    gray,
+                                    cancel,
+                                    sink,
+                                )
+                            })?;
+                        }
+                        ExportEncoding::Bw1 => {
+                            return Err("1-bit packed TIFF is not enabled in this release".into());
+                        }
+                    },
+                    ExportFormat::Jpeg => match opts.encoding {
+                        ExportEncoding::MatchPage | ExportEncoding::Rgb8 | ExportEncoding::Gray8 => {
+                            let gray = opts.encoding == ExportEncoding::Gray8;
+                            shinscan_image::save_jpeg_streamed(file, dst_w, dst_h, dpi, opts.jpeg_quality, gray, |sink| {
+                                shinscan_image::stream_export_rgb16_bands(
+                                    base,
+                                    p.crop,
+                                    &p.tone,
+                                    dst_w,
+                                    dst_h,
+                                    shinscan_image::ResampleMethod::Lanczos3AntiRing,
+                                    &p.redactions,
+                                    gray,
+                                    cancel,
+                                    sink,
+                                )
+                            })?;
+                        }
+                        ExportEncoding::Rgb16 | ExportEncoding::Gray16 | ExportEncoding::Bw1 => {
+                            return Err("JPEG supports only 8-bit RGB or Gray".into());
+                        }
+                    },
+                    ExportFormat::Pdf => unreachable!(),
+                }
             }
         }
-    }
+        Ok::<_, String>(())
+    })?;
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
         return Err("Export cancelled.".into());
     }
@@ -1758,7 +1795,7 @@ mod tests {
         let pages = [page(), page()];
         let run = |n, name: &str, protected| {
             let path = dir.join(name);
-            let policy = ExportPolicy { protected, confirmed: Some(path.clone()) };
+            let policy = ExportPolicy { protected, confirmed: Some(path.clone()), ..Default::default() };
             write_export_protected(&pages[..n], &path, opts, &[], &AtomicBool::new(false), &policy)
         };
         let second = dir.join("batch-2.png");
@@ -2053,6 +2090,77 @@ mod tests {
         let mut short = std::borrow::Cow::Owned(page(90, None));
         super::trim_padding(&mut short, 100);
         assert_eq!(short.height, 90);
+    }
+
+    #[test]
+    fn overlapped_export_writes_the_same_file_within_the_budget() {
+        use super::{ExportPage, ExportPolicy, ExportSource, write_export_protected};
+        use std::sync::atomic::AtomicBool;
+        let dir = std::env::temp_dir().join(format!("shinscan-overlap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (w, h) = (240u32, 330u32);
+        // Pages that differ, so one in the wrong place shows.
+        let pages: Vec<ExportPage> = (0..4u32)
+            .map(|n| {
+                let mut rgb = vec![60_000u16; (w * h * 3) as usize];
+                for (i, p) in rgb.chunks_exact_mut(3).enumerate() {
+                    let (x, y) = (i as u32 % w, i as u32 / w);
+                    if (40..200).contains(&x) && (60..60 + 40 * (n + 1)).contains(&y) && y / 6 % 2 == 0 {
+                        p.fill(4_000);
+                    }
+                }
+                let path = dir.join(format!("scan-{n}.tif"));
+                shinscan_image::save_tiff16(&path, w, h, &rgb).unwrap();
+                ExportPage {
+                    source: ExportSource::Deferred {
+                        resident: None,
+                        backing: crate::capture::BackingState::OpenedFile { path: path.clone(), bytes: 0 },
+                        size: (w, h),
+                        srgb: true,
+                        region: None,
+                        opts: Some(shinscan_image::PageOptions { clean: true, despeckle: true, ..Default::default() }),
+                        turns: (n % 4) as u8,
+                        dpi: 100.0,
+                        axes: (100.0, 100.0),
+                        marks: Vec::new(),
+                        invert: false,
+                    },
+                    crop: None,
+                    tone: shinscan_image::Tone { invert: false, srgb_input: true, ..Default::default() },
+                    dpi_x: 100.0,
+                    dpi_y: 100.0,
+                    blended_sheet_mm: None,
+                    sheet: None,
+                    redactions: Vec::new(),
+                    source_path: Some(path),
+                }
+            })
+            .collect();
+        let one = (w * h * 24) as u64;
+        let export = |name: &str, limit: Option<u64>| {
+            let memory = limit.map(crate::memory::CpuBudget::new);
+            let policy = ExportPolicy { memory: memory.clone(), ..Default::default() };
+            let file = write_export_protected(&pages, &dir.join(name), Default::default(), &[], &AtomicBool::new(false), &policy).unwrap().remove(0);
+            let (most, left) = memory.map_or((0, 0), |m| (m.snapshot().hwm_bytes, m.used_bytes()));
+            assert_eq!(left, 0, "all of it is given back");
+            (std::fs::read(file).unwrap(), most)
+        };
+        let (plain, _) = export("plain.pdf", None);
+        let (tight, most) = export("tight.pdf", Some(one - 1));
+        assert_eq!(most, 0, "no room, no overlap");
+        assert!(tight == plain);
+        let (roomy, most) = export("roomy.pdf", Some(one * 10));
+        assert!((one..=one * 2).contains(&most), "one page ahead, not more: {most}");
+        assert!(roomy == plain);
+        // A page that can't be read fails the export, ahead of its turn or not.
+        std::fs::remove_file(pages[2].source_path.as_ref().unwrap()).unwrap();
+        for limit in [1, one * 10] {
+            let policy = ExportPolicy { memory: Some(crate::memory::CpuBudget::new(limit)), ..Default::default() };
+            let dest = dir.join("missing.pdf");
+            assert!(write_export_protected(&pages, &dest, Default::default(), &[], &AtomicBool::new(false), &policy).is_err());
+            assert!(!dest.exists(), "nothing half-written stays");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

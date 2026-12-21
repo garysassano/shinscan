@@ -415,6 +415,15 @@ fn steps(b: &mut Bench, fx: &Fixture, dir: &Path) {
         let pages: Vec<_> = (0..6).map(|i| if i % 2 == 0 { done.clone() } else { raw.clone() }).collect();
         b.run(name, fresh, |d| app::export_images(&pages, dpi, plain, &d.join("pages.pdf"), opts).unwrap().remove(0), |p| file_out(p));
     }
+    // Pages dropped from memory: reloaded, rendered and written, one after the other or overlapped.
+    let half = ExportOptions { format: F::Pdf, encoding: E::MatchPage, dpi: half, ..Default::default() };
+    let full = ExportOptions { dpi: ExportDpi::Original, ..half };
+    for (name, page, opts) in [("scans", None, full), ("Documents", Some(doc), full), ("Documents, half", Some(doc), half)] {
+        for (how, budget) in [("in turn", 1), ("overlapped", 2 << 30)] {
+            let scans = vec![(master.clone(), crc); 4];
+            b.run(&format!("batch: 4 {name}, {how}"), fresh, |d| app::export_scans(&scans, native.size(), dpi, page, &d.join("pages.pdf"), opts, budget).unwrap().remove(0), |p| file_out(p));
+        }
+    }
 }
 
 fn main() {
