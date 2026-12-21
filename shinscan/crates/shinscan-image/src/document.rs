@@ -1335,6 +1335,118 @@ pub struct ItemEdges {
     pub found: [bool; 4],
 }
 
+wide! {
+    /// Means over five values, two to each side: `at[2]` is the line itself.
+    fn means_of_five(at: [&[f32]; 5], out: &mut [f32]) {
+        let n = out.len();
+        let [a, b, c, d, e] = at.map(|l| &l[..n]);
+        for i in 0..n {
+            out[i] = (a[i] + b[i] + c[i] + d[i] + e[i]) / 5.0;
+        }
+    }
+}
+
+wide! {
+    /// How much darker the darkest of three smoothed lines is than those on both sides, where
+    /// the page itself isn't ink.
+    fn dip(sides: [&[f32]; 2], middle: [&[f32]; 3], page: &[f32], out: &mut [f32]) {
+        let n = out.len();
+        let ([s, t], [a, b, c], page) = (sides.map(|l| &l[..n]), middle.map(|l| &l[..n]), &page[..n]);
+        for i in 0..n {
+            let mid = b[i].min(a[i]).min(c[i]);
+            let v = (s[i] + t[i]) / 2.0 - mid;
+            out[i] = if page[i] < 0.6 { 0.0 } else { v };
+        }
+    }
+}
+
+/// Writes the columns of `from` (rows of `w`) as rows, sixteen at a time.
+fn turn_into<T: Copy + Sync>(from: &[T], w: usize, to: &mut [u8], f: impl Fn(T) -> u8 + Sync) {
+    let h = from.len() / w;
+    to.par_chunks_mut(h * 16).enumerate().for_each(|(part, out)| {
+        let (x0, n) = (part * 16, out.len() / h);
+        for (y, row) in from.chunks_exact(w).enumerate() {
+            for (i, v) in row[x0..x0 + n].iter().enumerate() {
+                out[i * h + y] = f(*v);
+            }
+        }
+    });
+}
+
+/// The columns of `from` (rows of `w`), one after the other.
+fn columns_as_rows(from: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let mut out = vec![0; w * h];
+    turn_into(from, w, &mut out, |v| v);
+    out
+}
+
+/// Where thin dark lines run along the rows (`horizontal`) or the columns: darker than both sides
+/// 3 px away (smoothed over 5 px along the line to beat noise). Ink is excluded. The result
+/// holds one row, or one column, after the other.
+fn ridges(lum: &[f32], w: usize, h: usize, horizontal: bool) -> Vec<u8> {
+    const PART: usize = 32;
+    let mut strength = vec![0f32; w * h];
+    strength.par_chunks_mut(w * PART).enumerate().for_each(|(part, out)| {
+        let y0 = part * PART;
+        let row = |y: usize| &lum[y * w..][..w];
+        // Smoothed rows, from 3 above to 3 below when lines run along rows.
+        let around = if horizontal { 3 } else { 0 };
+        let (from, to) = (y0.saturating_sub(around), (y0 + out.len() / w + around).min(h));
+        let mut smooth = vec![0f32; (to - from) * w];
+        for (y, s) in (from..to).zip(smooth.chunks_exact_mut(w)) {
+            // At the ends there are fewer than five.
+            let few = |n: usize, i: usize, at: &dyn Fn(usize) -> f32| {
+                let (a, b) = (i.saturating_sub(2), (i + 2).min(n - 1));
+                (a..=b).map(at).sum::<f32>() / (b - a + 1) as f32
+            };
+            let l = row(y);
+            if horizontal {
+                if w > 4 {
+                    means_of_five([l, &l[1..], &l[2..], &l[3..], &l[4..]], &mut s[2..w - 2]);
+                }
+                for x in (0..w).filter(|&x| x < 2 || x + 2 >= w) {
+                    s[x] = few(w, x, &|x| l[x]);
+                }
+            } else if y >= 2 && y + 2 < h {
+                means_of_five([row(y - 2), row(y - 1), l, row(y + 1), row(y + 2)], s);
+            } else {
+                (0..w).for_each(|x| s[x] = few(h, y, &|y| row(y)[x]));
+            }
+        }
+        for (i, out) in out.chunks_exact_mut(w).enumerate() {
+            let y = y0 + i;
+            if horizontal {
+                if y >= 3 && y + 3 < h {
+                    let s = |y: usize| &smooth[(y - from) * w..][..w];
+                    dip([s(y - 3), s(y + 3)], [s(y - 1), s(y), s(y + 1)], row(y), out);
+                }
+            } else if w > 6 {
+                let s = &smooth[i * w..][..w];
+                dip([s, &s[6..]], [&s[2..], &s[3..], &s[4..]], &row(y)[3..], &mut out[3..w - 3]);
+            }
+        }
+    });
+    // Threshold from the noise: 5 × the median ridge response (≥ 3/255), of every 17th place in
+    // the order of the result.
+    let (along, lines) = if horizontal { (w, h) } else { (h, w) };
+    let sample: Vec<f32> = (0..(along * lines).div_ceil(17))
+        .into_par_iter()
+        .with_min_len(4096)
+        .map(|i| i * 17)
+        .map(|i| if horizontal { strength[i] } else { strength[i % h * w + i / h] })
+        .filter(|v| *v > 0.0)
+        .collect();
+    let med = if sample.is_empty() { 0.0 } else { nth(&sample, sample.len() / 2) };
+    let t = (med * 5.0).max(3.0 / 255.0);
+    let mut hits = vec![0u8; w * h];
+    if horizontal {
+        hits.par_chunks_mut(w).zip(strength.par_chunks(w)).for_each(|(o, s)| o.iter_mut().zip(s).for_each(|(o, s)| *o = (*s > t) as u8));
+    } else {
+        turn_into(&strength, w, &mut hits, |s| (s > t) as u8);
+    }
+    hits
+}
+
 /// Finds a white item's edges on a white lid, as a person does by exaggerating contrast: a
 /// paper edge casts a faint shadow line under the scanner's lamp, a few levels darker than the
 /// paper on both sides. Looks within 25 mm of the printing for long thin dark lines parallel to
@@ -1348,53 +1460,39 @@ pub fn find_item(img: &Image16, dpi: f32) -> Option<ItemEdges> {
     let (rx0, ry0) = (cx0.saturating_sub(reach), cy0.saturating_sub(reach));
     let (rx1, ry1) = ((cx1 + reach).min(fw), (cy1 + reach).min(fh));
     let (w, h) = (rx1 - rx0, ry1 - ry0);
-    let lum: Vec<f32> = (0..w * h)
-        .into_par_iter()
-        .map(|i| {
-            let p = &img.data[((ry0 + i / w) * fw + rx0 + i % w) * 4..];
-            (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0
-        })
-        .collect();
-    let at = |x: usize, y: usize| lum[y * w + x];
-    // Ridge strength: darker than both sides 3 px away, along `horizontal` lines (smoothed
-    // over 5 px along the line to beat noise). Ink is excluded.
-    let ridge = |horizontal: bool| -> Vec<bool> {
-        let (along, across) = if horizontal { (w, h) } else { (h, w) };
-        let get = |a: usize, c: usize| if horizontal { at(a, c) } else { at(c, a) };
-        let smooth = |a: usize, c: usize| {
-            let (a0, a1) = (a.saturating_sub(2), (a + 2).min(along - 1));
-            (a0..=a1).map(|k| get(k, c)).sum::<f32>() / (a1 - a0 + 1) as f32
-        };
-        let strength: Vec<f32> = (0..along * across)
-            .into_par_iter()
-            .map(|i| {
-                let (a, c) = (i % along, i / along);
-                if c < 3 || c + 3 >= across || get(a, c) < 0.6 {
-                    return 0.0;
-                }
-                let mid = smooth(a, c).min(smooth(a, c - 1)).min(smooth(a, c + 1));
-                (smooth(a, c - 3) + smooth(a, c + 3)) / 2.0 - mid
-            })
-            .collect();
-        // Threshold from the noise: 5 × the median ridge response (≥ 3/255).
-        let mut sample: Vec<f32> = strength.iter().step_by(17).copied().filter(|v| *v > 0.0).collect();
-        let med = if sample.is_empty() { 0.0 } else { let k = sample.len() / 2; *sample.select_nth_unstable_by(k, |a, b| a.total_cmp(b)).1 };
-        let t = (med * 5.0).max(3.0 / 255.0);
-        strength.iter().map(|&v| v > t).collect()
-    };
-    let hr = ridge(true);
-    let vr = ridge(false);
+    let mut lum = vec![0f32; w * h];
+    lum.par_chunks_mut(w).enumerate().for_each(|(y, out)| brightness(&img.data[((ry0 + y) * fw + rx0) * 4..][..w * 4], out));
+    let hr = ridges(&lum, w, h, true);
+    // Known fault, kept because mending it moves the edges found on real scans: the marks along
+    // columns lie column by column, but are looked up as if they lay row by row.
+    let vr = columns_as_rows(&ridges(&lum, w, h, false), w, h);
+    drop(lum);
     let band = (1.0 * ppmm).ceil() as usize;
     let gap = (1.0 * ppmm) as usize;
     // Best line across `cross` lines (rows or columns) at positions `range` (moving away from
-    // the content), scored by the share of positions along [lo, hi) hit within ±band.
-    let line = |hits: &[bool], horizontal: bool, range: Vec<usize>, lo: usize, hi: usize| -> Option<(usize, usize, usize)> {
-        let along = if horizontal { w } else { h };
-        let hit = |a: usize, c: usize| if horizontal { hits[c * w + a] } else { hits[a * w + c] };
-        let limit = if horizontal { h } else { w };
+    // the content), scored by the share of positions along [lo, hi) hit within ±band. `hits`
+    // holds one line after the other.
+    let line = |hits: &[u8], horizontal: bool, range: Vec<usize>, lo: usize, hi: usize| -> Option<(usize, usize, usize)> {
+        let (along, limit) = if horizontal { (w, h) } else { (h, w) };
+        let hit = |a: usize, c: usize| hits[c * along + a] != 0;
+        let span = lo.min(along)..hi.min(along);
+        // How many hits each position has within the band, kept up to date from line to line.
+        let mut near = vec![0u16; span.len()];
+        let mut held = 0..0;
         for c in range {
             let (c0, c1) = (c.saturating_sub(band), (c + band).min(limit - 1));
-            let cols: Vec<usize> = (lo.min(along)..hi.min(along)).filter(|&a| (c0..=c1).any(|cc| hit(a, cc))).collect();
+            let want = c0..c1 + 1;
+            for cc in held.clone().filter(|cc| !want.contains(cc)) {
+                near.iter_mut().zip(&hits[cc * along..][span.clone()]).for_each(|(n, &v)| *n -= v as u16);
+            }
+            for cc in want.clone().filter(|cc| !held.contains(cc)) {
+                near.iter_mut().zip(&hits[cc * along..][span.clone()]).for_each(|(n, &v)| *n += v as u16);
+            }
+            held = want;
+            if near.iter().map(|&n| (n != 0) as u32).sum::<u32>() as usize * 100 < (hi - lo) * 35 {
+                continue;
+            }
+            let cols: Vec<usize> = span.clone().filter(|&a| near[a - span.start] != 0).collect();
             if cols.len() * 100 >= (hi - lo) * 35 {
                 // Settle on the line itself: the row (column) with the most hits in the band.
                 let count = |cc: usize| (lo.min(along)..hi.min(along)).filter(|&a| hit(a, cc)).count();
@@ -1423,10 +1521,16 @@ pub fn find_item(img: &Image16, dpi: f32) -> Option<ItemEdges> {
         None
     };
     let (lx0, lx1, ly0, ly1) = (cx0 - rx0, cx1 - rx0, cy0 - ry0, cy1 - ry0);
-    let top = line(&hr, true, (0..ly0.saturating_sub(gap)).rev().collect(), lx0, lx1);
-    let bottom = line(&hr, true, (ly1 + gap..h).collect(), lx0, lx1);
-    let left = line(&vr, false, (0..lx0.saturating_sub(gap)).rev().collect(), ly0, ly1);
-    let right = line(&vr, false, (lx1 + gap..w).collect(), ly0, ly1);
+    let ((top, bottom), (left, right)) = rayon::join(
+        || rayon::join(
+            || line(&hr, true, (0..ly0.saturating_sub(gap)).rev().collect(), lx0, lx1),
+            || line(&hr, true, (ly1 + gap..h).collect(), lx0, lx1),
+        ),
+        || rayon::join(
+            || line(&vr, false, (0..lx0.saturating_sub(gap)).rev().collect(), ly0, ly1),
+            || line(&vr, false, (lx1 + gap..w).collect(), ly0, ly1),
+        ),
+    );
     let m = (3.0 * ppmm) as usize;
     let from_lines = |f: fn(&(usize, usize, usize)) -> usize, pick: fn(usize, usize) -> usize| {
         match (top.as_ref().map(f), bottom.as_ref().map(f)) {

@@ -11,7 +11,10 @@
 //!
 //! Pages with too little text to judge (photos, a few words) are left as they are.
 
+use rayon::prelude::*;
+
 use crate::Image16;
+use crate::planes::brightness;
 
 /// The quarter turns clockwise that make the page upright, and how sure the vote is (0..1).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -42,28 +45,19 @@ impl Grid {
         let f = ((dpi / 150.0).round() as usize).max(1);
         let (fw, fh) = (img.width as usize, img.height as usize);
         let (w, h) = (fw / f, fh / f);
-        let lum = |p: &[u16]| (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0;
-        let mut sample: Vec<f32> = img.data.chunks_exact(4).step_by(97).map(lum).collect();
-        let paper = if sample.is_empty() {
-            1.0
-        } else {
-            let k = sample.len() * 9 / 10;
-            *sample.select_nth_unstable_by(k, f32::total_cmp).1
-        };
-        let t = paper * 0.5;
+        let t = crate::document::paper_level(img) * 0.5;
         let mut ink = vec![false; w * h];
-        for y in 0..h {
-            for x in 0..w {
-                'cell: for yy in y * f..(y + 1) * f {
-                    for xx in x * f..(x + 1) * f {
-                        if lum(&img.data[(yy * fw + xx) * 4..]) < t {
-                            ink[y * w + x] = true;
-                            break 'cell;
-                        }
+        ink.par_chunks_mut(w.max(1)).enumerate().for_each_init(
+            || vec![0f32; fw],
+            |light, (y, out)| {
+                for yy in y * f..(y + 1) * f {
+                    brightness(&img.data[yy * fw * 4..][..fw * 4], light);
+                    for (on, px) in out.iter_mut().zip(light.chunks_exact(f)) {
+                        *on |= px.iter().fold(false, |on, &l| on | (l < t));
                     }
                 }
-            }
-        }
+            },
+        );
         Grid { w, h, ink }
     }
 
@@ -192,10 +186,9 @@ pub fn upright(img: &Image16, dpi: f32) -> Option<Upright> {
     }
     let g90 = g.turned();
     // Along the rows as scanned, and along the rows after a quarter turn clockwise.
-    let v0 = g.vote();
-    let v1 = g90.vote();
+    let judge = |g: &Grid| rayon::join(|| g.vote(), || g.line_structure());
+    let ((v0, ls0), (v1, ls1)) = rayon::join(|| judge(&g), || judge(&g90));
     let (m0, m1) = ((v0.above - v0.below).abs(), (v1.above - v1.below).abs());
-    let (ls0, ls1) = (g.line_structure(), g90.line_structure());
     // When one axis has clearly stronger horizontal text-line structure (rows separated by
     // white gaps), lock to that axis so all-caps/digit receipts are never rotated sideways.
     let (base, v, other) = if ls0 > ls1 * 1.25 {
