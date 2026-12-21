@@ -14,8 +14,8 @@ png = { workspace = true }
 flate2 = { version = "1", features = ["zlib-rs"] }
 zlib-rs = "0.6"
 fax = "0.2"
-jpeg-encoder = "0.6"
 
 [dev-dependencies]
 naga = { workspace = true }
+jpeg-encoder = "0.6"
 jpeg-decoder = { version = "0.3", default-features = false }

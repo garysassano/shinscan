@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rayon::prelude::*;
 
+use crate::jpeg::Jpeg;
 use crate::pack::{Packer, PngBlocks, Shape};
 use crate::{Image16, NativeImage, NativePixelLayout};
 
@@ -1126,54 +1127,6 @@ pub fn save_jpeg(path: &Path, width: u32, height: u32, rgb16: &[u16], dpi: Optio
     save_jpeg_mode(path, width, height, rgb16, dpi.map(|d| (d, d)), quality, false)
 }
 
-/// Direct streaming JPEG row adapter over `&[u16]` RGB16 samples (eliminates full-page 8-bit copy).
-struct Rgb16JpegRows<'a> {
-    rgb16: &'a [u16],
-    width: u16,
-    height: u16,
-    gray: bool,
-}
-
-impl jpeg_encoder::ImageBuffer for Rgb16JpegRows<'_> {
-    fn get_jpeg_color_type(&self) -> jpeg_encoder::JpegColorType {
-        if self.gray {
-            jpeg_encoder::JpegColorType::Luma
-        } else {
-            jpeg_encoder::JpegColorType::Ycbcr
-        }
-    }
-
-    fn width(&self) -> u16 {
-        self.width
-    }
-
-    fn height(&self) -> u16 {
-        self.height
-    }
-
-    fn fill_buffers(&self, y: u16, buffers: &mut [Vec<u8>; 4]) {
-        let w = self.width as usize;
-        let row = &self.rgb16[y as usize * w * 3..(y as usize + 1) * w * 3];
-        if self.gray {
-            let y_buf = &mut buffers[0];
-            for p in row.chunks_exact(3) {
-                y_buf.push(((p[0] as u32 + 128) / 257) as u8);
-            }
-        } else {
-            let [y_buf, cb_buf, cr_buf, _] = buffers;
-            for p in row.chunks_exact(3) {
-                let r = ((p[0] as u32 + 128) / 257) as u8;
-                let g = ((p[1] as u32 + 128) / 257) as u8;
-                let b = ((p[2] as u32 + 128) / 257) as u8;
-                let (yv, cb, cr) = jpeg_encoder::rgb_to_ycbcr(r, g, b);
-                y_buf.push(yv);
-                cb_buf.push(cb);
-                cr_buf.push(cr);
-            }
-        }
-    }
-}
-
 /// 8-bit RGB (4:4:4) or single-channel Luma JPEG with direct row input, optimized Huffman
 /// tables (identical decoded pixels to default tables), per-axis DPI and atomic staging.
 pub fn save_jpeg_mode(
@@ -1185,20 +1138,34 @@ pub fn save_jpeg_mode(
     quality: u8,
     gray: bool,
 ) -> Result<(), String> {
-    use jpeg_encoder::{Density, Encoder, SamplingFactor};
-    let (w, h) = (u16::try_from(width), u16::try_from(height));
-    let (Ok(w), Ok(h)) = (w, h) else { return Err(format!("{width} × {height} px is too large for JPEG (65,535 px a side)")) };
+    save_jpeg_streamed(path, width, height, dpi, quality, gray, |sink| sink(0, height as usize, rgb16))
+}
+
+/// Streams bands from `produce` into a JPEG.
+pub fn save_jpeg_streamed(
+    path: &Path,
+    width: u32,
+    height: u32,
+    dpi: Option<(f32, f32)>,
+    quality: u8,
+    gray: bool,
+    mut produce: impl FnMut(&mut dyn FnMut(usize, usize, &[u16]) -> Result<(), String>) -> Result<(), String>,
+) -> Result<(), String> {
+    let (Ok(w), Ok(h)) = (u16::try_from(width), u16::try_from(height)) else {
+        return Err(format!("{width} × {height} px is too large for JPEG (65,535 px a side)"));
+    };
+    if w == 0 || h == 0 {
+        return Err("invalid JPEG dimensions".into());
+    }
+    let dpi = dpi
+        .filter(|(x, y)| x.is_finite() && *x > 0.0 && y.is_finite() && *y > 0.0)
+        .map(|(x, y)| (x.round().clamp(1.0, 65535.0) as u16, y.round().clamp(1.0, 65535.0) as u16));
     write_atomic(path, |tmp| {
-        let mut enc = Encoder::new_file(tmp, quality.clamp(1, 100)).map_err(|e| format!("{}: {e}", path.display()))?;
-        enc.set_sampling_factor(SamplingFactor::R_4_4_4);
-        enc.set_optimized_huffman_tables(true);
-        if let Some((dx, dy)) = dpi.filter(|(x, y)| x.is_finite() && *x > 0.0 && y.is_finite() && *y > 0.0) {
-            let xd = dx.round().clamp(1.0, 65535.0) as u16;
-            let yd = dy.round().clamp(1.0, 65535.0) as u16;
-            enc.set_density(Density::Inch { x: xd, y: yd });
-        }
-        enc.encode_image(Rgb16JpegRows { rgb16, width: w, height: h, gray })
-            .map_err(|e| format!("{}: {e}", path.display()))
+        let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+        let mut jpeg = Jpeg::new(w, h, gray, dpi, quality);
+        produce(&mut |_y0, _y1, band| jpeg.rows(band))?;
+        let mut file = File::create(tmp).map_err(fail)?;
+        jpeg.finish(&mut file).map_err(fail)
     })
 }
 

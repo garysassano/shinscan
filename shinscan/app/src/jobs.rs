@@ -1691,13 +1691,22 @@ pub(crate) fn write_export_protected(
                     }
                 },
                 ExportFormat::Jpeg => match opts.encoding {
-                    ExportEncoding::MatchPage | ExportEncoding::Rgb8 => {
-                        let (dw, dh, rgb16, _, _) = prepare_export_page_materialized(base, p, opts, cancel)?;
-                        shinscan_image::save_jpeg_mode(file, dw, dh, &rgb16, dpi, opts.jpeg_quality, false)?;
-                    }
-                    ExportEncoding::Gray8 => {
-                        let (dw, dh, rgb16, _, _) = prepare_export_page_materialized(base, p, opts, cancel)?;
-                        shinscan_image::save_jpeg_mode(file, dw, dh, &rgb16, dpi, opts.jpeg_quality, true)?;
+                    ExportEncoding::MatchPage | ExportEncoding::Rgb8 | ExportEncoding::Gray8 => {
+                        let gray = opts.encoding == ExportEncoding::Gray8;
+                        shinscan_image::save_jpeg_streamed(file, dst_w, dst_h, dpi, opts.jpeg_quality, gray, |sink| {
+                            shinscan_image::stream_export_rgb16_bands(
+                                base,
+                                p.crop,
+                                &p.tone,
+                                dst_w,
+                                dst_h,
+                                shinscan_image::ResampleMethod::Lanczos3AntiRing,
+                                &p.redactions,
+                                gray,
+                                cancel,
+                                sink,
+                            )
+                        })?;
                     }
                     ExportEncoding::Rgb16 | ExportEncoding::Gray16 | ExportEncoding::Bw1 => {
                         return Err("JPEG supports only 8-bit RGB or Gray".into());

@@ -16,6 +16,7 @@ mod tiff_rows;
 mod wide;
 mod marks;
 mod io;
+mod jpeg;
 pub mod meta;
 pub mod native;
 pub mod orient;
@@ -31,7 +32,7 @@ pub use develop::{
 pub use io::{
     JPEG_QUALITY, MasterFormat, PdfColorSpace, PdfPage, PdfSheet, PdfStreamWriter, crc32_bytes,
     crc32_file, inspect_master_native, inspect_master_rgba16, load_master_native, save_jpeg,
-    save_jpeg_mode, save_original_native, save_original_rgba16, save_original_verified, save_pdf, save_pdf_pages,
+    save_jpeg_mode, save_jpeg_streamed, save_original_native, save_original_rgba16, save_original_verified, save_pdf, save_pdf_pages,
     save_pdf_pages_with_info, save_png1_bw_dpi, save_png8, save_png8_axes_dpi, save_png8_dpi,
     save_png8_streamed, save_png16_axes_dpi, save_png16_dpi,
     save_png16_streamed, save_tiff16, save_tiff16_axes_dpi, save_tiff16_dpi,
