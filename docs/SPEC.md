@@ -34,13 +34,15 @@ All app state lives in `shinscan/app/src/page_state.rs`, `doc.rs`, and `main.rs`
 - **Control registry:** Check [CONTROLS.md](CONTROLS.md) before adding or moving any UI control. Never duplicate a control with separate handler logic.
 
 ## 4. UI & Rune Strategy (Zero-Fork Policy)
+- **Fixed frame:** switching between the three inspector styles (`List`, `Tabs`, `Icon bar`) never moves the canvas or panels vertically. All three take the top bar height from `layouts::HEADER_H`, and preflight compares them. The scanner controls are always in the top bar; there is no sidebar option.
 - Use **stock upstream `rune` + `rune-kit` (`Kit::from_palette`, `Switch`, `Slider`, `Button`, `Select`, `Dialog`, `Popover`)**. Do not reimplement widgets from scratch or maintain custom `rune-kit` fork patches.
+- **Desktop integration (`desktop.rs`):** `desktop::sync` follows `State.busy` once per poll: scanning and exporting keep the display on and show a busy bar on the taskbar button, waiting for paper shows it as paused, and finishing flashes the button when another window is in front. On a low-memory warning from Windows, pages that can be reloaded from disk are dropped down to half the CPU budget. A copied page goes through the export pipeline (crop, tone, cleanup, redactions) and is reduced to 11 megapixels only when larger.
 - **Weekly Rune upgrade workflow:**
   ```powershell
   cd third_party/rune
   git fetch --depth 1 origin dev
   git checkout -B shinscan FETCH_HEAD
-  # Check third_party/rune/Cargo.toml for any [patch.crates-io] overrides to sync into shinscan/Cargo.toml (none as of f10c0374c)
+  # Check third_party/rune/Cargo.toml for any [patch.crates-io] overrides to sync into shinscan/Cargo.toml (none as of ebcbdc9dd)
   cd ../../shinscan
   cargo test --release -j 6 -p shinscan -p shinscan-image -- --test-threads=3
   ```

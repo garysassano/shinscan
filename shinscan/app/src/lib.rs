@@ -13,6 +13,7 @@
 //! show (used by `tools/ui-test.ps1`).
 
 mod capture;
+mod desktop;
 mod doc;
 mod export_ui;
 mod gpu;
@@ -181,6 +182,12 @@ struct SaveWorkers {
 
 pub struct State {
     workers: SaveWorkers,
+    /// What the taskbar button shows now (follows `busy`, see `desktop::sync`).
+    pub(crate) desktop_shown: rune::TaskbarProgress,
+    /// Number of the newest page copy; older ones are dropped.
+    pub(crate) copy_seq: u64,
+    /// A finished page copy (page number, picture) waiting for the clipboard.
+    pub(crate) copy_ready: Option<(usize, rune::ClipboardImage)>,
     /// Scanner capture and output preferences only. Never holds per-page edits.
     panel: SettingsPanel,
     /// The document: pages in order, optional preview, and stable-ID selection.
@@ -205,11 +212,9 @@ pub struct State {
     pub(crate) pending_crop_edit: Option<(u64, shinscan_image::CropRect)>,
     /// Right inspector navigation style: Accordion (Unified), Tabs (Workbench), or Rail (Studio Rail).
     pub(crate) inspector_style: layouts::InspectorStyle,
-    /// Where scanner/capture controls live: Top bar or Left dock.
-    pub(crate) capture_place: layouts::CapturePlacement,
     /// Accordion inspector: open/closed state of each section.
     pub(crate) accordion: [bool; 5],
-    /// Collapsible Capture drawer open state (Left dock & Accordion footer).
+    /// Whether the List inspector's Scanner & capture section is open.
     pub(crate) capture_open: bool,
     /// Clean up tab: whether the collapsible Advanced filters & switches section is expanded.
     pub(crate) clean_advanced: bool,
@@ -324,6 +329,9 @@ pub struct State {
 fn initial_state() -> State {
     State {
         workers: SaveWorkers::default(),
+        desktop_shown: rune::TaskbarProgress::None,
+        copy_seq: 0,
+        copy_ready: None,
         panel: SettingsPanel::new(options::schema()),
         pages: Vec::new(),
         preview: None,
@@ -338,7 +346,6 @@ fn initial_state() -> State {
         show_detected: true,
         pending_crop_edit: None,
         inspector_style: layouts::InspectorStyle::from_env(),
-        capture_place: layouts::CapturePlacement::from_env(),
         accordion: [true, false, false, false, false],
         capture_open: true,
         clean_advanced: false,
@@ -998,13 +1005,18 @@ fn handle(s: &mut State, e: Event) {
                     prefs::opened(s, &identity);
                     s.panel.take_changes();
                     s.status = format!("{} ready.", device(s).map(Device::name).unwrap_or_default());
-                    // Test hook: scan the whole feeder, then export (SHINSCAN_AUTO_EXPORT).
-                    if std::env::var("SHINSCAN_AUTO").as_deref() == Ok("feeder") && !s.auto_started {
+                    // Test hook: scan the glass or the whole feeder, then export (SHINSCAN_AUTO_EXPORT).
+                    let auto = match std::env::var("SHINSCAN_AUTO").as_deref() {
+                        Ok("feeder") => Some((Source::Adf, "feeder-test.pdf")),
+                        Ok("flatbed") => Some((Source::Flatbed, "flatbed-test.pdf")),
+                        _ => None,
+                    };
+                    if let Some((source, name)) = auto.filter(|_| !s.auto_started) {
                         s.auto_started = true;
-                        s.panel.set_choice_label(options::SOURCE, Source::Adf.label());
+                        s.panel.set_choice_label(options::SOURCE, source.label());
                         options::apply_source(&mut s.panel, s.caps.as_ref().unwrap());
                         s.panel.take_changes();
-                        s.auto_export = Some(std::env::var_os("SHINSCAN_AUTO_EXPORT").map(PathBuf::from).unwrap_or_else(|| save_plan(s).folder.join("feeder-test.pdf")));
+                        s.auto_export = Some(std::env::var_os("SHINSCAN_AUTO_EXPORT").map(PathBuf::from).unwrap_or_else(|| save_plan(s).folder.join(name)));
                         start_scan(s, false);
                     }
                     watch_feeder(s);
@@ -1412,6 +1424,11 @@ fn handle(s: &mut State, e: Event) {
             }
             Err(e) => s.status = e,
         },
+        Event::PageCopied { number, seq, result } if seq == s.copy_seq => match result {
+            Ok(image) => s.copy_ready = Some((number, image)),
+            Err(e) => s.status = format!("Couldn't copy page {number}: {e}"),
+        },
+        Event::PageCopied { .. } => {}
         Event::Saved(result) => {
             s.workers.export.take();
             if let Err(e) = &result {
@@ -1495,6 +1512,8 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         handle(s, e);
         changed = true;
     }
+    desktop::sync(s, tx);
+    desktop::deliver_copy(s, tx);
     if s.workers.closing && !saves_pending(s) {
         s.workers.closing = false;
         tx.request_quit();
@@ -1552,7 +1571,33 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     prefs::track(s);
     #[cfg(feature = "dev-tools")]
     page_state::record(s);
+    #[cfg(feature = "dev-tools")]
+    log_startup(t, tx);
     changed || !changes.is_empty()
+}
+
+/// Test hook (SHINSCAN_STARTUP_LOG): appends Rune's startup marks, in ms since the first
+/// one, once the window has been up for two seconds.
+#[cfg(feature = "dev-tools")]
+fn log_startup(t: f64, tx: &mut Tx) {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    use std::sync::atomic::Ordering::Relaxed;
+    if DONE.load(Relaxed) {
+        return;
+    }
+    let Some(path) = std::env::var_os("SHINSCAN_STARTUP_LOG") else { return DONE.store(true, Relaxed) };
+    if t < 2.0 {
+        return tx.wake_at(2.0);
+    }
+    DONE.store(true, Relaxed);
+    let marks = rune::marks::marks();
+    let Some(first) = marks.iter().map(|m| m.1).min() else { return };
+    let row: serde_json::Map<String, serde_json::Value> =
+        marks.iter().map(|(n, at)| ((*n).to_owned(), serde_json::json!((*at - first).as_secs_f64() * 1e3))).collect();
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{}", serde_json::Value::Object(row));
+    }
 }
 
 /// Headless access to the real app state, jobs, binder, and GPU estimators for
@@ -1825,6 +1870,8 @@ pub fn run() {
     ui::set_icon();
     let mut app = App::new(AppSpec { poll: Some(poll), ..AppSpec::new("ShinScan", (1500.0, 950.0), init, ui::view) })
         .on_key_capture(ui::keys)
+        .on_ready(desktop::window_ready)
+        .on_memory_warning(desktop::memory_warning)
         .color_scheme(scheme)
         .on_quit_request(|s, _| request_close(s))
         .on_quit(|s: &mut State, _: &mut Tx| {

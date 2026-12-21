@@ -264,8 +264,6 @@ pub struct Saved {
     pub text_size: Option<f32>,
     /// Inspector navigation style ("accordion", "tabs", or "rail").
     pub inspector_style: String,
-    /// Capture controls placement ("top" or "dock").
-    pub capture_place: String,
     /// Show red PDF image-bounds outline across all pages (`None` defaults to `true`).
     pub show_bounds: Option<bool>,
     /// Show detected document boundary on uncropped flatbed scans (`None` defaults to `true`).
@@ -436,7 +434,6 @@ pub fn snapshot(s: &State) -> Saved {
         window: s.window_frame,
         text_size: (s.text_size != 1.0).then_some(s.text_size),
         inspector_style: s.inspector_style.key().into(),
-        capture_place: s.capture_place.key().into(),
         show_bounds: Some(s.show_bounds),
         show_detected: Some(s.show_detected),
         capture_open: Some(s.capture_open),
@@ -468,9 +465,6 @@ pub fn apply_start(s: &mut State, saved: &Saved) {
     }
     if crate::layouts::InspectorStyle::from_env_override().is_none() && !saved.inspector_style.is_empty() {
         s.inspector_style = crate::layouts::InspectorStyle::from_name(&saved.inspector_style);
-    }
-    if crate::layouts::CapturePlacement::from_env_override().is_none() && !saved.capture_place.is_empty() {
-        s.capture_place = crate::layouts::CapturePlacement::from_name(&saved.capture_place);
     }
     if let Some(b) = saved.show_bounds {
         s.show_bounds = b;
@@ -664,7 +658,7 @@ mod tests {
         let back: Saved = Prefs::at(&file).get(KEY).unwrap();
         assert_eq!(back.appearance, "light");
         assert!(back.settings.is_empty() && back.recipe_w.is_none());
-        assert!(back.show_bounds.is_none() && back.inspector_style.is_empty() && back.capture_place.is_empty() && back.default_recipe.is_none());
+        assert!(back.show_bounds.is_none() && back.inspector_style.is_empty() && back.default_recipe.is_none());
         assert!(back.export_format.is_empty() && back.export_dpi.is_empty() && back.export_encoding.is_empty());
         let mut s = crate::initial_state();
         apply_start(&mut s, &back);
@@ -672,6 +666,13 @@ mod tests {
         assert_eq!(s.export_opts.dpi, shinscan_image::ExportDpi::Original);
         assert_eq!(s.export_opts.encoding, shinscan_image::ExportEncoding::MatchPage);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_saved_scanner_sidebar_is_ignored_and_the_tools_panel_kept() {
+        let back: Saved = serde_json::from_str(r#"{"appearance":"light","inspector_style":"rail","capture_place":"dock"}"#).unwrap();
+        assert_eq!(back.appearance, "light");
+        assert_eq!(crate::layouts::InspectorStyle::from_name(&back.inspector_style), crate::layouts::InspectorStyle::Rail);
     }
 
     #[test]
@@ -723,7 +724,6 @@ mod tests {
         let def = DefaultRecipe::from_page(&opts, &tone);
         let saved = Saved {
             inspector_style: "tabs".into(),
-            capture_place: "dock".into(),
             show_bounds: Some(false),
             show_detected: Some(true),
             capture_open: Some(false),
@@ -735,7 +735,6 @@ mod tests {
         let back: Saved = Prefs::at(&file).get(KEY).unwrap();
         assert_eq!(back, saved);
         assert_eq!(crate::layouts::InspectorStyle::from_name(&back.inspector_style), crate::layouts::InspectorStyle::Tabs);
-        assert_eq!(crate::layouts::CapturePlacement::from_name(&back.capture_place), crate::layouts::CapturePlacement::LeftDock);
         let rec = back.default_recipe.unwrap();
         let restored = rec.to_page_options().unwrap();
         assert!(restored.crop && restored.straighten && restored.clean && restored.color == shinscan_image::OutputColor::Gray);

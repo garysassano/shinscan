@@ -9,13 +9,14 @@
     2. Full Rust unit + pipeline tests (paired do-no-harm filter tests, tilted receipt detection
        & upright orientation, staple removal, prefs round-trip, state invariants).
     3. Page-state isolation suite (ui-page-state.ps1 across all 6 workspaces & 2 pages).
-    4. All 6 unified shell combinations (Accordion / Tabs / Rail x Top bar / Left dock):
+    4. All 3 inspector styles (Accordion / Tabs / Rail):
        - Zoomed A3 Embed + Red PDF Bounds + diagonal pan: mathematically asserts from --tree JSON
          that embed-sheet and pdf-bounds-overlay NEVER paint outside canvas-slot.
-       - Asserts left-dock and recipe-panel never overlap canvas-stage.
+       - Asserts recipe-panel never overlaps canvas-stage.
+       - Asserts the top bar height and canvas top are identical in all three styles.
        - Asserts tool-bounds lives on the canvas toolbar and remains visible on Clean up.
        - Asserts concise status bar (<= 75 chars) and Clean up Advanced collapsed by default.
-    5. Startup loading silhouette checks (SHINSCAN_DEMO=loading in TopBar and LeftDock).
+    5. Startup loading silhouette checks (SHINSCAN_DEMO=loading).
     6. Narrow-window (900x600) Split-compare & minimum-window (720x500) sanity checks.
     7. ExportDialog end-to-end flow (scope toggle, format/DPI/encoding matrix, disabled states,
        Escape cleanup, real file export) and Light-theme visual check.
@@ -78,7 +79,7 @@ Write-Host '=== 3. Per-Page State Isolation Suite ==='
 & pwsh -File (Join-Path $PSScriptRoot 'ui-page-state.ps1')
 Check ($LASTEXITCODE -eq 0) 'ui-page-state.ps1 passed'
 
-Write-Host '=== 4. Unified Shell Matrix (3 Inspector Styles x 2 Capture Placements) ==='
+Write-Host '=== 4. Inspector Style Matrix ==='
 New-Item -ItemType Directory -Force $Out | Out-Null
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("shinscan-preflight-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Force (Join-Path $tmp 'prefs'), (Join-Path $tmp 'folder') | Out-Null
@@ -109,17 +110,10 @@ function Check-TreeWarnings($tree, [string]$label) {
   }
 }
 
-$matrix = @(
-  @{ Name = 'accordion-top';  Inspector = 'accordion'; Capture = 'top'  },
-  @{ Name = 'accordion-dock'; Inspector = 'accordion'; Capture = 'dock' },
-  @{ Name = 'tabs-top';       Inspector = 'tabs';      Capture = 'top'  },
-  @{ Name = 'tabs-dock';      Inspector = 'tabs';      Capture = 'dock' },
-  @{ Name = 'rail-top';       Inspector = 'rail';      Capture = 'top'  },
-  @{ Name = 'rail-dock';      Inspector = 'rail';      Capture = 'dock' }
-)
+$matrix = @('accordion', 'tabs', 'rail')
 
-foreach ($m in $matrix) {
-  $tag = $m.Name
+$headerRects = [ordered]@{}
+foreach ($tag in $matrix) {
   Write-Host "Mode: $tag"
   $events = @(
     @{ t = 0.25; type = 'click'; key = 'ws-layout'; wait_s = 3 },
@@ -145,13 +139,12 @@ foreach ($m in $matrix) {
   $env:SHINSCAN_DEMO = 'glass'
   $env:SHINSCAN_FOLDER = Join-Path $tmp 'folder'
   $env:RUNE_PREFS_DIR = Join-Path $tmp 'prefs'
-  $env:SHINSCAN_INSPECTOR = $m.Inspector
-  $env:SHINSCAN_CAPTURE = $m.Capture
+  $env:SHINSCAN_INSPECTOR = $tag
   $env:SHINSCAN_REDUCED_MOTION = '1'
   # Changing paper size queues a worker render. Give it wall time before testing sheet geometry.
   $log = & $Exe --script $script --realtime --at 2.7 --snap $png --tree $treeBase --tree-at 2.7,3.5 --size 1366x768 --scale 1 --theme dark --text-scale 1 2>&1 | ForEach-Object { $_ }
   $code = $LASTEXITCODE
-  Remove-Item Env:SHINSCAN_DEMO, Env:SHINSCAN_FOLDER, Env:RUNE_PREFS_DIR, Env:SHINSCAN_INSPECTOR, Env:SHINSCAN_CAPTURE, Env:SHINSCAN_REDUCED_MOTION -ErrorAction SilentlyContinue
+  Remove-Item Env:SHINSCAN_DEMO, Env:SHINSCAN_FOLDER, Env:RUNE_PREFS_DIR, Env:SHINSCAN_INSPECTOR, Env:SHINSCAN_REDUCED_MOTION -ErrorAction SilentlyContinue
 
   Check ($code -eq 0) "[$tag] stress replay exited cleanly (exit $code)"
   if ($code -ne 0) {
@@ -167,6 +160,8 @@ foreach ($m in $matrix) {
 
   $slot = (Find-Key $tZoom 'canvas-slot') | Select-Object -First 1
   $stage = (Find-Key $tZoom 'canvas-stage') | Select-Object -First 1
+  $header = (Find-Key $tZoom 'top-header') | Select-Object -First 1
+  $headerRects[$tag] = if ($header -and $stage) { "bar $([math]::Round($header.rect[3], 1)), canvas top $([math]::Round($stage.rect[1], 1))" } else { 'missing' }
   Check ($null -ne $slot -and $slot.rect[2] -ge 260 -and $slot.rect[3] -ge 220) "[$tag] canvas-slot stays usable ($(if ($slot) { "$([math]::Round($slot.rect[2]))x$([math]::Round($slot.rect[3]))" } else { 'missing' }))"
 
   $embedSheet = (Find-Key $tZoom 'embed-sheet') | Select-Object -First 1
@@ -181,10 +176,6 @@ foreach ($m in $matrix) {
   }
 
   if ($null -ne $stage) {
-    $leftDock = (Find-Key $tZoom 'left-dock') | Select-Object -First 1
-    if ($null -ne $leftDock) {
-      Check (Rect-Disjoint $leftDock.rect $stage.rect 2.0) "[$tag] left-dock does not overlap canvas-stage"
-    }
     $recipe = (Find-Key $tZoom 'recipe-panel') | Select-Object -First 1
     if ($null -ne $recipe) {
       Check (Rect-Disjoint $recipe.rect $stage.rect 2.0) "[$tag] recipe-panel does not overlap canvas-stage"
@@ -206,26 +197,27 @@ foreach ($m in $matrix) {
   Check ($null -ne $boundsOnClean) "[$tag] pdf-bounds-overlay remains visible on Clean up tab"
 }
 
+# Switching the tools panel in Settings must not move the canvas or the panels.
+$distinct = @($headerRects.Values | Select-Object -Unique)
+Check ($headerRects.Count -eq $matrix.Count -and $distinct.Count -eq 1 -and $distinct[0] -ne 'missing') "top bar height and canvas top are identical in all layouts ($($distinct -join ' | '))"
+
 Write-Host '=== 5. Startup Loading Silhouette Checks ==='
-foreach ($cap in 'top', 'dock') {
-  $env:SHINSCAN_DEMO = 'loading'
-  $env:SHINSCAN_FOLDER = Join-Path $tmp 'folder'
-  $env:RUNE_PREFS_DIR = Join-Path $tmp 'prefs'
-  $env:SHINSCAN_INSPECTOR = 'accordion'
-  $env:SHINSCAN_CAPTURE = $cap
-  $loadTree = Join-Path $tmp "loading-$cap.tree.json"
-  $loadPng = Join-Path $Out "stress-startup-$cap.png"
-  $log = & $Exe --at 0.4 --snap $loadPng --tree $loadTree --size 1366x768 --scale 1 --theme dark --text-scale 1 2>&1 | ForEach-Object { $_ }
-  $code = $LASTEXITCODE
-  Remove-Item Env:SHINSCAN_DEMO, Env:SHINSCAN_FOLDER, Env:RUNE_PREFS_DIR, Env:SHINSCAN_INSPECTOR, Env:SHINSCAN_CAPTURE -ErrorAction SilentlyContinue
-  Check ($code -eq 0) "[startup-$cap] rendered cleanly (exit $code)"
-  if ($code -eq 0) {
-    $lt = Get-Content -Raw $loadTree | ConvertFrom-Json -Depth 200
-    Check-TreeWarnings $lt "startup-$cap"
-    Check ($null -ne ((Find-Key $lt 'loading-silhouette') | Select-Object -First 1)) "[startup-$cap] canvas loading silhouette shown"
-    Check ($null -ne ((Find-Key $lt 'scanner-loading') | Select-Object -First 1)) "[startup-$cap] scanner connecting pill shown"
-    Check ($null -ne ((Find-Key $lt 'capture-skeleton') | Select-Object -First 1)) "[startup-$cap] capture control skeletons shown"
-  }
+$env:SHINSCAN_DEMO = 'loading'
+$env:SHINSCAN_FOLDER = Join-Path $tmp 'folder'
+$env:RUNE_PREFS_DIR = Join-Path $tmp 'prefs'
+$env:SHINSCAN_INSPECTOR = 'accordion'
+$loadTree = Join-Path $tmp "loading.tree.json"
+$loadPng = Join-Path $Out "stress-startup.png"
+$log = & $Exe --at 0.4 --snap $loadPng --tree $loadTree --size 1366x768 --scale 1 --theme dark --text-scale 1 2>&1 | ForEach-Object { $_ }
+$code = $LASTEXITCODE
+Remove-Item Env:SHINSCAN_DEMO, Env:SHINSCAN_FOLDER, Env:RUNE_PREFS_DIR, Env:SHINSCAN_INSPECTOR -ErrorAction SilentlyContinue
+Check ($code -eq 0) "[startup] rendered cleanly (exit $code)"
+if ($code -eq 0) {
+  $lt = Get-Content -Raw $loadTree | ConvertFrom-Json -Depth 200
+  Check-TreeWarnings $lt "startup"
+  Check ($null -ne ((Find-Key $lt 'loading-silhouette') | Select-Object -First 1)) "[startup] canvas loading silhouette shown"
+  Check ($null -ne ((Find-Key $lt 'scanner-loading') | Select-Object -First 1)) "[startup] scanner connecting pill shown"
+  Check ($null -ne ((Find-Key $lt 'capture-skeleton') | Select-Object -First 1)) "[startup] capture control skeletons shown"
 }
 
 Write-Host '=== 6. Narrow (900x600) Split-Compare & Minimum (720x500) Window Checks ==='
@@ -242,13 +234,12 @@ $env:SHINSCAN_DEMO = 'glass'
 $env:SHINSCAN_FOLDER = Join-Path $tmp 'folder'
 $env:RUNE_PREFS_DIR = Join-Path $tmp 'prefs'
 $env:SHINSCAN_INSPECTOR = 'tabs'
-$env:SHINSCAN_CAPTURE = 'dock'
 $env:SHINSCAN_REDUCED_MOTION = '1'
 $splitTree = Join-Path $tmp 'narrow-split.tree.json'
 $splitPng = Join-Path $Out 'stress-narrow-split.png'
 $log = & $Exe --script $splitScript --at 1.6 --snap $splitPng --tree $splitTree --size 900x600 --scale 1 --theme dark --text-scale 1 2>&1 | ForEach-Object { $_ }
 $code = $LASTEXITCODE
-Remove-Item Env:SHINSCAN_DEMO, Env:SHINSCAN_FOLDER, Env:RUNE_PREFS_DIR, Env:SHINSCAN_INSPECTOR, Env:SHINSCAN_CAPTURE, Env:SHINSCAN_REDUCED_MOTION -ErrorAction SilentlyContinue
+Remove-Item Env:SHINSCAN_DEMO, Env:SHINSCAN_FOLDER, Env:RUNE_PREFS_DIR, Env:SHINSCAN_INSPECTOR, Env:SHINSCAN_REDUCED_MOTION -ErrorAction SilentlyContinue
 Check ($code -eq 0) "[narrow-split] ran cleanly (exit $code)"
 if ($code -eq 0) {
   $st = Get-Content -Raw $splitTree | ConvertFrom-Json -Depth 200
@@ -263,12 +254,11 @@ $env:SHINSCAN_DEMO = 'glass'
 $env:SHINSCAN_FOLDER = Join-Path $tmp 'folder'
 $env:RUNE_PREFS_DIR = Join-Path $tmp 'prefs'
 $env:SHINSCAN_INSPECTOR = 'accordion'
-$env:SHINSCAN_CAPTURE = 'top'
 $minTree = Join-Path $tmp 'min-win.tree.json'
 $minPng = Join-Path $Out 'stress-min-720x500.png'
 $log = & $Exe --at 0.5 --snap $minPng --tree $minTree --size 720x500 --scale 1 --theme dark --text-scale 1 2>&1 | ForEach-Object { $_ }
 $code = $LASTEXITCODE
-Remove-Item Env:SHINSCAN_DEMO, Env:SHINSCAN_FOLDER, Env:RUNE_PREFS_DIR, Env:SHINSCAN_INSPECTOR, Env:SHINSCAN_CAPTURE -ErrorAction SilentlyContinue
+Remove-Item Env:SHINSCAN_DEMO, Env:SHINSCAN_FOLDER, Env:RUNE_PREFS_DIR, Env:SHINSCAN_INSPECTOR -ErrorAction SilentlyContinue
 Check ($code -eq 0) "[min-720x500] ran cleanly (exit $code)"
 if ($code -eq 0) {
   $mt = Get-Content -Raw $minTree | ConvertFrom-Json -Depth 200
@@ -310,12 +300,11 @@ $env:SHINSCAN_DEMO = 'glass'
 $env:SHINSCAN_FOLDER = Join-Path $tmp 'folder'
 $env:RUNE_PREFS_DIR = Join-Path $tmp 'prefs-export'
 $env:SHINSCAN_INSPECTOR = 'tabs'
-$env:SHINSCAN_CAPTURE = 'top'
 $env:SHINSCAN_REDUCED_MOTION = '1'
 $env:SHINSCAN_EXPORT_DEST = $exportOut
 $log = & $Exe --script $exportScript --realtime --at 2.95 --snap $exportPng --tree $exportTree --tree-at 1.2,1.95,2.95,3.5,5.5 --size 1366x768 --scale 1 --theme dark --text-scale 1 2>&1 | ForEach-Object { $_ }
 $code = $LASTEXITCODE
-Remove-Item Env:SHINSCAN_DEMO, Env:SHINSCAN_DPI, Env:SHINSCAN_FOLDER, Env:RUNE_PREFS_DIR, Env:SHINSCAN_INSPECTOR, Env:SHINSCAN_CAPTURE, Env:SHINSCAN_REDUCED_MOTION, Env:SHINSCAN_EXPORT_DEST -ErrorAction SilentlyContinue
+Remove-Item Env:SHINSCAN_DEMO, Env:SHINSCAN_DPI, Env:SHINSCAN_FOLDER, Env:RUNE_PREFS_DIR, Env:SHINSCAN_INSPECTOR, Env:SHINSCAN_REDUCED_MOTION, Env:SHINSCAN_EXPORT_DEST -ErrorAction SilentlyContinue
 Check ($code -eq 0) "[export-dialog] replay exited cleanly (exit $code)"
 if ($code -ne 0) {
   $log | Select-Object -Last 10 | ForEach-Object { Write-Host "       $_" }
@@ -392,7 +381,6 @@ $env:SHINSCAN_DEMO = $fixture
 $env:SHINSCAN_FOLDER = Join-Path $tmp 'folder'
 $env:RUNE_PREFS_DIR = Join-Path $tmp 'prefs-downsample'
 $env:SHINSCAN_INSPECTOR = 'tabs'
-$env:SHINSCAN_CAPTURE = 'top'
 $env:SHINSCAN_REDUCED_MOTION = '1'
 $env:SHINSCAN_EXPORT_DEST = $downsampled
 try {
@@ -400,7 +388,7 @@ try {
   Check ($LASTEXITCODE -eq 0) '[export-dialog] 600 to 300 dpi replay exited cleanly'
   Test-GrayExport $downsampled 300 200 300
 } finally {
-  Remove-Item Env:SHINSCAN_DEMO, Env:SHINSCAN_FOLDER, Env:RUNE_PREFS_DIR, Env:SHINSCAN_INSPECTOR, Env:SHINSCAN_CAPTURE, Env:SHINSCAN_REDUCED_MOTION, Env:SHINSCAN_EXPORT_DEST -ErrorAction SilentlyContinue
+  Remove-Item Env:SHINSCAN_DEMO, Env:SHINSCAN_FOLDER, Env:RUNE_PREFS_DIR, Env:SHINSCAN_INSPECTOR, Env:SHINSCAN_REDUCED_MOTION, Env:SHINSCAN_EXPORT_DEST -ErrorAction SilentlyContinue
 }
 
 # Light theme visual & warning check
@@ -410,10 +398,9 @@ $env:SHINSCAN_DEMO = 'glass'
 $env:SHINSCAN_FOLDER = Join-Path $tmp 'folder'
 $env:RUNE_PREFS_DIR = Join-Path $tmp 'prefs-light'
 $env:SHINSCAN_INSPECTOR = 'accordion'
-$env:SHINSCAN_CAPTURE = 'dock'
 $log = & $Exe --at 0.5 --snap $lightPng --tree $lightTree --size 1366x768 --scale 1 --theme light --text-scale 1 2>&1 | ForEach-Object { $_ }
 $code = $LASTEXITCODE
-Remove-Item Env:SHINSCAN_DEMO, Env:SHINSCAN_FOLDER, Env:RUNE_PREFS_DIR, Env:SHINSCAN_INSPECTOR, Env:SHINSCAN_CAPTURE -ErrorAction SilentlyContinue
+Remove-Item Env:SHINSCAN_DEMO, Env:SHINSCAN_FOLDER, Env:RUNE_PREFS_DIR, Env:SHINSCAN_INSPECTOR -ErrorAction SilentlyContinue
 Check ($code -eq 0) "[light-theme] ran cleanly (exit $code)"
 if ($code -eq 0) {
   $lt = Get-Content -Raw $lightTree | ConvertFrom-Json -Depth 200

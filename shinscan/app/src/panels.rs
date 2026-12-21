@@ -137,6 +137,10 @@ pub fn pages_panel(s: &State, k: &Kit, width: f32, height: f32) -> El {
         let mut t = tile(k, limits, p.thumb.as_ref().map(|t| &t.1), aspect(p), selected, caption, format!("Page {}", i + 1))
             .key(format!("page-{}", p.id))
             .on_press(move |s: &mut State| doc::select(s, i))
+            .on_secondary_press({
+                let id = p.id;
+                move |s: &mut State, at, tx: &mut Tx| crate::desktop::open_page_menu(s, id, at, tx)
+            })
             .on_drag(move |s: &mut State, d: &mut rune::Drag, _: &mut Tx| drag_page(s, i, limits, d));
         if let Some(g) = s.page_drag {
             let shift = if i == g.from {
@@ -196,6 +200,7 @@ pub fn pages_panel(s: &State, k: &Kit, width: f32, height: f32) -> El {
         .on_key(|s: &mut State, e: &KeyEvent, _: &mut Tx| {
             match e.key {
                 Key::Delete | Key::Backspace => doc::delete_selected(s),
+                Key::Command('c') => crate::desktop::copy_page(s),
                 Key::Up | Key::Left if e.mods.alt => doc::move_selected(s, -1),
                 Key::Down | Key::Right if e.mods.alt => doc::move_selected(s, 1),
                 Key::Up | Key::Left => step_page(s, -1),

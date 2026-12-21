@@ -1028,6 +1028,7 @@ dependencies = [
  "rune-a11y",
  "rune-codecs",
  "rune-core",
+ "rune-cpu-boot",
  "rune-dbus",
  "rune-devtools",
  "rune-edit",
@@ -1069,6 +1070,7 @@ dependencies = [
  "rune-core",
  "rune-dbus",
  "rune-objc",
+ "rune-text-types",
  "rune-win32",
 ]
 
@@ -1096,6 +1098,18 @@ dependencies = [
  "rune-win32",
  "wasm-bindgen",
  "web-sys",
+]
+
+[[package]]
+name = "rune-cpu-boot"
+version = "0.0.1"
+dependencies = [
+ "bytemuck",
+ "procwatch",
+ "rune-core",
+ "rune-image",
+ "rune-paint",
+ "rune-text",
 ]
 
 [[package]]
@@ -1213,6 +1227,7 @@ dependencies = [
  "rune-a11y",
  "rune-codecs",
  "rune-core",
+ "rune-cpu-boot",
  "rune-dbus",
  "rune-el",
  "rune-gpu",

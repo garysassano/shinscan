@@ -28,6 +28,8 @@ pub struct DeliveredCapture {
 }
 
 pub enum Event {
+    /// A page's picture for the clipboard; `seq` is the request's number.
+    PageCopied { number: usize, seq: u64, result: Result<rune::ClipboardImage, String> },
     Devices(Vec<Device>),
     Caps { identity: String, result: Result<Capabilities, Error> },
     /// The feeder's paper sensor changed (`None`: the device can't tell).
@@ -1224,6 +1226,54 @@ pub fn export(
     })
 }
 
+/// Most pixels a copied page holds: as 8-bit colour they always fit Rune's 32 MiB clipboard
+/// limit. A4 stays at up to 344 dpi; anything larger is reduced.
+const COPY_PIXELS: f32 = 11_000_000.0;
+
+/// Makes the picture of one page for the clipboard on a worker, as [`export`] would write it.
+pub fn copy_page(page: ExportPage, number: usize, seq: u64) {
+    std::thread::spawn(move || {
+        let result = std::panic::catch_unwind(|| page_png(&page)).unwrap_or_else(|_| Err("the copy stopped unexpectedly".into()));
+        let result = result.and_then(|png| rune::ClipboardImage::from_png(png).ok_or_else(|| "the page is too large for the clipboard".into()));
+        send(Event::PageCopied { number, seq, result });
+    });
+}
+
+/// One page as an 8-bit PNG in memory: crop, tone, cleanup and redactions as in an export.
+pub(crate) fn page_png(p: &ExportPage) -> Result<Vec<u8>, String> {
+    use shinscan_image::{ExportDpi, ExportEncoding, ExportFormat, ExportOptions};
+    let resolved = resolve_export_base(p)?;
+    let base = resolved.as_ref();
+    let crop = p.crop.map_or([0, 0, base.width, base.height], |c| shinscan_image::crop_pixels(c, base.width, base.height));
+    let (w, h) = (crop[2] - crop[0], crop[3] - crop[1]);
+    let (_, mm, _) = ExportDpi::Original.target_geometry(w, h, p.dpi_x, p.dpi_y, p.blended_sheet_mm);
+    let dpi = if w as f32 * h as f32 <= COPY_PIXELS {
+        ExportDpi::Original
+    } else {
+        ExportDpi::Max((COPY_PIXELS / (mm.0 / 25.4 * mm.1 / 25.4).max(f32::EPSILON)).sqrt().max(1.0) as u32)
+    };
+    let gray = shinscan_image::is_developed_crop_gray8(base, crop, &p.tone);
+    let encoding = if gray { ExportEncoding::Gray8 } else { ExportEncoding::Rgb8 };
+    let opts = ExportOptions { format: ExportFormat::Png, dpi, encoding, ..Default::default() };
+    let (w, h, rgb16, _, out_dpi) = prepare_export_page_materialized(base, p, opts, &AtomicBool::new(false))?;
+    let step = if gray { 3 } else { 1 };
+    let bytes: Vec<u8> = rgb16.iter().step_by(step).map(|&v| ((v as u32 + 128) / 257) as u8).collect();
+    drop(rgb16);
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, w, h);
+    enc.set_color(if gray { png::ColorType::Grayscale } else { png::ColorType::Rgb });
+    enc.set_depth(png::BitDepth::Eight);
+    enc.set_pixel_dims(Some(png::PixelDimensions {
+        xppu: (out_dpi.0 / 0.0254).round() as u32,
+        yppu: (out_dpi.1 / 0.0254).round() as u32,
+        unit: png::Unit::Meter,
+    }));
+    let mut writer = enc.write_header().map_err(|e| e.to_string())?;
+    writer.write_image_data(&bytes).map_err(|e| e.to_string())?;
+    writer.finish().map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
 #[cfg(test)]
 pub(crate) fn write_export(pages: &[ExportPage], path: &Path, format: usize, info: &[(String, String)]) -> Result<Vec<PathBuf>, String> {
     let opts = shinscan_image::ExportOptions {
@@ -2377,5 +2427,54 @@ mod tests {
         }
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn copied_page_matches_its_export_and_keeps_redactions() {
+        let dir = std::env::temp_dir().join(format!("shinscan-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for colored in [false, true] {
+            let (w, h) = (120u32, 80u32);
+            let data = (0..w * h).flat_map(|i| {
+                let v = 20_000 + ((i * 97) % 40_000) as u16;
+                [v, if colored { v / 2 } else { v }, v, 65_535]
+            }).collect();
+            let mut img = shinscan_image::Image16 { width: w, height: h, data, srgb: true };
+            let redaction = [0.25, 0.25, 0.5, 0.5];
+            shinscan_image::burn_boxes(&mut img, &[redaction], 0);
+            let page = || super::ExportPage {
+                source: super::ExportSource::Ready(std::sync::Arc::new(img.clone())),
+                crop: Some([0.1, 0.1, 0.9, 0.9]),
+                tone: Default::default(), dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None,
+                redactions: vec![redaction], source_path: None,
+            };
+            let copy = super::page_png(&page()).unwrap();
+            let file = super::write_export(&[page()], &dir.join(format!("page-{colored}.png")), 2, &[]).unwrap();
+            let (a, _) = shinscan_devices::decode_with_meta(&copy).unwrap();
+            let (b, _) = shinscan_devices::decode_with_meta(&std::fs::read(&file[0]).unwrap()).unwrap();
+            assert_eq!(a.size(), b.size());
+            assert!(a.data == b.data, "a copy must show exactly what the export holds");
+            // Pixel (45, 30) of the page lies inside the box: black in the copy too.
+            let at = ((30 - 8) * a.width + (45 - 12)) as usize * 4;
+            assert_eq!(&a.data[at..at + 3], &[0, 0, 0]);
+            assert!(rune::ClipboardImage::from_png(copy).is_some());
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn copied_page_is_reduced_only_when_too_large_for_the_clipboard() {
+        let page = |w: u32, h: u32, dpi: f32| super::ExportPage {
+            source: super::ExportSource::Ready(std::sync::Arc::new(shinscan_image::Image16 {
+                width: w, height: h, data: vec![50_000; (w * h * 4) as usize], srgb: true,
+            })),
+            crop: None, tone: Default::default(), dpi_x: dpi, dpi_y: dpi, blended_sheet_mm: None, sheet: None,
+            redactions: vec![], source_path: None,
+        };
+        let size = |p| rune::ClipboardImage::from_png(super::page_png(&p).unwrap()).unwrap().size();
+        assert_eq!(size(page(2480, 3508, 300.0)), (2480, 3508)); // A4 at 300 dpi is untouched
+        let (w, h) = size(page(4960, 3508, 600.0));
+        assert!((w * h) as f32 <= super::COPY_PIXELS && (w * h) as f32 > super::COPY_PIXELS * 0.95);
+        assert!((w as f32 / h as f32 - 4960.0 / 3508.0).abs() < 0.002);
     }
 }

@@ -12,8 +12,12 @@ shinscan-image = { path = "crates/shinscan-image" }
 shinscan-gpu = { path = "crates/shinscan-gpu" }
 shinscan-settings = { path = "crates/shinscan-settings" }
 shinscan-devices = { path = "crates/shinscan-devices" }
+# Rune's features are picked by hand. Measured on 2026-12-21 (medians of 5 launches):
+# - `cpu-boot`: the first window contents show after 38 ms instead of 221 ms (+0.7 MB).
+# - `partial-damage` stays off: no difference, because ShinScan rarely redraws.
 rune = { path = "../third_party/rune/crates/rune", default-features = false, features = [
     "accessibility",
+    "cpu-boot",
     "dbus",
     "embedded-fonts",
     "json",

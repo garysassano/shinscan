@@ -68,6 +68,8 @@ fn kit(dark: bool, contrast: bool, scale: f32) -> Kit {
 thread_local! {
     /// Text scale of the current frame: fixed panel widths grow with the text.
     static SCALE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+    /// Device pixels per point of the current frame.
+    static DISPLAY_SCALE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
 }
 
 /// A layout size in points, grown with the text scale.
@@ -182,33 +184,35 @@ fn zoom_to(s: &mut State, z: f32) {
 // Top bar: the logo, and one bar holding Scan, the three adjust workspaces and Export
 // ---------------------------------------------------------------------------------------------
 
-/// Single-master Liquid Glass icon: 96 px PNG for the 24 px header (crisp up to 4× DPI)
-/// and 256 px PNG for the native window / taskbar icon.
-const LOGO_96_PNG: &[u8] = include_bytes!("../assets/shinscan-logo-96.png");
-const ICON_256_PNG: &[u8] = include_bytes!("../assets/shinscan-icon.png");
+/// The icon redrawn for small sizes: the master's rim is under half a pixel wide there.
+const LOGO_SVG: &[u8] = include_bytes!("../assets/shinscan-small.svg");
 
-fn decode_rgba_png(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
-    let mut reader = decoder.read_info().expect("ShinScan icon PNG header");
-    let mut buf = vec![0; reader.output_buffer_size().expect("ShinScan icon buffer size")];
-    let info = reader.next_frame(&mut buf).expect("ShinScan icon PNG frame");
-    buf.truncate(info.buffer_size());
-    (info.width, info.height, buf)
-}
-
-pub(crate) fn logo() -> rune::Pixels {
+/// The logo `size` points wide, drawn from its SVG at exactly the display's pixels: scaling a
+/// larger picture down breaks the thin rim into dashes.
+pub(crate) fn logo(size: f32) -> El {
     thread_local! {
-        static LOGO: rune::Pixels = {
-            let (w, h, rgba) = decode_rgba_png(LOGO_96_PNG);
-            rune::Pixels::from_rgba(w, h, rgba)
-        };
+        static LOGO: std::cell::RefCell<Option<(u32, rune::Pixels)>> = const { std::cell::RefCell::new(None) };
     }
-    LOGO.with(|p| p.clone())
+    let scale = DISPLAY_SCALE.with(|s| s.get());
+    let px = ((size * scale).round() as u32).max(16);
+    let pixels = LOGO.with(|l| {
+        let mut l = l.borrow_mut();
+        if l.as_ref().is_none_or(|(at, _)| *at != px) {
+            let (w, h, rgba) = rune::svg_rgba_with_options(LOGO_SVG, &rune::SvgRasterOptions::new(px)).expect("ShinScan logo SVG");
+            *l = Some((px, rune::Pixels::from_rgba(w, h, rgba)));
+        }
+        l.as_ref().unwrap().1.clone()
+    });
+    let side = px as f32 / scale;
+    rune::el().pixels(&pixels).w(side).h(side)
 }
 
+/// The window's icon. Windows takes the matching size from the program's own icon.
 pub(crate) fn set_icon() {
-    let _ = rune::set_app_icon(ICON_256_PNG.to_vec());
+    #[cfg(icon_resource)]
+    rune::set_app_icon_resource(1);
+    #[cfg(not(icon_resource))]
+    let _ = rune::set_app_icon(include_bytes!("../assets/shinscan-icon.png").to_vec());
 }
 
 pub(crate) fn select_workspace(s: &mut State, index: usize) {
@@ -222,10 +226,10 @@ pub(crate) fn select_workspace(s: &mut State, index: usize) {
 
 /// Unified Export control (Secondary button hierarchy so it never competes with Primary Scan).
 /// 0–1 page: exports directly on click. 2+ pages: opens one clean scope menu (All pages vs Current page).
-pub(crate) fn export_button(s: &State, k: &Kit, layer: &mut Vec<El>, full_width: bool) -> El {
+pub(crate) fn export_button(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let multi = s.pages.len() > 1;
     let label = if multi { "Export ▾" } else { "Export" };
-    let mut trigger = Button::new(label)
+    let trigger = Button::new(label)
         .variant(ButtonVariant::Neutral)
         .icon(&icons::EXPORT)
         .shortcut("Ctrl+E")
@@ -246,9 +250,6 @@ pub(crate) fn export_button(s: &State, k: &Kit, layer: &mut Vec<El>, full_width:
         .h(sz(32.0))
         .radius(sz(8.0))
         .opacity(if s.pages.is_empty() { 0.45 } else { 1.0 });
-    if full_width {
-        trigger = trigger.w_full();
-    }
     if !multi {
         return trigger;
     }
@@ -524,7 +525,7 @@ fn short_switch(s: &State, k: &Kit, id: &'static str, title: &str, layer: &mut V
     }).key(id)
 }
 
-/// Unified app settings popover: Workspace style (Inspector + Capture placement),
+/// Unified app settings popover: Tools panel style,
 /// Appearance, Text size, whole-app Default scan settings, and Export folder / originals.
 pub(crate) fn settings_menu(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let p = &s.panel;
@@ -555,29 +556,6 @@ pub(crate) fn settings_menu(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         },
     )
     .key("inspector-style-picker");
-
-    let capture_row = settings::segments(
-        k,
-        "Scanner bar",
-        &["Top", "Sidebar"],
-        Some(match s.capture_place {
-            crate::layouts::CapturePlacement::TopBar => 0,
-            crate::layouts::CapturePlacement::LeftDock => 1,
-        }),
-        &[
-            Some("Compact scanner bar along the top; full-height Pages strip on the left"),
-            Some("Full scanner capture sidebar above Pages on the left"),
-        ],
-        |s: &mut State, i| {
-            s.capture_place = if i == 1 {
-                crate::layouts::CapturePlacement::LeftDock
-            } else {
-                crate::layouts::CapturePlacement::TopBar
-            };
-            s.view.zoom = 0.0;
-        },
-    )
-    .key("capture-place-picker");
 
     let appearance_row = {
         use rune::ColorScheme::*;
@@ -644,7 +622,6 @@ pub(crate) fn settings_menu(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .w_full()
         .gap(12.0)
         .child(col().w_full().gap(6.0).child(label(k, "Tools panel")).child(inspector_row))
-        .child(col().w_full().gap(6.0).child(label(k, "Scanner bar")).child(capture_row))
         .child(col().w_full().gap(6.0).child(label(k, "Appearance")).child(appearance_row))
         .child(col().w_full().gap(6.0).child(label(k, "Text size")).child(text_size(s, k)))
         .child(col().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
@@ -1386,6 +1363,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let scale = (BASE_TEXT_SCALE * cx.system_text_scale() * own).min(width / 470.0).min(height / 330.0);
     let (recipe_w, short) = layout_budget(width, height, scale, s.recipe_w);
     SCALE.with(|s| s.set(scale));
+    DISPLAY_SCALE.with(|s| s.set(cx.env().scale));
     let k = kit(dark, cx.system_increased_contrast(), scale);
     let mut layer = Vec::new();
     let body = crate::layouts::build(s, &k, &mut layer, width, height, dark, recipe_w, short)

@@ -17,7 +17,7 @@
 - **Smart A4 sheet placement:** Full-page documents default to seamless **A4 Blend** (clean white paper without clipping fine footers), while receipts and cards default to **A4 Embed** (preserving real physical item bounds inside an A4 PDF page) — plus single-page or multi-page binder PDF/TIFF/PNG/JPEG export.
 - **Independent capture and export resolution.** Scan at 600 dpi when the device supports it and choose **Up to 300 dpi** for smaller copies. Lower-resolution pages keep their original pixels. PNG and TIFF support Gray 8 and Gray 16. PNG and PDF support packed 1-bit black and white.
 - **Verified originals.** With Keep originals enabled, ShinScan saves the scanner-delivered pixels in a dedicated session folder. It compares the stored samples and density before publishing each master and recording its checksum. See the [current spec](docs/SPEC.md) and [export plan](docs/EXPORT-PLAN.md).
-- **Native Rust UI:** Pure upstream Rune UI with monochrome Dark/Light themes, configurable workspace layouts (`List`, `Tabs`, `Icon bar` + `Top` or `Sidebar` capture bar), A/B compare (`Split`, `Side by side`, `Before`, `After`), and interactive crop/brush/color-sampler tools.
+- **Native Rust UI:** Pure upstream Rune UI with monochrome Dark/Light themes, three tools-panel styles (`List`, `Tabs`, `Icon bar`) under one fixed top bar, A/B compare (`Split`, `Side by side`, `Before`, `After`), and interactive crop/brush/color-sampler tools.
 
 ## Workspace Layout
 
@@ -35,7 +35,7 @@ On Windows use PowerShell 7, Rust with the MSVC toolchain and the Visual Studio 
 Run these commands from the repository root. The Windows preflight checks for the x64 DirectX Shader Compiler library at `shinscan/target/release/dxcompiler.dll`. Place it beside the executable before running preflight. For 32-bit TWAIN drivers, install the `i686-pc-windows-msvc` Rust target and run `pwsh -File shinscan/tools/build-twain32.ps1` after building the release app.
 
 ```powershell
-# Full verification suite (release build, unit tests, 6 layout modes, narrow/min window checks)
+# Full verification suite (release build, unit tests, 3 tools-panel styles, narrow/min window checks)
 pwsh -File shinscan\tools\preflight.ps1
 
 # Launch release build

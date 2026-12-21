@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(icon_resource)");
     println!("cargo:rerun-if-changed=assets/shinscan.ico");
     println!("cargo:rerun-if-changed=assets/shinscan.rc");
 
@@ -30,6 +31,7 @@ fn main() {
     assert!(status.success(), "rc.exe failed compiling {}", rc_file.display());
 
     println!("cargo:rustc-link-arg-bin=shinscan={}", res_file.display());
+    println!("cargo:rustc-cfg=icon_resource");
 }
 
 fn find_rc() -> Option<PathBuf> {
