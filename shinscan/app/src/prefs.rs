@@ -17,7 +17,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use rune::prefs::Prefs;
+use rune::prefs::{FromPrefsValue, Prefs, ToPrefsValue};
+use rune::rune_json;
 use serde::{Deserialize, Serialize};
 use shinscan_settings::{Kind, OrdF32, SettingsPanel, Value};
 
@@ -219,6 +220,21 @@ impl DefaultRecipe {
         } else {
             parts.join(" · ")
         }
+    }
+}
+
+// Keep the existing Serde schema, including its defaults and untagged option values.
+// Convert only on load and save so Rune still stores "state" as an object.
+impl ToPrefsValue for Saved {
+    fn to_prefs_value(&self) -> Result<rune_json::Value, String> {
+        let json = serde_json::to_string(self).map_err(|e| e.to_string())?;
+        rune_json::parse_owned(&json).map_err(|e| e.to_string())
+    }
+}
+
+impl FromPrefsValue for Saved {
+    fn from_prefs_value(value: &rune_json::Value) -> Option<Self> {
+        serde_json::from_slice(&rune_json::to_vec(value).ok()?).ok()
     }
 }
 
@@ -542,6 +558,20 @@ pub fn flush(s: &State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_preferences_remain_a_json_object_after_save() {
+        let old = r#"{"appearance":"dark","recipe_w":305.5,"settings":{"skip":true,"title":"Résumé"},"capture":{"usb":{"dpi":"600"}}}"#;
+        let value = rune_json::parse_owned(old).unwrap();
+        let saved = Saved::from_prefs_value(&value).unwrap();
+        assert_eq!(saved.appearance, "dark");
+        assert_eq!(saved.recipe_w, Some(305.5));
+        assert_eq!(saved.capture["usb"]["dpi"], "600");
+        let encoded = rune_json::to_vec(&saved.to_prefs_value().unwrap()).unwrap();
+        let back: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(back["settings"]["title"], "Résumé");
+        assert_eq!(back["settings"]["skip"], true);
+    }
 
     #[test]
     fn route_failures_survive_a_round_trip() {

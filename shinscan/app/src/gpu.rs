@@ -2,6 +2,7 @@
 //! startup; the scan texture is (re)uploaded whenever the app shows a new image.
 
 use std::sync::Arc;
+use rune::wgpu;
 
 use shinscan_gpu::{Build, ComputeProgram, Draw, GpuWidget, Prepare, RenderProgram, Uniform};
 use shinscan_image::{HIST_BYTES, Image16, Params, Tone, View, hist_draw_wgsl, hist_wgsl, upload_rows, view_wgsl};

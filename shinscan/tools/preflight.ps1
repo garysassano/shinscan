@@ -146,7 +146,8 @@ foreach ($m in $matrix) {
   $env:SHINSCAN_INSPECTOR = $m.Inspector
   $env:SHINSCAN_CAPTURE = $m.Capture
   $env:SHINSCAN_REDUCED_MOTION = '1'
-  $log = & $Exe --script $script --at 2.7 --snap $png --tree $treeBase --tree-at 2.7,3.5 --size 1366x768 --scale 1 --theme dark --text-scale 1 2>&1 | ForEach-Object { $_ }
+  # Changing paper size queues a worker render. Give it wall time before testing sheet geometry.
+  $log = & $Exe --script $script --realtime --at 2.7 --snap $png --tree $treeBase --tree-at 2.7,3.5 --size 1366x768 --scale 1 --theme dark --text-scale 1 2>&1 | ForEach-Object { $_ }
   $code = $LASTEXITCODE
   Remove-Item Env:SHINSCAN_DEMO, Env:SHINSCAN_FOLDER, Env:RUNE_PREFS_DIR, Env:SHINSCAN_INSPECTOR, Env:SHINSCAN_CAPTURE, Env:SHINSCAN_REDUCED_MOTION -ErrorAction SilentlyContinue
 

@@ -20,6 +20,7 @@ use std::time::Instant;
 pub use program::{ComputeProgram, RenderProgram, Uniform};
 use rune::compose::{Compositor, DeviceKey, Frame};
 use rune::render::EffectSite;
+use rune::wgpu;
 use rune::{AppHandle, El, Transition, Tx};
 
 /// What the resource builder gets: the device, its queue and the window's target format (warm
@@ -287,7 +288,7 @@ where
         let (mut prepare_ms, t0) = (0.0, Instant::now());
         if let Some((_, res)) = self.res.as_mut().filter(|_| ready) {
             self.slots.clear();
-            for s in f.rt.effect_slots() {
+            for s in f.effect_slots() {
                 if self.widgets.iter().any(|(m, _)| *m == s.mark) {
                     self.slots.push(Slot { mark: s.mark, rect: s.rect, scale: s.scale, data: s.data });
                 }
@@ -298,11 +299,9 @@ where
                 }
             }
             prepare_ms = t0.elapsed().as_secs_f64() * 1e3;
-            // What `Frame::draw_ui` does, with a hook. Not reachable from outside rune: element
-            // shaders, layer masks and motion blurs (see G4-gpu-api.md, "Fork change").
-            let (device, queue, clear) = (f.device, f.queue, f.rt.clear_color());
-            f.ui.set_fade_stops(f.rt.fade_stops());
-            f.ui.prepare(device, queue, &mut f.rt.text.atlas, &f.rt.instances, f.size);
+            // Rune prepares its UI buffers and atlas. Inject the scan and histogram at their slots.
+            f.prepare_ui();
+            let (device, clear) = (f.device, f.rt.clear_color());
             let (widgets, res) = (&self.widgets, &*res);
             f.ui.draw_with(f.encoder, f.target, clear, &mut |pass, site| {
                 if let Some((_, w)) = widgets.iter().find(|(m, _)| *m == site.mark) {

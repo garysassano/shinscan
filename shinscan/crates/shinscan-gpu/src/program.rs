@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use rune::wgpu;
 
 /// Explicit bind-group layouts reflected from `wgsl`, one per group. Visibility is the stages
 /// whose entry points use the binding, so one layout serves every format's pipeline.
