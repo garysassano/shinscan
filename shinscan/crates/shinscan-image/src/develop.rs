@@ -1,9 +1,60 @@
 //! CPU development: the same maths as `shaders/common.wgsl`, for full-resolution output and
 //! tests. Keep the two in step.
 
+use std::sync::{Arc, Mutex};
+
 use rayon::prelude::*;
 
 use crate::{HIST_BINS, HIST_STRIDE, Image16, Tone};
+
+/// What [`develop_px`] makes of every possible sample. It treats each channel by itself, so
+/// looking a sample up gives exactly the same value as working it out, only much sooner.
+struct Developed {
+    /// Red, green and blue, as 16-bit samples.
+    wide: [Vec<u16>; 3],
+    /// The same as histogram bins.
+    bins: [Vec<u8>; 3],
+    /// Every sample stays as it is.
+    unchanged: bool,
+}
+
+impl Developed {
+    /// The table for an image. The last few are kept, since a page is developed in many bands.
+    fn of(img: &Image16, t: &Tone) -> Arc<Self> {
+        static KEPT: Mutex<Vec<(Tone, Arc<Developed>)>> = Mutex::new(Vec::new());
+        const KEEP: usize = 4;
+        let t = Tone { srgb_input: img.srgb, ..*t };
+        let kept = || KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, table)) = kept().iter().find(|(tone, _)| *tone == t) {
+            return table.clone();
+        }
+        let table = Arc::new(Self::new(&t));
+        let mut kept = kept();
+        kept.insert(0, (t, table.clone()));
+        kept.truncate(KEEP);
+        table
+    }
+
+    fn new(t: &Tone) -> Self {
+        let mut all = vec![[0.0f32; 3]; 1 << 16];
+        all.par_iter_mut().with_min_len(1 << 11).enumerate().for_each(|(v, out)| *out = develop_px([v as f32 / 65535.0; 3], t));
+        let wide = [0, 1, 2].map(|c| all.iter().map(|d| (d[c] * 65535.0 + 0.5) as u16).collect::<Vec<_>>());
+        let bins = [0, 1, 2].map(|c| all.iter().map(|d| ((d[c] * 255.0 + 0.5) as usize).min(255) as u8).collect());
+        let unchanged = wide.iter().all(|w| w.iter().enumerate().all(|(v, &out)| v == out as usize));
+        Self { wide, bins, unchanged }
+    }
+
+    #[inline(always)]
+    fn px(&self, px: &[u16]) -> [u16; 3] {
+        [self.wide[0][px[0] as usize], self.wide[1][px[1] as usize], self.wide[2][px[2] as usize]]
+    }
+
+    /// [`Self::px`] rounded to 8 bits.
+    #[inline(always)]
+    fn px8(&self, px: &[u16]) -> [u32; 3] {
+        self.px(px).map(|v| (v as u32 + 128) / 257)
+    }
+}
 
 /// Raw linear RGB (0..1) to display-encoded RGB (0..1).
 pub fn develop_px(raw: [f32; 3], t: &Tone) -> [f32; 3] {
@@ -67,18 +118,17 @@ pub fn develop_crop_rows_rgb16(
     if rows == 0 || cw == 0 {
         return;
     }
-    let t = Tone { srgb_input: img.srgb, ..*t };
+    let table = Developed::of(img, t);
     let stride = img.width as usize * 4;
     let x_off = cx0 as usize * 4;
     let y_base = cy0 as usize + r0;
-    out.par_chunks_mut(cw * 3).enumerate().for_each(|(dy, dst_row)| {
+    out.par_chunks_mut(cw * 3).with_min_len(4).enumerate().for_each(|(dy, dst_row)| {
         let src_row = &img.data[(y_base + dy) * stride + x_off..][..cw * 4];
-        for (o, px) in dst_row.chunks_exact_mut(3).zip(src_row.chunks_exact(4)) {
-            let raw = [px[0] as f32 / 65535.0, px[1] as f32 / 65535.0, px[2] as f32 / 65535.0];
-            let d = develop_px(raw, &t);
-            o[0] = (d[0] * 65535.0 + 0.5) as u16;
-            o[1] = (d[1] * 65535.0 + 0.5) as u16;
-            o[2] = (d[2] * 65535.0 + 0.5) as u16;
+        let pixels = dst_row.as_chunks_mut::<3>().0.iter_mut().zip(src_row.as_chunks::<4>().0);
+        if table.unchanged {
+            pixels.for_each(|(o, px)| *o = [px[0], px[1], px[2]]);
+        } else {
+            pixels.for_each(|(o, px)| *o = table.px(px));
         }
     });
 }
@@ -92,17 +142,13 @@ pub fn is_developed_crop_gray8(img: &Image16, crop_px: [u32; 4], t: &Tone) -> bo
     if cw == 0 || ch == 0 {
         return true;
     }
-    let t = Tone { srgb_input: img.srgb, ..*t };
+    let table = Developed::of(img, t);
     let stride = img.width as usize * 4;
     let x_off = cx0 as usize * 4;
     (0..ch).into_par_iter().all(|dy| {
         let src_row = &img.data[(cy0 as usize + dy) * stride + x_off..][..cw * 4];
         src_row.chunks_exact(4).all(|px| {
-            let raw = [px[0] as f32 / 65535.0, px[1] as f32 / 65535.0, px[2] as f32 / 65535.0];
-            let d = develop_px(raw, &t);
-            let r = ((d[0] * 65535.0 + 0.5) as u32 + 128) / 257;
-            let g = ((d[1] * 65535.0 + 0.5) as u32 + 128) / 257;
-            let b = ((d[2] * 65535.0 + 0.5) as u32 + 128) / 257;
+            let [r, g, b] = table.px8(px);
             r == g && g == b
         })
     })
@@ -134,7 +180,7 @@ pub fn analyze_developed_crop_8bit(
     if cw == 0 || ch == 0 {
         return DevelopedCropAnalysis { is_gray8: true, non_white_bounds: None };
     }
-    let t = Tone { srgb_input: img.srgb, ..*t };
+    let table = Developed::of(img, t);
     let stride = img.width as usize * 4;
     let x_off = cx0 as usize * 4;
     let (mut is_gray8, mut x0, mut y0, mut x1, mut y1) = (0..ch)
@@ -145,11 +191,7 @@ pub fn analyze_developed_crop_8bit(
             let mut rx0 = usize::MAX;
             let mut rx1 = 0usize;
             for (dx, px) in src_row.chunks_exact(4).enumerate() {
-                let raw = [px[0] as f32 / 65535.0, px[1] as f32 / 65535.0, px[2] as f32 / 65535.0];
-                let d = develop_px(raw, &t);
-                let r = ((d[0] * 65535.0 + 0.5) as u32 + 128) / 257;
-                let g = ((d[1] * 65535.0 + 0.5) as u32 + 128) / 257;
-                let b = ((d[2] * 65535.0 + 0.5) as u32 + 128) / 257;
+                let [r, g, b] = table.px8(px);
                 if !force_gray && (r != g || g != b) {
                     row_gray = false;
                 }
@@ -199,17 +241,13 @@ pub fn is_developed_crop_gray16(img: &Image16, crop_px: [u32; 4], t: &Tone) -> b
     if cw == 0 || ch == 0 {
         return true;
     }
-    let t = Tone { srgb_input: img.srgb, ..*t };
+    let table = Developed::of(img, t);
     let stride = img.width as usize * 4;
     let x_off = cx0 as usize * 4;
     (0..ch).into_par_iter().all(|dy| {
         let src_row = &img.data[(cy0 as usize + dy) * stride + x_off..][..cw * 4];
         src_row.chunks_exact(4).all(|px| {
-            let raw = [px[0] as f32 / 65535.0, px[1] as f32 / 65535.0, px[2] as f32 / 65535.0];
-            let d = develop_px(raw, &t);
-            let r = (d[0] * 65535.0 + 0.5) as u16;
-            let g = (d[1] * 65535.0 + 0.5) as u16;
-            let b = (d[2] * 65535.0 + 0.5) as u16;
+            let [r, g, b] = table.px(px);
             r == g && g == b
         })
     })
@@ -218,7 +256,7 @@ pub fn is_developed_crop_gray16(img: &Image16, crop_px: [u32; 4], t: &Tone) -> b
 /// Developed histogram, 3 × 256 bins (R, G, B), sampling every `HIST_STRIDE`th pixel in x and y
 /// like the GPU pass.
 pub fn histogram(img: &Image16, t: &Tone) -> Vec<u32> {
-    let t = &Tone { srgb_input: img.srgb, ..*t };
+    let table = Developed::of(img, t);
     let s = HIST_STRIDE as usize;
     let w = img.width as usize;
     (0..img.height as usize)
@@ -229,10 +267,8 @@ pub fn histogram(img: &Image16, t: &Tone) -> Vec<u32> {
             |mut bins, y| {
                 for x in (0..w).step_by(s) {
                     let i = (y * w + x) * 4;
-                    let raw = [img.data[i] as f32 / 65535.0, img.data[i + 1] as f32 / 65535.0, img.data[i + 2] as f32 / 65535.0];
-                    let d = develop_px(raw, t);
                     for c in 0..3 {
-                        bins[c * HIST_BINS + ((d[c] * 255.0 + 0.5) as usize).min(255)] += 1;
+                        bins[c * HIST_BINS + table.bins[c][img.data[i + c] as usize] as usize] += 1;
                     }
                 }
                 bins
@@ -242,4 +278,45 @@ pub fn histogram(img: &Image16, t: &Tone) -> Vec<u32> {
             a.iter_mut().zip(b).for_each(|(x, y)| *x += y);
             a
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Curve, Levels};
+
+    /// Every possible sample, under tones that use every setting, comes out of the tables as
+    /// it does when worked out.
+    #[test]
+    fn looking_up_equals_working_out() {
+        let plain = Tone { invert: false, ..Tone::default() };
+        let bent = Curve::new(&[[0.0, 0.05], [0.3, 0.2], [0.8, 0.9], [1.0, 0.97]]);
+        let tones = [
+            plain,
+            Tone::default(),
+            Tone { exposure: 0.3, gamma: 1.3, black: 0.04, white: 0.93, curve: bent, ..plain },
+            Tone { levels: Levels { black: [0.1, 0.0, 0.02], white: [0.8, 1.0, 0.9], gamma: [1.2, 0.7, 1.0] }, ..plain },
+            Tone { channel_curves: [bent, Curve::default(), bent], exposure: -0.7, ..Tone::default() },
+        ];
+        for srgb in [true, false] {
+            let data: Vec<u16> = (0..=u16::MAX).flat_map(|v| [v, v.wrapping_mul(31), v ^ 0x5A5A, u16::MAX]).collect();
+            let img = Image16 { width: 256, height: 256, data, srgb };
+            for tone in &tones {
+                let t = Tone { srgb_input: srgb, ..*tone };
+                let direct: Vec<[f32; 3]> = img.data.chunks_exact(4).map(|p| develop_px([0, 1, 2].map(|c| p[c] as f32 / 65535.0), &t)).collect();
+                let wide: Vec<u16> = direct.iter().flat_map(|d| d.map(|v| (v * 65535.0 + 0.5) as u16)).collect();
+                assert!(develop_rgb16(&img, tone) == wide);
+                let mut bins = vec![0u32; HIST_BINS * 3];
+                let s = HIST_STRIDE as usize;
+                for y in (0..256).step_by(s) {
+                    for x in (0..256).step_by(s) {
+                        for c in 0..3 {
+                            bins[c * HIST_BINS + ((direct[y * 256 + x][c] * 255.0 + 0.5) as usize).min(255)] += 1;
+                        }
+                    }
+                }
+                assert!(histogram(&img, tone) == bins);
+            }
+        }
+    }
 }
