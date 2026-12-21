@@ -33,17 +33,51 @@ pub struct Res {
     hist_tone: Option<Tone>,
 }
 
+/// Maximum single GPU scan texture budget (384 MiB RGBA16: keeps 600 dpi A4 at 1:1 while
+/// automatically downscaling 1200 dpi / oversized scans for display preview; full `Arc<Image16>`
+/// always stays untouched for edits and export).
+const MAX_GPU_TEX_BYTES: u64 = 384 << 20;
+
+/// Smallest integer box-reduction factor so an `Rgba16Uint` texture fits both `max_dim`
+/// (`device.limits().max_texture_dimension_2d`) and `max_bytes`.
+fn gpu_preview_factor(width: u32, height: u32, max_dim: u32, max_bytes: u64) -> u32 {
+    let max_dim = max_dim.max(1);
+    let max_bytes = max_bytes.max(8);
+    let mut f = width.max(height).div_ceil(max_dim).max(1);
+    loop {
+        let tw = width.div_ceil(f) as u64;
+        let th = height.div_ceil(f) as u64;
+        if tw <= max_dim as u64 && th <= max_dim as u64 && tw.saturating_mul(th).saturating_mul(8) <= max_bytes {
+            return f;
+        }
+        f = f.saturating_add(1);
+    }
+}
+
+/// Converts a full-resolution `View` into the uploaded display texture's pixel coordinates.
+fn scale_view_for_tex(view: View, full: (u32, u32), tex: (u32, u32)) -> View {
+    if full == tex || full.0 == 0 || full.1 == 0 || tex.0 == 0 || tex.1 == 0 {
+        return view;
+    }
+    let sx = tex.0 as f32 / full.0 as f32;
+    let sy = tex.1 as f32 / full.1 as f32;
+    let s = sx.min(sy);
+    View { center: [view.center[0] * sx, view.center[1] * sy], zoom: view.zoom / s }
+}
+
 /// The uploaded scan and the bind groups that read it.
 struct Tex {
     rev: u64,
-    size: (u32, u32),
+    full_size: (u32, u32),
+    tex_size: (u32, u32),
     view_group: wgpu::BindGroup,
     hist_group: wgpu::BindGroup,
 }
 
 struct BeforeTex {
     rev: u64,
-    size: (u32, u32),
+    full_size: (u32, u32),
+    tex_size: (u32, u32),
     view_group: wgpu::BindGroup,
 }
 
@@ -79,10 +113,19 @@ pub fn build(b: &Build<'_>) -> Res {
 }
 
 /// The raw scan as an `Rgba16Uint` texture, uploaded in chunks of at most ~64 MB.
-fn upload(device: &wgpu::Device, queue: &wgpu::Queue, img: &Image16) -> wgpu::TextureView {
+/// Checks `max_texture_dimension_2d` and `MAX_GPU_TEX_BYTES` before allocating; falls back to
+/// a box-reduced display preview when oversized while leaving the full `Arc<Image16>` intact.
+fn upload(device: &wgpu::Device, queue: &wgpu::Queue, img: &Image16) -> (wgpu::TextureView, (u32, u32)) {
+    let max_dim = device.limits().max_texture_dimension_2d.max(1);
+    let factor = gpu_preview_factor(img.width, img.height, max_dim, MAX_GPU_TEX_BYTES);
+    let reduced = (factor > 1).then(|| {
+        let max_side = img.width.max(img.height).div_ceil(factor).max(1);
+        shinscan_image::reduce(img, max_side)
+    });
+    let src = reduced.as_ref().unwrap_or(img);
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("scan"),
-        size: wgpu::Extent3d { width: img.width, height: img.height, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d { width: src.width, height: src.height, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -90,20 +133,20 @@ fn upload(device: &wgpu::Device, queue: &wgpu::Queue, img: &Image16) -> wgpu::Te
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    let rows = upload_rows(img.width);
-    let row_bytes = img.width as usize * 8;
+    let rows = upload_rows(src.width);
+    let row_bytes = src.width as usize * 8;
     let mut y = 0;
-    while y < img.height {
-        let h = rows.min(img.height - y);
+    while y < src.height {
+        let h = rows.min(src.height - y);
         queue.write_texture(
             wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d { x: 0, y, z: 0 }, aspect: wgpu::TextureAspect::All },
-            &img.bytes()[y as usize * row_bytes..(y + h) as usize * row_bytes],
+            &src.bytes()[y as usize * row_bytes..(y + h) as usize * row_bytes],
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row_bytes as u32), rows_per_image: Some(h) },
-            wgpu::Extent3d { width: img.width, height: h, depth_or_array_layers: 1 },
+            wgpu::Extent3d { width: src.width, height: h, depth_or_array_layers: 1 },
         );
         y += h;
     }
-    texture.create_view(&Default::default())
+    (texture.create_view(&Default::default()), src.size())
 }
 
 pub struct ImageWidget;
@@ -139,7 +182,7 @@ impl GpuWidget<State, Res> for ImageWidget {
             res.hist_tone = None;
         }
         let Some(tex) = &res.tex else { return };
-        let img_size = tex.size;
+        let (full_size, tex_size) = (tex.full_size, tex.tex_size);
         let (draw_view, backdrop) = match embed {
             Some(sh) => (
                 View { center: [view.center[0] - sh.offset_px.0, view.center[1] - sh.offset_px.1], zoom: view.zoom },
@@ -147,15 +190,16 @@ impl GpuWidget<State, Res> for ImageWidget {
             ),
             None => (view, crate::ui::backdrop()),
         };
-        cx.write(&res.view_params, &Params::new([0.0, 0.0, size.0, size.1], size, img_size, draw_view, srgb, &tone).backdrop(backdrop));
+        let tex_view = scale_view_for_tex(draw_view, full_size, tex_size);
+        cx.write(&res.view_params, &Params::new([0.0, 0.0, size.0, size.1], size, tex_size, tex_view, srgb, &tone).backdrop(backdrop));
         // The histogram is of the levels' input: before black/white/midtones and the curves,
         // so the markers under it sit on the tones they move (see `levels.rs`).
         let input = Tone { black: 0.0, white: 1.0, gamma: 1.0, curve: Default::default(), channel_curves: Default::default(), ..tone };
         if res.hist_tone != Some(input) {
             res.hist_tone = Some(input);
-            cx.write(&res.hist_params, &Params::new([0.0; 4], (1.0, 1.0), img_size, View { center: [0.0; 2], zoom: 1.0 }, true, &input));
+            cx.write(&res.hist_params, &Params::new([0.0; 4], (1.0, 1.0), tex_size, View { center: [0.0; 2], zoom: 1.0 }, true, &input));
             cx.encoder().clear_buffer(&res.bins, 0, None);
-            let (gx, gy) = Params::hist_groups(img_size);
+            let (gx, gy) = Params::hist_groups(tex_size);
             let group = &res.tex.as_ref().unwrap().hist_group;
             res.hist.dispatch(cx.encoder(), &[group], [gx, gy, 1]);
         }
@@ -170,11 +214,12 @@ impl GpuWidget<State, Res> for ImageWidget {
 
 fn new_tex(res: &Res, cx: &Prepare<'_, '_, State>, img: &Arc<Image16>, rev: u64) -> Tex {
     let device = cx.device();
-    let tex_view = upload(device, cx.queue(), img);
+    let (tex_view, tex_size) = upload(device, cx.queue(), img);
     let t = wgpu::BindingResource::TextureView(&tex_view);
     Tex {
         rev,
-        size: img.size(),
+        full_size: img.size(),
+        tex_size,
         view_group: res.view.bind(device, 0, &[res.view_params.binding(), t.clone()]),
         hist_group: res.hist.bind(device, 0, &[res.hist_params.binding(), t, res.bins.as_entire_binding()]),
     }
@@ -218,18 +263,18 @@ impl GpuWidget<State, Res> for BeforeWidget {
         let is_split = s.compare == crate::page_state::CompareMode::Split && full.0 > 0.0;
         let tone = Tone { srgb_input: img.srgb, ..tone_for(source) };
         if res.before_tex.as_ref().map(|t| t.rev) != Some(rev) {
-            let tex_view = upload(cx.device(), cx.queue(), &img);
+            let (tex_view, tex_size) = upload(cx.device(), cx.queue(), &img);
             let view_group = res.view.bind(cx.device(), 0, &[res.before_params.binding(), wgpu::BindingResource::TextureView(&tex_view)]);
-            res.before_tex = Some(BeforeTex { rev, size: img.size(), view_group });
+            res.before_tex = Some(BeforeTex { rev, full_size: img.size(), tex_size, view_group });
         }
         let Some(tex) = &res.before_tex else { return };
         let base_size = if is_split { full } else { size };
         // Lock zoom & pan pixel-for-pixel when Before and After share identical dimensions;
         // otherwise fit cleanly to the full canvas (or pane in Side-by-side).
-        let base_view = if embed.is_none() && after_size == Some(tex.size) && after_view.zoom > 0.0 {
+        let base_view = if embed.is_none() && after_size == Some(tex.full_size) && after_view.zoom > 0.0 {
             after_view
         } else {
-            View::fit(tex.size, base_size)
+            View::fit(tex.full_size, base_size)
         };
         // In Split mode, BEFORE_SLOT occupies the left [0..size.0] slice of [0..full.0].
         // Shift center.x so pixels in [0..size.0] align identically with base_view across the divider.
@@ -241,12 +286,55 @@ impl GpuWidget<State, Res> for BeforeWidget {
         } else {
             base_view
         };
-        cx.write(&res.before_params, &Params::new([0.0, 0.0, size.0, size.1], size, tex.size, view, srgb, &tone).backdrop(crate::ui::backdrop()));
+        let tex_view = scale_view_for_tex(view, tex.full_size, tex.tex_size);
+        cx.write(&res.before_params, &Params::new([0.0, 0.0, size.0, size.1], size, tex.tex_size, tex_view, srgb, &tone).backdrop(crate::ui::backdrop()));
     }
 
     fn draw(&self, res: &Res, cx: &mut Draw<'_, '_>) {
         if let Some(t) = &res.before_tex {
             cx.quad(&res.view, &[&t.view_group]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_preview_factor_keeps_600_dpi_a4_at_full_res_and_reduces_oversized_scans() {
+        // 300 dpi and 600 dpi A4 fit within 8192/16384 adapters and the 384 MiB texture cap.
+        assert_eq!(gpu_preview_factor(2480, 3508, 8192, MAX_GPU_TEX_BYTES), 1);
+        assert_eq!(gpu_preview_factor(4961, 7016, 8192, MAX_GPU_TEX_BYTES), 1);
+        assert_eq!(gpu_preview_factor(4961, 7016, 16384, MAX_GPU_TEX_BYTES), 1);
+
+        // 1200 dpi A4 (9921 x 14031 x 8 = 1.06 GiB) exceeds MAX_GPU_TEX_BYTES -> downscales to <= 384 MiB.
+        let f_1200 = gpu_preview_factor(9921, 14031, 16384, MAX_GPU_TEX_BYTES);
+        assert_eq!(f_1200, 2);
+        let tw = 9921u32.div_ceil(f_1200) as u64;
+        let th = 14031u32.div_ceil(f_1200) as u64;
+        assert!(tw * th * 8 <= MAX_GPU_TEX_BYTES);
+
+        // Exceeding adapter max_texture_dimension_2d (e.g., long banner or 8192-limit GPU) scales down strictly within limit.
+        let f_long = gpu_preview_factor(2480, 24000, 16384, MAX_GPU_TEX_BYTES);
+        assert!(24000u32.div_ceil(f_long) <= 16384);
+        assert!(f_long >= 2);
+        let f_8k = gpu_preview_factor(9000, 4000, 8192, MAX_GPU_TEX_BYTES);
+        assert!(9000u32.div_ceil(f_8k) <= 8192);
+        assert_eq!(f_8k, 2);
+    }
+
+    #[test]
+    fn scale_view_for_tex_maps_full_resolution_bounds_onto_reduced_texture() {
+        let full = (9921, 14031);
+        let tex = (4961, 7016);
+        let fit = View::fit(full, (800.0, 1000.0));
+        let scaled = scale_view_for_tex(fit, full, tex);
+        assert!((scaled.center[0] - tex.0 as f32 / 2.0).abs() < 1e-3);
+        assert!((scaled.center[1] - tex.1 as f32 / 2.0).abs() < 1e-3);
+        // Full image width maps to the exact same screen pixel span on the reduced texture.
+        let full_screen_w = full.0 as f32 * fit.zoom;
+        let tex_screen_w = tex.0 as f32 * scaled.zoom;
+        assert!((full_screen_w - tex_screen_w).abs() < 0.25, "full={full_screen_w} tex={tex_screen_w}");
     }
 }
