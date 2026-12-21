@@ -1036,16 +1036,10 @@ pub(crate) fn write_session_cache_verified(
     let ext = if eight_exact { "png" } else { "tif" };
     let path = dir.join(format!("{stem}-cache.{ext}"));
     let stage = StagedFile::new(&path)?;
-    let (format, bytes) = shinscan_image::save_original_native(
-        &stage.0,
-        native,
-        meta.bits_per_sample,
-        Some((meta.dpi_x, meta.dpi_y)),
-        native_gray,
-    )?;
-    shinscan_image::verify_master_native(&stage.0, native, format, (meta.dpi_x, meta.dpi_y))
-        .map_err(|e| format!("verify {}: {e}", path.display()))?;
-    let crc32 = shinscan_image::crc32_file(&stage.0)?;
+    let (format, bytes, crc32) = shinscan_image::in_background(|| {
+        shinscan_image::save_original_verified(&stage.0, native, meta.bits_per_sample, (meta.dpi_x, meta.dpi_y), native_gray)
+    })
+    .map_err(|e| format!("save {}: {e}", path.display()))?;
     stage.publish(&path, true)?;
     Ok((path, format, bytes, crc32))
 }
@@ -1168,17 +1162,10 @@ pub fn write_original_verified_native(
     let ext = if eight_exact { "png" } else { "tif" };
     let path = dir.join(format!("{stem}-original.{ext}"));
     let stage = StagedFile::new(&path)?;
-    let (format, bytes) = shinscan_image::save_original_native(
-        &stage.0,
-        native,
-        meta.bits_per_sample,
-        Some((meta.dpi_x, meta.dpi_y)),
-        native_gray,
-    )?;
-
-    shinscan_image::verify_master_native(&stage.0, native, format, (meta.dpi_x, meta.dpi_y))
-        .map_err(|e| format!("verify {}: {e}", path.display()))?;
-    let crc32 = shinscan_image::crc32_file(&stage.0)?;
+    let (format, bytes, crc32) = shinscan_image::in_background(|| {
+        shinscan_image::save_original_verified(&stage.0, native, meta.bits_per_sample, (meta.dpi_x, meta.dpi_y), native_gray)
+    })
+    .map_err(|e| format!("save {}: {e}", path.display()))?;
     stage.publish(&path, false)?;
 
     let entry = CaptureIndexEntry {
@@ -1531,14 +1518,12 @@ pub(crate) fn write_export_protected(
                             },
                             None => shinscan_image::PdfSheet { size_mm: phys_mm, offset_mm: (dx_mm, dy_mm) },
                         };
-                        let (sample, _) = shinscan_image::sample_developed_crop_u8_rows(base, sub_px, &p.tone, gray);
-                        writer.write_page_rgb16_streamed_with_sample(
+                        writer.write_page_rgb16_streamed(
                             sub_w,
                             sub_h,
                             item_mm,
                             Some(sheet),
                             gray,
-                            Some(&sample),
                             |sink| {
                                 shinscan_image::stream_export_rgb16_bands_exact_px(
                                     base,
@@ -1552,15 +1537,12 @@ pub(crate) fn write_export_protected(
                             },
                         )?;
                     } else {
-                        let sample = (dst_w == cw && dst_h == ch)
-                            .then(|| shinscan_image::sample_developed_crop_u8_rows(base, crop_px, &p.tone, gray).0);
-                        writer.write_page_rgb16_streamed_with_sample(
+                        writer.write_page_rgb16_streamed(
                             dst_w,
                             dst_h,
                             phys_mm,
                             p.sheet,
                             gray,
-                            sample.as_deref(),
                             |sink| {
                                 shinscan_image::stream_export_rgb16_bands(
                                     base,
@@ -1616,15 +1598,12 @@ pub(crate) fn write_export_protected(
                             _ => unreachable!(),
                         };
                         let force_gray = opts.encoding == ExportEncoding::Gray8;
-                        let sample = (dst_w == cw && dst_h == ch)
-                            .then(|| shinscan_image::sample_developed_crop_u8_rows(base, crop_px, &p.tone, gray));
-                        shinscan_image::save_png8_streamed_with_sample(
+                        shinscan_image::save_png8_streamed(
                             file,
                             dst_w,
                             dst_h,
                             dpi,
                             gray,
-                            sample.as_ref().map(|(v, h)| (v.as_slice(), *h)),
                             |sink| {
                                 shinscan_image::stream_export_rgb16_bands(
                                     base,

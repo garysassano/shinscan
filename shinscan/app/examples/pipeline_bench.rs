@@ -153,6 +153,11 @@ fn doubled(img: &Image16) -> Image16 {
     Image16 { width: w, height: h, data, srgb: true }
 }
 
+/// The time a step measured itself, when only part of its work counts.
+fn own_time<T: 'static>(out: &T) -> Option<std::time::Duration> {
+    (out as &dyn std::any::Any).downcast_ref::<((Image16, String), std::time::Duration)>().map(|o| o.1)
+}
+
 struct Bench {
     trials: usize,
     only: String,
@@ -174,7 +179,7 @@ fn text(d: impl std::fmt::Debug) -> Out {
 
 impl Bench {
     /// `setup` isn't timed; neither is `check`.
-    fn run<S, T>(&mut self, name: &str, setup: impl Fn() -> S, f: impl Fn(S) -> T, check: impl Fn(&T) -> Out) {
+    fn run<S, T: 'static>(&mut self, name: &str, setup: impl Fn() -> S, f: impl Fn(S) -> T, check: impl Fn(&T) -> Out) {
         if !name.contains(&self.only) {
             return;
         }
@@ -186,7 +191,7 @@ impl Bench {
             PEAK.store(live, Relaxed);
             let (c, t) = (cpu_ms(), Instant::now());
             let out = f(s);
-            let ms = t.elapsed().as_secs_f64() * 1e3;
+            let ms = own_time(&out).unwrap_or(t.elapsed()).as_secs_f64() * 1e3;
             // The first run only warms up, unless a step is so slow that this doesn't matter.
             if trial > 0 || ms > 1500.0 {
                 wall.push(ms);
@@ -230,7 +235,7 @@ fn file_out(path: &Path) -> Out {
     Out(crc, bytes.len() as u64)
 }
 
-/// Unpacks every Flate image in a PDF, with the PNG "up" predictor undone, so it doesn't matter
+/// Unpacks every Flate image in a PDF, with the PNG predictors undone, so it doesn't matter
 /// how a stream was packed.
 fn pdf_pixels(b: &[u8]) -> u32 {
     let find = |from: usize, what: &[u8]| b[from..].windows(what.len()).position(|w| w == what).map(|i| from + i);
@@ -254,10 +259,18 @@ fn pdf_pixels(b: &[u8]) -> u32 {
                 let mut cur = row[1..].to_vec();
                 for i in 0..stride {
                     let left = if i >= bpp { cur[i - bpp] } else { 0 };
+                    let corner = if i >= bpp { prev[i - bpp] } else { 0 };
                     cur[i] = cur[i].wrapping_add(match row[0] {
                         0 => 0,
                         1 => left,
                         2 => prev[i],
+                        3 => ((left as u16 + prev[i] as u16) / 2) as u8,
+                        4 => {
+                            let (a, b, c) = (left as i32, prev[i] as i32, corner as i32);
+                            let p = a + b - c;
+                            let (pa, pb, pc) = ((p - a).abs(), (p - b).abs(), (p - c).abs());
+                            if pa <= pb && pa <= pc { left } else if pb <= pc { prev[i] } else { corner }
+                        }
                         t => panic!("PNG filter {t} not expected"),
                     });
                 }
@@ -298,6 +311,20 @@ fn steps(b: &mut Bench, fx: &Fixture, dir: &Path) {
     let crc = crc32_file(&master).unwrap();
     b.run("reload original", || (), |_| load_master_native(&master, native.size(), Some(crc), true).unwrap().0, |n| Out(crc32_bytes(&n.bytes), 0));
 
+    // The same page as a 16-bit scan, with noise in the low bits as a real one has.
+    if ["save 16-bit original", "reload 16-bit original"].iter().any(|n| n.contains(&b.only)) {
+        let mut deep = img.clone();
+        for (i, v) in deep.data.iter_mut().enumerate().filter(|(i, _)| i % 4 != 3) {
+            *v ^= (noise(i) + 2) as u16 * 13;
+        }
+        let meta = SourceFacts { bits_per_sample: 16, ..fx.meta.clone() };
+        let deep = NativeImage::from_rgba16_with_facts(&deep, &meta);
+        b.run("save 16-bit original", fresh, |d| app::save_original(&deep, &meta, &d, 1).unwrap(), |p| file_out(p));
+        let master = app::save_original(&deep, &meta, &fresh(), 1).unwrap();
+        let crc = crc32_file(&master).unwrap();
+        b.run("reload 16-bit original", || (), |_| load_master_native(&master, deep.size(), Some(crc), true).unwrap().0, |n| Out(crc32_bytes(&n.bytes), 0));
+    }
+
     // Finding things.
     let page = PageOptions { straighten: true, crop: true, ..Default::default() };
     b.run("find: ink", || (), |_| ink(img), |d| text(d));
@@ -334,6 +361,24 @@ fn steps(b: &mut Bench, fx: &Fixture, dir: &Path) {
         b.run(name, || (), |_| app::render_page(img, opts, dpi), |(i, r)| Out(Out::from(i).0 ^ crc32_bytes(r.as_bytes()), 0));
     }
 
+    // What a new scan feels like: its first picture is made while its original is being saved.
+    b.run(
+        "page: new, during a save",
+        fresh,
+        |d| {
+            std::thread::scope(|s| {
+                let save = s.spawn(|| app::save_original(&native, &fx.meta, &d, 1).unwrap());
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                let t = Instant::now();
+                let out = app::render_page(img, None, dpi);
+                let ms = t.elapsed();
+                save.join().unwrap();
+                (out, ms)
+            })
+        },
+        |((i, r), _)| Out(Out::from(i).0 ^ crc32_bytes(r.as_bytes()), 0),
+    );
+
     // Tone and export of the finished Document page.
     let done = Arc::new(app::render_page(img, Some(doc), dpi).0);
     let plain = Tone { invert: false, srgb_input: true, ..Default::default() };
@@ -364,6 +409,11 @@ fn steps(b: &mut Bench, fx: &Fixture, dir: &Path) {
     for (name, format, encoding, res, tone, src) in cases {
         let opts = ExportOptions { format, encoding, dpi: res, ..Default::default() };
         b.run(name, fresh, |d| app::export_image(src.clone(), dpi, tone, &d.join("page").with_extension(format.ext()), opts).unwrap().remove(0), |p| file_out(p));
+    }
+    for (name, dpi_out) in [("export: PDF, 6 pages", ExportDpi::Original), ("export: PDF, 6 pages, half", half)] {
+        let opts = ExportOptions { format: F::Pdf, encoding: E::MatchPage, dpi: dpi_out, ..Default::default() };
+        let pages: Vec<_> = (0..6).map(|i| if i % 2 == 0 { done.clone() } else { raw.clone() }).collect();
+        b.run(name, fresh, |d| app::export_images(&pages, dpi, plain, &d.join("pages.pdf"), opts).unwrap().remove(0), |p| file_out(p));
     }
 }
 

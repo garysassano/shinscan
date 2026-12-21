@@ -1880,18 +1880,32 @@ pub mod bench_api {
         dest: &Path,
         opts: shinscan_image::ExportOptions,
     ) -> Result<Vec<PathBuf>, String> {
-        let page = crate::jobs::ExportPage {
-            source: crate::jobs::ExportSource::Ready(img),
-            crop: None,
-            tone,
-            dpi_x: dpi,
-            dpi_y: dpi,
-            blended_sheet_mm: None,
-            sheet: None,
-            redactions: Vec::new(),
-            source_path: None,
-        };
-        crate::jobs::write_export_protected(&[page], dest, opts, &[], &AtomicBool::new(false), &Default::default())
+        export_images(&[img], dpi, tone, dest, opts)
+    }
+
+    /// Exports finished pictures, one a page, as the export worker does it.
+    pub fn export_images(
+        imgs: &[Arc<shinscan_image::Image16>],
+        dpi: f32,
+        tone: shinscan_image::Tone,
+        dest: &Path,
+        opts: shinscan_image::ExportOptions,
+    ) -> Result<Vec<PathBuf>, String> {
+        let pages: Vec<_> = imgs
+            .iter()
+            .map(|img| crate::jobs::ExportPage {
+                source: crate::jobs::ExportSource::Ready(img.clone()),
+                crop: None,
+                tone,
+                dpi_x: dpi,
+                dpi_y: dpi,
+                blended_sheet_mm: None,
+                sheet: None,
+                redactions: Vec::new(),
+                source_path: None,
+            })
+            .collect();
+        crate::jobs::write_export_protected(&pages, dest, opts, &[], &AtomicBool::new(false), &Default::default())
     }
 
     /// Tracked CPU pixel-buffer bytes by owner, counted once per shared allocation via
@@ -2663,7 +2677,7 @@ mod tests {
             );
         }
 
-        // Multi-page PDF combining: sparse exact-white trimmed page, smooth gradient (/Predictor 12), and all-white blank page!
+        // Multi-page PDF combining: sparse exact-white trimmed page, smooth gradient (/Predictor 15), and all-white blank page!
         let multi_pdf = dir.join("multi_stage5.pdf");
         let pages = vec![
             build_page(make_sparse(12_345), redact),
@@ -2681,7 +2695,7 @@ mod tests {
         .unwrap();
         let pdf_bytes = std::fs::read(&multi_pdf).unwrap();
         let pdf_text = String::from_utf8_lossy(&pdf_bytes);
-        assert!(pdf_text.contains("/Predictor 12"), "smooth gradient page should activate PDF PNG Up predictor");
+        assert!(pdf_text.contains("/Predictor 15"), "pages should name a PNG predictor for each row");
 
         // Independent PDF reader #1: Hayro (`crate::pdf::render_pages`).
         let mut hayro_pages = Vec::new();
@@ -2691,6 +2705,12 @@ mod tests {
         })
         .unwrap();
         assert_eq!(hayro_pages.len(), 3);
+        // The gradient takes a different row filter from row to row; all of them must come out right.
+        let (grad, seen) = (make_grad(), &hayro_pages[1].2);
+        assert_eq!(seen.size(), grad.size());
+        for (want, got) in grad.data.iter().zip(&seen.data) {
+            assert_eq!((*want as u32 + 128) / 257, *got as u32 / 257);
+        }
         // Verify page 3 (all-white blank omitted XObject) renders pure white in Hayro!
         if let Some((i, px)) = hayro_pages[2]
             .2

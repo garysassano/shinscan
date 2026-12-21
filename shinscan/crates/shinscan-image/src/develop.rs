@@ -191,67 +191,6 @@ pub fn analyze_developed_crop_8bit(
     DevelopedCropAnalysis { is_gray8, non_white_bounds }
 }
 
-/// Samples up to 3 representative 8-row strips (24 rows total) from a developed crop region
-/// for fast, bounded PNG filter and PDF predictor selection (never encodes a full page twice).
-pub fn sample_developed_crop_u8_rows(
-    img: &Image16,
-    crop_px: [u32; 4],
-    t: &Tone,
-    gray: bool,
-) -> (Vec<u8>, u32) {
-    let [cx0, cy0, cx1, cy1] = crop_px;
-    let cw = (cx1 - cx0) as usize;
-    let ch = (cy1 - cy0) as usize;
-    if cw == 0 || ch == 0 {
-        return (Vec::new(), 0);
-    }
-    let t = Tone { srgb_input: img.srgb, ..*t };
-    let stride = img.width as usize * 4;
-    let x_off = cx0 as usize * 4;
-    let strip_h = 8usize.min(ch);
-    let starts: Vec<usize> = if ch <= strip_h * 3 {
-        vec![0]
-    } else {
-        vec![
-            (ch * 20 / 100).min(ch - strip_h),
-            (ch * 50 / 100).min(ch - strip_h),
-            (ch * 80 / 100).min(ch - strip_h),
-        ]
-    };
-    let rows_total = if ch <= strip_h * 3 { ch } else { strip_h * starts.len() };
-    let bpp = if gray { 1 } else { 3 };
-    let mut out = Vec::with_capacity(rows_total * cw * bpp);
-    let mut push_row = |dy: usize| {
-        let src_row = &img.data[(cy0 as usize + dy) * stride + x_off..][..cw * 4];
-        for px in src_row.chunks_exact(4) {
-            let raw = [px[0] as f32 / 65535.0, px[1] as f32 / 65535.0, px[2] as f32 / 65535.0];
-            let d = develop_px(raw, &t);
-            let r = (((d[0] * 65535.0 + 0.5) as u32 + 128) / 257) as u8;
-            if gray {
-                out.push(r);
-            } else {
-                let g = (((d[1] * 65535.0 + 0.5) as u32 + 128) / 257) as u8;
-                let b = (((d[2] * 65535.0 + 0.5) as u32 + 128) / 257) as u8;
-                out.push(r);
-                out.push(g);
-                out.push(b);
-            }
-        }
-    };
-    if ch <= strip_h * 3 {
-        for dy in 0..ch {
-            push_row(dy);
-        }
-    } else {
-        for s in starts {
-            for dy in s..s + strip_h {
-                push_row(dy);
-            }
-        }
-    }
-    (out, rows_total as u32)
-}
-
 /// Allocation-free prepass checking whether every developed pixel in `crop_px` is exact 16-bit gray.
 pub fn is_developed_crop_gray16(img: &Image16, crop_px: [u32; 4], t: &Tone) -> bool {
     let [cx0, cy0, cx1, cy1] = crop_px;

@@ -7,9 +7,13 @@ mod curve;
 mod develop;
 pub mod document;
 mod filters;
+mod huffman;
 mod items;
 mod profile;
 pub use profile::{ItemProfile, deepen_receipt, fit_profile, fit_scan};
+mod pack;
+mod tiff_rows;
+mod wide;
 mod marks;
 mod io;
 pub mod meta;
@@ -23,19 +27,19 @@ pub use sampler::auto as auto_levels;
 pub use develop::{
     DevelopedCropAnalysis, analyze_developed_crop_8bit, develop_crop_rows_rgb16, develop_pre_levels,
     develop_px, develop_rgb16, histogram, is_developed_crop_gray8, is_developed_crop_gray16,
-    sample_developed_crop_u8_rows,
 };
 pub use io::{
     JPEG_QUALITY, MasterFormat, PdfColorSpace, PdfPage, PdfSheet, PdfStreamWriter, crc32_bytes,
     crc32_file, inspect_master_native, inspect_master_rgba16, load_master_native, save_jpeg,
-    save_jpeg_mode, save_original_native, save_original_rgba16, save_pdf, save_pdf_pages,
+    save_jpeg_mode, save_original_native, save_original_rgba16, save_original_verified, save_pdf, save_pdf_pages,
     save_pdf_pages_with_info, save_png1_bw_dpi, save_png8, save_png8_axes_dpi, save_png8_dpi,
-    save_png8_streamed, save_png8_streamed_with_sample, save_png16_axes_dpi, save_png16_dpi,
+    save_png8_streamed, save_png16_axes_dpi, save_png16_dpi,
     save_png16_streamed, save_tiff16, save_tiff16_axes_dpi, save_tiff16_dpi,
     save_tiff8_from_rgb16, save_tiff8_gray_dpi, save_tiff8_rgb_dpi, save_tiff_streamed,
     verify_master, verify_master_native, write_atomic, zlib_compress_fast, zlib_decompress,
 };
 pub use meta::{DEFAULT_ASSUMED_DPI, DepthProvenance, DpiProvenance, SourceColorModel, SourceFacts};
+pub use pack::in_background;
 pub use native::{
     NativeImage, NativePixelLayout, checked_byte_len, checked_pixel_count, checked_rgba16_bytes,
 };
@@ -193,162 +197,16 @@ pub fn load_tiff(path: &Path) -> Result<Image16, String> {
 
 /// Loads a TIFF image together with its header resolution, bit depth, and color model.
 pub fn load_tiff_with_meta(path: &Path) -> Result<(Image16, SourceFacts), String> {
-    let mut data = Vec::new();
-    let mut size = (0, 0);
-    let meta = visit_tiff(path, |(w, h), x, y, channels, samples| {
-        if data.is_empty() {
-            size = (w, h);
-            let len = w as usize * h as usize * 4;
-            data.try_reserve_exact(len).map_err(|e| e.to_string())?;
-            data.resize(len, u16::MAX);
-        }
-        let start = (y as usize * w as usize + x as usize) * 4;
-        for (px, src) in data[start..].chunks_exact_mut(4).zip(samples.chunks_exact(channels)) {
+    let (size, data, meta) = tiff_rows::read(path, |_, _| Ok(4), u16::MAX, |channels, src: &[u16], dst: &mut [u16]| {
+        for (px, src) in dst.chunks_exact_mut(4).zip(src.chunks_exact(channels)) {
             if channels == 1 {
                 px[..3].fill(src[0]);
             } else {
                 px[..3].copy_from_slice(&src[..3]);
             }
         }
-        Ok(())
     })?;
     Ok((Image16 { width: size.0, height: size.1, data, srgb: true }, meta))
-}
-
-/// Visit one row of a strip or tile at a time. Keep the decoder's allocation
-/// limit per chunk, even for masters larger than the whole-image limit.
-fn visit_tiff(
-    path: &Path,
-    mut row: impl FnMut((u32, u32), u32, u32, usize, &[u16]) -> Result<(), String>,
-) -> Result<SourceFacts, String> {
-    use tiff::decoder::{Decoder, DecodingResult};
-    use tiff::tags::Tag;
-
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut dec = Decoder::new(std::io::BufReader::new(file)).map_err(|e| e.to_string())?;
-    let (w, h) = dec.dimensions().map_err(|e| e.to_string())?;
-    if w == 0 || h == 0 {
-        return Err("TIFF has zero dimensions".into());
-    }
-    let pixels = (w as u64).checked_mul(h as u64).ok_or_else(|| "TIFF dimensions overflow".to_string())?;
-    if pixels > 250_000_000 {
-        return Err(format!("TIFF is too large ({w}×{h} px)"));
-    }
-
-    let ct = dec.colortype().map_err(|e| e.to_string())?;
-    let (channels, bits, color_model) = match ct {
-        tiff::ColorType::RGB(b) => (3, b, SourceColorModel::Rgb),
-        tiff::ColorType::RGBA(b) => (4, b, SourceColorModel::Rgb),
-        tiff::ColorType::Gray(1) => (1, 1, SourceColorModel::BlackWhite),
-        tiff::ColorType::Gray(b) => (1, b, SourceColorModel::Gray),
-        other => return Err(format!("unsupported colour type {other:?}")),
-    };
-
-    let tag_f32 = |dec: &mut Decoder<_>, tag: Tag| -> Option<f32> {
-        match dec.get_tag(tag).ok()? {
-            tiff::decoder::ifd::Value::Rational(n, d) if d > 0 => Some(n as f32 / d as f32),
-            tiff::decoder::ifd::Value::SRational(n, d) if d != 0 => Some(n as f32 / d as f32),
-            tiff::decoder::ifd::Value::Unsigned(v) => Some(v as f32),
-            tiff::decoder::ifd::Value::Short(v) => Some(v as f32),
-            tiff::decoder::ifd::Value::Float(v) => Some(v),
-            tiff::decoder::ifd::Value::Double(v) => Some(v as f32),
-            _ => None,
-        }
-    };
-    let unit = dec.get_tag_u32(Tag::ResolutionUnit).ok().unwrap_or(2);
-    let scale = match unit {
-        2 => Some(1.0f32),  // Inch
-        3 => Some(2.54f32), // Centimeter -> DPI
-        _ => None,          // 1 = No absolute unit
-    };
-    let xres = tag_f32(&mut dec, Tag::XResolution);
-    let yres = tag_f32(&mut dec, Tag::YResolution);
-
-    let (dpi_x, dpi_y, dpi_provenance, mut source_note) = match (scale, xres, yres) {
-        (Some(s), Some(x), Some(y)) => match (SourceFacts::valid_dpi(x * s), SourceFacts::valid_dpi(y * s)) {
-            (Some(dx), Some(dy)) => (dx, dy, DpiProvenance::Header, None),
-            _ => (DEFAULT_ASSUMED_DPI, DEFAULT_ASSUMED_DPI, DpiProvenance::Assumed, Some("invalid TIFF resolution tag".into())),
-        },
-        (Some(s), Some(x), None) => match SourceFacts::valid_dpi(x * s) {
-            Some(dx) => (dx, dx, DpiProvenance::Header, None),
-            None => (DEFAULT_ASSUMED_DPI, DEFAULT_ASSUMED_DPI, DpiProvenance::Assumed, Some("invalid TIFF XResolution tag".into())),
-        },
-        (Some(s), None, Some(y)) => match SourceFacts::valid_dpi(y * s) {
-            Some(dy) => (dy, dy, DpiProvenance::Header, None),
-            None => (DEFAULT_ASSUMED_DPI, DEFAULT_ASSUMED_DPI, DpiProvenance::Assumed, Some("invalid TIFF YResolution tag".into())),
-        },
-        _ => (DEFAULT_ASSUMED_DPI, DEFAULT_ASSUMED_DPI, DpiProvenance::Assumed, None),
-    };
-    if (dpi_x - dpi_y).abs() > 0.5 && source_note.is_none() {
-        source_note = Some(format!("unequal axes ({dpi_x:.0}×{dpi_y:.0} dpi)"));
-    }
-
-    if dec.get_tag_u32(Tag::PlanarConfiguration).unwrap_or(1) != 1 {
-        return Err("unsupported planar TIFF".into());
-    }
-    if !matches!(bits, 8 | 16) && !(channels == 1 && matches!(bits, 1 | 2 | 4)) {
-        return Err(format!("unsupported {bits}-bit TIFF"));
-    }
-    if bits < 8 && dec.get_tag_u32(Tag::FillOrder).unwrap_or(1) != 1 {
-        return Err("unsupported TIFF bit order".into());
-    }
-    let (cw, ch) = dec.chunk_dimensions();
-    if cw == 0 || ch == 0 {
-        return Err("empty TIFF chunk".into());
-    }
-    let across = w.div_ceil(cw);
-    let count = match dec.get_chunk_type() {
-        // RowsPerStrip can legally be u32::MAX. Avoid addition overflow in strip_count.
-        tiff::decoder::ChunkType::Strip => Ok(h.div_ceil(ch)),
-        tiff::decoder::ChunkType::Tile => dec.tile_count(),
-    }.map_err(|e| e.to_string())?;
-    if count != across * h.div_ceil(ch) {
-        return Err("inconsistent TIFF chunk count".into());
-    }
-    let mut expanded = Vec::new();
-    for i in 0..count {
-        let x = i % across * cw;
-        let y = i / across * ch;
-        let samples = cw.min(w - x) as usize * channels;
-        let rows = ch.min(h - y) as usize;
-        let stride = (samples * bits as usize).div_ceil(8);
-        match dec.read_chunk(i).map_err(|e| e.to_string())? {
-            DecodingResult::U16(v) if bits == 16 && v.len() == samples * rows => {
-                for (dy, src) in v.chunks_exact(samples).enumerate() {
-                    row((w, h), x, y + dy as u32, channels, src)?;
-                }
-            }
-            DecodingResult::U8(v) if bits <= 8 && v.len() == stride * rows => {
-                expanded.resize(samples, 0);
-                let mask = (1u16 << bits) - 1;
-                for (dy, src) in v.chunks_exact(stride).enumerate() {
-                    // Packed grayscale starts at the high bit of each padded row.
-                    for (n, dst) in expanded.iter_mut().enumerate() {
-                        let bit = n * bits as usize;
-                        let value = src[bit / 8] >> (8 - bits as usize - bit % 8);
-                        *dst = (value as u16 & mask) * (u16::MAX / mask);
-                    }
-                    row((w, h), x, y + dy as u32, channels, &expanded)?;
-                }
-            }
-            _ => return Err("unsupported or incomplete TIFF samples".into()),
-        }
-    }
-    let meta = SourceFacts {
-        dpi_x,
-        dpi_y,
-        dpi_provenance,
-        requested_dpi: None,
-        bits_per_sample: bits,
-        depth_provenance: DepthProvenance::Header,
-        requested_bits: None,
-        color_model,
-        route: Some("TIFF".into()),
-        lossy_transport: false,
-        source_note,
-        pdf_page_mm: None,
-    };
-    Ok(meta)
 }
 
 fn hash(x: u32, y: u32) -> f32 {
