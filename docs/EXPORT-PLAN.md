@@ -6,7 +6,7 @@ Proposal for ShinScan after the [upstream Rune update](https://github.com/anomal
 
 **Design for scanners across manufacturers.** Use the capabilities of the selected scanner, source and driver to decide what ShinScan can acquire. Give every backend the same editing and export pipeline. Keep capture resolution and export resolution independent, including for mixed batches from different scanners.
 
-Use **ShinScan** for the product and **`shinscan`** for the GitHub repository, checkout, Cargo workspace, executable and crate prefix. Local `main` tracks `garysassano/main` at `garysassano/shinscan`. The other remote, `origin`, points to `dysasm/shinscan`. Keep `shin-bucket-deployment` independent. The Cargo workspace remains in the `shinscan/` subdirectory.
+Use **ShinScan** for the product and **`shinscan`** for the GitHub repository, checkout, Cargo workspace, executable and crate prefix. Local `main` tracks `origin/main` at `garysassano/shinscan`. Keep `shin-bucket-deployment` independent. The Cargo workspace remains in the `shinscan/` subdirectory.
 
 **Ship independent output resolution first.** Keep full-color capture where available. Make 600 → 300 dpi an easy choice for fine documents, keep direct 300 dpi for fast batches, and always allow re-export from the original. Add real single-channel grayscale and packed black-and-white files. Use reversible compression automatically and put decisions that can remove ink in a visible preview.
 
