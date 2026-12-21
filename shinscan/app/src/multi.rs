@@ -38,11 +38,23 @@ pub(crate) fn find(s: &mut State) {
     let Ok(orig) = res.native.to_rgba16() else {
         return;
     };
-    let items = shinscan_image::find_items(&orig, dpi)
+    let cards = shinscan_image::find_cards(&orig, dpi);
+    let on_card = |it: &shinscan_image::Item| {
+        cards.iter().any(|c| (c.item.center[0] - it.center[0]).hypot(c.item.center[1] - it.center[1]) < 20.0 * dpi / 25.4)
+    };
+    let mut items: Vec<Candidate> = shinscan_image::find_items(&orig, dpi)
         .into_iter()
         .filter(|it| it.size[0] * it.size[1] < orig_size.0 as f32 * orig_size.1 as f32 * 0.9)
+        .filter(|it| !on_card(it))
         .map(|region| Candidate { region, kind })
         .collect();
+    items.extend(cards.iter().map(|c| Candidate {
+        region: c.item,
+        kind: if c.radius_mm > 0.0 { crate::identify::Kind::Id } else { kind },
+    }));
+    // Reading order: rows of about 4 cm, then left to right.
+    let row = |c: &Candidate| (c.region.center[1] / (40.0 * dpi / 25.4)) as i32;
+    items.sort_by(|a, b| row(a).cmp(&row(b)).then(a.region.center[0].total_cmp(&b.region.center[0])));
     s.multi_items = Some((id, items));
     doc::refresh_image(s, true);
 }
@@ -52,14 +64,63 @@ pub(crate) fn split(s: &mut State) {
         return;
     }
     let Some(i) = doc::selected_index(s) else { return };
-    let p = &s.pages[i];
-    if !available(p) {
+    if !available(&s.pages[i]) {
         return;
     }
     let Some((_, items)) = s.multi_items.take() else { return };
-    if items.len() < 2 {
-        return;
+    if items.len() >= 2 {
+        split_page(s, i, items);
+        doc::select(s, i);
     }
+}
+
+/// Gives each card its own page when a fresh scan holds several and nothing else.
+pub(crate) fn split_cards(s: &mut State, id: u64, cards: &[shinscan_image::Item]) -> bool {
+    let Some(i) = s.pages.iter().position(|p| p.id == id).filter(|&i| cards.len() >= 2 && available(&s.pages[i])) else {
+        return false;
+    };
+    let shown = s.selection == crate::Selection::Page(id);
+    split_page(s, i, cards.iter().map(|&region| Candidate { region, kind: crate::identify::Kind::Id }).collect());
+    for p in &mut s.pages[i..i + cards.len()] {
+        p.auto_detected = true;
+    }
+    if shown {
+        doc::select(s, i);
+    }
+    s.status = format!("{} cards found. Each is its own page; Identify can undo the split.", cards.len());
+    true
+}
+
+/// The pages one scan was split into, when they can go back together without losing hand edits.
+fn parts(s: &State) -> Option<Vec<usize>> {
+    let p = doc::shown(s).filter(|p| p.region.is_some() && !doc::on_preview(s))?;
+    let of: Vec<usize> = (0..s.pages.len()).filter(|&i| s.pages[i].capture_id == p.capture_id).collect();
+    let clean = |p: &doc::Page| p.region.is_some() && p.sides.is_empty() && p.crop.is_none() && p.marks.is_empty() && p.redactions.is_empty();
+    (of.len() >= 2 && of.iter().all(|&i| clean(&s.pages[i]))).then_some(of)
+}
+
+pub(crate) fn can_join(s: &State) -> bool {
+    parts(s).is_some()
+}
+
+/// Undoes a split: the whole scan is one page again, with no type of its own.
+pub(crate) fn join(s: &mut State) {
+    let Some(of) = parts(s) else { return };
+    let i = of[0];
+    let p = &s.pages[i];
+    let (id, capture_id, req, name, path) = (p.id, p.capture_id, p.req.clone(), p.name.clone(), p.original_file.clone());
+    let mut whole = doc::new_page_for_capture(s, capture_id, req, name, Some(id));
+    whole.original_file = path;
+    s.pages.retain(|p| p.capture_id != capture_id);
+    s.pages.insert(i, whole);
+    s.multi_items = None;
+    doc::render(s, id);
+    doc::select(s, i);
+    s.status = "The scan is one page again.".into();
+}
+
+fn split_page(s: &mut State, i: usize, items: Vec<Candidate>) {
+    let p = &s.pages[i];
     let paper = p.opts.and_then(|o| o.paper).or_else(|| doc::binder_paper(s, p.id));
     let capture_id = p.capture_id;
     let first_id = p.id;
@@ -80,7 +141,6 @@ pub(crate) fn split(s: &mut State) {
     for id in ids {
         doc::render(s, id);
     }
-    doc::select(s, i);
 }
 
 pub(crate) fn overlay(s: &State, k: &Kit) -> Option<El> {

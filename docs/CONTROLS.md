@@ -13,7 +13,8 @@ Rule: **Every setting or action has ONE canonical UI home and ONE state mutation
 | Copy page image | `desktop::copy_page` | **Page right-click menu** | `Ctrl+C` while the pages panel has focus; copies what an export would contain |
 | Page right-click menu | `desktop::page_menu` | **Pages panel**, on a page | Shortcut only: apart from Copy, every entry calls the function its button calls |
 | Canvas tools: Move, Manual cleanup, Redact, Crop/Scan area, Before/After | `State.tool`, `State.compare` | **Canvas tool rail** (left) + floating **Compare bar** (`Flip` / `Split` / `Side by side`) | `Esc`, `Enter`, `\`, `Ctrl+Z` (undo) |
-| Items on page (One item / Several / Split) | `State.multi_items` | **Identify** | Flatbed unedited pages only |
+| Items on page (One item / Several / Split) | `State.multi_items` | **Identify** | Flatbed unedited pages only; cards are preset to `ID or bank card`; a scan of only cards splits by itself, with **Undo split** |
+| Two items on one sheet (Scan other side / Put pages on one sheet / Turn / Swap / Separate) | `Page.sides`, `State.other_side` | **Identify** | Same-size items that fit one above the other; other side needs the flatbed. Crop, marks and redactions on the joined page must be undone before its items change |
 | Document type / All types / Clear / Restore defaults | `Page.kind`, `Page.opts`, `Page.manual` | **Identify** | Preserves `Page.manual` overrides |
 | Upright, Crop edges, Straighten, unframed Center | `Page.opts` + `Page.manual` | **Crop and rotate** | Item geometry only; turns run before sheet placement |
 | Output size (A4, A5, No frame, Presets, Custom) | `Page.opts.paper` | **Page layout** | Only sheet selector in the app |

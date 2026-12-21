@@ -21,7 +21,7 @@ pub(crate) struct Check {
 /// Opened PDFs (by the pages that came from them, in page order) that held something hidden.
 fn sources(s: &State) -> Vec<(String, Arc<Hidden>)> {
     let mut out: Vec<(PathBuf, Arc<Hidden>)> = Vec::new();
-    for p in crate::doc::export_targets(s) {
+    for p in crate::doc::export_targets(s).into_iter().flat_map(|p| std::iter::once(p).chain(&p.sides)) {
         let Some(path) = &p.original_file else { continue };
         if let Some(h) = s.pdf_hidden.get(path) {
             if !out.iter().any(|(q, _)| q == path) {

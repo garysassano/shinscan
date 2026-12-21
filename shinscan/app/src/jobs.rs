@@ -657,9 +657,8 @@ pub fn process(job: RenderJob) {
                     // A newly acquired page can share the expanded buffer when no fixes apply.
                     let (img, result) = if j.opts.is_none() && j.region.is_none() && j.turns == 0 {
                         let ink = shinscan_image::ink(&original);
-                        let detected_rect = detect_glass_rect(&original, j.dpi, shinscan_image::ItemProfile::Automatic);
-                        let suggested_kind = crate::identify::classify(&original, j.dpi, detected_rect, ink);
-                        (Arc::new(original), PageResult { ink, detected_rect, suggested_kind, ..Default::default() })
+                        let (detected_rect, suggested_kind, cards) = recognize(&original, j.dpi, ink);
+                        (Arc::new(original), PageResult { ink, detected_rect, suggested_kind, cards, ..Default::default() })
                     } else {
                         let (img, result) = render_page_axes(&original, j.region, j.opts, j.turns, j.dpi, j.axes);
                         drop(original);
@@ -697,6 +696,8 @@ pub struct PageResult {
     pub detected_rect: Option<[f32; 4]>,
     /// Auto-detected document type from physical size, paper/color balance, and ink.
     pub(crate) suggested_kind: Option<crate::identify::Kind>,
+    /// Two or more cards with nothing else on the glass.
+    pub(crate) cards: Vec<shinscan_image::Item>,
 }
 
 fn normalize_fit_rect(crop: [f32; 4], (w, h): (u32, u32)) -> Option<[f32; 4]> {
@@ -711,6 +712,28 @@ fn normalize_fit_rect(crop: [f32; 4], (w, h): (u32, u32)) -> Option<[f32; 4]> {
     ];
     let area = (r[2] - r[0]).max(0.0) * (r[3] - r[1]).max(0.0);
     (area > 0.005 && area < 0.94).then_some(r)
+}
+
+/// The box around a card on the glass, as fractions of the scan.
+fn card_rect(card: &shinscan_image::Card, size: (u32, u32)) -> Option<[f32; 4]> {
+    let p = shinscan_image::item_corners(&card.item);
+    let range = |k: usize| p.iter().fold((f32::MAX, f32::MIN), |(a, b), c| (a.min(c[k]), b.max(c[k])));
+    let ((x0, x1), (y0, y1)) = (range(0), range(1));
+    normalize_fit_rect([x0, y0, x1, y1], size)
+}
+
+/// What a scan without settings of its own shows: where the item lies, its likely type, and
+/// the cards when there are several.
+fn recognize(img: &Image16, dpi: f32, ink: shinscan_image::Ink) -> (Option<[f32; 4]>, Option<crate::identify::Kind>, Vec<shinscan_image::Item>) {
+    let mut cards = shinscan_image::only_cards(img, dpi);
+    if cards.iter().any(|c| c.radius_mm <= 0.0) {
+        cards.clear();
+    }
+    if let [card] = cards[..] {
+        return (card_rect(&card, img.size()), Some(crate::identify::Kind::Id), Vec::new());
+    }
+    let rect = detect_glass_rect(img, dpi, shinscan_image::ItemProfile::Automatic);
+    (rect, crate::identify::classify(img, dpi, rect, ink), cards.iter().map(|c| c.item).collect())
 }
 
 fn detect_glass_rect(img: &Image16, dpi: f32, profile: shinscan_image::ItemProfile) -> Option<[f32; 4]> {
@@ -748,8 +771,12 @@ pub fn render_page_axes(
     original: &Image16, region: Option<shinscan_image::Item>, opts: Option<PageOptions>,
     turns: u8, dpi: f32, axes: (f32, f32),
 ) -> (Image16, PageResult) {
+    let is_card = opts.is_some_and(|o| o.profile == shinscan_image::ItemProfile::Card);
     let mut img = match region {
-        Some(it) => shinscan_image::cut_item(original, &it),
+        Some(it) => match shinscan_image::card_at(original, dpi, &it).filter(|_| is_card) {
+            Some(card) => shinscan_image::cut_card(original, dpi, &card),
+            None => shinscan_image::cut_item(original, &it),
+        },
         None => original.clone(),
     };
     let mut fitted = region.is_some();
@@ -763,7 +790,10 @@ pub fn render_page_axes(
         }
         None => PageResult::default(),
     };
-    let mut detected_rect = if region.is_none() && !opts.is_some_and(|o| o.fed) {
+    let plain = (region.is_none() && opts.is_none()).then(|| recognize(original, dpi, result.ink));
+    let mut detected_rect = if let Some((rect, ..)) = plain {
+        rect
+    } else if region.is_none() && !opts.is_some_and(|o| o.fed) {
         if opts.is_some_and(|o| o.crop) {
             result.fit.and_then(|f| normalize_fit_rect(f.crop, original.size()))
         } else {
@@ -776,7 +806,11 @@ pub fn render_page_axes(
         shinscan_image::apply_filters(&mut img, o.filters, dpi);
     }
     if opts.is_some_and(|o| o.upright) {
-        result.upright = shinscan_image::upright(&img, dpi).map_or(0, |u| u.turns);
+        result.upright = if is_card {
+            crate::ocr::card_turns(&img, dpi).unwrap_or(0)
+        } else {
+            shinscan_image::upright(&img, dpi).map_or(0, |u| u.turns)
+        };
     }
     let total_turns = (result.upright + turns) % 4;
     if total_turns != 0 {
@@ -786,7 +820,14 @@ pub fn render_page_axes(
         detected_rect = detected_rect.map(|r| rotate_frac_rect(r, total_turns));
     }
     result.detected_rect = detected_rect;
-    result.suggested_kind = crate::identify::classify(original, dpi, detected_rect, result.ink);
+    result.suggested_kind = if let Some((_, kind, cards)) = plain {
+        result.cards = cards;
+        kind
+    } else if is_card && result.matched_profile == Some(true) {
+        Some(crate::identify::Kind::Id)
+    } else {
+        crate::identify::classify(original, dpi, detected_rect, result.ink)
+    };
     if let Some(o) = opts {
         if let Some(paper) = o.paper {
             let (dx, dy) = if total_turns % 2 == 1 { (axes.1, axes.0) } else { axes };
@@ -851,10 +892,18 @@ fn fix_item(img: &mut Image16, opts: PageOptions, dpi: f32, separate_item: bool)
     if let Some((_, h_mm)) = opts.paper.filter(|_| opts.fed) {
         trim_padding(img, (h_mm / 25.4 * dpi).round() as u32);
     }
-    let (fit, outlined) = shinscan_image::fit_scan(img, dpi, opts);
+    let card = (opts.profile == shinscan_image::ItemProfile::Card && opts.crop && opts.straighten && !separate_item)
+        .then(|| shinscan_image::find_cards(img, dpi))
+        .and_then(|cards| if let [card] = cards[..] { Some(card) } else { None });
+    let (fit, outlined) = match card {
+        Some(card) => (card.fit(img.size()), true),
+        None => shinscan_image::fit_scan(img, dpi, opts),
+    };
     let guided = opts.crop && !opts.fed && opts.profile != shinscan_image::ItemProfile::Automatic;
     r.matched_profile = guided.then_some(outlined);
-    if !fit.is_noop(img) {
+    if let Some(card) = card {
+        *img = shinscan_image::cut_card(img, dpi, &card);
+    } else if !fit.is_noop(img) {
         *img = shinscan_image::straighten(img, &fit);
     }
     r.fit = Some(fit);
@@ -1880,6 +1929,40 @@ mod tests {
         let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(entries, vec!["existing.pdf"]);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_card_is_recognized_cut_turned_and_split_from_another() {
+        use crate::identify::Kind;
+        let dpi = 200.0;
+        let glass = |two| shinscan_image::synthetic_cards(1700, 2338, dpi, two);
+        let size = ((85.6f32 / 25.4 * dpi).round() as u32, (53.98f32 / 25.4 * dpi).round() as u32);
+        let (_, seen) = super::render_page(&glass(false), None, None, 0, dpi);
+        assert_eq!(seen.suggested_kind, Some(Kind::Id));
+        let opts = shinscan_image::PageOptions { profile: shinscan_image::ItemProfile::Card, crop: true, straighten: true, upright: true, paper: Some((210., 297.)), sheet_mode: shinscan_image::SheetMode::Embed, ..Default::default() };
+        let (page, result) = super::render_page(&glass(false), None, Some(opts), 0, dpi);
+        // It lay on its side: the stripe belongs along the top.
+        assert_eq!((page.size(), result.upright, result.matched_profile), (size, 3, Some(true)));
+        let at = |x: u32, y: u32| page.data[((y * page.width + x) * 4) as usize] / 257;
+        assert!(at(size.0 / 2, size.1 / 5) < 60 && at(size.0 / 2, size.1 - 10) > 200);
+        assert_eq!([at(0, 0), at(size.0 - 1, size.1 - 1)], [255, 255], "round corners");
+        assert!(matches!(result.placed, Some(shinscan_image::Placement::Placed { .. })));
+
+        // Two on the glass are not one card; each is cut the same way as a part of the scan.
+        let both = glass(true);
+        let seen = super::render_page(&both, None, None, 0, dpi).1;
+        assert_ne!(seen.suggested_kind, Some(Kind::Id));
+        assert_eq!(seen.cards.len(), 2);
+        for card in shinscan_image::find_cards(&both, dpi) {
+            let part = shinscan_image::PageOptions { crop: false, straighten: false, ..opts };
+            let (page, _) = super::render_page(&both, Some(card.item), Some(part), 0, dpi);
+            assert_eq!(page.size(), size);
+            assert_eq!(page.data[0], u16::MAX);
+        }
+        // A page of print stays what it was.
+        let print = shinscan_image::synthetic_print(1700, 2338);
+        let seen = super::render_page(&print, None, None, 0, dpi).1;
+        assert!(seen.suggested_kind != Some(Kind::Id) && seen.cards.is_empty());
     }
 
     /// Optional local regression with a single 300 dpi flatbed receipt. No copies written.

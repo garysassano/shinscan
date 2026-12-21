@@ -26,6 +26,12 @@ const MIN_SIDE_MM: f32 = 12.0;
 const MIN_AREA_MM2: f32 = 400.0;
 
 pub fn find_items(img: &Image16, dpi: f32) -> Vec<Item> {
+    find_items_above(img, dpi, 0.06, 0.08)
+}
+
+/// [`find_items`] with its own limits for how far from the lid an item must be, in brightness and
+/// in color (0–1). Low limits also find a white card by its faint shadows.
+pub(crate) fn find_items_above(img: &Image16, dpi: f32, min_l: f32, min_c: f32) -> Vec<Item> {
     let k = (dpi / 75.0).round().max(1.0) as usize;
     let (fw, fh) = (img.width as usize, img.height as usize);
     let (w, h) = (fw / k, fh / k);
@@ -72,8 +78,8 @@ pub fn find_items(img: &Image16, dpi: f32) -> Vec<Item> {
     let mut dev: Vec<f32> = frame.iter().map(|p| (p[0] - bg_l).abs()).collect();
     let mid = dev.len() / 2;
     let noise = *dev.select_nth_unstable_by(mid, f32::total_cmp).1;
-    let t_l = (noise * 6.0).max(0.06);
-    let mut fg: Vec<bool> = px.iter().map(|p| (p[0] - bg_l).abs() > t_l || p[1] - bg_c > 0.08).collect();
+    let t_l = (noise * 6.0).max(min_l);
+    let mut fg: Vec<bool> = px.iter().map(|p| (p[0] - bg_l).abs() > t_l || p[1] - bg_c > min_c).collect();
     // Close gaps (pale areas inside a photo) by 1.5 mm, then fill holes.
     let r = ((1.5 * dpi / 25.4) / k as f32).round().max(1.0) as usize;
     fg = erode(&dilate(&fg, w, h, r), w, h, r);

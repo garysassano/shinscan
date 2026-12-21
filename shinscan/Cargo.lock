@@ -1783,6 +1783,7 @@ dependencies = [
  "shinscan-gpu",
  "shinscan-image",
  "shinscan-settings",
+ "windows",
 ]
 
 [[package]]

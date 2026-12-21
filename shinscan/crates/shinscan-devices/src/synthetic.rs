@@ -89,10 +89,12 @@ impl Scanner for Synthetic {
         }
         progress(Progress::Started);
         // SHINSCAN_TEST_GLASS=photos: three small prints on the glass (for multi-crop).
-        let photos = std::env::var_os("SHINSCAN_TEST_GLASS").is_some_and(|v| v == "photos");
+        // `card` and `cards`: one ID card lying on its side, or two.
+        let glass = std::env::var("SHINSCAN_TEST_GLASS").unwrap_or_default();
         let mut img = match req.source {
             Source::Film => synthetic_negative(w, h),
-            _ if photos => shinscan_image::synthetic_photos(w, h, req.resolution as f32),
+            _ if glass == "photos" => shinscan_image::synthetic_photos(w, h, req.resolution as f32),
+            _ if glass == "card" || glass == "cards" => shinscan_image::synthetic_cards(w, h, req.resolution as f32, glass == "cards"),
             _ => synthetic_print(w, h),
         };
         if req.color_mode == ColorMode::Gray {

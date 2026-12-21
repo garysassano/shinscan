@@ -21,6 +21,7 @@ mod icons;
 mod jobs;
 mod layouts;
 mod memory;
+mod ocr;
 mod options;
 mod page_state;
 mod brush;
@@ -35,6 +36,7 @@ mod crop;
 mod curves;
 mod panels;
 mod redact;
+mod sides;
 mod pdf;
 mod prefs;
 pub mod tile_cache;
@@ -307,6 +309,7 @@ pub struct State {
     pub(crate) scan_area: Option<crop::ScanArea>,
     /// Proposed regions and page types for the selected full scan.
     pub(crate) multi_items: Option<(u64, Vec<multi::Candidate>)>,
+    pub(crate) other_side: Option<sides::OtherSide>,
     /// Remembered brush size between uses.
     pub(crate) brush_size: f32,
     pub(crate) curve_edit: curves::CurveEdit,
@@ -403,6 +406,7 @@ fn initial_state() -> State {
         drop_over: false,
         scan_area: None,
         multi_items: None,
+        other_side: None,
         brush_size: brush::SIZE,
         curve_edit: curves::CurveEdit::default(),
         rect_px: (0.0, 0.0),
@@ -881,6 +885,7 @@ impl State {
             .iter()
             .chain(self.skipped_blanks.iter())
             .chain(self.preview.iter())
+            .flat_map(|p| std::iter::once(p).chain(&p.sides))
             .map(|p| p.capture_id)
             .collect();
         self.captures.prune_unreferenced(&live, &self.budgets.scratch_disk);
@@ -1101,6 +1106,9 @@ fn handle(s: &mut State, e: Event) {
                     s.original_saves.insert(capture_id, OriginalSaveState::Disabled);
                 }
                 let is_first = s.active_scan_delivered == 0;
+                if let Some(o) = s.other_side.as_mut().filter(|o| o.back.is_none()) {
+                    o.back = Some(id);
+                }
                 s.active_scan_delivered += 1;
                 let idx = s.pages.len();
                 s.pages.push(page);
@@ -1122,6 +1130,8 @@ fn handle(s: &mut State, e: Event) {
             s.workers.scan.take();
             s.busy = Busy::Idle;
             let delivered_in_job = std::mem::take(&mut s.active_scan_delivered);
+            // A failed or cancelled scan brought no other side.
+            s.other_side = s.other_side.filter(|o| o.back.is_some());
             // Even unchanged readings must be reported again after a scan.
             if feeder_chosen(s) {
                 watch_feeder(s);
@@ -1267,6 +1277,13 @@ fn handle(s: &mut State, e: Event) {
             }
             if first && p.auto_identify {
                 p.auto_identify = false;
+                if multi::split_cards(s, id, &result.cards) {
+                    // Which of them would be the other side is anyone's guess.
+                    s.other_side = None;
+                    s.evict_to_budget(0);
+                    return;
+                }
+                let Some(p) = doc::find_mut(s, id) else { return };
                 if let Some(kind) = result.suggested_kind {
                     p.kind = kind;
                     p.auto_detected = true;
@@ -1309,6 +1326,11 @@ fn handle(s: &mut State, e: Event) {
                 }
                 s.original_saves.insert(capture_id, OriginalSaveState::Verified(receipt));
                 for p in s.pages.iter_mut().chain(s.skipped_blanks.iter_mut()) {
+                    for p in p.sides.iter_mut() {
+                        if p.capture_id == capture_id {
+                            p.original_file = Some(path.clone());
+                        }
+                    }
                     if p.capture_id == capture_id {
                         p.original_file = Some(path.clone());
                     }
@@ -1542,6 +1564,7 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
+    changed |= sides::settle(s);
     if s.auto_export.is_some() && s.busy == Busy::Idle && !s.pages.is_empty() && s.pages.iter().all(|p| !p.pending && p.rendered.is_some()) {
         let path = s.auto_export.take().unwrap();
         let mut opts = s.export_opts;
@@ -1811,6 +1834,7 @@ pub mod bench_api {
             .iter()
             .chain(&s.skipped_blanks)
             .chain(&s.preview)
+            .flat_map(|p| std::iter::once(p).chain(&p.sides))
             .filter_map(|p| p.original_file.clone())
             .chain(s.original_saves.values().filter_map(|state| match state {
                 crate::OriginalSaveState::Verified(receipt) => Some(receipt.path.clone()),
@@ -1819,6 +1843,55 @@ pub mod bench_api {
             .collect();
         let policy = crate::jobs::ExportPolicy { protected, confirmed: None };
         crate::jobs::write_export_protected(&pages, dest, opts, &[], &AtomicBool::new(false), &policy)
+    }
+
+    /// Letters and digits read in each quarter turn (0 to 3) of a picture.
+    pub fn readable(img: &shinscan_image::Image16, dpi: f32) -> [f32; 4] {
+        std::array::from_fn(|q| crate::ocr::readable(&shinscan_image::rotate_quarters(img, q as u8), dpi).unwrap_or(-1.0))
+    }
+
+    /// Quarter turns that put a cut card the right way up, if anything on it tells.
+    pub fn card_turns(img: &shinscan_image::Image16, dpi: f32) -> Option<u8> {
+        crate::ocr::card_turns(img, dpi)
+    }
+
+    /// One page rendered from its scan as the app's worker does it, and what was found.
+    pub fn render_page(img: &shinscan_image::Image16, opts: Option<shinscan_image::PageOptions>, dpi: f32) -> (shinscan_image::Image16, String) {
+        let (out, result) = crate::jobs::render_page(img, None, opts, 0, dpi);
+        (out, format!("{result:?}"))
+    }
+
+    /// Saves a scan as a checked original in `folder`, as after a real scan.
+    pub fn save_original(native: &shinscan_image::NativeImage, meta: &shinscan_image::SourceFacts, folder: &Path, id: u64) -> Result<PathBuf, String> {
+        let plan = crate::jobs::SavePlan {
+            folder: folder.to_path_buf(),
+            originals_folder: folder.to_path_buf(),
+            session_id: String::new(),
+            pattern: "bench0001".into(),
+        };
+        crate::jobs::write_original_verified_native(id, native, meta, &plan).map(|r| r.path)
+    }
+
+    /// Exports one finished picture as the export worker does it.
+    pub fn export_image(
+        img: Arc<shinscan_image::Image16>,
+        dpi: f32,
+        tone: shinscan_image::Tone,
+        dest: &Path,
+        opts: shinscan_image::ExportOptions,
+    ) -> Result<Vec<PathBuf>, String> {
+        let page = crate::jobs::ExportPage {
+            source: crate::jobs::ExportSource::Ready(img),
+            crop: None,
+            tone,
+            dpi_x: dpi,
+            dpi_y: dpi,
+            blended_sheet_mm: None,
+            sheet: None,
+            redactions: Vec::new(),
+            source_path: None,
+        };
+        crate::jobs::write_export_protected(&[page], dest, opts, &[], &AtomicBool::new(false), &Default::default())
     }
 
     /// Tracked CPU pixel-buffer bytes by owner, counted once per shared allocation via

@@ -31,6 +31,8 @@ pub struct Page {
     pub(crate) name: String,
     /// One item of a scan of several (multi-crop): cut from `original` before the page step.
     pub(crate) region: Option<shinscan_image::Item>,
+    /// The two pages this one was joined from (see `sides`), otherwise empty.
+    pub(crate) sides: Vec<Page>,
     /// Page step (crop, clean, place on paper…); `None` for film or when everything is off.
     pub(crate) opts: Option<PageOptions>,
     pub(crate) kind: crate::identify::Kind,
@@ -339,6 +341,7 @@ pub fn new_page_for_capture(
         overview,
         source_meta,
         region: None,
+        sides: Vec::new(),
         opts,
         kind: crate::identify::Kind::Raw,
         manual: Default::default(),
@@ -802,6 +805,8 @@ pub fn duplicate_selected(s: &mut State) {
         overview: p.overview.clone(),
         source_meta: p.source_meta.clone(),
         region: p.region,
+        // A copy of a joined page is a picture of its own; only the first can be taken apart.
+        sides: Vec::new(),
         req: p.req.clone(),
         name: p.name.clone(),
         opts: p.opts,
@@ -1052,6 +1057,13 @@ mod tests {
 pub fn rotate(s: &mut State, quarters: i32) {
     crate::page_state::set_tool(s, CanvasTool::Move);
     let Some(p) = shown_mut(s) else { return };
+    turn(p, quarters);
+    let id = p.id;
+    render(s, id);
+}
+
+/// Turns a page with everything placed on it; it needs a new render.
+pub(crate) fn turn(p: &mut Page, quarters: i32) {
     p.turns = ((p.turns as i32 + quarters).rem_euclid(4)) as u8;
     p.crop = p.crop.map(|c| shinscan_image::turn_crop(c, quarters));
     p.marks = p.marks.iter().map(|m| m.turned(quarters)).collect();
@@ -1059,8 +1071,6 @@ pub fn rotate(s: &mut State, quarters: i32) {
     p.marked = None;
     p.marked_lease = None;
     p.marked_key = None;
-    let id = p.id;
-    render(s, id);
 }
 
 /// Builds thumbnails that are missing or show an old tone (a few per frame: each is small).
@@ -1268,6 +1278,7 @@ fn export_with_consent(
         _ => format!("Exporting {count} page{}…", if count == 1 { "" } else { "s" }),
     };
     let protected = s.pages.iter().chain(&s.skipped_blanks).chain(&s.preview)
+        .flat_map(|p| std::iter::once(p).chain(&p.sides))
         .filter_map(|p| p.original_file.clone())
         .chain(s.original_saves.values().filter_map(|state| match state {
             crate::OriginalSaveState::Verified(receipt) => Some(receipt.path.clone()),

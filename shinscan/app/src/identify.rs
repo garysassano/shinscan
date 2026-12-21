@@ -1,7 +1,7 @@
 //! Recipes belong to completed pages. Nothing here changes a device request.
 use crate::page_state::{ActiveModal, PageEdit, edit_page, open_modal};
 use crate::{
-    State, doc, multi, panels,
+    State, doc, multi, sides, panels,
     ui::{hint, label, sz},
 };
 use rune::{El, ScrollSpec, TextEdit, col, row, text};
@@ -158,7 +158,7 @@ impl Kind {
         } else {
             shinscan_image::OutputColor::Color
         };
-        o.upright = o.clean && self != Notes;
+        o.upright = (o.clean && self != Notes) || self == Id;
         o.strength = match self {
             Faded => Strength::Strong,
             Notes => Strength::Gentle,
@@ -538,6 +538,59 @@ fn invoice_dialog(fields: &[TextEdit; 2], k: &Kit, layer: &mut Vec<El>, width: f
         .build(k, layer);
 }
 
+/// Two items on one sheet: each can still be turned, swapped or taken off it.
+fn joined(p: &doc::Page, k: &Kit) -> El {
+    let mut body = col().w_full().gap(14.).child(label(k, "Two items on one sheet"));
+    for (n, item) in p.sides.iter().enumerate() {
+        let place = ["Upper", "Lower"][n.min(1)];
+        let on = sides::allows(p, sides::Change::Turn(n));
+        body = body.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(12.)
+                .padding(12.)
+                .radius(9.)
+                .fill(k.c.bg_deep)
+                .border(1., k.c.border_muted)
+                .child(symbol(k, item.kind, true))
+                .child(col().w(0.).grow(1.).gap(2.).child(label(k, place)).child(hint(k, item.kind.title())))
+                .child(
+                    rune_kit::IconButton::new(&crate::icons::ROTATE_RIGHT)
+                        .label(format!("Turn the {} item right", place.to_lowercase()))
+                        .on_press(move |s: &mut State| if on { sides::change(s, sides::Change::Turn(n)) })
+                        .build(k)
+                        .disabled(!on)
+                        .opacity(if on { 1.0 } else { 0.35 })
+                        .key(format!("turn-side-{n}")),
+                ),
+        );
+    }
+    body = body
+        .child(
+            Button::new("Swap upper and lower")
+                .variant(ButtonVariant::Neutral)
+                .disabled(!sides::allows(p, sides::Change::Swap))
+                .on_press(|s: &mut State| sides::change(s, sides::Change::Swap))
+                .build(k)
+                .w_full()
+                .key("swap-sides"),
+        )
+        .child(
+            Button::new("Separate pages")
+                .variant(ButtonVariant::Ghost)
+                .disabled(!sides::can_separate(p))
+                .help("Give each its own page again, as it was")
+                .on_press(sides::separate)
+                .build(k)
+                .key("separate-sides"),
+        );
+    if !sides::can_separate(p) {
+        body = body.child(hint(k, "Undo the crop, marks and redactions on this page to change its items."));
+    }
+    body
+}
+
 pub(crate) fn panel(s: &State, k: &Kit) -> El {
     let Some(p) = doc::shown(s) else {
         return hint(k, "Scan a page or open a file to identify its contents.");
@@ -553,6 +606,9 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
             k,
             "This page has manual marks. Changing its outline could move them. Undo the marks before changing document type.",
         );
+    }
+    if !p.sides.is_empty() {
+        return joined(p, k);
     }
     let mut body = col().w_full().gap(14.);
     if multi::available(p) {
@@ -682,6 +738,16 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
                 .key("reset-type"),
         );
     }
+    if multi::can_join(s) {
+        kind = kind.child(
+            Button::new("Undo split")
+                .variant(ButtonVariant::Ghost)
+                .help("Put the items of this scan back on one page")
+                .on_press(multi::join)
+                .build(k)
+                .key("join-items"),
+        );
+    }
     if p.manual.iter().any(|&f| f != crate::page_state::PageField::Paper) {
         kind = kind.child(Button::new("Restore type defaults").variant(ButtonVariant::Neutral)
             .help("Reset manual switches and filters. Keep the output sheet and hand edits.")
@@ -692,7 +758,34 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
     if p.outline_uncertain && !p.pending {
         kind = kind.child(hint(k, "Outline uncertain. Check the automatic crop."));
     }
-    body.child(kind)
+    body = body.child(kind);
+    if let Some((a, b)) = sides::pair(s) {
+        body = body
+            .child(label(k, "Front and back"))
+            .child(
+                Button::new(format!("Put pages {} and {} on one sheet", a + 1, b + 1))
+                    .variant(ButtonVariant::Neutral)
+                    .help("Both at real size, one above the other in the middle of the sheet")
+                    .on_press(sides::combine)
+                    .build(k)
+                    .w_full()
+                    .key("combine-sides"),
+            );
+    } else if p.kind == Id {
+        body = body
+            .child(label(k, "Front and back"))
+            .child(hint(k, "Turn the card over on the glass, then scan. Both sides go on one sheet."))
+            .child(
+                Button::new("Scan other side")
+                    .variant(ButtonVariant::Neutral)
+                    .disabled(!sides::can_scan(s))
+                    .on_press(sides::scan_other)
+                    .build(k)
+                    .w_full()
+                    .key("scan-other-side"),
+            );
+    }
+    body
 }
 
 // Native strokes share one small coordinate system, including the roll's torn edge.
@@ -994,6 +1087,45 @@ mod tests {
         s.modal = ActiveModal::None;
         assert_eq!(s.pages[0].kind, Raw);
         assert!(s.pages[0].opts.is_none());
+    }
+
+    #[test]
+    fn several_cards_become_pages_and_can_go_back_together() {
+        let card = |y: f32| shinscan_image::Item { center: [400., y], size: [337., 212.5], angle_deg: 0. };
+        // `fresh`: the first render of a new scan; anything else must leave the page alone.
+        let render = |s: &mut State, fresh: bool, cards: Vec<shinscan_image::Item>| {
+            let img = s.pages[0].rendered.clone().unwrap();
+            let p = &mut s.pages[0];
+            p.auto_identify = fresh;
+            p.rendered_size = None;
+            let result = crate::jobs::PageResult { cards, ..Default::default() };
+            let ev = crate::jobs::Event::Processed { id: p.id, rev: p.rev, small: img.clone(), image: img, result };
+            crate::handle(s, ev);
+        };
+        for (fresh, cards) in [(false, vec![card(150.), card(450.)]), (true, vec![card(150.)]), (true, vec![])] {
+            let mut s = two_items();
+            render(&mut s, fresh, cards);
+            assert_eq!(s.pages.len(), 1);
+            assert!(!multi::can_join(&s));
+        }
+
+        let mut s = two_items();
+        let (id, cap_id) = (s.pages[0].id, s.pages[0].capture_id);
+        render(&mut s, true, vec![card(150.), card(450.)]);
+        assert_eq!(s.pages.len(), 2);
+        assert!(s.pages.iter().all(|p| p.kind == Id && p.auto_detected && p.region.is_some() && p.capture_id == cap_id));
+        assert!(s.pages.iter().all(|p| p.opts.is_some_and(|o| o.upright && !o.clean)));
+        assert_eq!(doc::selected_index(&s), Some(0));
+
+        // Hand edits would be lost, so they keep the pages apart.
+        s.pages[1].crop = Some(shinscan_image::CropRect::default());
+        assert!(!multi::can_join(&s));
+        s.pages[1].crop = None;
+        multi::join(&mut s);
+        assert_eq!(s.pages.len(), 1);
+        let p = &s.pages[0];
+        assert!(p.id == id && p.region.is_none() && p.opts.is_none() && p.kind == Raw && !p.auto_identify);
+        assert_eq!(doc::selected_index(&s), Some(0));
     }
 
     #[test]
