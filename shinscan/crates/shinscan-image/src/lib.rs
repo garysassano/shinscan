@@ -18,7 +18,13 @@ pub mod sampler;
 
 pub use sampler::auto as auto_levels;
 pub use develop::{develop_pre_levels, develop_px, develop_rgb16, histogram};
-pub use io::{JPEG_QUALITY, PdfPage, PdfSheet, save_jpeg, save_pdf, save_pdf_pages, save_pdf_pages_with_info, save_png16_dpi, save_png8, save_png8_dpi, save_tiff16, save_tiff16_dpi};
+pub use io::{
+    JPEG_QUALITY, MasterFormat, PdfColorSpace, PdfPage, PdfSheet, PdfStreamWriter, crc32_file,
+    inspect_master_rgba16, save_jpeg, save_jpeg_mode, save_original_rgba16, save_pdf,
+    save_pdf_pages, save_pdf_pages_with_info, save_png1_bw_dpi, save_png16_axes_dpi,
+    save_png16_dpi, save_png8, save_png8_axes_dpi, save_png8_dpi, save_tiff16,
+    save_tiff16_axes_dpi, save_tiff16_dpi, save_tiff8_gray_dpi, save_tiff8_rgb_dpi, write_atomic,
+};
 pub use meta::{DEFAULT_ASSUMED_DPI, DepthProvenance, DpiProvenance, SourceColorModel, SourceFacts};
 pub use document::{Cleanup, Ink, ItemEdges, Placement, Strength, center_content, clean_borders, clean_document, clean_document_at, clean_document_with, remove_specks_at, remove_staple_marks, place_on_paper_fed, place_on_sheet_aligned, content_bounds, find_item, place_on_paper, ink, keep_printing, remove_specks, remove_stains};
 pub use curve::{CURVE_MAX, Curve};

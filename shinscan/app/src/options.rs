@@ -8,6 +8,7 @@ pub const SOURCE: &str = "input.source";
 pub const RES: &str = "input.resolution";
 pub const BITS: &str = "input.bits";
 pub const FOLDER: &str = "output.folder";
+pub const ORIGINALS_FOLDER: &str = "output.originals_folder";
 pub const NAME: &str = "output.name";
 pub const KEEP: &str = "output.keep";
 pub const SKIP_BLANK: &str = "input.skip_blank";
@@ -83,9 +84,22 @@ pub fn schema() -> Schema {
         Setting::new(AUTO_FEED, "Start when paper is loaded", "Input", "Scanner", Kind::Bool).default(Value::Bool(false)),
         Setting::new(SKIP_BLANK, "Leave out blank pages", "Input", "Scanner", Kind::Bool).default(Value::Bool(false)),
         Setting::new(FOLDER, "Folder", "Output", "Files", Kind::Text { placeholder: "Where scans are saved" }).default(Value::Text(default_folder())),
+        Setting::new(ORIGINALS_FOLDER, "Originals folder", "Output", "Files", Kind::Text { placeholder: "Default: Originals subfolder" }).default(Value::Text(String::new())),
         Setting::new(NAME, "File name", "Output", "Files", Kind::Text { placeholder: "scan####" }).default(Value::Text("scan####".into())),
         Setting::new(KEEP, "Keep the original scan (lossless)", "Output", "Files", Kind::Bool).default(Value::Bool(true)),
     ])
+}
+
+/// Resolved folder where immutable lossless originals are stored.
+/// Defaults to `<Folder>/Originals` when `ORIGINALS_FOLDER` is left blank.
+pub fn resolved_originals_folder(p: &SettingsPanel) -> std::path::PathBuf {
+    let custom = p.get::<String>(ORIGINALS_FOLDER).unwrap_or_default();
+    let trimmed = custom.trim();
+    if !trimmed.is_empty() {
+        return std::path::PathBuf::from(trimmed);
+    }
+    let base = p.get::<String>(FOLDER).unwrap_or_else(default_folder);
+    std::path::PathBuf::from(base).join("Originals")
 }
 
 /// One line for tooltips: "Flatbed · 300 dpi".

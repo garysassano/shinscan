@@ -654,7 +654,8 @@ pub(crate) fn settings_menu(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(col().w_full().gap(6.0).child(label(k, "File name")).child(ctl(options::NAME, layer)))
         .child(hint(k, format!("Next: {next}")))
         .child(ctl(options::KEEP, layer))
-        .child(hint(k, "Keep a lossless original of each page. Export saves a separate copy with your edits."));
+        .child(originals_settings_block(s, k, layer))
+        .child(hint(k, "Keep a lossless original of each page in a dedicated folder. Originals contain unredacted scans; exports save separate copies with your edits."));
     let trigger = IconButton::new(&icons::SETTINGS).label("Settings").help("Layout, appearance, default scan settings and files").on_press(|s: &mut State| {
         s.menu = if s.menu == OpenMenu::Settings { OpenMenu::None } else { OpenMenu::Settings };
     }).build(k);
@@ -1435,6 +1436,83 @@ fn toast(t: &crate::Toast, k: &Kit) -> El {
             });
     }
     rune_kit::ToastRegion::new().pin(None, None, Some(sz(16.0)), Some(sz(40.0))).toast(toast.build(k)).build(k)
+}
+
+/// Dedicated Originals folder configuration, resolved path, Reveal action, and live verification summary.
+fn originals_settings_block(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+    let p = &s.panel;
+    let resolved = options::resolved_originals_folder(p);
+    let reveal_path = resolved.clone();
+    let mut verified = 0usize;
+    let mut queued = 0usize;
+    let mut failed = 0usize;
+    let mut total_bytes = 0u64;
+    for st in s.original_saves.values() {
+        match st {
+            crate::OriginalSaveState::Verified(r) => {
+                verified += 1;
+                total_bytes += r.bytes;
+            }
+            crate::OriginalSaveState::Queued => queued += 1,
+            crate::OriginalSaveState::Failed(_) => failed += 1,
+            crate::OriginalSaveState::Disabled => {}
+        }
+    }
+    let status = if verified + queued + failed == 0 {
+        format!("Originals path: {}", crate::short_path(&resolved))
+    } else {
+        let mb = total_bytes as f64 / (1024.0 * 1024.0);
+        let mut parts = vec![format!("{verified} verified ({mb:.1} MB)")];
+        if queued > 0 {
+            parts.push(format!("{queued} saving"));
+        }
+        if failed > 0 {
+            parts.push(format!("{failed} failed"));
+        }
+        format!("{} · {}", crate::short_path(&resolved), parts.join(" · "))
+    };
+    let browse_orig = Button::new("Browse…")
+        .icon(&glyphs::FOLDER_OPEN)
+        .help("Choose a separate folder for lossless scan originals")
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            let current = options::resolved_originals_folder(&s.panel);
+            let dir = current.is_dir().then_some(current);
+            let o = rune::FileDialogOptions { title: "Originals folder".into(), directory: dir, ..Default::default() };
+            tx.open_folder(o, |s: &mut State, r, _: &mut Tx| match r {
+                Ok(Some(dir)) => s.panel.set(options::ORIGINALS_FOLDER, settings::Value::Text(dir.display().to_string())),
+                Ok(None) => {}
+                Err(e) => s.status = format!("Couldn't open the folder picker: {e}"),
+            });
+        })
+        .build(k);
+    let reveal_btn = Button::new("Reveal originals")
+        .control_size(rune_kit::ControlSize::Small)
+        .variant(ButtonVariant::Ghost)
+        .disabled(!reveal_path.exists())
+        .on_press(move |_: &mut State, tx: &mut Tx| {
+            let _ = tx.reveal_path(&reveal_path);
+        })
+        .build(k)
+        .key("reveal-originals");
+    let mut blk = col()
+        .w_full()
+        .gap(6.0)
+        .child(label(k, "Originals folder"))
+        .child(row().w_full().gap(8.0).items_end().child(col().grow(1.0).min_w(0.0).child(settings::control(p, LENS, options::ORIGINALS_FOLDER, false, k, layer))).child(browse_orig))
+        .child(row().w_full().center_y().gap(6.0).child(col().grow(1.0).min_w(0.0).child(hint(k, status))).child(reveal_btn));
+    if !s.skipped_blanks.is_empty() {
+        blk = blk.child(
+            Button::new(format!("Restore skipped blank page ({})", s.skipped_blanks.len()))
+                .control_size(rune_kit::ControlSize::Small)
+                .variant(ButtonVariant::Neutral)
+                .on_press(|s: &mut State| {
+                    crate::restore_last_blank(s);
+                })
+                .build(k)
+                .key("restore-blank-page"),
+        );
+    }
+    blk
 }
 
 /// Browse… beside the folder field: a native folder picker starting at the current folder.

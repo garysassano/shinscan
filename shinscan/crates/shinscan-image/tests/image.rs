@@ -449,6 +449,32 @@ fn blank_show_through_and_printed_pages_are_told_apart() {
     assert_eq!(si::ink(&page(&[(100, 340, 500, 503, 40)])), si::Ink::Printed);
 }
 
+#[test]
+fn streamed_master_preserves_16bit_low_bytes_and_600_dpi_density() {
+    let dir = std::env::temp_dir().join(format!("shinscan-master-stream-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // Genuine 16-bit ramp with distinct low bytes (not multiples of 257).
+    let (w, h) = (64u32, 32u32);
+    let mut data = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let v = ((y * w + x) * 31 + 7) as u16;
+            data.extend_from_slice(&[v, v.wrapping_add(13), v.wrapping_add(29), 65535]);
+        }
+    }
+    let img = si::Image16 { width: w, height: h, data, srgb: true };
+    let tif = dir.join("scan0001-original.tif");
+    let (fmt, bytes) = si::save_original_rgba16(&tif, &img, 16, Some((600.0, 600.0)), false).unwrap();
+    assert_eq!(fmt, si::MasterFormat::Tiff16Rgb);
+    assert!(bytes > 0);
+    let (reopened, meta) = si::load_tiff_with_meta(&tif).unwrap();
+    assert_eq!(reopened.data, img.data, "16-bit Deflate TIFF must round-trip exact low bytes");
+    assert!((meta.dpi() - 600.0).abs() < 0.5, "got {} dpi", meta.dpi());
+    assert_eq!(meta.bits_per_sample, 16);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Text-like lines (x-height bands with more ascenders than descenders, as in Latin text) are
 /// recognised in all four turns; a page of only solid blocks is left alone.
 #[test]

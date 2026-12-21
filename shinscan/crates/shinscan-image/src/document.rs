@@ -353,19 +353,20 @@ pub fn remove_specks_at(img: &mut Image16, dpi: f32, strength: Strength) -> usiz
     let ink: Vec<bool> = img.data.par_chunks(4).map(|p| lum(p) < paper * 0.55).collect();
 
     // Components; small ones are candidates, big ones mark "text is here" on a coarse grid.
+    // Use bit-packed visited mask (1 bit/px vs 32 bits/px) and compute paper-light checks on the fly.
     let cell = reach.max(1);
     let (gw, gh) = (w.div_ceil(cell), h.div_ceil(cell));
     let mut big = vec![false; gw * gh];
-    let mut label = vec![0u32; w * h];
+    let mut visited = vec![0u64; (w * h).div_ceil(64)];
+    let is_visited = |v: &[u64], idx: usize| (v[idx >> 6] & (1u64 << (idx & 63))) != 0;
+    let mark_visited = |v: &mut [u64], idx: usize| v[idx >> 6] |= 1u64 << (idx & 63);
     let mut specks: Vec<(Vec<usize>, [usize; 4])> = Vec::new();
     let mut stack = Vec::new();
-    let mut next = 0u32;
     for start in 0..w * h {
-        if !ink[start] || label[start] != 0 {
+        if !ink[start] || is_visited(&visited, start) {
             continue;
         }
-        next += 1;
-        label[start] = next;
+        mark_visited(&mut visited, start);
         stack.push(start);
         let mut pixels = Vec::new();
         let mut b = [usize::MAX, usize::MAX, 0, 0];
@@ -388,8 +389,8 @@ pub fn remove_specks_at(img: &mut Image16, dpi: f32, strength: Strength) -> usiz
                 let (nx, ny) = (x as i64 + dx, y as i64 + dy);
                 if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
                     let j = ny as usize * w + nx as usize;
-                    if ink[j] && label[j] == 0 {
-                        label[j] = next;
+                    if ink[j] && !is_visited(&visited, j) {
+                        mark_visited(&mut visited, j);
                         stack.push(j);
                     }
                 }
@@ -399,11 +400,12 @@ pub fn remove_specks_at(img: &mut Image16, dpi: f32, strength: Strength) -> usiz
             specks.push((pixels, b));
         }
     }
+    drop((ink, visited));
     // A speck sits on clean paper: nearly all of a margin around it is paper-bright. Halftone
     // dots in printed greys and colours, and texture in photos, have darker surroundings.
-    let light: Vec<bool> = img.data.par_chunks(4).map(|p| lum(p) >= paper * 0.85).collect();
+    let light_thresh = paper * 0.85;
     let margin = (0.4 * ppmm).ceil().max(2.0) as usize;
-    let on_clean_paper = |b: [usize; 4]| {
+    let on_clean_paper = |data: &[u16], b: [usize; 4]| {
         let (x0, y0) = (b[0].saturating_sub(margin), b[1].saturating_sub(margin));
         let (x1, y1) = ((b[2] + margin).min(w - 1), (b[3] + margin).min(h - 1));
         let (mut n, mut bright) = (0usize, 0usize);
@@ -413,7 +415,8 @@ pub fn remove_specks_at(img: &mut Image16, dpi: f32, strength: Strength) -> usiz
                     continue;
                 }
                 n += 1;
-                bright += light[y * w + x] as usize;
+                let px = &data[(y * w + x) * 4..][..4];
+                bright += (lum(px) >= light_thresh) as usize;
             }
         }
         n > 0 && bright * 100 >= n * 95
@@ -457,7 +460,7 @@ pub fn remove_specks_at(img: &mut Image16, dpi: f32, strength: Strength) -> usiz
         let (cx0, cy0) = (b[0].saturating_sub(reach) / cell, b[1].saturating_sub(reach) / cell);
         let (cx1, cy1) = (((b[2] + reach) / cell).min(gw - 1), ((b[3] + reach) / cell).min(gh - 1));
         let near_text = (cy0..=cy1).any(|cy| (cx0..=cx1).any(|cx| big[cy * gw + cx]));
-        if near_text || !on_clean_paper(b) {
+        if near_text || !on_clean_paper(&img.data, b) {
             continue;
         }
         removed += 1;

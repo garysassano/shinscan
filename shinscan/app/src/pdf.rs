@@ -21,7 +21,7 @@ use hayro::kurbo::Affine;
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 use hayro::{RenderCache, RenderSettings, render_into};
-use shinscan_image::{DepthProvenance, DpiProvenance, Image16, Samples, SourceColorModel, SourceFacts};
+use shinscan_image::{DepthProvenance, DpiProvenance, Image16, SourceColorModel, SourceFacts};
 
 /// Born-digital pages, and the fallback.
 pub const DEFAULT_DPI: f32 = 300.0;

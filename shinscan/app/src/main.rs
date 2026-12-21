@@ -147,6 +147,15 @@ fn the_feeder_says_nothing_until_the_first_reading() {
     assert_eq!(PaperSensor::reading(Some(false)).label(), Some("Load paper"));
 }
 
+/// Delivery state of an immutable original save, tracked per `capture_id`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OriginalSaveState {
+    Disabled,
+    Queued,
+    Verified(jobs::OriginalReceipt),
+    Failed(String),
+}
+
 /// What the app is busy with.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Busy {
@@ -214,8 +223,13 @@ pub struct State {
     auto_started: bool,
     /// Index of the active workspace.
     pub(crate) panel_tab: usize,
-    /// Blank feeder pages left out of the current batch.
+    /// Blank feeder pages left out of the current batch (kept recoverable in memory).
     blanks_left_out: usize,
+    pub(crate) skipped_blanks: Vec<doc::Page>,
+    /// Session directory token for kept originals under the dedicated Originals folder.
+    pub(crate) session_id: String,
+    /// Original-save lifecycle per `capture_id` so UI never falsely claims "originals kept".
+    pub(crate) original_saves: std::collections::HashMap<u64, OriginalSaveState>,
     feeder: PaperSensor,
     /// The user's own capture presets.
     pub(crate) own_purposes: Vec<prefs::OwnPurpose>,
@@ -317,6 +331,9 @@ fn initial_state() -> State {
         auto_started: false,
         panel_tab: 0,
         blanks_left_out: 0,
+        skipped_blanks: Vec::new(),
+        session_id: jobs::new_session_id(),
+        original_saves: std::collections::HashMap::new(),
         feeder: PaperSensor::Pending,
         own_purposes: Vec::new(),
         levels_marker: levels::Marker::Black,
@@ -725,8 +742,23 @@ pub(crate) fn save_plan(s: &State) -> jobs::SavePlan {
     let p = &s.panel;
     jobs::SavePlan {
         folder: PathBuf::from(p.get::<String>(options::FOLDER).unwrap_or_else(options::default_folder)),
+        originals_folder: options::resolved_originals_folder(p),
+        session_id: s.session_id.clone(),
         pattern: p.get::<String>(options::NAME).unwrap_or_default(),
     }
+}
+
+/// Restores the most recently skipped blank feeder page back into the document.
+pub(crate) fn restore_last_blank(s: &mut State) -> bool {
+    let Some(page) = s.skipped_blanks.pop() else {
+        return false;
+    };
+    let id = page.id;
+    s.pages.push(page);
+    s.blanks_left_out = s.blanks_left_out.saturating_sub(1);
+    doc::select_id(s, id);
+    s.status = "Restored skipped blank page.".into();
+    true
 }
 
 fn handle(s: &mut State, e: Event) {
@@ -902,14 +934,16 @@ fn handle(s: &mut State, e: Event) {
                             let meta = metas.next().unwrap_or_else(|| {
                                 shinscan_image::SourceFacts::from_request(req.resolution, req.bit_depth, shinscan_image::SourceColorModel::Rgb, route_label.clone())
                             });
-                            let save_bits = meta.bits_per_sample;
-                            let save_dpi = meta.dpi();
                             let mut page = doc::new_page_with_meta(s, img, req.clone(), meta, String::new());
                             page.failover = failover.clone();
                             page.auto_identify = req.source != Source::Film;
                             let id = page.id;
+                            let capture_id = page.capture_id;
                             if keep {
-                                jobs::save_original(id, page.original.clone(), save_bits, save_dpi, save_plan(s));
+                                s.original_saves.insert(capture_id, OriginalSaveState::Queued);
+                                jobs::save_original(id, capture_id, page.original.clone(), page.source_meta.clone(), save_plan(s));
+                            } else {
+                                s.original_saves.insert(capture_id, OriginalSaveState::Disabled);
                             }
                             s.pages.push(page);
                             doc::render(s, id);
@@ -960,11 +994,32 @@ fn handle(s: &mut State, e: Event) {
                     _ => false,
                 };
             let back = first && p.req.source == Source::Adf && result.ink == shinscan_image::Ink::FaintOnly;
+            let capture_id = p.capture_id;
             if blank {
-                doc::remove_page(s, id);
+                if let Some(pos) = s.pages.iter().position(|q| q.id == id) {
+                    let removed = s.pages.remove(pos);
+                    s.skipped_blanks.push(removed);
+                    if s.selection == Selection::Page(id) {
+                        s.selection = Selection::None;
+                        match (s.pages.len().checked_sub(1).map(|last| pos.min(last)), s.preview.is_some()) {
+                            (Some(j), _) => doc::select(s, j),
+                            (None, true) => doc::show_preview(s),
+                            (None, false) => doc::refresh_image(s, true),
+                        }
+                    }
+                }
                 s.blanks_left_out += 1;
                 let n = s.blanks_left_out;
-                s.status = format!("Left out {n} blank page{} (originals kept). Turn this off under Scan settings.", if n == 1 { "" } else { "s" });
+                let orig_note = match s.original_saves.get(&capture_id) {
+                    Some(OriginalSaveState::Verified(_)) => "original verified on disk",
+                    Some(OriginalSaveState::Queued) => "saving original…",
+                    Some(OriginalSaveState::Failed(_)) => "original save failed",
+                    Some(OriginalSaveState::Disabled) | None => "Keep originals is off",
+                };
+                s.status = format!(
+                    "Left out {n} blank page{} ({orig_note}). Turn this off under Scan settings.",
+                    if n == 1 { "" } else { "s" }
+                );
                 return;
             }
             if first && p.auto_identify {
@@ -994,13 +1049,28 @@ fn handle(s: &mut State, e: Event) {
                 s.status = format!("Page {n} shows only faint, see-through marks: the feeder may have read the back of the sheets. Turn the stack over and scan again.");
             }
         }
-        Event::SavedOriginal { id, result } => match result {
-            Ok(path) => {
-                if let Some(p) = doc::find_mut(s, id) {
-                    p.original_file = Some(path);
+        Event::SavedOriginal { id: _, capture_id, result } => match result {
+            Ok(receipt) => {
+                let path = receipt.path.clone();
+                s.original_saves.insert(capture_id, OriginalSaveState::Verified(receipt));
+                for p in s.pages.iter_mut().chain(s.skipped_blanks.iter_mut()) {
+                    if p.capture_id == capture_id {
+                        p.original_file = Some(path.clone());
+                    }
                 }
             }
-            Err(e) => s.status = format!("Couldn't keep the original: {e}"),
+            Err(e) => {
+                s.original_saves.insert(capture_id, OriginalSaveState::Failed(e.clone()));
+                s.status = format!("Couldn't keep the original: {e}");
+                s.toast = Some(Toast {
+                    title: "Original not saved".into(),
+                    detail: e,
+                    error: true,
+                    path: None,
+                    until: 0.0,
+                    hovered: false,
+                });
+            }
         },
         Event::PdfPage { path, index, count, result } => {
             let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -1218,6 +1288,48 @@ mod tests {
         assert_eq!(s.busy, Busy::Idle);
         assert_eq!(s.live_size, None);
         assert_eq!(s.embed_sheet, Some(initial_embed), "cancelling scan must restore previous page's embed_sheet");
+    }
+
+    #[test]
+    fn skipped_blank_page_reports_truthful_original_state_and_can_be_restored() {
+        let mut s = initial_state();
+        s.panel.set(options::SKIP_BLANK, shinscan_settings::Value::Bool(true));
+        s.panel.set(options::KEEP, shinscan_settings::Value::Bool(false));
+        let req = ScanRequest {
+            source: Source::Adf,
+            resolution: 300,
+            color_mode: ColorMode::Color,
+            bit_depth: 8,
+            area_mm: None,
+        };
+        let blank_img = Image16 { width: 32, height: 32, data: vec![65535; 32 * 32 * 4], srgb: true };
+        let page = doc::new_page(&mut s, blank_img.clone(), req, String::new());
+        let id = page.id;
+        let rev = page.rev;
+        let capture_id = page.capture_id;
+        s.original_saves.insert(capture_id, OriginalSaveState::Disabled);
+        s.pages.push(page);
+        doc::select_id(&mut s, id);
+
+        handle(
+            &mut s,
+            Event::Processed {
+                id,
+                rev,
+                image: Arc::new(blank_img.clone()),
+                small: Arc::new(blank_img),
+                result: jobs::PageResult { ink: shinscan_image::Ink::Blank, ..Default::default() },
+            },
+        );
+        assert!(s.pages.is_empty(), "blank feeder page should be skipped");
+        assert!(!s.status.contains("originals kept"), "must not claim originals kept when disabled: {}", s.status);
+        assert!(s.status.contains("Keep originals is off"), "unexpected status: {}", s.status);
+        assert_eq!(s.skipped_blanks.len(), 1);
+
+        assert!(restore_last_blank(&mut s));
+        assert_eq!(s.pages.len(), 1);
+        assert_eq!(s.pages[0].id, id);
+        assert!(s.skipped_blanks.is_empty());
     }
 }
 

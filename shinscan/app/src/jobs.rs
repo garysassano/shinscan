@@ -28,8 +28,8 @@ pub enum Event {
     /// Page `id` re-rendered from its original; `rev` tells a stale result from the latest.
     /// `small` is a reduced copy for its thumbnail.
     Processed { id: u64, rev: u64, image: Arc<Image16>, small: Arc<Image16>, result: PageResult },
-    /// Page `id`'s original was written.
-    SavedOriginal { id: u64, result: Result<PathBuf, String> },
+    /// Page `id` (capture `capture_id`)'s immutable original was written and verified (or failed).
+    SavedOriginal { id: u64, capture_id: u64, result: Result<OriginalReceipt, String> },
     Saved(Result<Vec<PathBuf>, String>),
     /// Page `index` of `count` of an opened PDF, rendered (image and its source facts), or why not.
     PdfPage { path: PathBuf, index: usize, count: usize, result: Result<(Image16, shinscan_image::SourceFacts), String> },
@@ -518,14 +518,67 @@ fn fix_item(img: &mut Image16, opts: PageOptions, dpi: f32, separate_item: bool)
     (r, fitted, item)
 }
 
-/// Where and how scans are written.
+/// Where and how scans and originals are written.
+#[derive(Clone, Debug)]
 pub struct SavePlan {
     pub folder: PathBuf,
+    pub originals_folder: PathBuf,
+    /// Session subfolder under `originals_folder` (e.g. `2026/12/21/session-1234`), created lazily.
+    pub session_id: String,
     pub pattern: String,
 }
 
-/// Writes the original exactly as scanned: PNG for 8-bit data (every sample is v·257, so it
-/// round-trips bit for bit), 16-bit TIFF otherwise. Reserves the stem the copies share.
+/// Verified receipt for an immutable original written to the originals archive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OriginalReceipt {
+    pub capture_id: u64,
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub crc32: u32,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct CaptureIndexEntry {
+    capture_id: u64,
+    file: String,
+    width: u32,
+    height: u32,
+    dpi_x: f32,
+    dpi_y: f32,
+    dpi_provenance: shinscan_image::DpiProvenance,
+    bits_per_sample: u8,
+    color_model: shinscan_image::SourceColorModel,
+    route: Option<String>,
+    bytes: u64,
+    crc32: u32,
+}
+
+/// Generates a session path component `YYYY/MM/DD/s<unix>-<pid>` without external date crates.
+pub fn new_session_id() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let (y, m, d) = civil_from_days((secs / 86_400) as i64);
+    format!("{y:04}/{m:02}/{d:02}/s{secs}-{}", std::process::id())
+}
+
+/// Howard Hinnant's civil-from-days algorithm (UTC calendar date from Unix day count).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (y + (m <= 2) as i64, m as u32, d as u32)
+}
+
+/// Writes the original exactly as scanned: row-streamed PNG for 8-bit exact data, strip-streamed
+/// Deflate TIFF16 otherwise. Reserves a unique stem inside the dedicated session originals folder,
+/// verifies the file decodes cleanly, and updates `captures.json` atomically.
 /// Feeders pad each sheet to their longest page (14 in on the HP): rows past the paper's
 /// length that hold nothing (near-white across the whole row) are dropped. Content is never cut.
 fn trim_padding(img: &mut Image16, paper_h: u32) {
@@ -548,33 +601,96 @@ fn trim_padding(img: &mut Image16, paper_h: u32) {
 }
 
 /// Originals are written one at a time, in scan order, so each takes the next free name.
-pub fn save_original(id: u64, img: Arc<Image16>, bits: u8, dpi: f32, plan: SavePlan) {
-    type Job = (u64, Arc<Image16>, u8, f32, SavePlan);
+pub fn save_original(
+    id: u64,
+    capture_id: u64,
+    img: Arc<Image16>,
+    meta: Arc<shinscan_image::SourceFacts>,
+    plan: SavePlan,
+) {
+    type Job = (u64, u64, Arc<Image16>, Arc<shinscan_image::SourceFacts>, SavePlan);
     static QUEUE: OnceLock<Mutex<std::sync::mpsc::Sender<Job>>> = OnceLock::new();
     let q = QUEUE.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<Job>();
         std::thread::spawn(move || {
-            for (id, img, bits, dpi, plan) in rx {
-                send(Event::SavedOriginal { id, result: write_original(&img, bits, dpi, &plan).map(|(p, _)| p) });
+            for (id, capture_id, img, meta, plan) in rx {
+                let result = write_original_verified(capture_id, &img, &meta, &plan);
+                send(Event::SavedOriginal { id, capture_id, result });
             }
         });
         Mutex::new(tx)
     });
-    let _ = q.lock().unwrap().send((id, img, bits, dpi, plan));
+    let _ = q.lock().unwrap().send((id, capture_id, img, meta, plan));
 }
 
-fn write_original(img: &Image16, bits: u8, dpi: f32, plan: &SavePlan) -> Result<(PathBuf, String), String> {
-    std::fs::create_dir_all(&plan.folder).map_err(|e| format!("{}: {e}", plan.folder.display()))?;
-    let stem = next_stem(&plan.folder, &plan.pattern);
-    let rgb: Vec<u16> = img.data.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
-    let eight = bits <= 8 && rgb.iter().all(|v| v % 257 == 0);
-    let path = plan.folder.join(format!("{stem}-original.{}", if eight { "png" } else { "tif" }));
-    if eight {
-        shinscan_image::save_png8_dpi(&path, img.width, img.height, &rgb, Some(dpi))?;
+pub fn write_original_verified(
+    capture_id: u64,
+    img: &Image16,
+    meta: &shinscan_image::SourceFacts,
+    plan: &SavePlan,
+) -> Result<OriginalReceipt, String> {
+    let dir = if plan.session_id.is_empty() {
+        plan.originals_folder.clone()
     } else {
-        shinscan_image::save_tiff16_dpi(&path, img.width, img.height, &rgb, Some(dpi))?;
+        plan.originals_folder.join(&plan.session_id)
+    };
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let stem = next_stem(&dir, &plan.pattern);
+    let native_gray = meta.color_model != shinscan_image::SourceColorModel::Rgb;
+    let (eight_exact, _) = shinscan_image::inspect_master_rgba16(img, meta.bits_per_sample, native_gray);
+    let ext = if eight_exact { "png" } else { "tif" };
+    let path = dir.join(format!("{stem}-original.{ext}"));
+    let (_fmt, bytes) = shinscan_image::save_original_rgba16(
+        &path,
+        img,
+        meta.bits_per_sample,
+        Some((meta.dpi_x, meta.dpi_y)),
+        native_gray,
+    )?;
+
+    // Verify readability and compute CRC32 integrity checksum before reporting Verified.
+    let (decoded, _dec_meta) = if ext == "tif" {
+        shinscan_image::load_tiff_with_meta(&path)?
+    } else {
+        let raw = std::fs::read(&path).map_err(|e| format!("verify {}: {e}", path.display()))?;
+        shinscan_devices::decode_with_meta(&raw).map_err(|e| format!("verify {}: {}", path.display(), e.message))?
+    };
+    if decoded.size() != img.size() {
+        return Err(format!("verified original dimensions {:?} != expected {:?}", decoded.size(), img.size()));
     }
-    Ok((path, stem))
+    let crc32 = shinscan_image::crc32_file(&path)?;
+
+    let entry = CaptureIndexEntry {
+        capture_id,
+        file: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+        width: img.width,
+        height: img.height,
+        dpi_x: meta.dpi_x,
+        dpi_y: meta.dpi_y,
+        dpi_provenance: meta.dpi_provenance,
+        bits_per_sample: meta.bits_per_sample,
+        color_model: meta.color_model,
+        route: meta.route.clone(),
+        bytes,
+        crc32,
+    };
+    update_capture_index(&dir, entry)?;
+
+    Ok(OriginalReceipt { capture_id, path, bytes, crc32 })
+}
+
+fn update_capture_index(dir: &Path, entry: CaptureIndexEntry) -> Result<(), String> {
+    let index_path = dir.join("captures.json");
+    let mut entries: Vec<CaptureIndexEntry> = std::fs::read_to_string(&index_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    entries.retain(|e| e.capture_id != entry.capture_id);
+    entries.push(entry);
+    let json = serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())?;
+    shinscan_image::write_atomic(&index_path, |tmp| {
+        std::fs::write(tmp, json.as_bytes()).map_err(|e| format!("{}: {e}", index_path.display()))
+    })
 }
 
 /// One page to export: the rendered page, its tone, resolution, and optional PDF sheet frame.
@@ -596,42 +712,79 @@ pub const EXPORTS: [(&str, &str); 4] = [("PDF", "pdf"), ("TIFF, 16-bit", "tif"),
 /// when there is more than one).
 /// `info`: document info the user chose to keep (PDF only).
 pub fn export(pages: Vec<ExportPage>, path: PathBuf, format: usize, info: Vec<(String, String)>) {
-    std::thread::spawn(move || send(Event::Saved(write_export(&pages, &path, format, &info))));
+    let cancel = Arc::new(AtomicBool::new(false));
+    std::thread::spawn(move || send(Event::Saved(write_export_cancellable(&pages, &path, format, &info, &cancel))));
 }
 
 fn write_export(pages: &[ExportPage], path: &Path, format: usize, info: &[(String, String)]) -> Result<Vec<PathBuf>, String> {
-    if let Some(dir) = path.parent() {
+    write_export_cancellable(pages, path, format, info, &AtomicBool::new(false))
+}
+
+fn write_export_cancellable(
+    pages: &[ExportPage],
+    path: &Path,
+    format: usize,
+    info: &[(String, String)],
+    cancel: &AtomicBool,
+) -> Result<Vec<PathBuf>, String> {
+    if pages.is_empty() {
+        return Err("no pages".into());
+    }
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     let format = format.min(EXPORTS.len() - 1);
     let ext = EXPORTS[format].1;
     let path = path.with_extension(ext);
-    let cut: Vec<ExportPage> = pages
-        .iter()
-        .map(|p| ExportPage { image: p.crop.map_or_else(|| p.image.clone(), |c| Arc::new(shinscan_image::crop_fraction(&p.image, c))), crop: None, tone: p.tone, dpi: p.dpi, sheet: p.sheet })
-        .collect();
-    let pages = &cut[..];
+
     if format == 0 {
-        let developed: Vec<Vec<u16>> = pages.iter().map(|p| develop_rgb16(&p.image, &p.tone)).collect();
-        let pdf: Vec<shinscan_image::PdfPage> = pages
-            .iter()
-            .zip(&developed)
-            .map(|(p, d)| shinscan_image::PdfPage { width: p.image.width, height: p.image.height, rgb16: d, dpi: p.dpi, sheet: p.sheet })
-            .collect();
-        let info: Vec<(&str, &str)> = info.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        shinscan_image::save_pdf_pages_with_info(&path, &pdf, &info)?;
+        let mut writer = shinscan_image::PdfStreamWriter::new(&path)?;
+        for p in pages {
+            writer.check_cancel(cancel)?;
+            // Crop & develop one page at a time, then release its buffers before the next page.
+            let cropped;
+            let src: &Image16 = match p.crop {
+                Some(c) => {
+                    cropped = shinscan_image::crop_fraction(&p.image, c);
+                    &cropped
+                }
+                None => &p.image,
+            };
+            let developed = develop_rgb16(src, &p.tone);
+            let phys_mm = (src.width as f32 / p.dpi * 25.4, src.height as f32 / p.dpi * 25.4);
+            writer.write_page_rgb16(src.width, src.height, &developed, phys_mm, p.sheet, None)?;
+        }
+        writer.check_cancel(cancel)?;
+        let info_refs: Vec<(&str, &str)> = info.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        writer.finish(&info_refs)?;
         return Ok(vec![path]);
     }
+
     let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(pages.len());
     for (i, p) in pages.iter().enumerate() {
-        let file = if pages.len() == 1 { path.clone() } else { path.with_file_name(format!("{stem}-{}.{ext}", i + 1)) };
-        let d = develop_rgb16(&p.image, &p.tone);
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("Export cancelled.".into());
+        }
+        let file = if pages.len() == 1 {
+            path.clone()
+        } else {
+            path.with_file_name(format!("{stem}-{}.{ext}", i + 1))
+        };
+        let cropped;
+        let src: &Image16 = match p.crop {
+            Some(c) => {
+                cropped = shinscan_image::crop_fraction(&p.image, c);
+                &cropped
+            }
+            None => &p.image,
+        };
+        let d = develop_rgb16(src, &p.tone);
         let dpi = Some(p.dpi);
         match format {
-            1 => shinscan_image::save_tiff16_dpi(&file, p.image.width, p.image.height, &d, dpi)?,
-            2 => shinscan_image::save_png8_dpi(&file, p.image.width, p.image.height, &d, dpi)?,
-            _ => shinscan_image::save_jpeg(&file, p.image.width, p.image.height, &d, dpi, shinscan_image::JPEG_QUALITY)?,
+            1 => shinscan_image::save_tiff16_dpi(&file, src.width, src.height, &d, dpi)?,
+            2 => shinscan_image::save_png8_dpi(&file, src.width, src.height, &d, dpi)?,
+            _ => shinscan_image::save_jpeg(&file, src.width, src.height, &d, dpi, shinscan_image::JPEG_QUALITY)?,
         }
         out.push(file);
     }
@@ -710,25 +863,58 @@ mod tests {
         let data = page.data.iter().map(|&v| (v / 257) * 257).collect();
         let original = shinscan_image::Image16 { data, srgb: true, ..page };
         let dir = std::env::temp_dir().join(format!("shinscan-save-{}", std::process::id()));
-        let plan = super::SavePlan { folder: dir.clone(), pattern: "doc##".into() };
-        let (path, stem) = super::write_original(&original, 8, 300.0, &plan).unwrap();
-        assert_eq!((path.file_name().unwrap().to_str().unwrap(), stem.as_str()), ("doc01-original.png", "doc01"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let orig_dir = dir.join("Originals");
+        let plan = super::SavePlan {
+            folder: dir.clone(),
+            originals_folder: orig_dir.clone(),
+            session_id: "test-session".into(),
+            pattern: "doc##".into(),
+        };
+        let meta = shinscan_image::SourceFacts::confirmed(300.0, 8, shinscan_image::SourceColorModel::Rgb, "Test scanner");
+        let receipt = super::write_original_verified(1, &original, &meta, &plan).unwrap();
+        let path = receipt.path;
+        assert_eq!(path.file_name().unwrap().to_str().unwrap(), "doc01-original.png");
+        assert!(path.starts_with(&orig_dir), "originals must live under dedicated Originals folder");
+        assert!(orig_dir.join("test-session").join("captures.json").is_file(), "session captures.json index must be written");
         // Lossless: reading it back gives the same samples.
-        let back = shinscan_devices::decode(&std::fs::read(&path).unwrap()).unwrap();
+        let (back, back_meta) = shinscan_devices::decode_with_meta(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(back.data, original.data);
-        // Exports of a two-page document never touch the original.
+        assert!((back_meta.dpi() - 300.0).abs() < 0.5);
+        // Exports of a two-page document live in the export folder and never touch the original.
         let tone = shinscan_image::Tone { invert: false, ..Default::default() };
         let mut copy = original.clone();
         shinscan_image::clean_document(&mut copy);
         let pages = || vec![super::ExportPage { image: Arc::new(copy.clone()), crop: None, tone, dpi: 150.0, sheet: None }, super::ExportPage { image: Arc::new(original.clone()), crop: None, tone, dpi: 150.0, sheet: None }];
+        let stem = super::next_stem(&dir, "doc##");
         let pdf = super::write_export(&pages(), &dir.join(format!("{stem}.pdf")), 0, &[]).unwrap();
         let bytes = std::fs::read(&pdf[0]).unwrap();
         assert!(String::from_utf8_lossy(&bytes).contains("/Count 2"), "one PDF with both pages");
         let pngs = super::write_export(&pages(), &dir.join(format!("{stem}.png")), 2, &[]).unwrap();
         assert_eq!(pngs.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>(), ["doc01-1.png", "doc01-2.png"]);
         assert_eq!(shinscan_devices::decode(&std::fs::read(&pngs[1]).unwrap()).unwrap().data, original.data, "untouched page exports exactly");
-        assert_eq!(super::next_stem(&dir, "doc##"), "doc02", "doc01 is taken by its original and exports");
+        assert_eq!(super::next_stem(&dir, "doc##"), "doc02", "doc01 is taken in export folder");
         assert_eq!(shinscan_devices::decode(&std::fs::read(&path).unwrap()).unwrap().data, original.data);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cancelled_streaming_pdf_leaves_previous_file_intact() {
+        let dir = std::env::temp_dir().join(format!("shinscan-cancel-pdf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("existing.pdf");
+        std::fs::write(&pdf_path, b"PREVIOUS-VALID-PDF").unwrap();
+
+        let img = Arc::new(Image16 { width: 16, height: 16, data: vec![50_000; 16 * 16 * 4], srgb: true });
+        let page = super::ExportPage { image: img, crop: None, tone: shinscan_image::Tone { invert: false, ..Default::default() }, dpi: 300.0, sheet: None };
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let err = super::write_export_cancellable(&[page], &pdf_path, 0, &[], &cancel).unwrap_err();
+        assert!(err.contains("cancelled"));
+        assert_eq!(std::fs::read(&pdf_path).unwrap(), b"PREVIOUS-VALID-PDF", "cancelled export must leave prior file untouched");
+        // No leftover staging temp files in directory.
+        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(entries, vec!["existing.pdf"]);
         std::fs::remove_dir_all(&dir).ok();
     }
 
