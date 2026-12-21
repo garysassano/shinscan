@@ -5,7 +5,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::page::{LocalPaper, weigh};
-use crate::wide::wide;
+use crate::wide::{to_u16, wide};
 use crate::{CropRect, JPEG_QUALITY};
 
 /// Authoritative export file format (replaces raw numeric indices).
@@ -436,78 +436,8 @@ fn resample_bands(
         let first = v_taps.starts[base];
         let end = v_taps.starts[last] + v_taps.counts[last];
         temp.resize((end - first) * dw * 3, 0.0f32);
-        temp.par_chunks_mut(dw * 3).enumerate().for_each(|(y, out_row)| {
-            let y = first + y;
-            let src_row = &rgb16[y * sw * 3..(y + 1) * sw * 3];
-            for x in 0..dw {
-                let s0 = h_taps.starts[x];
-                let cnt = h_taps.counts[x];
-                let ws = &h_taps.weights[h_taps.offsets[x]..h_taps.offsets[x] + cnt];
-                let mut acc = [0.0f32; 3];
-                for (k, &w) in ws.iter().enumerate() {
-                    let p = &src_row[(s0 + k) * 3..][..3];
-                    acc[0] += p[0] as f32 * w;
-                    acc[1] += p[1] as f32 * w;
-                    acc[2] += p[2] as f32 * w;
-                }
-                if anti_ring {
-                    let c0 = h_taps.clamp_starts[x];
-                    let c1 = c0 + h_taps.clamp_counts[x];
-                    let mut lo = [f32::MAX; 3];
-                    let mut hi = [f32::MIN; 3];
-                    for s in c0..c1 {
-                        let p = &src_row[s * 3..][..3];
-                        for ch in 0..3 {
-                            let v = p[ch] as f32;
-                            if v < lo[ch] { lo[ch] = v; }
-                            if v > hi[ch] { hi[ch] = v; }
-                        }
-                    }
-                    for ch in 0..3 {
-                        acc[ch] = acc[ch].clamp(lo[ch], hi[ch]);
-                    }
-                }
-                out_row[x * 3] = acc[0].clamp(0.0, 65535.0);
-                out_row[x * 3 + 1] = acc[1].clamp(0.0, 65535.0);
-                out_row[x * 3 + 2] = acc[2].clamp(0.0, 65535.0);
-            }
-        });
-
-        rows.par_chunks_mut(dw * 3).enumerate().for_each(|(dy, out_row)| {
-            let y = base + dy;
-            let s0 = v_taps.starts[y] - first;
-            let cnt = v_taps.counts[y];
-            let ws = &v_taps.weights[v_taps.offsets[y]..v_taps.offsets[y] + cnt];
-            let c0 = v_taps.clamp_starts[y] - first;
-            let c1 = c0 + v_taps.clamp_counts[y];
-            for x in 0..dw {
-                let mut acc = [0.0f32; 3];
-                for (k, &w) in ws.iter().enumerate() {
-                    let p = &temp[((s0 + k) * dw + x) * 3..][..3];
-                    acc[0] += p[0] * w;
-                    acc[1] += p[1] * w;
-                    acc[2] += p[2] * w;
-                }
-                if anti_ring {
-                    let mut lo = [f32::MAX; 3];
-                    let mut hi = [f32::MIN; 3];
-                    for s in c0..c1 {
-                        let p = &temp[(s * dw + x) * 3..][..3];
-                        for ch in 0..3 {
-                            let v = p[ch];
-                            if v < lo[ch] { lo[ch] = v; }
-                            if v > hi[ch] { hi[ch] = v; }
-                        }
-                    }
-                    for ch in 0..3 {
-                        acc[ch] = acc[ch].clamp(lo[ch], hi[ch]);
-                    }
-                }
-                out_row[x * 3] = acc[0].round().clamp(0.0, 65535.0) as u16;
-                out_row[x * 3 + 1] = acc[1].round().clamp(0.0, 65535.0) as u16;
-                out_row[x * 3 + 2] = acc[2].round().clamp(0.0, 65535.0) as u16;
-            }
-        });
+        horizontal_resample_rows(&rgb16[first * sw * 3..end * sw * 3], sw, dw, &h_taps, anti_ring, &mut temp);
+        vertical_resample_rows(&temp, first, dw, &v_taps, anti_ring, base, rows);
     }
     out
 }
@@ -662,41 +592,7 @@ pub fn stream_export_rgb16_bands(
         win_end = end;
 
         out_band.resize((y1 - y0) * dw * 3, 0);
-        out_band.par_chunks_mut(dw * 3).enumerate().for_each(|(dy, out_row)| {
-            let y = y0 + dy;
-            let s0 = v_taps.starts[y] - first;
-            let cnt = v_taps.counts[y];
-            let ws = &v_taps.weights[v_taps.offsets[y]..v_taps.offsets[y] + cnt];
-            let c0 = v_taps.clamp_starts[y] - first;
-            let c1 = c0 + v_taps.clamp_counts[y];
-            for x in 0..dw {
-                let mut acc = [0.0f32; 3];
-                for (k, &w) in ws.iter().enumerate() {
-                    let p = &h_window[((s0 + k) * dw + x) * 3..][..3];
-                    acc[0] += p[0] * w;
-                    acc[1] += p[1] * w;
-                    acc[2] += p[2] * w;
-                }
-                if anti_ring {
-                    let mut lo = [f32::MAX; 3];
-                    let mut hi = [f32::MIN; 3];
-                    for s in c0..c1 {
-                        let p = &h_window[(s * dw + x) * 3..][..3];
-                        for ch in 0..3 {
-                            let v = p[ch];
-                            if v < lo[ch] { lo[ch] = v; }
-                            if v > hi[ch] { hi[ch] = v; }
-                        }
-                    }
-                    for ch in 0..3 {
-                        acc[ch] = acc[ch].clamp(lo[ch], hi[ch]);
-                    }
-                }
-                out_row[x * 3] = acc[0].round().clamp(0.0, 65535.0) as u16;
-                out_row[x * 3 + 1] = acc[1].round().clamp(0.0, 65535.0) as u16;
-                out_row[x * 3 + 2] = acc[2].round().clamp(0.0, 65535.0) as u16;
-            }
-        });
+        vertical_resample_rows(&h_window, first, dw, &v_taps, anti_ring, y0, &mut out_band);
 
         apply_redaction_rects_band(&mut out_band, dw, y0, y1, &out_redacts);
         if force_gray {
@@ -716,41 +612,105 @@ fn horizontal_resample_rows(
     anti_ring: bool,
     dst_f32: &mut [f32],
 ) {
-    dst_f32.par_chunks_mut(dw * 3).enumerate().for_each(|(ry, out_row)| {
-        let src_row = &src_rgb16[ry * sw * 3..(ry + 1) * sw * 3];
-        for x in 0..dw {
-            let s0 = h_taps.starts[x];
-            let cnt = h_taps.counts[x];
-            let ws = &h_taps.weights[h_taps.offsets[x]..h_taps.offsets[x] + cnt];
-            let mut acc = [0.0f32; 3];
-            for (k, &w) in ws.iter().enumerate() {
-                let p = &src_row[(s0 + k) * 3..][..3];
-                acc[0] += p[0] as f32 * w;
-                acc[1] += p[1] as f32 * w;
-                acc[2] += p[2] as f32 * w;
+    dst_f32.par_chunks_mut(dw * 3).zip(src_rgb16.par_chunks(sw * 3)).for_each_init(
+        || vec![[0f32; 4]; sw],
+        |wide, (out, row)| {
+            for (to, p) in wide.iter_mut().zip(row.as_chunks::<3>().0) {
+                *to = [p[0] as f32, p[1] as f32, p[2] as f32, 0.0];
+            }
+            across(wide, h_taps, anti_ring, out);
+        },
+    );
+}
+
+wide! {
+    fn across(row: &[[f32; 4]], taps: &TapTable, anti_ring: bool, out: &mut [f32]) {
+        for (x, out) in out.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            let (n, from) = (taps.counts[x], taps.starts[x]);
+            let mut acc = [0f32; 4];
+            for (p, &w) in row[from..from + n].iter().zip(&taps.weights[taps.offsets[x]..][..n]) {
+                for c in 0..4 {
+                    acc[c] += p[c] * w;
+                }
             }
             if anti_ring {
-                let c0 = h_taps.clamp_starts[x];
-                let c1 = c0 + h_taps.clamp_counts[x];
-                let mut lo = [f32::MAX; 3];
-                let mut hi = [f32::MIN; 3];
-                for s in c0..c1 {
-                    let p = &src_row[s * 3..][..3];
-                    for ch in 0..3 {
-                        let v = p[ch] as f32;
-                        if v < lo[ch] { lo[ch] = v; }
-                        if v > hi[ch] { hi[ch] = v; }
+                let (mut lo, mut hi) = ([f32::MAX; 4], [f32::MIN; 4]);
+                for p in &row[taps.clamp_starts[x]..][..taps.clamp_counts[x]] {
+                    for c in 0..4 {
+                        lo[c] = if p[c] < lo[c] { p[c] } else { lo[c] };
+                        hi[c] = if p[c] > hi[c] { p[c] } else { hi[c] };
                     }
                 }
-                for ch in 0..3 {
-                    acc[ch] = acc[ch].clamp(lo[ch], hi[ch]);
+                for c in 0..4 {
+                    acc[c] = acc[c].max(lo[c]).min(hi[c]);
                 }
             }
-            out_row[x * 3] = acc[0].clamp(0.0, 65535.0);
-            out_row[x * 3 + 1] = acc[1].clamp(0.0, 65535.0);
-            out_row[x * 3 + 2] = acc[2].clamp(0.0, 65535.0);
+            for c in 0..3 {
+                out[c] = acc[c].max(0.0).min(65535.0);
+            }
         }
+    }
+}
+
+/// Makes the rows of the result from `base` on, of rows `dw` pixels wide of which the first is
+/// row `first` of the source.
+fn vertical_resample_rows(rows: &[f32], first: usize, dw: usize, taps: &TapTable, anti_ring: bool, base: usize, out: &mut [u16]) {
+    out.par_chunks_mut(dw * 3).enumerate().for_each(|(dy, out)| {
+        let y = base + dy;
+        let from = |row: usize| &rows[(row - first) * dw * 3..];
+        let clamp = if anti_ring { taps.clamp_counts[y] } else { 0 };
+        down(from(taps.starts[y]), &taps.weights[taps.offsets[y]..][..taps.counts[y]], from(taps.clamp_starts[y]), clamp, out);
     });
+}
+
+wide! {
+    /// Sums rows by `weights`, held within the lowest and highest of `clamp` rows of `near`
+    /// unless that is 0. A few columns at a time, so the sums stay in registers.
+    fn down(rows: &[f32], weights: &[f32], near: &[f32], clamp: usize, out: &mut [u16]) {
+        const AT_ONCE: usize = 32;
+        let w = out.len();
+        let mut x = 0;
+        while x + AT_ONCE <= w {
+            let mut acc = [0f32; AT_ONCE];
+            for (k, &weight) in weights.iter().enumerate() {
+                let row: &[f32; AT_ONCE] = rows[k * w + x..][..AT_ONCE].try_into().unwrap();
+                for i in 0..AT_ONCE {
+                    acc[i] += row[i] * weight;
+                }
+            }
+            if clamp > 0 {
+                let (mut lo, mut hi) = ([f32::MAX; AT_ONCE], [f32::MIN; AT_ONCE]);
+                for k in 0..clamp {
+                    let row: &[f32; AT_ONCE] = near[k * w + x..][..AT_ONCE].try_into().unwrap();
+                    for i in 0..AT_ONCE {
+                        lo[i] = if row[i] < lo[i] { row[i] } else { lo[i] };
+                        hi[i] = if row[i] > hi[i] { row[i] } else { hi[i] };
+                    }
+                }
+                for i in 0..AT_ONCE {
+                    acc[i] = acc[i].max(lo[i]).min(hi[i]);
+                }
+            }
+            for (o, v) in out[x..x + AT_ONCE].iter_mut().zip(acc) {
+                *o = to_u16(v);
+            }
+            x += AT_ONCE;
+        }
+        for x in x..w {
+            let mut acc = 0f32;
+            for (k, &weight) in weights.iter().enumerate() {
+                acc += rows[k * w + x] * weight;
+            }
+            if clamp > 0 {
+                let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+                for k in 0..clamp {
+                    (lo, hi) = (lo.min(near[k * w + x]), hi.max(near[k * w + x]));
+                }
+                acc = acc.max(lo).min(hi);
+            }
+            out[x] = to_u16(acc);
+        }
+    }
 }
 
 fn compute_redaction_rects(
@@ -857,13 +817,15 @@ pub fn reapply_redactions_rgb16(
 /// Converts interleaved RGB16 to neutral grayscale in place using Rec.709 widened integer math
 /// (`(54·R + 183·G + 19·B + 128) / 256`).
 pub fn rgb16_to_gray_in_place(rgb16: &mut [u16]) {
-    rgb16.par_chunks_exact_mut(3).for_each(|p| {
-        let g = (54 * p[0] as u32 + 183 * p[1] as u32 + 19 * p[2] as u32 + 128) / 256;
-        let g = g.min(65535) as u16;
-        p[0] = g;
-        p[1] = g;
-        p[2] = g;
-    });
+    rgb16.par_chunks_mut(3 << 14).for_each(gray);
+}
+
+wide! {
+    fn gray(rgb: &mut [u16]) {
+        for p in rgb.as_chunks_mut::<3>().0 {
+            *p = [((54 * p[0] as u32 + 183 * p[1] as u32 + 19 * p[2] as u32 + 128) / 256) as u16; 3];
+        }
+    }
 }
 
 wide! {
