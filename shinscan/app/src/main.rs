@@ -169,7 +169,17 @@ pub(crate) enum Busy {
     Saving,
 }
 
+#[derive(Default)]
+struct SaveWorkers {
+    scan: Option<std::thread::JoinHandle<()>>,
+    originals: Option<std::thread::JoinHandle<()>>,
+    export: Option<std::thread::JoinHandle<()>>,
+    closing: bool,
+    failure: Option<String>,
+}
+
 pub struct State {
+    workers: SaveWorkers,
     /// Scanner capture and output preferences only. Never holds per-page edits.
     panel: SettingsPanel,
     /// The document: pages in order, optional preview, and stable-ID selection.
@@ -303,6 +313,7 @@ pub struct State {
 /// Construct the model without starting device discovery.
 fn initial_state() -> State {
     State {
+        workers: SaveWorkers::default(),
         panel: SettingsPanel::new(options::schema()),
         pages: Vec::new(),
         preview: None,
@@ -602,7 +613,7 @@ pub(crate) fn preview_pays(s: &State) -> bool {
 }
 
 pub(crate) fn start_scan(s: &mut State, preview: bool) {
-    if s.busy != Busy::Idle || (preview && !preview_pays(s)) {
+    if s.workers.closing || s.busy != Busy::Idle || (preview && !preview_pays(s)) {
         return;
     }
     s.blanks_left_out = 0;
@@ -633,7 +644,7 @@ pub(crate) fn start_scan(s: &mut State, preview: bool) {
     }
     s.live_tone = tone_for(Some(req.source));
     s.status = format!("{} at {} dpi…", if preview { "Previewing" } else if feeder { "Scanning the feeder" } else { "Scanning" }, req.resolution);
-    jobs::scan(dev, req, preview, s.cancel.clone());
+    s.workers.scan = Some(jobs::scan(dev, req, preview, s.cancel.clone(), s.workers.originals.take()));
 }
 
 /// A scan's fixed setup time; the rest grows with the pixel count (an HP OfficeJet 5200 over
@@ -879,7 +890,8 @@ fn handle(s: &mut State, e: Event) {
             s.image = Some(image);
             s.image_rev += 1;
         }
-        Event::Scanned { preview, result, secs } => {
+        Event::Scanned { preview, req, result, secs } => {
+            s.workers.scan.take();
             s.busy = Busy::Idle;
             // Even unchanged readings must be reported again after a scan.
             if feeder_chosen(s) { watch_feeder(s); }
@@ -902,12 +914,6 @@ fn handle(s: &mut State, e: Event) {
                             }
                         }
                     }
-                    let Some(req) = s.caps.as_ref().and_then(|c| if preview { options::preview_request(&s.panel, c) } else { scan_request(s, c) }) else {
-                        if s.live_size.take().is_some() {
-                            doc::refresh_image(s, true);
-                        }
-                        return;
-                    };
                     let mut failover = String::new();
                     for (route, e) in &out.failovers {
                         failover.push_str(&format!(" · {} failed ({}), used {}", route.transport.label(), e.message, out.route.transport.label()));
@@ -934,6 +940,7 @@ fn handle(s: &mut State, e: Event) {
                         let n = out.pages.len();
                         let route_label = out.route.transport.label().to_owned();
                         let mut metas = out.page_meta.into_iter();
+                        let mut batch = Vec::new();
                         for img in out.pages {
                             let meta = metas.next().unwrap_or_else(|| {
                                 shinscan_image::SourceFacts::from_request(req.resolution, req.bit_depth, shinscan_image::SourceColorModel::Rgb, route_label.clone())
@@ -945,12 +952,17 @@ fn handle(s: &mut State, e: Event) {
                             let capture_id = page.capture_id;
                             if keep {
                                 s.original_saves.insert(capture_id, OriginalSaveState::Queued);
-                                jobs::save_original(id, capture_id, page.original.clone(), page.source_meta.clone(), save_plan(s));
+                                batch.push(jobs::OriginalJob {
+                                    capture_id, img: page.original.clone(), meta: page.source_meta.clone(),
+                                });
                             } else {
                                 s.original_saves.insert(capture_id, OriginalSaveState::Disabled);
                             }
                             s.pages.push(page);
                             doc::render(s, id);
+                        }
+                        if !batch.is_empty() {
+                            s.workers.originals = Some(jobs::save_batch(batch, save_plan(s), jobs::send));
                         }
                         doc::select(s, s.pages.len() - n);
                         s.panel_tab = workspace::IDENTIFY;
@@ -1053,7 +1065,7 @@ fn handle(s: &mut State, e: Event) {
                 s.status = format!("Page {n} shows only faint, see-through marks: the feeder may have read the back of the sheets. Turn the stack over and scan again.");
             }
         }
-        Event::SavedOriginal { id: _, capture_id, result } => match result {
+        Event::SavedOriginal { capture_id, result } => match result {
             Ok(receipt) => {
                 let path = receipt.path.clone();
                 s.original_saves.insert(capture_id, OriginalSaveState::Verified(receipt));
@@ -1064,6 +1076,7 @@ fn handle(s: &mut State, e: Event) {
                 }
             }
             Err(e) => {
+                s.workers.failure = Some(e.clone());
                 s.original_saves.insert(capture_id, OriginalSaveState::Failed(e.clone()));
                 s.status = format!("Couldn't keep the original: {e}");
                 s.toast = Some(Toast {
@@ -1098,6 +1111,10 @@ fn handle(s: &mut State, e: Event) {
             s.status = format!("Couldn't open {}: {error}.", path.file_name().unwrap_or_default().to_string_lossy());
         }
         Event::Saved(result) => {
+            s.workers.export.take();
+            if let Err(e) = &result {
+                s.workers.failure = Some(e.clone());
+            }
             s.busy = Busy::Idle;
             let toast = match &result {
                 Ok(paths) => {
@@ -1123,6 +1140,44 @@ fn handle(s: &mut State, e: Event) {
     }
 }
 
+fn saves_pending(s: &State) -> bool {
+    s.workers.scan.is_some() || s.workers.export.is_some()
+        || s.original_saves.values().any(|state| matches!(state, OriginalSaveState::Queued))
+}
+
+fn request_close(s: &mut State) -> rune::QuitResponse {
+    if saves_pending(s) {
+        s.workers.closing = true;
+        s.status = "Finishing scans and saves before closing…".into();
+        return rune::QuitResponse::Defer;
+    }
+    s.workers.closing = false;
+    if let Some(error) = s.workers.failure.take() {
+        s.status = format!("Save failed. Close again to exit. {error}");
+        s.toast = Some(Toast { title: "Save failed. Close again to exit.".into(), detail: error,
+            error: true, path: None, until: 0.0, hovered: false });
+        return rune::QuitResponse::Defer;
+    }
+    rune::QuitResponse::Quit
+}
+
+// Programmatic exits can bypass Rune's quit request hook. A completed
+// acquisition may still be in the inbox and must start its writer first.
+fn finish_saves(s: &mut State) {
+    s.workers.closing = true;
+    if let Some(scan) = s.workers.scan.take() {
+        let _ = scan.join();
+        for event in jobs::drain() {
+            if matches!(event, Event::Scanned { .. } | Event::SavedOriginal { .. } | Event::Saved(_)) {
+                handle(s, event);
+            }
+        }
+    }
+    for worker in [s.workers.originals.take(), s.workers.export.take()].into_iter().flatten() {
+        let _ = worker.join();
+    }
+}
+
 fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     window_frame::track();
     let mut changed = READY.get().is_some_and(|r| r.sync(&mut s.gpu_ready, tx));
@@ -1130,6 +1185,10 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     for e in jobs::drain() {
         handle(s, e);
         changed = true;
+    }
+    if s.workers.closing && !saves_pending(s) {
+        s.workers.closing = false;
+        tx.request_quit();
     }
     // The toast's timer: scheduled when it appears or the pointer leaves it, ended when due.
     if let Some(toast) = &mut s.toast {
@@ -1197,7 +1256,9 @@ fn main() {
     let mut app = App::new(AppSpec { poll: Some(poll), ..AppSpec::new("ShinScan", (1500.0, 950.0), init, ui::view) })
         .on_key_capture(ui::keys)
         .color_scheme(scheme)
+        .on_quit_request(|s, _| request_close(s))
         .on_quit(|s: &mut State, _: &mut Tx| {
+            finish_saves(s);
             if let Some(f) = window_frame::read() {
                 s.window_frame = Some(f);
             }
@@ -1234,6 +1295,81 @@ fn main() {
 mod tests {
     use super::*;
     use shinscan_devices::{ColorMode, Error, ErrorKind, ScanRequest, Source};
+
+    #[test]
+    fn close_waits_for_the_batch_and_surfaces_a_failed_final_save() {
+        for fail in [false, true] {
+            let mut s = initial_state();
+            let dir = std::env::temp_dir().join(format!("shinscan-close-{}-{fail}", std::process::id()));
+            let plan = jobs::SavePlan { folder: dir.clone(), originals_folder: dir.clone(), session_id: String::new(), pattern: "capture##".into() };
+            let img = Arc::new(Image16 { width: 9, height: 2, data: vec![65535; 72], srgb: true });
+            let meta = Arc::new(shinscan_image::SourceFacts::assumed(8, shinscan_image::SourceColorModel::Gray));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let batch = (1..=12).map(|capture_id| {
+                s.original_saves.insert(capture_id, OriginalSaveState::Queued);
+                jobs::OriginalJob { capture_id, img: img.clone(), meta: meta.clone() }
+            }).collect();
+            let index = dir.join("captures.json");
+            let file = index.clone();
+            s.workers.originals = Some(jobs::save_batch(batch, plan, move |event| {
+                if fail && matches!(event, Event::SavedOriginal { capture_id: 11, .. }) {
+                    std::fs::write(&file, b"damaged").unwrap();
+                }
+                tx.send(event).unwrap();
+            }));
+            assert!(matches!(request_close(&mut s), rune::QuitResponse::Defer));
+            for event in rx { handle(&mut s, event); }
+            assert!(!saves_pending(&s));
+            if fail {
+                assert!(matches!(request_close(&mut s), rune::QuitResponse::Defer));
+                assert!(s.status.contains("Save failed"));
+                assert_eq!(std::fs::read(index).unwrap(), b"damaged");
+            } else {
+                assert!(s.original_saves.values().all(|v| matches!(v, OriginalSaveState::Verified(_))));
+                let entries: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(index).unwrap()).unwrap();
+                assert_eq!(entries.len(), 12);
+            }
+            assert!(matches!(request_close(&mut s), rune::QuitResponse::Quit));
+            finish_saves(&mut s);
+            assert_eq!(Arc::strong_count(&img), 1);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn quarter_turns_swap_density_and_preserve_embed_and_blend_size() {
+        let mut s = initial_state();
+        let req = ScanRequest { source: Source::Flatbed, resolution: 600, color_mode: ColorMode::Color, bit_depth: 8, area_mm: None };
+        let img = Image16 { width: 600, height: 300, data: vec![65535; 600 * 300 * 4], srgb: true };
+        let mut meta = shinscan_image::SourceFacts::confirmed(600., 8, shinscan_image::SourceColorModel::Rgb, "test");
+        meta.dpi_y = 300.;
+        let mut p = doc::new_page_with_meta(&mut s, img, req, meta, String::new());
+        p.opts = Some(shinscan_image::PageOptions {
+            paper: Some((50.8, 76.2)), sheet_mode: shinscan_image::SheetMode::Embed, ..Default::default()
+        });
+        for (manual, auto) in [(0, 0), (1, 0), (0, 3), (1, 1)] {
+            p.turns = manual;
+            p.auto_turns = auto;
+            p.rendered = Some(Arc::new(shinscan_image::rotate_quarters(&p.original, manual + auto)));
+            let (dx, dy) = p.rendered_dpi();
+            let (w, h) = p.output_pixels().unwrap();
+            assert_eq!((w, h), (dx as u32, dy as u32));
+            let sh = page_state::embed_sheet_px(&p).unwrap();
+            assert_eq!(sh.sheet_px, (2. * dx, 3. * dy));
+            assert_eq!(sh.offset_px, (dx / 2., dy));
+            assert_eq!(shinscan_image::ExportDpi::Max(300).target_geometry(w, h, dx, dy, None).0, (300, 300));
+            let pdf = page_state::pdf_sheet_for(&p).unwrap();
+            assert!((pdf.offset_mm.0 - 12.7).abs() < 0.01 && (pdf.offset_mm.1 - 25.4).abs() < 0.01);
+        }
+        p.opts.as_mut().unwrap().sheet_mode = shinscan_image::SheetMode::Blend;
+        p.turns = 0;
+        let id = p.id;
+        s.pages.push(p);
+        doc::render_now(&mut s, id);
+        let p = &s.pages[0];
+        assert_eq!(p.output_pixels(), Some((1200, 900)));
+        assert_eq!(page_state::blended_sheet_mm_for(p), Some((50.8, 76.2)));
+    }
 
     #[test]
     fn live_scan_clears_previous_embed_sheet_and_cancel_restores_it() {
@@ -1289,10 +1425,12 @@ mod tests {
         assert!(s.image.as_ref().is_some_and(|img| Arc::ptr_eq(img, &live_strip)));
 
         // Cancelling the scan restores Page 1 and its Embed-on-sheet layout cleanly.
+        let req = s.pages[0].req.clone();
         handle(
             &mut s,
             Event::Scanned {
                 preview: false,
+                req,
                 result: Err(Error::new(ErrorKind::Cancelled, "cancelled")),
                 secs: 2.0,
             },

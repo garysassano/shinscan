@@ -33,6 +33,7 @@ pub fn write_atomic(dest: &Path, f: impl FnOnce(&Path) -> Result<(), String>) ->
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     let tmp = staging_path(dest);
+    File::create_new(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     let res = f(&tmp);
     if let Err(e) = res {
         let _ = std::fs::remove_file(&tmp);
@@ -85,67 +86,89 @@ pub fn save_tiff16_axes_dpi(
     deflate: bool,
     gray: bool,
 ) -> Result<(), String> {
-    use tiff::encoder::Compression;
-    use tiff::encoder::compression::DeflateLevel;
-    use tiff::encoder::{Rational, TiffEncoder, colortype};
-    use tiff::tags::ResolutionUnit;
     write_atomic(path, |tmp| {
-        let file = BufWriter::new(File::create(tmp).map_err(|e| format!("{}: {e}", path.display()))?);
-        let mut enc = TiffEncoder::new(file).map_err(|e| e.to_string())?;
-        if deflate {
-            enc = enc.with_compression(Compression::Deflate(DeflateLevel::Balanced));
-        }
-        let strip_rows = 64u32.min(height.max(1));
-        if gray {
-            let mut image = enc.new_image::<colortype::Gray16>(width, height).map_err(|e| e.to_string())?;
-            if let Some((dx, dy)) = dpi.filter(|(x, y)| x.is_finite() && *x > 0.0 && y.is_finite() && *y > 0.0) {
-                image.resolution_unit(ResolutionUnit::Inch);
-                image.x_resolution(Rational { n: (dx * 100.0).round() as u32, d: 100 });
-                image.y_resolution(Rational { n: (dy * 100.0).round() as u32, d: 100 });
-            }
-            image.rows_per_strip(strip_rows).map_err(|e| e.to_string())?;
-            if deflate {
-                let g: Vec<u16> = rgb.chunks_exact(3).map(|px| px[0]).collect();
-                image.write_data(&g).map_err(|e| e.to_string())
-            } else {
-                let mut buf = Vec::with_capacity(width as usize * strip_rows as usize);
-                let mut y = 0u32;
-                while y < height {
-                    let rows = strip_rows.min(height - y);
-                    buf.clear();
-                    let start = y as usize * width as usize * 3;
-                    let end = (y + rows) as usize * width as usize * 3;
-                    for px in rgb[start..end].chunks_exact(3) {
-                        buf.push(px[0]);
-                    }
-                    image.write_strip(&buf).map_err(|e| e.to_string())?;
-                    y += rows;
-                }
-                image.finish().map_err(|e| e.to_string())
-            }
-        } else {
-            let mut image = enc.new_image::<colortype::RGB16>(width, height).map_err(|e| e.to_string())?;
-            if let Some((dx, dy)) = dpi.filter(|(x, y)| x.is_finite() && *x > 0.0 && y.is_finite() && *y > 0.0) {
-                image.resolution_unit(ResolutionUnit::Inch);
-                image.x_resolution(Rational { n: (dx * 100.0).round() as u32, d: 100 });
-                image.y_resolution(Rational { n: (dy * 100.0).round() as u32, d: 100 });
-            }
-            image.rows_per_strip(strip_rows).map_err(|e| e.to_string())?;
-            if deflate {
-                image.write_data(rgb).map_err(|e| e.to_string())
-            } else {
-                let mut y = 0u32;
-                while y < height {
-                    let rows = strip_rows.min(height - y);
-                    let start = y as usize * width as usize * 3;
-                    let end = (y + rows) as usize * width as usize * 3;
-                    image.write_strip(&rgb[start..end]).map_err(|e| e.to_string())?;
-                    y += rows;
-                }
-                image.finish().map_err(|e| e.to_string())
-            }
-        }
+        write_tiff::<3, false>(tmp, (width, height), rgb, dpi, deflate, gray).map_err(|e| e.to_string())
     })
+}
+
+/// Quantize a developed page one strip at a time into a lossless 8-bit TIFF.
+pub fn save_tiff8_from_rgb16(
+    path: &Path, width: u32, height: u32, rgb: &[u16], dpi: Option<(f32, f32)>, gray: bool,
+) -> Result<(), String> {
+    write_atomic(path, |tmp| {
+        write_tiff::<3, true>(tmp, (width, height), rgb, dpi, true, gray).map_err(|e| e.to_string())
+    })
+}
+
+// In tiff 0.10, ImageEncoder::write_strip bypasses the encoder's compression
+// setup. Write independent zlib streams and a classic TIFF strip directory.
+// TiffEncoder and the u16 byte cast both use native byte order.
+fn write_tiff<const INPUT: usize, const EIGHT: bool>(
+    path: &Path,
+    (w, h): (u32, u32),
+    pixels: &[u16],
+    dpi: Option<(f32, f32)>,
+    deflate: bool,
+    gray: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use tiff::encoder::{Rational, TiffEncoder};
+    use tiff::tags::Tag;
+    if w == 0 || h == 0 || (w as u64 * h as u64).checked_mul(INPUT as u64) != Some(pixels.len() as u64) {
+        return Err("invalid TIFF dimensions or sample count".into());
+    }
+    let channels = if gray { 1 } else { 3 };
+    let rows = (4 * 1024 * 1024 / (w as usize * channels * 2)).clamp(1, 64).min(h as usize);
+    let mut file = BufWriter::new(File::create(path)?);
+    let mut enc = TiffEncoder::new(&mut file)?;
+    let mut dir = enc.image_directory()?;
+    dir.write_tag(Tag::ImageWidth, w)?;
+    dir.write_tag(Tag::ImageLength, h)?;
+    let depth = if EIGHT { 8u16 } else { 16u16 };
+    dir.write_tag(Tag::BitsPerSample, &[depth; 3][..channels])?;
+    dir.write_tag(Tag::SamplesPerPixel, channels as u16)?;
+    dir.write_tag(Tag::PhotometricInterpretation, if gray { 1u16 } else { 2u16 })?;
+    dir.write_tag(Tag::Compression, if deflate { 8u16 } else { 1u16 })?;
+    dir.write_tag(Tag::RowsPerStrip, rows as u32)?;
+    if let Some((dx, dy)) = dpi.filter(|(x, y)| x.is_finite() && *x > 0.0 && y.is_finite() && *y > 0.0) {
+        dir.write_tag(Tag::ResolutionUnit, 2u16)?;
+        dir.write_tag(Tag::XResolution, Rational { n: (dx * 100.0).round() as u32, d: 100 })?;
+        dir.write_tag(Tag::YResolution, Rational { n: (dy * 100.0).round() as u32, d: 100 })?;
+    }
+    let mut offsets = Vec::new();
+    let mut sizes = Vec::new();
+    let mut samples = Vec::new();
+    let mut compressed = Vec::new();
+    for strip in pixels.chunks(w as usize * rows * INPUT) {
+        let raw: &[u8] = if !EIGHT && INPUT == channels {
+            bytemuck::cast_slice(strip)
+        } else {
+            samples.clear();
+            for px in strip.chunks_exact(INPUT) {
+                if EIGHT {
+                    samples.extend(px[..channels].iter().map(|&v| ((v as u32 + 128) / 257) as u8));
+                } else {
+                    samples.extend_from_slice(bytemuck::cast_slice(&px[..channels]));
+                }
+            }
+            &samples
+        };
+        let bytes = if deflate {
+            compressed.clear();
+            let mut z = flate2::write::ZlibEncoder::new(&mut compressed, flate2::Compression::default());
+            z.write_all(raw)?;
+            z.finish()?;
+            compressed.as_slice()
+        } else {
+            raw
+        };
+        offsets.push(u32::try_from(dir.write_data(bytes)?)?);
+        sizes.push(u32::try_from(bytes.len())?);
+    }
+    dir.write_tag(Tag::StripOffsets, offsets.as_slice())?;
+    dir.write_tag(Tag::StripByteCounts, sizes.as_slice())?;
+    dir.finish()?;
+    file.flush()?;
+    Ok(())
 }
 
 /// 8-bit Grayscale TIFF with optional lossless Deflate compression, per-axis DPI and atomic staging.
@@ -294,7 +317,8 @@ pub fn save_original_rgba16(
                 }
                 sw.write_all(&row_buf).map_err(|e| e.to_string())?;
             }
-            sw.finish().map_err(|e| e.to_string())
+            sw.finish().map_err(|e| e.to_string())?;
+            writer.finish().map_err(|e| e.to_string())
         }
         MasterFormat::Png16Gray | MasterFormat::Png16Rgb => {
             let gray = format == MasterFormat::Png16Gray;
@@ -327,47 +351,79 @@ pub fn save_original_rgba16(
                 }
                 sw.write_all(&row_buf).map_err(|e| e.to_string())?;
             }
-            sw.finish().map_err(|e| e.to_string())
+            sw.finish().map_err(|e| e.to_string())?;
+            writer.finish().map_err(|e| e.to_string())
         }
         MasterFormat::Tiff16Gray | MasterFormat::Tiff16Rgb => {
-            use tiff::encoder::Compression;
-    use tiff::encoder::compression::DeflateLevel;
-            use tiff::encoder::{Rational, TiffEncoder, colortype};
-            use tiff::tags::ResolutionUnit;
-            let gray = format == MasterFormat::Tiff16Gray;
-            let file = BufWriter::new(File::create(tmp).map_err(|e| format!("{}: {e}", path.display()))?);
-            let mut enc = TiffEncoder::new(file)
-                .map_err(|e| e.to_string())?
-                .with_compression(Compression::Deflate(DeflateLevel::Balanced));
-            let strip_rows = 64u32.min(h.max(1));
-            // Note: tiff 0.10's `write_strip` bypasses compression setup on the inner writer,
-            // so Deflate TIFF uses `write_data` (which activates Deflate per strip cleanly).
-            if gray {
-                let mut image = enc.new_image::<colortype::Gray16>(w, h).map_err(|e| e.to_string())?;
-                if let Some((dx, dy)) = dpi.filter(|(x, y)| x.is_finite() && *x > 0.0 && y.is_finite() && *y > 0.0) {
-                    image.resolution_unit(ResolutionUnit::Inch);
-                    image.x_resolution(Rational { n: (dx * 100.0).round() as u32, d: 100 });
-                    image.y_resolution(Rational { n: (dy * 100.0).round() as u32, d: 100 });
-                }
-                image.rows_per_strip(strip_rows).map_err(|e| e.to_string())?;
-                let samples: Vec<u16> = img.data.chunks_exact(4).map(|px| px[0]).collect();
-                image.write_data(&samples).map_err(|e| e.to_string())
-            } else {
-                let mut image = enc.new_image::<colortype::RGB16>(w, h).map_err(|e| e.to_string())?;
-                if let Some((dx, dy)) = dpi.filter(|(x, y)| x.is_finite() && *x > 0.0 && y.is_finite() && *y > 0.0) {
-                    image.resolution_unit(ResolutionUnit::Inch);
-                    image.x_resolution(Rational { n: (dx * 100.0).round() as u32, d: 100 });
-                    image.y_resolution(Rational { n: (dy * 100.0).round() as u32, d: 100 });
-                }
-                image.rows_per_strip(strip_rows).map_err(|e| e.to_string())?;
-                let samples: Vec<u16> = img.data.chunks_exact(4).flat_map(|px| [px[0], px[1], px[2]]).collect();
-                image.write_data(&samples).map_err(|e| e.to_string())
-            }
+            write_tiff::<4, false>(tmp, (w, h), &img.data, dpi, true, format == MasterFormat::Tiff16Gray)
+                .map_err(|e| e.to_string())
         }
     })?;
 
-    let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let bytes = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.len();
     Ok((format, bytes))
+}
+
+/// Compare every stored sample against the capture without materializing another page.
+/// The scan buffer's fourth channel is padding and is never part of a master.
+pub fn verify_master(path: &Path, img: &Image16, format: MasterFormat, dpi: (f32, f32)) -> Result<(), String> {
+    use MasterFormat::*;
+    let gray = matches!(format, Tiff16Gray | Png8Gray | Png16Gray);
+    let channels = if gray { 1 } else { 3 };
+    let mismatch = "original samples differ from capture";
+    if img.width == 0 || img.height == 0 || img.data.len() != img.width as usize * img.height as usize * 4 {
+        return Err("invalid capture dimensions".into());
+    }
+    if matches!(format, Tiff16Gray | Tiff16Rgb) {
+        let facts = crate::visit_tiff(path, |size, x, y, count, samples| {
+            if size != img.size() || channels != count {
+                return Err("original TIFF dimensions or channel count differ".into());
+            }
+            let start = (y as usize * img.width as usize + x as usize) * 4;
+            for (px, saved) in img.data[start..].chunks_exact(4).zip(samples.chunks_exact(count)) {
+                if (gray && px[..3] != [saved[0]; 3]) || (!gray && px[..3] != *saved) {
+                    return Err(mismatch.into());
+                }
+            }
+            Ok(())
+        })?;
+        if facts.bits_per_sample != 16 || facts.dpi_provenance != crate::DpiProvenance::Header
+            || (facts.dpi_x - dpi.0).abs() > 0.01 || (facts.dpi_y - dpi.1).abs() > 0.01 {
+            return Err("original TIFF depth or resolution differs".into());
+        }
+    } else {
+        let eight = matches!(format, Png8Gray | Png8Rgb);
+        let file = std::io::BufReader::new(File::open(path).map_err(|e| e.to_string())?);
+        let mut reader = png::Decoder::new(file).read_info().map_err(|e| e.to_string())?;
+        let info = reader.info();
+        let depth = if eight { png::BitDepth::Eight } else { png::BitDepth::Sixteen };
+        let color = if gray { png::ColorType::Grayscale } else { png::ColorType::Rgb };
+        if (info.width, info.height) != img.size() || info.interlaced || info.bit_depth != depth
+            || info.color_type != color || !info.pixel_dims.is_some_and(|p| p.unit == png::Unit::Meter
+                && p.xppu == (dpi.0 / 0.0254).round() as u32 && p.yppu == (dpi.1 / 0.0254).round() as u32) {
+            return Err("original PNG layout or resolution differs".into());
+        }
+        let stride = channels * if eight { 1 } else { 2 };
+        for src in img.data.chunks_exact(img.width as usize * 4) {
+            let row = reader.next_row().map_err(|e| e.to_string())?.ok_or("missing PNG row")?;
+            if row.data().len() != img.width as usize * stride {
+                return Err("invalid PNG row length".into());
+            }
+            for (px, saved) in src.chunks_exact(4).zip(row.data().chunks_exact(stride)) {
+                for (i, &v) in px[..3].iter().enumerate() {
+                    let k = if gray { 0 } else { i };
+                    let actual = if eight { saved[k] as u16 * 257 } else {
+                        u16::from_be_bytes([saved[k * 2], saved[k * 2 + 1]])
+                    };
+                    if actual != v {
+                        return Err(mismatch.into());
+                    }
+                }
+            }
+        }
+        reader.finish().map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// 8-bit RGB or grayscale PNG from display-encoded 16-bit RGB.
@@ -423,7 +479,8 @@ pub fn save_png8_axes_dpi(
             }
             sw.write_all(&row_buf).map_err(|e| e.to_string())?;
         }
-        sw.finish().map_err(|e| e.to_string())
+        sw.finish().map_err(|e| e.to_string())?;
+        w.finish().map_err(|e| e.to_string())
     })
 }
 
@@ -476,7 +533,8 @@ pub fn save_png16_axes_dpi(
             }
             sw.write_all(&row_buf).map_err(|e| e.to_string())?;
         }
-        sw.finish().map_err(|e| e.to_string())
+        sw.finish().map_err(|e| e.to_string())?;
+        w.finish().map_err(|e| e.to_string())
     })
 }
 
@@ -495,7 +553,8 @@ pub fn save_png1_bw_dpi(path: &Path, width: u32, height: u32, packed_rows: &[u8]
             }));
         }
         let mut w = enc.write_header().map_err(|e| e.to_string())?;
-        w.write_image_data(packed_rows).map_err(|e| e.to_string())
+        w.write_image_data(packed_rows).map_err(|e| e.to_string())?;
+        w.finish().map_err(|e| e.to_string())
     })
 }
 
@@ -576,7 +635,7 @@ pub struct PdfPage<'a> {
     pub sheet: Option<PdfSheet>,
 }
 
-/// Sample layout of one PDF image XObject stream passed to [`PdfStreamWriter::write_page_stream`].
+/// Sample layout of one PDF image XObject stream passed to [`PdfStreamWriter::write_page_raw_samples`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PdfColorSpace {
     DeviceRgb8,
@@ -595,9 +654,19 @@ impl<W: Write> CountingWriter<W> {
         Self { inner, pos: 0 }
     }
     fn write_bytes(&mut self, b: &[u8]) -> Result<(), String> {
-        self.inner.write_all(b).map_err(|e| e.to_string())?;
-        self.pos += b.len() as u64;
-        Ok(())
+        self.write_all(b).map_err(|e| e.to_string())
+    }
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(data)?;
+        self.pos += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
     }
 }
 
@@ -624,7 +693,7 @@ impl PdfStreamWriter {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
         let tmp = staging_path(dest);
-        let file = File::create(&tmp).map_err(|e| format!("{}: {e}", dest.display()))?;
+        let file = File::create_new(&tmp).map_err(|e| format!("{}: {e}", dest.display()))?;
         let mut out = CountingWriter::new(BufWriter::new(file));
         out.write_bytes(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")?;
         // Reserve object IDs 1 (Catalog) and 2 (Pages); their bodies are written at finish().
@@ -669,23 +738,23 @@ impl PdfStreamWriter {
         };
         let row_px = width as usize;
         let mut row_buf = vec![0u8; if gray { row_px } else { row_px * 3 }];
-        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-        for y in 0..height as usize {
-            let src = &rgb16[y * row_px * 3..(y + 1) * row_px * 3];
-            if gray {
-                for (x, p) in src.chunks_exact(3).enumerate() {
-                    row_buf[x] = ((p[0] as u32 + 128) / 257) as u8;
-                }
-            } else {
-                for (x, &v) in src.iter().enumerate() {
-                    row_buf[x] = ((v as u32 + 128) / 257) as u8;
-                }
-            }
-            z.write_all(&row_buf).map_err(|e| e.to_string())?;
-        }
-        let compressed = z.finish().map_err(|e| e.to_string())?;
         let cs = if gray { PdfColorSpace::DeviceGray8 } else { PdfColorSpace::DeviceRgb8 };
-        self.write_page_flate(width, height, &compressed, cs, phys_mm, sheet)
+        self.write_page_flate(width, height, cs, phys_mm, sheet, |z| {
+            for y in 0..height as usize {
+                let src = &rgb16[y * row_px * 3..(y + 1) * row_px * 3];
+                if gray {
+                    for (x, p) in src.chunks_exact(3).enumerate() {
+                        row_buf[x] = ((p[0] as u32 + 128) / 257) as u8;
+                    }
+                } else {
+                    for (x, &v) in src.iter().enumerate() {
+                        row_buf[x] = ((v as u32 + 128) / 257) as u8;
+                    }
+                }
+                z.write_all(&row_buf)?;
+            }
+            Ok(())
+        })
     }
 
     /// Streams one pre-encoded (raw uncompressed rows) image into the PDF with Flate compression.
@@ -698,21 +767,19 @@ impl PdfStreamWriter {
         phys_mm: (f32, f32),
         sheet: Option<PdfSheet>,
     ) -> Result<(), String> {
-        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-        z.write_all(raw_samples).map_err(|e| e.to_string())?;
-        let compressed = z.finish().map_err(|e| e.to_string())?;
-        self.write_page_flate(width, height, &compressed, cs, phys_mm, sheet)
+        self.write_page_flate(width, height, cs, phys_mm, sheet, |z| z.write_all(raw_samples))
     }
 
-    /// Writes one page whose image stream is already Flate-compressed.
+    /// The indirect length object lets us compress directly to the file, with
+    /// no page-sized compressed buffer or seeking back to patch the dictionary.
     fn write_page_flate(
         &mut self,
         width: u32,
         height: u32,
-        flate_data: &[u8],
         cs: PdfColorSpace,
         phys_mm: (f32, f32),
         sheet: Option<PdfSheet>,
+        samples: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
     ) -> Result<(), String> {
         let page_id = self.alloc_obj();
         let img_id = self.alloc_obj();
@@ -745,21 +812,21 @@ impl PdfStreamWriter {
             .as_bytes(),
         )?;
 
-        // Write image XObject directly to the buffered file without copying `flate_data` into another Vec.
-        {
-            let out = self.out.as_mut().ok_or("PDF writer already closed")?;
-            self.offsets[img_id - 1] = out.pos;
-            out.write_bytes(
-                format!(
-                    "{img_id} 0 obj\n<< /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /{space} /BitsPerComponent {bpc} /Filter /FlateDecode /Length {} >>\nstream\n",
-                    flate_data.len()
-                )
-                .as_bytes(),
-            )?;
-            out.write_bytes(flate_data)?;
-            out.write_bytes(b"\nendstream\nendobj\n")?;
-        }
-
+        let length_id = self.alloc_obj();
+        let out = self.out.as_mut().ok_or("PDF writer already closed")?;
+        self.offsets[img_id - 1] = out.pos;
+        out.write_bytes(
+            format!(
+                "{img_id} 0 obj\n<< /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /{space} /BitsPerComponent {bpc} /Filter /FlateDecode /Length {length_id} 0 R >>\nstream\n"
+            ).as_bytes(),
+        )?;
+        let start = out.pos;
+        let mut z = flate2::write::ZlibEncoder::new(&mut *out, flate2::Compression::default());
+        samples(&mut z).map_err(|e| e.to_string())?;
+        z.finish().map_err(|e| e.to_string())?;
+        let length = out.pos - start;
+        out.write_bytes(b"\nendstream\nendobj\n")?;
+        self.write_obj(length_id, length.to_string().as_bytes())?;
         self.write_obj(
             content_id,
             format!("<< /Length {} >>\nstream\n{content}endstream", content.len()).as_bytes(),
@@ -847,4 +914,108 @@ pub fn save_pdf_pages_with_info(path: &Path, pages: &[PdfPage<'_>], info: &[(&st
         writer.write_page_rgb16(p.width, p.height, p.rgb16, phys_mm, p.sheet, None)?;
     }
     writer.finish(info)
+}
+
+#[cfg(test)]
+mod master_tests {
+    use super::*;
+    use crate::{SourceColorModel, load_tiff_with_meta};
+
+    #[test]
+    fn packed_gray_restarts_at_each_odd_width_row() {
+        use tiff::{encoder::TiffEncoder, tags::Tag};
+        for bits in [1u16, 2, 4] {
+            let path = std::env::temp_dir().join(format!("shinscan-packed-{}-{bits}.tif", std::process::id()));
+            let max = (1 << bits) - 1;
+            let mut raw = Vec::new();
+            let mut expected = Vec::new();
+            for y in 0..3 {
+                let mut row = vec![0u8; (13 * bits as usize).div_ceil(8)];
+                for x in 0..13 {
+                    let sample = ((x + y) as u16) & max;
+                    let bit = x * bits as usize;
+                    row[bit / 8] |= (sample as u8) << (8 - bits as usize - bit % 8);
+                    expected.push(sample * (u16::MAX / max));
+                }
+                raw.extend(row);
+            }
+            {
+                let mut enc = TiffEncoder::new(File::create(&path).unwrap()).unwrap();
+                let mut dir = enc.image_directory().unwrap();
+                dir.write_tag(Tag::ImageWidth, 13u32).unwrap();
+                dir.write_tag(Tag::ImageLength, 3u32).unwrap();
+                dir.write_tag(Tag::BitsPerSample, bits).unwrap();
+                dir.write_tag(Tag::PhotometricInterpretation, 1u16).unwrap();
+                dir.write_tag(Tag::RowsPerStrip, 3u32).unwrap();
+                let offset = dir.write_data(raw.as_slice()).unwrap() as u32;
+                dir.write_tag(Tag::StripOffsets, offset).unwrap();
+                dir.write_tag(Tag::StripByteCounts, raw.len() as u32).unwrap();
+                dir.finish().unwrap();
+            }
+            let (img, facts) = load_tiff_with_meta(&path).unwrap();
+            assert_eq!(facts.bits_per_sample, bits as u8);
+            assert_eq!(facts.color_model, if bits == 1 { SourceColorModel::BlackWhite } else { SourceColorModel::Gray });
+            assert_eq!(img.size(), (13, 3));
+            for (p, value) in img.data.chunks_exact(4).zip(expected) {
+                assert_eq!(p, [value, value, value, u16::MAX]);
+            }
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn deflated_export_compacts_paper_and_preserves_a_faint_mark() {
+        let path = std::env::temp_dir().join(format!("shinscan-exports-{}.tif", std::process::id()));
+        let mut pixels = vec![65535u16; 127 * 129 * 3];
+        let last = pixels.len() - 3;
+        for gray in [false, true] {
+            let mark = if gray { [65100; 3] } else { [65100, 64000, 32001] };
+            pixels[last..].copy_from_slice(&mark);
+            for depth in [8, 16] {
+                let dpi = Some((300., 600.));
+                if depth == 8 {
+                    save_tiff8_from_rgb16(&path, 127, 129, &pixels, dpi, gray).unwrap();
+                } else {
+                    save_tiff16_axes_dpi(&path, 127, 129, &pixels, dpi, true, gray).unwrap();
+                }
+                assert!(path.metadata().unwrap().len() < 2048);
+                let (img, facts) = load_tiff_with_meta(&path).unwrap();
+                assert_eq!((facts.dpi_x, facts.dpi_y), dpi.unwrap());
+                assert_eq!(facts.bits_per_sample, depth);
+                assert_eq!(facts.color_model, if gray { SourceColorModel::Gray } else { SourceColorModel::Rgb });
+                let expected = if depth == 8 { mark.map(|x| (((x as u32 + 128) / 257) * 257) as u16) } else { mark };
+                let (paper, end) = img.data.split_last_chunk::<4>().unwrap();
+                assert!(paper.iter().all(|v| *v == u16::MAX));
+                assert_eq!(&end[..3], &expected);
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn verify_checks_every_strip_channel_depth_and_axis() {
+        for (ext, bits) in [("png", 8), ("png", 16), ("tif", 16)] {
+            for gray in [false, true] {
+                let path = std::env::temp_dir().join(format!("shinscan-verify-{}.{ext}", std::process::id()));
+                let mut img = Image16 { width: 23, height: 131, data: vec![65535; 23 * 131 * 4], srgb: true };
+                let n = img.data.len();
+                img.data[n-4..n-1].fill(if bits == 8 { 257 } else { 231 });
+                if !gray { img.data[n-2] = 514; }
+                let dpi = (600., 300.);
+                let (fmt, _) = save_original_rgba16(&path, &img, bits, Some(dpi), gray).unwrap();
+                verify_master(&path, &img, fmt, dpi).unwrap();
+                assert!(verify_master(&path, &img, fmt, (600., 600.)).is_err());
+                if ext == "tif" {
+                    assert_eq!(load_tiff_with_meta(&path).unwrap().0.data, img.data);
+                    assert!(verify_master(&path, &img, if gray { MasterFormat::Tiff16Rgb } else { MasterFormat::Tiff16Gray }, dpi).is_err());
+                } else {
+                    let wrong = if bits == 8 { MasterFormat::Png16Rgb } else { MasterFormat::Png8Rgb };
+                    assert!(verify_master(&path, &img, wrong, dpi).is_err());
+                }
+                img.data[n-2] += 1;
+                assert!(verify_master(&path, &img, fmt, dpi).is_err());
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+    }
 }

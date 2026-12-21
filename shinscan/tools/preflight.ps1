@@ -307,7 +307,6 @@ ConvertTo-Json -InputObject $exportEvents -Depth 4 | Set-Content -Encoding utf8 
 $exportTree = Join-Path $tmp 'export-dialog.tree.json'
 $exportPng = Join-Path $Out 'stress-export-dialog-dark.png'
 $env:SHINSCAN_DEMO = 'glass'
-$env:SHINSCAN_DPI = '300'
 $env:SHINSCAN_FOLDER = Join-Path $tmp 'folder'
 $env:RUNE_PREFS_DIR = Join-Path $tmp 'prefs-export'
 $env:SHINSCAN_INSPECTOR = 'tabs'
@@ -357,6 +356,51 @@ if ($code -ne 0) {
   Check (((Find-Key $e3 'export-continue').Count) -eq 0) '[export-dialog] Escape closes dialog cleanly'
   Check (((Find-Key $e4 'export-continue').Count) -eq 0) '[export-dialog] Continue closes dialog cleanly'
   Check ((Test-Path $exportOut) -and (Get-Item $exportOut).Length -gt 10000) "[export-dialog] end-to-end save wrote exported PNG ($(if (Test-Path $exportOut) { (Get-Item $exportOut).Length } else { 0 }) bytes)"
+}
+
+# Reopen the actual files with an independent Windows decoder. PNG IHDR
+# bytes 24 and 25 specify sample depth and color type before GDI+ conversion.
+Add-Type -AssemblyName System.Drawing
+function Test-GrayExport([string]$path, [int]$width, [int]$height, [int]$dpi) {
+  Check (Test-Path -LiteralPath $path) "[export-dialog] $dpi dpi output exists"
+  if (!(Test-Path -LiteralPath $path)) { return }
+  $header = [IO.File]::ReadAllBytes($path)
+  Check ($header[24] -eq 8 -and $header[25] -eq 0) "[export-dialog] $dpi dpi PNG is single-channel Gray 8"
+  $bitmap = [Drawing.Bitmap]::new($path)
+  try {
+    Check ($bitmap.Width -eq $width -and $bitmap.Height -eq $height) "[export-dialog] $dpi dpi dimensions are $width x $height"
+    Check ([Math]::Abs($bitmap.HorizontalResolution - $dpi) -lt 0.05 -and [Math]::Abs($bitmap.VerticalResolution - $dpi) -lt 0.05) "[export-dialog] both output axes are $dpi dpi"
+    Check ($bitmap.GetPixel(0,0).A -eq 255) "[export-dialog] $dpi dpi pixels decode"
+  } finally { $bitmap.Dispose() }
+}
+Test-GrayExport $exportOut 1276 1754 150
+
+# A separate 600 dpi input with a real density header exercises downsampling.
+$fixture = Join-Path $tmp 'source600.png'
+$bitmap = [Drawing.Bitmap]::new(600,400,[Drawing.Imaging.PixelFormat]::Format24bppRgb)
+try {
+  $bitmap.SetResolution(600,600)
+  $g = [Drawing.Graphics]::FromImage($bitmap)
+  try {
+    $g.Clear([Drawing.Color]::White)
+    $g.FillRectangle([Drawing.Brushes]::Black,100,100,400,200)
+  } finally { $g.Dispose() }
+  $bitmap.Save($fixture,[Drawing.Imaging.ImageFormat]::Png)
+} finally { $bitmap.Dispose() }
+$downsampled = Join-Path $tmp 'export300.png'
+$env:SHINSCAN_DEMO = $fixture
+$env:SHINSCAN_FOLDER = Join-Path $tmp 'folder'
+$env:RUNE_PREFS_DIR = Join-Path $tmp 'prefs-downsample'
+$env:SHINSCAN_INSPECTOR = 'tabs'
+$env:SHINSCAN_CAPTURE = 'top'
+$env:SHINSCAN_REDUCED_MOTION = '1'
+$env:SHINSCAN_EXPORT_DEST = $downsampled
+try {
+  $log = & $Exe --script $exportScript --realtime --at 5.5 --tree (Join-Path $tmp 'downsample.tree.json') --size 1366x768 --scale 1 --theme dark --text-scale 1 2>&1 | ForEach-Object { $_ }
+  Check ($LASTEXITCODE -eq 0) '[export-dialog] 600 to 300 dpi replay exited cleanly'
+  Test-GrayExport $downsampled 300 200 300
+} finally {
+  Remove-Item Env:SHINSCAN_DEMO, Env:SHINSCAN_FOLDER, Env:RUNE_PREFS_DIR, Env:SHINSCAN_INSPECTOR, Env:SHINSCAN_CAPTURE, Env:SHINSCAN_REDUCED_MOTION, Env:SHINSCAN_EXPORT_DEST -ErrorAction SilentlyContinue
 }
 
 # Light theme visual & warning check

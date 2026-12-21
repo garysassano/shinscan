@@ -41,18 +41,18 @@ pub(crate) fn embed_sheet_px(page: &doc::Page) -> Option<EmbedSheetPx> {
     }
     let paper = o.paper?;
     let (iw, ih) = page.output_pixels()?;
-    let dpi = page.dpi().max(1.0);
-    let ppmm = dpi / 25.4;
-    let item_mm = (iw as f32 / ppmm, ih as f32 / ppmm);
+    let (dx, dy) = page.rendered_dpi();
+    let (ppm_x, ppm_y) = (dx.max(1.0) / 25.4, dy.max(1.0) / 25.4);
+    let item_mm = (iw as f32 / ppm_x, ih as f32 / ppm_y);
     let sheet_mm = shinscan_image::resolve_sheet_mm(paper, o.sheet_orientation, item_mm);
     if item_mm.0 > sheet_mm.0 + 0.5 || item_mm.1 > sheet_mm.1 + 0.5 {
         return None;
     }
     let offset_mm = shinscan_image::sheet_offset_mm(sheet_mm, item_mm, o.sheet_align);
     Some(EmbedSheetPx {
-        sheet_px: ((sheet_mm.0 * ppmm).round(), (sheet_mm.1 * ppmm).round()),
+        sheet_px: ((sheet_mm.0 * ppm_x).round(), (sheet_mm.1 * ppm_y).round()),
         item_px: (iw as f32, ih as f32),
-        offset_px: ((offset_mm.0 * ppmm).round(), (offset_mm.1 * ppmm).round()),
+        offset_px: ((offset_mm.0 * ppm_x).round(), (offset_mm.1 * ppm_y).round()),
         sheet_mm,
         item_mm,
     })
@@ -106,7 +106,8 @@ pub(crate) fn blended_sheet_mm_for(page: &doc::Page) -> Option<(f32, f32)> {
     }
     let (rw, rh) = page.rendered.as_ref()?.size();
     let (short, long) = (paper.0.min(paper.1), paper.0.max(paper.1));
-    Some(if rw > rh { (long, short) } else { (short, long) })
+    let (dx, dy) = page.rendered_dpi();
+    Some(if rw as f32 / dx > rh as f32 / dy { (long, short) } else { (short, long) })
 }
 
 /// Active modal dialog. At most one dialog can be open at a time.

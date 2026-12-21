@@ -21,17 +21,17 @@ pub use sampler::auto as auto_levels;
 pub use develop::{develop_pre_levels, develop_px, develop_rgb16, histogram};
 pub use io::{
     JPEG_QUALITY, MasterFormat, PdfColorSpace, PdfPage, PdfSheet, PdfStreamWriter, crc32_file,
-    inspect_master_rgba16, save_jpeg, save_jpeg_mode, save_original_rgba16, save_pdf,
+    inspect_master_rgba16, verify_master, save_jpeg, save_jpeg_mode, save_original_rgba16, save_pdf,
     save_pdf_pages, save_pdf_pages_with_info, save_png1_bw_dpi, save_png16_axes_dpi,
     save_png16_dpi, save_png8, save_png8_axes_dpi, save_png8_dpi, save_tiff16,
-    save_tiff16_axes_dpi, save_tiff16_dpi, save_tiff8_gray_dpi, save_tiff8_rgb_dpi, write_atomic,
+    save_tiff16_axes_dpi, save_tiff16_dpi, save_tiff8_from_rgb16, save_tiff8_gray_dpi, save_tiff8_rgb_dpi, write_atomic,
 };
 pub use meta::{DEFAULT_ASSUMED_DPI, DepthProvenance, DpiProvenance, SourceColorModel, SourceFacts};
 pub use resample::{
     ExportDpi, ExportEncoding, ExportFormat, ExportOptions, ResampleMethod,
     reapply_redactions_rgb16, resample_rgb16, rgb16_to_gray_in_place, threshold_to_bw1_packed,
 };
-pub use document::{Cleanup, Ink, ItemEdges, Placement, Strength, center_content, clean_borders, clean_document, clean_document_at, clean_document_with, remove_specks_at, remove_staple_marks, place_on_paper_fed, place_on_sheet_aligned, content_bounds, find_item, place_on_paper, ink, keep_printing, remove_specks, remove_stains};
+pub use document::{Cleanup, Ink, ItemEdges, Placement, Strength, center_content, clean_borders, clean_document, clean_document_at, clean_document_with, remove_specks_at, remove_staple_marks, place_on_paper_fed, place_on_paper_axes, place_on_sheet_axes, place_on_sheet_aligned, content_bounds, find_item, place_on_paper, ink, keep_printing, remove_specks, remove_stains};
 pub use curve::{CURVE_MAX, Curve};
 pub use filters::{Filters, apply_filters};
 pub use items::{Item, cut_item, find_items, item_corners, suggest_area};
@@ -179,6 +179,34 @@ pub fn load_tiff(path: &Path) -> Result<Image16, String> {
 
 /// Loads a TIFF image together with its header resolution, bit depth, and color model.
 pub fn load_tiff_with_meta(path: &Path) -> Result<(Image16, SourceFacts), String> {
+    let mut data = Vec::new();
+    let mut size = (0, 0);
+    let meta = visit_tiff(path, |(w, h), x, y, channels, samples| {
+        if data.is_empty() {
+            size = (w, h);
+            let len = w as usize * h as usize * 4;
+            data.try_reserve_exact(len).map_err(|e| e.to_string())?;
+            data.resize(len, u16::MAX);
+        }
+        let start = (y as usize * w as usize + x as usize) * 4;
+        for (px, src) in data[start..].chunks_exact_mut(4).zip(samples.chunks_exact(channels)) {
+            if channels == 1 {
+                px[..3].fill(src[0]);
+            } else {
+                px[..3].copy_from_slice(&src[..3]);
+            }
+        }
+        Ok(())
+    })?;
+    Ok((Image16 { width: size.0, height: size.1, data, srgb: true }, meta))
+}
+
+/// Visit one row of a strip or tile at a time. Keep the decoder's allocation
+/// limit per chunk, even for masters larger than the whole-image limit.
+fn visit_tiff(
+    path: &Path,
+    mut row: impl FnMut((u32, u32), u32, u32, usize, &[u16]) -> Result<(), String>,
+) -> Result<SourceFacts, String> {
     use tiff::decoder::{Decoder, DecodingResult};
     use tiff::tags::Tag;
 
@@ -241,23 +269,57 @@ pub fn load_tiff_with_meta(path: &Path) -> Result<(Image16, SourceFacts), String
         source_note = Some(format!("unequal axes ({dpi_x:.0}×{dpi_y:.0} dpi)"));
     }
 
-    let raw: Vec<u16> = match dec.read_image().map_err(|e| e.to_string())? {
-        DecodingResult::U16(v) => v,
-        DecodingResult::U8(v) => v.into_iter().map(|x| x as u16 * 257).collect(),
-        _ => return Err("unsupported sample format".into()),
-    };
-    let mut data = vec![65535u16; w as usize * h as usize * 4];
-    data.par_chunks_mut(4).enumerate().for_each(|(i, px)| {
-        let s = &raw[i * channels..i * channels + channels];
-        match channels {
-            1 => {
-                px[0] = s[0];
-                px[1] = s[0];
-                px[2] = s[0];
+    if dec.get_tag_u32(Tag::PlanarConfiguration).unwrap_or(1) != 1 {
+        return Err("unsupported planar TIFF".into());
+    }
+    if !matches!(bits, 8 | 16) && !(channels == 1 && matches!(bits, 1 | 2 | 4)) {
+        return Err(format!("unsupported {bits}-bit TIFF"));
+    }
+    if bits < 8 && dec.get_tag_u32(Tag::FillOrder).unwrap_or(1) != 1 {
+        return Err("unsupported TIFF bit order".into());
+    }
+    let (cw, ch) = dec.chunk_dimensions();
+    if cw == 0 || ch == 0 {
+        return Err("empty TIFF chunk".into());
+    }
+    let across = w.div_ceil(cw);
+    let count = match dec.get_chunk_type() {
+        // RowsPerStrip can legally be u32::MAX. Avoid addition overflow in strip_count.
+        tiff::decoder::ChunkType::Strip => Ok(h.div_ceil(ch)),
+        tiff::decoder::ChunkType::Tile => dec.tile_count(),
+    }.map_err(|e| e.to_string())?;
+    if count != across * h.div_ceil(ch) {
+        return Err("inconsistent TIFF chunk count".into());
+    }
+    let mut expanded = Vec::new();
+    for i in 0..count {
+        let x = i % across * cw;
+        let y = i / across * ch;
+        let samples = cw.min(w - x) as usize * channels;
+        let rows = ch.min(h - y) as usize;
+        let stride = (samples * bits as usize).div_ceil(8);
+        match dec.read_chunk(i).map_err(|e| e.to_string())? {
+            DecodingResult::U16(v) if bits == 16 && v.len() == samples * rows => {
+                for (dy, src) in v.chunks_exact(samples).enumerate() {
+                    row((w, h), x, y + dy as u32, channels, src)?;
+                }
             }
-            _ => px[..3].copy_from_slice(&s[..3]),
+            DecodingResult::U8(v) if bits <= 8 && v.len() == stride * rows => {
+                expanded.resize(samples, 0);
+                let mask = (1u16 << bits) - 1;
+                for (dy, src) in v.chunks_exact(stride).enumerate() {
+                    // Packed grayscale starts at the high bit of each padded row.
+                    for (n, dst) in expanded.iter_mut().enumerate() {
+                        let bit = n * bits as usize;
+                        let value = src[bit / 8] >> (8 - bits as usize - bit % 8);
+                        *dst = (value as u16 & mask) * (u16::MAX / mask);
+                    }
+                    row((w, h), x, y + dy as u32, channels, &expanded)?;
+                }
+            }
+            _ => return Err("unsupported or incomplete TIFF samples".into()),
         }
-    });
+    }
     let meta = SourceFacts {
         dpi_x,
         dpi_y,
@@ -272,7 +334,7 @@ pub fn load_tiff_with_meta(path: &Path) -> Result<(Image16, SourceFacts), String
         source_note,
         pdf_page_mm: None,
     };
-    Ok((Image16 { width: w, height: h, data, srgb: true }, meta))
+    Ok(meta)
 }
 
 fn hash(x: u32, y: u32) -> f32 {

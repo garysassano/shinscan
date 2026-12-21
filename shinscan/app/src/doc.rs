@@ -71,6 +71,11 @@ pub struct Page {
 }
 
 impl Page {
+    pub fn rendered_dpi(&self) -> (f32, f32) {
+        let (x, y) = (self.source_meta.dpi_x, self.source_meta.dpi_y);
+        if (self.turns + self.auto_turns) % 2 == 1 { (y, x) } else { (x, y) }
+    }
+
     pub fn dpi(&self) -> f32 {
         self.source_meta.dpi()
     }
@@ -263,13 +268,13 @@ pub fn render(s: &mut State, id: u64) {
     let Some(p) = find_mut(s, id) else { return };
     p.rev = rev;
     p.pending = true;
-    jobs::process(jobs::RenderJob { id, rev, original: p.original.clone(), region: p.region, opts: p.opts, turns: p.turns, dpi: p.dpi() });
+    jobs::process(jobs::RenderJob { id, rev, original: p.original.clone(), region: p.region, opts: p.opts, turns: p.turns, dpi: p.dpi(), axes: (p.source_meta.dpi_x, p.source_meta.dpi_y) });
 }
 
 /// Renders on this thread (headless demos, so a `--snap` shows the finished page).
 pub fn render_now(s: &mut State, id: u64) {
     let Some(p) = find_mut(s, id) else { return };
-    let (img, result) = jobs::render_page(&p.original, p.region, p.opts, p.turns, p.dpi());
+    let (img, result) = jobs::render_page_axes(&p.original, p.region, p.opts, p.turns, p.dpi(), (p.source_meta.dpi_x, p.source_meta.dpi_y));
     p.small = Some(Arc::new(shinscan_image::reduce(&img, jobs::THUMB_MAX)));
     p.rendered = Some(Arc::new(img));
     p.update_measurements(&result);
@@ -379,11 +384,11 @@ pub fn refresh_image(s: &mut State, refit: bool) {
     } else {
         None
     };
-    let dpi = p.dpi().max(1.0);
+    let (dx, dy) = if flip_before || glass { (p.source_meta.dpi_x, p.source_meta.dpi_y) } else { p.rendered_dpi() };
     let (status, detail) = match &img {
         Some(i) => {
-            let mm_w = i.width as f32 * 25.4 / dpi;
-            let mm_h = i.height as f32 * 25.4 / dpi;
+            let mm_w = i.width as f32 * 25.4 / dx;
+            let mm_h = i.height as f32 * 25.4 / dy;
             let dims = match next_embed {
                 Some(_) => {
                     let sheet = crate::options::PAPERS[crate::options::paper_index(p.effective_opts().paper)];
@@ -681,8 +686,8 @@ mod tests {
                 image: p.image().unwrap(),
                 crop: p.crop,
                 tone: p.tone,
-                dpi_x: p.source_meta.dpi_x,
-                dpi_y: p.source_meta.dpi_y,
+                dpi_x: p.rendered_dpi().0,
+                dpi_y: p.rendered_dpi().1,
                 blended_sheet_mm: crate::page_state::blended_sheet_mm_for(p),
                 sheet: None,
                 redactions: p.redactions.clone(),
@@ -866,7 +871,8 @@ pub fn ask_where(s: &mut State, tx: &mut Tx) {
         .filter(opts.format.filter_label(), &[ext]);
     tx.save_file_with_filter(o, move |s: &mut State, r, _: &mut Tx| match r {
         Ok(Some(choice)) => {
-            export_to(s, choice.path, opts);
+            let confirmed = choice.path.is_file().then(|| choice.path.clone());
+            export_with_consent(s, choice.path, opts, confirmed);
         }
         Ok(None) => {
             s.export_page_id = None;
@@ -883,6 +889,16 @@ pub fn ask_where(s: &mut State, tx: &mut Tx) {
 /// Exports targeted pages (all pages, or the single selected page when `s.export_page_id` is set)
 /// to `path` using the validated [`shinscan_image::ExportOptions`].
 pub fn export_to(s: &mut State, path: std::path::PathBuf, opts: shinscan_image::ExportOptions) {
+    export_with_consent(s, path, opts, None);
+}
+
+fn export_with_consent(
+    s: &mut State, path: std::path::PathBuf, opts: shinscan_image::ExportOptions,
+    confirmed: Option<std::path::PathBuf>,
+) {
+    if s.workers.closing || s.workers.export.is_some() {
+        return;
+    }
     crate::page_state::set_tool(s, CanvasTool::Move);
     if let Err(err) = opts.validate() {
         s.export_page_id = None;
@@ -902,8 +918,8 @@ pub fn export_to(s: &mut State, path: std::path::PathBuf, opts: shinscan_image::
             image: p.image().unwrap(),
             crop: p.crop,
             tone: p.tone,
-            dpi_x: p.source_meta.dpi_x,
-            dpi_y: p.source_meta.dpi_y,
+            dpi_x: p.rendered_dpi().0,
+            dpi_y: p.rendered_dpi().1,
             blended_sheet_mm: crate::page_state::blended_sheet_mm_for(p),
             sheet: crate::page_state::pdf_sheet_for(p),
             redactions: p.redactions.clone(),
@@ -917,7 +933,14 @@ pub fn export_to(s: &mut State, path: std::path::PathBuf, opts: shinscan_image::
         Some(num) if s.pages.len() > 1 => format!("Exporting page {num}…"),
         _ => format!("Exporting {count} page{}…", if count == 1 { "" } else { "s" }),
     };
-    jobs::export(pages, path, opts, std::mem::take(&mut s.export_keep));
+    let protected = s.pages.iter().chain(&s.skipped_blanks).chain(&s.preview)
+        .filter_map(|p| p.original_file.clone())
+        .chain(s.original_saves.values().filter_map(|state| match state {
+            crate::OriginalSaveState::Verified(receipt) => Some(receipt.path.clone()),
+            _ => None,
+        })).collect();
+    let policy = jobs::ExportPolicy { protected, confirmed };
+    s.workers.export = Some(jobs::export(pages, path, opts, std::mem::take(&mut s.export_keep), policy));
 }
 
 /// Open: images become pages (files are never changed).

@@ -17,7 +17,7 @@ pub(crate) fn export_summary(targets: &[&doc::Page], opts: ExportOptions) -> Str
     if targets.len() == 1 {
         let p = targets[0];
         let (sw, sh) = p.output_pixels().unwrap_or_else(|| p.original.size());
-        let (sx, sy) = (p.source_meta.dpi_x, p.source_meta.dpi_y);
+        let (sx, sy) = p.rendered_dpi();
         let blended = crate::page_state::blended_sheet_mm_for(p);
         let ((dw, dh), phys_mm, (ox, _oy)) = opts.dpi.target_geometry(sw, sh, sx, sy, blended);
         let dpi_part = if (ox - sx).abs() >= 0.5 {
@@ -53,7 +53,7 @@ pub(crate) fn export_summary(targets: &[&doc::Page], opts: ExportOptions) -> Str
     let mut unchanged = 0usize;
     for p in targets {
         let (sw, sh) = p.output_pixels().unwrap_or_else(|| p.original.size());
-        let (sx, sy) = (p.source_meta.dpi_x, p.source_meta.dpi_y);
+        let (sx, sy) = p.rendered_dpi();
         let blended = crate::page_state::blended_sheet_mm_for(p);
         let ((dw, dh), _, (ox, _)) = opts.dpi.target_geometry(sw, sh, sx, sy, blended);
         min_dpi = min_dpi.min(ox);

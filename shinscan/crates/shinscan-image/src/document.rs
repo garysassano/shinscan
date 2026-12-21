@@ -1137,7 +1137,7 @@ pub fn place_on_paper(img: &mut Image16, dpi: f32, paper_mm: (f32, f32), item: O
 /// window starts centred instead of at the glass corner, and still moves only as far as needed
 /// to keep every printed mark.
 pub fn place_on_paper_fed(img: &mut Image16, dpi: f32, paper_mm: (f32, f32), item: Option<[usize; 4]>, fed: bool) -> Placement {
-    place(img, dpi, paper_mm, item, fed, false)
+    place_on_paper_axes(img, (dpi, dpi), paper_mm, item, fed)
 }
 
 /// Keep the entire detected outline, even if its ink spans most of the sheet.
@@ -1148,21 +1148,25 @@ pub fn place_fitted(img: &mut Image16, dpi: f32, paper_mm: (f32, f32)) -> Placem
     let (w, h) = paper_mm;
     let px = |mm: f32| (mm / 25.4 * dpi).round() as u32;
     let paper_mm = if img.width > px(w) && img.width <= px(h) && img.height <= px(w) { (h, w) } else { paper_mm };
-    place(img, dpi, paper_mm, Some(full), false, true)
+    place(img, (dpi, dpi), paper_mm, Some(full), false, true)
 }
 
 /// Blends the whole item image onto a resolved white sheet buffer at `align`.
 pub fn place_on_sheet_aligned(img: &mut Image16, dpi: f32, sheet_mm: (f32, f32), align: crate::SheetAlign) -> Placement {
-    let ppmm = dpi / 25.4;
+    place_on_sheet_axes(img, (dpi, dpi), sheet_mm, align)
+}
+
+pub fn place_on_sheet_axes(img: &mut Image16, axes: (f32, f32), sheet_mm: (f32, f32), align: crate::SheetAlign) -> Placement {
+    let (px, py) = (axes.0 / 25.4, axes.1 / 25.4);
     let (iw, ih) = (img.width as usize, img.height as usize);
-    let item_mm = (iw as f32 / ppmm, ih as f32 / ppmm);
-    let (pw, ph) = ((sheet_mm.0 * ppmm).round() as usize, (sheet_mm.1 * ppmm).round() as usize);
+    let item_mm = (iw as f32 / px, ih as f32 / py);
+    let (pw, ph) = ((sheet_mm.0 * px).round() as usize, (sheet_mm.1 * py).round() as usize);
     if iw > pw || ih > ph {
         return Placement::TooLarge { item_mm };
     }
     let (ox_mm, oy_mm) = crate::sheet_offset_mm(sheet_mm, item_mm, align);
-    let dx = (ox_mm * ppmm).round().clamp(0.0, (pw - iw) as f32) as usize;
-    let dy = (oy_mm * ppmm).round().clamp(0.0, (ph - ih) as f32) as usize;
+    let dx = (ox_mm * px).round().clamp(0.0, (pw - iw) as f32) as usize;
+    let dy = (oy_mm * py).round().clamp(0.0, (ph - ih) as f32) as usize;
     let fill = paper_rgb(img);
     let mut out = vec![0u16; pw * ph * 4];
     out.par_chunks_mut(4).for_each(|px| px.copy_from_slice(&[fill[0], fill[1], fill[2], 65535]));
@@ -1175,24 +1179,31 @@ pub fn place_on_sheet_aligned(img: &mut Image16, dpi: f32, sheet_mm: (f32, f32),
     Placement::Placed { item_mm }
 }
 
-fn place(img: &mut Image16, dpi: f32, paper_mm: (f32, f32), item: Option<[usize; 4]>, fed: bool, fitted: bool) -> Placement {
-    let ppmm = dpi / 25.4;
+pub fn place_on_paper_axes(
+    img: &mut Image16, axes: (f32, f32), paper_mm: (f32, f32), item: Option<[usize; 4]>, fed: bool,
+) -> Placement {
+    place(img, axes, paper_mm, item, fed, false)
+}
+
+fn place(img: &mut Image16, axes: (f32, f32), paper_mm: (f32, f32), item: Option<[usize; 4]>, fed: bool, fitted: bool) -> Placement {
+    let (px, py) = (axes.0 / 25.4, axes.1 / 25.4);
+    let dpi = (axes.0 + axes.1) / 2.0;
     let (fw, fh) = (img.width as usize, img.height as usize);
     // An image that doesn't fit the sheet is the whole glass (edges found were the scanner's
     // own borders), not the item: trim to the content instead.
-    let fits = fw <= (paper_mm.0 * ppmm).round() as usize && fh <= (paper_mm.1 * ppmm).round() as usize;
+    let fits = fw <= (paper_mm.0 * px).round() as usize && fh <= (paper_mm.1 * py).round() as usize;
     let [x0, y0, x1, y1] = if let Some([a, b, c, d]) = item {
         [a.min(fw), b.min(fh), c.min(fw), d.min(fh)]
     } else if !fits {
         let Some([a, b, c, d]) = content_bounds(img, dpi) else { return Placement::Empty };
-        let m = (3.0 * ppmm).round() as usize;
-        [a.saturating_sub(m), b.saturating_sub(m), (c + m).min(fw), (d + m).min(fh)]
+        let (mx, my) = ((3.0 * px).round() as usize, (3.0 * py).round() as usize);
+        [a.saturating_sub(mx), b.saturating_sub(my), (c + mx).min(fw), (d + my).min(fh)]
     } else {
         [0, 0, fw, fh]
     };
     let (iw, ih) = (x1 - x0, y1 - y0);
-    let item_mm = (iw as f32 / ppmm, ih as f32 / ppmm);
-    let (pw, ph) = ((paper_mm.0 * ppmm).round() as usize, (paper_mm.1 * ppmm).round() as usize);
+    let item_mm = (iw as f32 / px, ih as f32 / py);
+    let (pw, ph) = ((paper_mm.0 * px).round() as usize, (paper_mm.1 * py).round() as usize);
     let fill = paper_rgb(img);
     // A full page (the printing spans most of the sheet) scanned on a larger glass: frame a
     // sheet-sized window over the scan, starting at the glass corner the page lies against and
@@ -1205,13 +1216,12 @@ fn place(img: &mut Image16, dpi: f32, paper_mm: (f32, f32), item: Option<[usize;
         let start = if fed { fw.saturating_sub(pw) / 2 } else { 0 };
         let [a, b, c, d] = content.unwrap_or([start, 0, start.min(fw), 0]);
         if c - a > pw || d - b > ph {
-            return Placement::TooLarge { item_mm: ((c - a) as f32 / ppmm, (d - b) as f32 / ppmm) };
+            return Placement::TooLarge { item_mm: ((c - a) as f32 / px, (d - b) as f32 / py) };
         }
         // Window origin: as near the corner (0, 0) as possible while containing the content
         // plus a small breathing margin (fed sheets: as near the centre of the scan width).
-        let pad = (3.0 * ppmm).round() as usize;
-        let c_pad = (c + pad).min(fw);
-        let d_pad = (d + pad).min(fh);
+        let c_pad = (c + (3.0 * px).round() as usize).min(fw);
+        let d_pad = (d + (3.0 * py).round() as usize).min(fh);
         let (wx, wy) = (start.max(c_pad.saturating_sub(pw)).min(a), d_pad.saturating_sub(ph).min(b));
         ((wx, wy), (0, 0), ((fw - wx).min(pw), (fh - wy).min(ph)))
     } else {
@@ -1229,7 +1239,7 @@ fn place(img: &mut Image16, dpi: f32, paper_mm: (f32, f32), item: Option<[usize;
     }
     *img = Image16 { width: pw as u32, height: ph as u32, data: out, srgb: img.srgb };
     if page_sized {
-        Placement::Framed { offset_mm: (src.0 as f32 / ppmm, src.1 as f32 / ppmm) }
+        Placement::Framed { offset_mm: (src.0 as f32 / px, src.1 as f32 / py) }
     } else {
         Placement::Placed { item_mm }
     }

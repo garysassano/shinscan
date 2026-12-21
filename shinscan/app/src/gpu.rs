@@ -33,10 +33,17 @@ pub struct Res {
     hist_tone: Option<Tone>,
 }
 
-/// Maximum single GPU scan texture budget (384 MiB RGBA16: keeps 600 dpi A4 at 1:1 while
+/// Shared GPU scan texture budget (384 MiB RGBA16: keeps 600 dpi A4 at 1:1 while
 /// automatically downscaling 1200 dpi / oversized scans for display preview; full `Arc<Image16>`
 /// always stays untouched for edits and export).
 const MAX_GPU_TEX_BYTES: u64 = 384 << 20;
+
+/// Reserve half for a large comparison, giving unused space from a smaller
+/// companion back to the main image (and vice versa).
+fn texture_budget(other: Option<(u32, u32)>) -> u64 {
+    let bytes = other.map_or(0, |(w, h)| (w as u64 * h as u64).saturating_mul(8));
+    MAX_GPU_TEX_BYTES - bytes.min(MAX_GPU_TEX_BYTES / 2)
+}
 
 /// Smallest integer box-reduction factor so an `Rgba16Uint` texture fits both `max_dim`
 /// (`device.limits().max_texture_dimension_2d`) and `max_bytes`.
@@ -76,6 +83,7 @@ struct Tex {
 
 struct BeforeTex {
     rev: u64,
+    budget: u64,
     full_size: (u32, u32),
     tex_size: (u32, u32),
     view_group: wgpu::BindGroup,
@@ -115,9 +123,9 @@ pub fn build(b: &Build<'_>) -> Res {
 /// The raw scan as an `Rgba16Uint` texture, uploaded in chunks of at most ~64 MB.
 /// Checks `max_texture_dimension_2d` and `MAX_GPU_TEX_BYTES` before allocating; falls back to
 /// a box-reduced display preview when oversized while leaving the full `Arc<Image16>` intact.
-fn upload(device: &wgpu::Device, queue: &wgpu::Queue, img: &Image16) -> (wgpu::TextureView, (u32, u32)) {
+fn upload(device: &wgpu::Device, queue: &wgpu::Queue, img: &Image16, budget: u64) -> (wgpu::TextureView, (u32, u32)) {
     let max_dim = device.limits().max_texture_dimension_2d.max(1);
-    let factor = gpu_preview_factor(img.width, img.height, max_dim, MAX_GPU_TEX_BYTES);
+    let factor = gpu_preview_factor(img.width, img.height, max_dim, budget);
     let reduced = (factor > 1).then(|| {
         let max_side = img.width.max(img.height).div_ceil(factor).max(1);
         shinscan_image::reduce(img, max_side)
@@ -159,7 +167,15 @@ impl GpuWidget<State, Res> for ImageWidget {
         let previous = s.rect_px;
         s.rect_px = size;
         s.fit_changed |= previous != size;
-        let Some(img) = s.image.clone() else { return };
+        let Some(img) = s.image.clone() else {
+            res.tex = None;
+            res.before_tex = None;
+            return;
+        };
+        let budget = texture_budget(s.before_image.as_ref().map(|img| img.size()));
+        if s.before_image.is_none() || res.before_tex.as_ref().is_some_and(|t| t.rev != s.before_rev) {
+            res.before_tex = None;
+        }
         let rev = s.image_rev;
         let embed = s.active_embed_sheet();
         let extent = if let Some(sh) = embed {
@@ -177,7 +193,8 @@ impl GpuWidget<State, Res> for ImageWidget {
         }
         let (view, tone) = (s.view, Tone { srgb_input: img.srgb, ..s.shown_tone() });
         if res.tex.as_ref().map(|t| t.rev) != Some(rev) {
-            let tex = new_tex(res, cx, &img, rev);
+            res.tex = None;
+            let tex = new_tex(res, cx, &img, rev, budget);
             res.tex = Some(tex);
             res.hist_tone = None;
         }
@@ -212,9 +229,9 @@ impl GpuWidget<State, Res> for ImageWidget {
     }
 }
 
-fn new_tex(res: &Res, cx: &Prepare<'_, '_, State>, img: &Arc<Image16>, rev: u64) -> Tex {
+fn new_tex(res: &Res, cx: &Prepare<'_, '_, State>, img: &Arc<Image16>, rev: u64, budget: u64) -> Tex {
     let device = cx.device();
-    let (tex_view, tex_size) = upload(device, cx.queue(), img);
+    let (tex_view, tex_size) = upload(device, cx.queue(), img, budget);
     let t = wgpu::BindingResource::TextureView(&tex_view);
     Tex {
         rev,
@@ -262,10 +279,12 @@ impl GpuWidget<State, Res> for BeforeWidget {
         let full = s.rect_px;
         let is_split = s.compare == crate::page_state::CompareMode::Split && full.0 > 0.0;
         let tone = Tone { srgb_input: img.srgb, ..tone_for(source) };
-        if res.before_tex.as_ref().map(|t| t.rev) != Some(rev) {
-            let (tex_view, tex_size) = upload(cx.device(), cx.queue(), &img);
+        let budget = texture_budget(after_size);
+        if res.before_tex.as_ref().map(|t| (t.rev, t.budget)) != Some((rev, budget)) {
+            res.before_tex = None;
+            let (tex_view, tex_size) = upload(cx.device(), cx.queue(), &img, budget);
             let view_group = res.view.bind(cx.device(), 0, &[res.before_params.binding(), wgpu::BindingResource::TextureView(&tex_view)]);
-            res.before_tex = Some(BeforeTex { rev, full_size: img.size(), tex_size, view_group });
+            res.before_tex = Some(BeforeTex { rev, budget, full_size: img.size(), tex_size, view_group });
         }
         let Some(tex) = &res.before_tex else { return };
         let base_size = if is_split { full } else { size };
@@ -299,6 +318,20 @@ impl GpuWidget<State, Res> for BeforeWidget {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn paired_previews_share_budget_and_small_companions_keep_full_detail() {
+        let a4 = (4961, 7016);
+        let reduced_bytes = |(w, h): (u32, u32), other| {
+            let f = gpu_preview_factor(w, h, 16384, texture_budget(Some(other)));
+            w.div_ceil(f) as u64 * h.div_ceil(f) as u64 * 8
+        };
+        for other in [a4, (9921, 14031), (320, 640)] {
+            assert!(reduced_bytes(a4, other) + reduced_bytes(other, a4) <= MAX_GPU_TEX_BYTES);
+        }
+        assert_eq!(reduced_bytes(a4, (320, 640)), 4961 * 7016 * 8);
+        assert_eq!(texture_budget(None), MAX_GPU_TEX_BYTES);
+    }
+
     use super::*;
 
     #[test]

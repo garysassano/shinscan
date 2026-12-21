@@ -139,7 +139,15 @@ Use a typed `ExportOptions` snapshot with format, resolution policy, encoding an
 
 ## Implementation sequence
 
-For the first release, take the source metadata and fallback work in step 1, the dedicated master folder, streamed original writes, filter buffer reuse and page-at-a-time PDF handling in step 2, then the resolution controls and resampler in step 3. Track advanced device probing, feeder streaming and GPU tiling separately. Finish those before advertising high-resolution batch scanning. Steps 4 and 5 extend the same export path.
+### Current implementation
+
+- Acquisition records source facts and route-specific combinations. Display and export swap density axes on odd quarter turns, including automatic upright. Both Embed and Blend use separate horizontal and vertical measurements.
+- The master writer streams PNG rows or losslessly compressed TIFF strips. Reopening TIFF reads one chunk at a time under the decoder's existing per-chunk limits. Packed 1-, 2- and 4-bit grayscale input uses row padding. The master verifier reads back every sample without allocating a second full page.
+- PDF streams compressed rows to the staged file using indirect stream lengths. TIFF exports use Deflate for Gray and RGB at both depths. These operations preserve the selected samples, including faint marks. No extra whitening runs during compression.
+- Resampling processes bands of up to 128 output rows with an 8 MiB target for intermediate rows plus filter overlap. The original and edited GPU previews share a 384 MiB scan texture budget. The UI keeps one pending live snapshot and the reducer queues up to two incoming strips.
+- The device backend still delivers a complete feeder batch. The writer holds at most that batch and shares its pixels with the binder. This does not impose a byte limit on the binder or a single acquisition. Page-by-page device delivery, disk-backed eviction and GPU tiling remain follow-up work.
+
+The original milestones below describe the design and acceptance criteria. Use [the spec](SPEC.md) for current behavior.
 
 ### 1. Establish trustworthy page measurements
 
@@ -154,10 +162,10 @@ For the first release, take the source metadata and fallback work in step 1, the
 
 Use the [memory measurements and buffer changes](OPTIMIZATION-REVIEW.md#1-where-memory-goes) to size the original-save queue and filter scratch. A 4,961 × 7,016 A4 page at 600 dpi has 34.8 million pixels. One RGBA16 buffer is **266 MiB** and one developed RGB16 copy is **199 MiB**. Ten distinct originals alone can occupy 2.6 GiB. Choosing Gray 8 for the final file does not shrink the working buffers.
 
-- [jobs::write_export](../shinscan/app/src/jobs.rs) currently collects all hand crops, then all developed PDF pages. [save_pdf_pages_with_info](../shinscan/crates/shinscan-image/src/io.rs) assembles the complete PDF in another vector. Replace this with a page-at-a-time writer over a buffered, position-tracked file. Store object offsets, page references and approved metadata. Use indirect stream lengths or one bounded page spool. Finish the cross-reference table only after every page succeeds.
+- [The export worker](../shinscan/app/src/jobs.rs) prepares one page at a time. [PdfStreamWriter](../shinscan/crates/shinscan-image/src/io.rs) retains object offsets, page references and approved metadata. Finish the cross-reference table only after every page succeeds.
 - Share one page preparation path for PDF and individual images. Borrow the crop where possible, process strips with a small row cache, and release buffers before the next page. Keep the existing render worker's revision checks. Include progress, cancellation and write errors. Preflight every numbered destination, protect source and original paths, stage files beside their destination and publish only completed files. Report partial batch publication if a rename fails.
 - This controls **extra export memory**. [Scanner results](../shinscan/crates/shinscan-devices/src/registry.rs) still return a full batch and the binder holds originals, renders and sometimes marked copies. Add a memory estimate before large scans, bounded capture queues, page delivery as each sheet completes and eviction of inactive renders. Reload an original only from a verified lossless backing file. Respect Keep originals, make temporary storage explicit and clean it up. Avoid replaying an already-fed sheet on failover.
-- [gpu.rs](../shinscan/app/src/gpu.rs) chunks uploads into a full-size texture. Check device dimension limits and memory before allocation. Use reduced previews or visible tiles for oversized pages. Keep the full source for export.
+- [gpu.rs](../shinscan/app/src/gpu.rs) checks adapter dimensions and the shared texture budget before allocation. Oversized pages use reduced previews. Keep the full source for export.
 
 **Done when** exporting 10 pages requires roughly the same incremental pixel-buffer memory as one page. Measure peak memory above the loaded binder separately from scan-time memory. Simulate cancellation, disk full and existing numbered files. A failed PDF must leave the previous file intact.
 
