@@ -1,11 +1,25 @@
 //! Discovery across all backends, merging, per-device ranking and failover (DESIGN §5).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::{Backend, Capabilities, Device, Error, ErrorKind, Found, Image16, Progress, Route, ScanRequest, SourceFacts, Transport};
+use crate::{Backend, Capabilities, DeliveredPage, Device, Error, ErrorKind, Found, Image16, Progress, Route, ScanRequest, SourceFacts, Transport};
+
+static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Completion summary of an incremental scan job.
+pub struct ScanCompletion {
+    pub job_id: u64,
+    pub route: Route,
+    pub pages_delivered: usize,
+    /// Routes tried before feed motion that failed before failover.
+    pub failovers: Vec<(Route, Error)>,
+    /// Non-`None` when the job stopped early after delivering at least one page
+    /// (preserves partial pages without re-feeding the stack).
+    pub interrupted: Option<Error>,
+}
 
 pub struct Registry {
     backends: Vec<Arc<dyn Backend>>,
@@ -166,29 +180,103 @@ impl Registry {
         self.routes(device).into_iter().find_map(|route| self.backend(route.transport).and_then(|b| b.open(&route)).ok()?.feeder_loaded())
     }
 
-    /// Scans through the best route, failing over to the next on errors another route may not
-    /// have. Errors that would repeat anywhere (rejected settings, empty feeder, cancel) stop.
-    pub fn scan(&self, device: &Device, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<ScanOutcome, Error> {
+    /// Scans incrementally, delivering completed pages to `on_page` as soon as each arrives.
+    ///
+    /// Failover to another route is permitted ONLY before irreversible feed activity (zero
+    /// pages delivered and no rows/page progress reported). Once paper may have moved or any
+    /// page was accepted, failover is forbidden so the stack is never fed twice; completed
+    /// pages are preserved and the interruption is reported in `ScanCompletion::interrupted`.
+    pub fn scan_incremental(
+        &self,
+        device: &Device,
+        req: &ScanRequest,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(Progress),
+        on_page: &mut dyn FnMut(DeliveredPage) -> Result<(), Error>,
+    ) -> Result<ScanCompletion, Error> {
+        let job_id = NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed);
         let mut failovers = Vec::new();
         for route in self.routes_for(device, req) {
             if cancel.load(Ordering::Relaxed) {
                 return Err(Error::new(ErrorKind::Cancelled, "cancelled"));
             }
-            let result = self.backend(route.transport).and_then(|b| b.open(&route)).and_then(|mut s| s.scan_with_meta(req, cancel, progress));
-            match result {
-                Ok(items) => {
-                    self.note_success(device, &route);
-                    let (pages, page_meta): (Vec<_>, Vec<_>) = items.into_iter().unzip();
-                    return Ok(ScanOutcome { pages, page_meta, route, failovers });
-                }
+            let mut scanner = match self.backend(route.transport).and_then(|b| b.open(&route)) {
+                Ok(s) => s,
                 Err(e) if e.retry_elsewhere() => {
                     self.note_failure(device, &route);
                     failovers.push((route, e));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let irreversible = AtomicBool::new(false);
+            let mut delivered = 0usize;
+            let result = scanner.scan_incremental(
+                job_id,
+                &route,
+                req,
+                cancel,
+                &mut |p| {
+                    match &p {
+                        Progress::Rows(_) | Progress::Page(_) => irreversible.store(true, Ordering::Relaxed),
+                        Progress::Fraction(f) if *f > 0.0 => irreversible.store(true, Ordering::Relaxed),
+                        _ => {}
+                    }
+                    progress(p);
+                },
+                &mut |page| {
+                    irreversible.store(true, Ordering::Relaxed);
+                    on_page(page)?;
+                    delivered += 1;
+                    Ok(())
+                },
+            );
+            let was_irreversible = irreversible.load(Ordering::Relaxed);
+            match result {
+                Ok(_) => {
+                    self.note_success(device, &route);
+                    return Ok(ScanCompletion {
+                        job_id,
+                        route,
+                        pages_delivered: delivered,
+                        failovers,
+                        interrupted: None,
+                    });
+                }
+                Err(e) if !was_irreversible && delivered == 0 && e.retry_elsewhere() => {
+                    self.note_failure(device, &route);
+                    failovers.push((route, e));
+                }
+                Err(e) if delivered > 0 => {
+                    // Partial success after irreversible feed activity: preserve completed pages
+                    // and report the interruption without re-feeding the stack.
+                    return Ok(ScanCompletion {
+                        job_id,
+                        route,
+                        pages_delivered: delivered,
+                        failovers,
+                        interrupted: Some(e),
+                    });
                 }
                 Err(e) => return Err(e),
             }
         }
         Err(failovers.pop().map(|(_, e)| e).unwrap_or_else(|| Error::new(ErrorKind::Unreachable, "device has no routes")))
+    }
+
+    /// Collecting adapter over [`Registry::scan_incremental`] for CLI callers and legacy tests.
+    pub fn scan(&self, device: &Device, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<ScanOutcome, Error> {
+        let mut pages = Vec::new();
+        let mut page_meta = Vec::new();
+        let comp = self.scan_incremental(device, req, cancel, progress, &mut |p| {
+            pages.push(p.image);
+            page_meta.push(p.meta);
+            Ok(())
+        })?;
+        if let Some(err) = comp.interrupted {
+            return Err(err);
+        }
+        Ok(ScanOutcome { pages, page_meta, route: comp.route, failovers: comp.failovers })
     }
 }
 
@@ -392,6 +480,146 @@ mod tests {
         let dev = &reg.discover(Duration::from_millis(1))[0];
         let err = reg.scan(dev, &req(), &AtomicBool::new(false), &mut |_| {}).err().unwrap();
         assert_eq!(err.kind, ErrorKind::Rejected);
+    }
+
+    struct PartialFeeder {
+        transport: Transport,
+        deliver_before_err: usize,
+        emit_progress_before_err: bool,
+        err: Option<ErrorKind>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Backend for PartialFeeder {
+        fn transport(&self) -> Transport {
+            self.transport
+        }
+        fn discover(&self, _: Duration) -> Vec<Found> {
+            vec![found("uuid:pf", self.transport, "pf")]
+        }
+        fn open(&self, _: &Route) -> Result<Box<dyn Scanner>, Error> {
+            Ok(Box::new(PartialFeederScanner {
+                deliver_before_err: self.deliver_before_err,
+                emit_progress_before_err: self.emit_progress_before_err,
+                err: self.err.clone(),
+                calls: self.calls.clone(),
+            }))
+        }
+    }
+
+    struct PartialFeederScanner {
+        deliver_before_err: usize,
+        emit_progress_before_err: bool,
+        err: Option<ErrorKind>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Scanner for PartialFeederScanner {
+        fn capabilities(&mut self) -> Result<Capabilities, Error> {
+            Ok(Capabilities::default())
+        }
+        fn scan(&mut self, _: &ScanRequest, _: &AtomicBool, _: &mut dyn FnMut(Progress)) -> Result<Vec<Image16>, Error> {
+            unreachable!()
+        }
+        fn scan_incremental(
+            &mut self,
+            job_id: u64,
+            route: &Route,
+            req: &ScanRequest,
+            cancel: &AtomicBool,
+            progress: &mut dyn FnMut(Progress),
+            on_page: &mut dyn FnMut(DeliveredPage) -> Result<(), Error>,
+        ) -> Result<usize, Error> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            progress(Progress::Started);
+            if self.emit_progress_before_err {
+                progress(Progress::Fraction(0.25));
+            }
+            let mut delivered = 0usize;
+            for i in 1..=self.deliver_before_err {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(Error::new(ErrorKind::Cancelled, "cancelled"));
+                }
+                let img = Image16 { width: 2, height: 2, data: vec![i as u16 * 1000; 16], srgb: true };
+                let meta = SourceFacts::confirmed(300.0, 8, crate::SourceColorModel::Rgb, route.transport.label());
+                on_page(DeliveredPage {
+                    job_id,
+                    sequence: i,
+                    side: crate::PageSide::for_request(req.source, i),
+                    route: route.clone(),
+                    image: img,
+                    meta,
+                })?;
+                delivered += 1;
+            }
+            if let Some(kind) = &self.err {
+                return Err(Error::new(kind.clone(), "interrupted mid-stack"));
+            }
+            Ok(delivered)
+        }
+    }
+
+    #[test]
+    fn no_failover_after_irreversible_feed_or_partial_pages_and_partial_pages_preserved() {
+        let primary_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backup_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reg = Registry::new(vec![
+            Arc::new(PartialFeeder {
+                transport: Transport::EsclNetwork,
+                deliver_before_err: 2,
+                emit_progress_before_err: false,
+                err: Some(ErrorKind::Unreachable),
+                calls: primary_calls.clone(),
+            }),
+            Arc::new(PartialFeeder {
+                transport: Transport::Wia,
+                deliver_before_err: 3,
+                emit_progress_before_err: false,
+                err: None,
+                calls: backup_calls.clone(),
+            }),
+        ]);
+        let dev = &reg.discover(Duration::from_millis(1))[0];
+        let duplex_req = ScanRequest { source: crate::Source::AdfDuplex, ..req() };
+        let mut received = Vec::new();
+        let comp = reg
+            .scan_incremental(dev, &duplex_req, &AtomicBool::new(false), &mut |_| {}, &mut |p| {
+                received.push((p.sequence, p.side, p.image.data[0]));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(comp.route.transport, Transport::EsclNetwork);
+        assert_eq!(comp.pages_delivered, 2);
+        assert_eq!(comp.interrupted.as_ref().map(|e| &e.kind), Some(&ErrorKind::Unreachable));
+        assert_eq!(received, vec![(1, crate::PageSide::Front, 1000), (2, crate::PageSide::Back, 2000)]);
+        assert_eq!(primary_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(backup_calls.load(Ordering::Relaxed), 0, "backup route must NEVER re-feed stack after pages accepted");
+
+        // Also forbid failover when feed progress occurred before page 1 finished (paper may have moved).
+        let backup_calls2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reg2 = Registry::new(vec![
+            Arc::new(PartialFeeder {
+                transport: Transport::EsclNetwork,
+                deliver_before_err: 0,
+                emit_progress_before_err: true,
+                err: Some(ErrorKind::Unreachable),
+                calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }),
+            Arc::new(PartialFeeder {
+                transport: Transport::Wia,
+                deliver_before_err: 1,
+                emit_progress_before_err: false,
+                err: None,
+                calls: backup_calls2.clone(),
+            }),
+        ]);
+        let dev2 = &reg2.discover(Duration::from_millis(1))[0];
+        let err = reg2
+            .scan_incremental(dev2, &duplex_req, &AtomicBool::new(false), &mut |_| {}, &mut |_| Ok(()))
+            .err()
+            .unwrap();
+        assert_eq!(err.kind, ErrorKind::Unreachable);
+        assert_eq!(backup_calls2.load(Ordering::Relaxed), 0, "backup route must NEVER re-feed once feed progress occurred");
     }
 }
 

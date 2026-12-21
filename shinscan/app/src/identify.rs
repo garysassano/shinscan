@@ -144,7 +144,7 @@ impl Kind {
         o.despeckle = o.clean && self != Notes;
         let prefers_gray = matches!(self, Text | Faded | Receipt | Terminal | Store);
         let region_rect = p.region.as_ref().map(|it| {
-            let (w, h) = (p.original.width.max(1) as f32, p.original.height.max(1) as f32);
+            let (w, h) = (p.original_size.0.max(1) as f32, p.original_size.1.max(1) as f32);
             [
                 ((it.center[0] - it.size[0] * 0.5) / w).clamp(0.0, 1.0),
                 ((it.center[1] - it.size[1] * 0.5) / h).clamp(0.0, 1.0),
@@ -152,7 +152,7 @@ impl Kind {
                 ((it.center[1] + it.size[1] * 0.5) / h).clamp(0.0, 1.0),
             ]
         });
-        let has_color = has_meaningful_color(&p.original, region_rect.or(p.detected_rect));
+        let has_color = has_meaningful_color(&p.overview, region_rect.or(p.detected_rect));
         o.color = if prefers_gray && !has_color {
             shinscan_image::OutputColor::Gray
         } else {
@@ -176,7 +176,7 @@ impl Kind {
 /// Infers A4 or US Letter for a full-page flatbed/feeder document scan whose physical size
 /// matches a standard sheet (e.g. HP OfficeJet 215.9 × 296.9 mm → A4 210 × 297 mm).
 fn infer_standard_paper(p: &doc::Page) -> Option<(f32, f32)> {
-    if p.region.is_some() || p.original.width < 64 || p.original.height < 64 {
+    if p.region.is_some() || p.original_size.0 < 64 || p.original_size.1 < 64 {
         return None;
     }
     let dpi = p.dpi();
@@ -184,8 +184,8 @@ fn infer_standard_paper(p: &doc::Page) -> Option<(f32, f32)> {
         return None;
     }
     let ppmm = dpi / 25.4;
-    let w_mm = p.original.width as f32 / ppmm;
-    let h_mm = p.original.height as f32 / ppmm;
+    let w_mm = p.original_size.0 as f32 / ppmm;
+    let h_mm = p.original_size.1 as f32 / ppmm;
     let (short_mm, long_mm) = (w_mm.min(h_mm), w_mm.max(h_mm));
     if (195.0..=222.0).contains(&short_mm) && (285.0..=315.0).contains(&long_mm) {
         Some((210.0, 297.0)) // A4
@@ -920,7 +920,8 @@ mod tests {
     fn edits_apply_synchronously_to_each_page_and_manual_switches_survive_a_type_change() {
         use crate::page_state::{PageEdit, ToneEdit, edit_page, edit_tone};
         let mut s = two_items();
-        let raw = s.pages[0].original.clone();
+        let raw_cap = s.pages[0].capture_id;
+        let raw_res = s.captures.get(raw_cap).unwrap().resident.clone().unwrap();
         apply(&mut s, Receipt);
         edit_page(&mut s, PageEdit::ToggleStraighten); // Receipt turned it on; now off
         edit_page(&mut s, PageEdit::SetColor(shinscan_image::OutputColor::Color)); // Receipt turned Gray on; now Color
@@ -948,17 +949,20 @@ mod tests {
             assert_eq!(shown.tone.exposure, if i == 0 { 0.75 } else { -0.5 });
             assert_eq!(shown.effective_opts().paper, Some((158.5, 245.)));
             assert_eq!(shown.kind, if i == 0 { Receipt } else { Text });
-            assert!(Arc::ptr_eq(&raw, &shown.original));
+            assert_eq!(shown.capture_id, raw_cap);
+            assert!(Arc::ptr_eq(&raw_res, s.captures.get(shown.capture_id).unwrap().resident.as_ref().unwrap()));
         }
     }
 
     #[test]
     fn capture_first_and_edit_without_changing_scanner_or_original() {
         let mut s = two_items();
+        let cap_id = s.pages[0].capture_id;
+        let raw_res = s.captures.get(cap_id).unwrap().resident.clone().unwrap();
+        let raw_img = raw_res.native.to_rgba16().unwrap();
         let p = &s.pages[0];
         assert!(p.opts.is_none());
-        assert!(p.image().unwrap().data == p.original.data);
-        let raw = p.original.clone();
+        assert!(p.image().unwrap().data == raw_img.data);
         let req = p.req.clone();
         let mut typed = Terminal.recipe(p).unwrap();
         // Full glass contains the vivid blue photo (item 1), so smart color detection preserves Color.
@@ -971,7 +975,7 @@ mod tests {
         assert_eq!(form.paper, typed.paper);
         assert_eq!(Raw.recipe(p).unwrap().paper, typed.paper);
         assert!(form.color == shinscan_image::OutputColor::Color && !Id.recipe(p).unwrap().clean);
-        assert!(Arc::ptr_eq(&raw, &p.original));
+        assert!(Arc::ptr_eq(&raw_res, s.captures.get(p.capture_id).unwrap().resident.as_ref().unwrap()));
         assert_eq!(p.req.resolution, req.resolution);
         assert_eq!(p.req.color_mode, req.color_mode);
     }
@@ -995,7 +999,8 @@ mod tests {
     #[test]
     fn numbered_items_keep_independent_recipes_and_share_the_original() {
         let mut s = two_items();
-        let original = s.pages[0].original.clone();
+        let cap_id = s.pages[0].capture_id;
+        let original = s.captures.get(cap_id).unwrap().resident.clone().unwrap();
         multi::find(&mut s);
         assert_eq!(s.multi_items.as_ref().unwrap().1.len(), 2);
         for (i, kind) in [(0, Terminal), (1, Photo)] {
@@ -1006,7 +1011,8 @@ mod tests {
         assert_eq!(s.pages[0].kind, Raw);
         multi::split(&mut s);
         assert_eq!(s.pages.len(), 2);
-        assert!(s.pages.iter().all(|p| p.region.is_some() && Arc::ptr_eq(&p.original, &original)));
+        assert!(s.pages.iter().all(|p| p.region.is_some() && p.capture_id == cap_id));
+        assert!(Arc::ptr_eq(s.captures.get(cap_id).unwrap().resident.as_ref().unwrap(), &original));
         assert_eq!(s.pages[0].kind, Terminal);
         assert_eq!(s.pages[0].opts.unwrap().color, shinscan_image::OutputColor::Gray);
         assert_eq!(s.pages[1].kind, Photo);
@@ -1019,7 +1025,8 @@ mod tests {
         assert_eq!(s.pages[0].opts.unwrap().color, shinscan_image::OutputColor::Color);
         assert_eq!(s.pages[1].rev, photo_rev);
         assert_eq!(s.pages[1].kind, Photo);
-        assert!(s.pages.iter().all(|p| Arc::ptr_eq(&p.original, &original)));
+        assert!(s.pages.iter().all(|p| p.capture_id == cap_id));
+        assert!(Arc::ptr_eq(s.captures.get(cap_id).unwrap().resident.as_ref().unwrap(), &original));
     }
 
     #[test]
@@ -1167,20 +1174,21 @@ mod tests {
         doc::duplicate_selected(&mut s);
 
         edit_page(&mut s, PageEdit::SetColor(OutputColor::Gray));
-        let (gray_img, _) = crate::jobs::render_page(&s.pages[1].original, None, s.pages[1].opts, 0, dpi);
+        let raw_cap = s.captures.get(s.pages[1].capture_id).unwrap().expand_rgba16().unwrap().unwrap();
+        let (gray_img, _) = crate::jobs::render_page(&raw_cap, None, s.pages[1].opts, 0, dpi);
         let gp = &gray_img.data[(130 * w + 170) * 4..];
         assert_eq!(gp[0], gp[1], "Gray mode must produce neutral RGB channels");
         assert_eq!(gp[1], gp[2]);
 
         edit_page(&mut s, PageEdit::SetColor(OutputColor::BlackAndWhite));
-        let (bw_img, _) = crate::jobs::render_page(&s.pages[1].original, None, s.pages[1].opts, 0, dpi);
+        let (bw_img, _) = crate::jobs::render_page(&raw_cap, None, s.pages[1].opts, 0, dpi);
         let bp = &bw_img.data[(130 * w + 170) * 4..];
         assert_eq!(bp[0], bp[1]);
         assert!(bp[0] < 15000 || bp[0] > 55000, "B&W mode must push pixels strongly toward black or white");
 
         // Switching back to Color restores the vivid red logo from the untouched original!
         edit_page(&mut s, PageEdit::SetColor(OutputColor::Color));
-        let (col_img, _) = crate::jobs::render_page(&s.pages[1].original, None, s.pages[1].opts, 0, dpi);
+        let (col_img, _) = crate::jobs::render_page(&raw_cap, None, s.pages[1].opts, 0, dpi);
         let cp = &col_img.data[(130 * w + 170) * 4..];
         assert!(cp[0] > cp[1] + 25000, "switching back to Color must restore original red logo ({:?})", &cp[..3]);
         assert_eq!(s.pages[0].effective_opts().color, OutputColor::Color);

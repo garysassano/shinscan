@@ -64,40 +64,45 @@ fn add(s: &mut State, a: [f32; 2], b: [f32; 2]) {
     if rect[2] <= rect[0] || rect[3] <= rect[1] {
         return;
     }
+    let cpu = s.budgets.cpu.clone();
     let Some(p) = doc::shown_mut(s) else { return };
     p.redactions.push(rect);
-    doc::remark(p);
+    doc::remark_in(p, &cpu);
     let n = p.redactions.len();
     doc::refresh_image(s, false);
+    s.evict_to_budget(0);
     s.status = format!("{n} area{} blacked out on this page, burned into what you export. Ctrl+Z takes the last one back.", if n == 1 { "" } else { "s" });
 }
 
 /// Takes the last box back (Ctrl+Z while the tool is out). Whether there was one.
 pub fn undo(s: &mut State) -> bool {
+    let cpu = s.budgets.cpu.clone();
     let Some(p) = doc::shown_mut(s) else { return false };
     if p.redactions.pop().is_none() {
         return false;
     }
-    doc::remark(p);
+    doc::remark_in(p, &cpu);
     doc::refresh_image(s, false);
     true
 }
 
 pub fn clear(s: &mut State) {
+    let cpu = s.budgets.cpu.clone();
     let Some(p) = doc::shown_mut(s) else { return };
     p.redactions.clear();
-    doc::remark(p);
+    doc::remark_in(p, &cpu);
     doc::refresh_image(s, false);
 }
 
 /// Takes box `i` back.
 fn remove(s: &mut State, i: usize) {
+    let cpu = s.budgets.cpu.clone();
     let Some(p) = doc::shown_mut(s) else { return };
     if i >= p.redactions.len() {
         return;
     }
     p.redactions.remove(i);
-    doc::remark(p);
+    doc::remark_in(p, &cpu);
     s.redaction_hover = None;
     doc::refresh_image(s, false);
     s.status = "Redaction taken back: what was under it shows again.".into();
@@ -125,7 +130,7 @@ pub fn list(s: &State, k: &Kit) -> Option<El> {
     if p.redactions.is_empty() {
         return None;
     }
-    let (w, h) = p.rendered.as_ref().map_or((0, 0), |r| (r.width, r.height));
+    let (w, h) = p.rendered.as_ref().map(|r| (r.width, r.height)).or(p.rendered_size).unwrap_or((0, 0));
     let mm = |f: f32, n: u32| f * n as f32 / p.dpi() * 25.4;
     let mut c = col().w_full().gap(2.0).role("list").label("Redactions");
     for (i, r) in p.redactions.iter().enumerate() {

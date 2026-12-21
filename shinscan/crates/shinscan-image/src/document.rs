@@ -350,54 +350,132 @@ pub fn remove_specks_at(img: &mut Image16, dpi: f32, strength: Strength) -> usiz
     let reach = (reach_mm * ppmm).ceil().max(2.0) as usize;
     let paper = paper_level(img);
     let lum = |p: &[u16]| (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0;
-    let ink: Vec<bool> = img.data.par_chunks(4).map(|p| lum(p) < paper * 0.55).collect();
+    let ink_thresh = paper * 0.55;
+    // Bit-packed ink & visited masks (1 bit/px each = 8× smaller than Vec<bool>) plus
+    // scanline-run connected components so solid black pages and checkerboards never blow up
+    // the traversal stack while strictly preserving 8-connectivity and speck/dash rules.
+    let n_px = w * h;
+    let words = n_px.div_ceil(64);
+    let mut ink = vec![0u64; words];
+    ink.par_iter_mut().enumerate().for_each(|(wi, word)| {
+        let base = wi * 64;
+        let end = (base + 64).min(n_px);
+        let mut bits = 0u64;
+        for idx in base..end {
+            let p = &img.data[idx * 4..idx * 4 + 4];
+            if lum(p) < ink_thresh {
+                bits |= 1u64 << (idx - base);
+            }
+        }
+        *word = bits;
+    });
+    let is_bit = |v: &[u64], idx: usize| (v[idx >> 6] & (1u64 << (idx & 63))) != 0;
+    let set_bit = |v: &mut [u64], idx: usize| v[idx >> 6] |= 1u64 << (idx & 63);
 
-    // Components; small ones are candidates, big ones mark "text is here" on a coarse grid.
-    // Use bit-packed visited mask (1 bit/px vs 32 bits/px) and compute paper-light checks on the fly.
     let cell = reach.max(1);
     let (gw, gh) = (w.div_ceil(cell), h.div_ceil(cell));
     let mut big = vec![false; gw * gh];
-    let mut visited = vec![0u64; (w * h).div_ceil(64)];
-    let is_visited = |v: &[u64], idx: usize| (v[idx >> 6] & (1u64 << (idx & 63))) != 0;
-    let mark_visited = |v: &mut [u64], idx: usize| v[idx >> 6] |= 1u64 << (idx & 63);
+    let mut visited = vec![0u64; words];
     let mut specks: Vec<(Vec<usize>, [usize; 4])> = Vec::new();
-    let mut stack = Vec::new();
-    for start in 0..w * h {
-        if !ink[start] || is_visited(&visited, start) {
-            continue;
-        }
-        mark_visited(&mut visited, start);
-        stack.push(start);
-        let mut pixels = Vec::new();
-        let mut b = [usize::MAX, usize::MAX, 0, 0];
-        let mut too_big = false;
-        while let Some(i) = stack.pop() {
-            let (x, y) = (i % w, i / w);
-            b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
-            if too_big {
-                big[(y / cell) * gw + x / cell] = true;
-            } else {
-                pixels.push(i);
-                if pixels.len() > max_area {
+    // Bounded scanline-run queue: each entry is (y, x0, x1) for a maximal horizontal ink run.
+    let mut run_stack: Vec<(usize, usize, usize)> = Vec::new();
+    for sy in 0..h {
+        let row_off = sy * w;
+        let mut sx = 0usize;
+        while sx < w {
+            let start = row_off + sx;
+            if !is_bit(&ink, start) || is_bit(&visited, start) {
+                sx += 1;
+                continue;
+            }
+            // Expand maximal unvisited ink run on row `sy`.
+            let mut rx1 = sx + 1;
+            set_bit(&mut visited, start);
+            while rx1 < w {
+                let idx = row_off + rx1;
+                if !is_bit(&ink, idx) || is_bit(&visited, idx) {
+                    break;
+                }
+                set_bit(&mut visited, idx);
+                rx1 += 1;
+            }
+            run_stack.push((sy, sx, rx1));
+            sx = rx1;
+
+            let mut pixels = Vec::new();
+            let mut b = [usize::MAX, usize::MAX, 0, 0];
+            let mut too_big = false;
+            while let Some((y, x0, x1)) = run_stack.pop() {
+                b[0] = b[0].min(x0);
+                b[1] = b[1].min(y);
+                b[2] = b[2].max(x1 - 1);
+                b[3] = b[3].max(y);
+                let run_len = x1 - x0;
+                if too_big {
+                    let cy = y / cell;
+                    let cx0 = x0 / cell;
+                    let cx1 = (x1 - 1) / cell;
+                    for cx in cx0..=cx1 {
+                        big[cy * gw + cx] = true;
+                    }
+                } else if pixels.len() + run_len > max_area {
                     too_big = true;
                     for &j in &pixels {
                         big[(j / w / cell) * gw + (j % w) / cell] = true;
                     }
+                    pixels.clear();
+                    let cy = y / cell;
+                    let cx0 = x0 / cell;
+                    let cx1 = (x1 - 1) / cell;
+                    for cx in cx0..=cx1 {
+                        big[cy * gw + cx] = true;
+                    }
+                } else {
+                    for x in x0..x1 {
+                        pixels.push(y * w + x);
+                    }
                 }
-            }
-            for (dx, dy) in [(-1i64, -1i64), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
-                let (nx, ny) = (x as i64 + dx, y as i64 + dy);
-                if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
-                    let j = ny as usize * w + nx as usize;
-                    if ink[j] && !is_visited(&visited, j) {
-                        mark_visited(&mut visited, j);
-                        stack.push(j);
+                // Check 8-connected neighbor spans on row y-1 and y+1 (x0-1 .. x1+1).
+                let nx_lo = x0.saturating_sub(1);
+                let nx_hi = (x1 + 1).min(w);
+                for ny in [y.checked_sub(1), (y + 1 < h).then_some(y + 1)].into_iter().flatten() {
+                    let nrow = ny * w;
+                    let mut x = nx_lo;
+                    while x < nx_hi {
+                        let idx = nrow + x;
+                        if !is_bit(&ink, idx) || is_bit(&visited, idx) {
+                            x += 1;
+                            continue;
+                        }
+                        // Expand left to capture the entire contiguous horizontal run on `ny`.
+                        let mut lx = x;
+                        while lx > 0 {
+                            let prev = nrow + lx - 1;
+                            if !is_bit(&ink, prev) || is_bit(&visited, prev) {
+                                break;
+                            }
+                            lx -= 1;
+                        }
+                        // Expand right to capture the entire contiguous horizontal run on `ny`.
+                        let mut rx = x + 1;
+                        while rx < w {
+                            let next = nrow + rx;
+                            if !is_bit(&ink, next) || is_bit(&visited, next) {
+                                break;
+                            }
+                            rx += 1;
+                        }
+                        for mx in lx..rx {
+                            set_bit(&mut visited, nrow + mx);
+                        }
+                        run_stack.push((ny, lx, rx));
+                        x = rx;
                     }
                 }
             }
-        }
-        if !too_big {
-            specks.push((pixels, b));
+            if !too_big {
+                specks.push((pixels, b));
+            }
         }
     }
     drop((ink, visited));
@@ -1359,4 +1437,66 @@ pub fn find_item(img: &Image16, dpi: f32) -> Option<ItemEdges> {
     let y1 = bottom.map(|l| l.0 + 1).unwrap_or((ly1 + m).min(h));
     let found = [left.is_some() || top.is_some() || bottom.is_some(), top.is_some(), right.is_some() || top.is_some() || bottom.is_some(), bottom.is_some()];
     Some(ItemEdges { rect: [rx0 + x0, ry0 + y0, rx0 + x1, ry0 + y1], found })
+}
+
+#[cfg(test)]
+mod speck_scanline_tests {
+    use super::*;
+
+    fn white_page(w: u32, h: u32) -> Image16 {
+        Image16 { width: w, height: h, data: vec![u16::MAX; (w * h * 4) as usize], srgb: true }
+    }
+
+    fn set_px(img: &mut Image16, x: u32, y: u32, v: u16) {
+        let i = ((y * img.width + x) * 4) as usize;
+        img.data[i] = v;
+        img.data[i + 1] = v;
+        img.data[i + 2] = v;
+    }
+
+    #[test]
+    fn scanline_speck_detector_handles_checkerboards_solid_black_and_preserves_decimals() {
+        // 1. Positive test: isolated 2×2 dust speck on clean white paper is removed.
+        let mut img = white_page(200, 200);
+        for y in 100..102 {
+            for x in 100..102 {
+                set_px(&mut img, x, y, 2000);
+            }
+        }
+        // Preservation: tiny decimal point right beside a digit ("3.14") must stay untouched.
+        for y in 40..60 {
+            for x in 40..48 {
+                set_px(&mut img, x, y, 1000);
+            }
+            for x in 56..64 {
+                set_px(&mut img, x, y, 1000);
+            }
+        }
+        // Decimal point 2×2 px at (51..53, 57..59) within reach of the digits.
+        for y in 57..59 {
+            for x in 51..53 {
+                set_px(&mut img, x, y, 1000);
+            }
+        }
+        // Preservation: 1-px checkerboard region (8-connected single large component) must not be erased.
+        for y in 140..170 {
+            for x in 20..50 {
+                if (x + y) % 2 == 0 {
+                    set_px(&mut img, x, y, 1000);
+                }
+            }
+        }
+        // Preservation: solid black block must not blow up stack or be erased.
+        for y in 140..180 {
+            for x in 140..180 {
+                set_px(&mut img, x, y, 0);
+            }
+        }
+        let removed = remove_specks_at(&mut img, 300.0, Strength::Normal);
+        assert_eq!(removed, 1, "only the isolated dust speck should be removed");
+        assert_eq!(img.data[(100 * 200 + 100) * 4], u16::MAX, "isolated speck must be whitened");
+        assert_eq!(img.data[(57 * 200 + 51) * 4], 1000, "decimal point next to digits must stay");
+        assert_eq!(img.data[(150 * 200 + 30) * 4], 1000, "8-connected checkerboard must stay");
+        assert_eq!(img.data[(160 * 200 + 160) * 4], 0, "solid black region must stay");
+    }
 }

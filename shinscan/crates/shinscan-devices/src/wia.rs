@@ -323,11 +323,28 @@ impl Scanner for Wia {
     }
 
     fn scan_with_meta(&mut self, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Vec<(Image16, SourceFacts)>, Error> {
-        let (tx, rx) = mpsc::channel::<Msg>();
+        let mut pages = Vec::new();
+        let route = Route { transport: Transport::Wia, address: self.id.clone() };
+        self.scan_incremental(0, &route, req, cancel, progress, &mut |p| {
+            pages.push((p.image, p.meta));
+            Ok(())
+        })?;
+        Ok(pages)
+    }
+
+    fn scan_incremental(
+        &mut self,
+        job_id: u64,
+        route: &Route,
+        req: &ScanRequest,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(Progress),
+        on_page: &mut dyn FnMut(crate::DeliveredPage) -> Result<(), Error>,
+    ) -> Result<usize, Error> {
+        // Bounded channel(2): delivers completed pages promptly as each COM stream finishes
+        // while backpressuring the WIA callback thread if downstream storage falls behind.
+        let (tx, rx) = mpsc::sync_channel::<Msg>(2);
         let (id, req2) = (self.id.clone(), req.clone());
-        // The transfer blocks; it runs on its own thread while this one relays progress and
-        // watches `cancel` (the callback reads the flag through a shared static). A cancelled
-        // transfer may still be winding down in the driver: wait for it before starting another.
         if let Some(prev) = WINDING_DOWN.lock().unwrap().take() {
             let _ = prev.join();
         }
@@ -336,17 +353,13 @@ impl Scanner for Wia {
             let r = transfer(&id, &req2, tx.clone());
             let _ = tx.send(Msg::Done(r));
         });
-        let mut pages = Vec::new();
+        let mut delivered = 0usize;
         let result = loop {
             if cancel.load(Ordering::Relaxed) {
-                // Some drivers (HP) only notice a cancel between data bursts, seconds apart.
-                // Ask them to stop and return now; the transfer winds down on its own thread
-                // and the next scan waits for it (above).
                 if !CANCEL.swap(true, Ordering::Relaxed) {
                     if let Some(t) = ACTIVE.lock().unwrap().take() {
-                        // From an MTA thread like the one running the transfer.
                         std::thread::spawn(move || {
-                            let t = t; // move the whole wrapper, not just its field
+                            let t = t;
                             let _com = Com::init();
                             let _ = unsafe { t.0.Cancel() };
                         });
@@ -358,8 +371,21 @@ impl Scanner for Wia {
             match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(Msg::Status(p)) => progress(Progress::Fraction(p)),
                 Ok(Msg::Page(img, meta)) => {
-                    pages.push((img, meta));
-                    progress(Progress::Page(pages.len()));
+                    let sequence = delivered + 1;
+                    progress(Progress::Page(sequence));
+                    if let Err(e) = on_page(crate::DeliveredPage {
+                        job_id,
+                        sequence,
+                        side: crate::PageSide::for_request(req.source, sequence),
+                        route: route.clone(),
+                        image: img,
+                        meta,
+                    }) {
+                        CANCEL.store(true, Ordering::Relaxed);
+                        *WINDING_DOWN.lock().unwrap() = Some(worker);
+                        return Err(e);
+                    }
+                    delivered += 1;
                 }
                 Ok(Msg::Rows(s)) => progress(Progress::Rows(s)),
                 Ok(Msg::Started) => progress(Progress::Started),
@@ -373,10 +399,10 @@ impl Scanner for Wia {
             return Err(Error::new(ErrorKind::Cancelled, "cancelled"));
         }
         result?;
-        if pages.is_empty() {
+        if delivered == 0 {
             return Err(Error::new(ErrorKind::Protocol, "the scanner sent no image"));
         }
-        Ok(pages)
+        Ok(delivered)
     }
 }
 
@@ -401,7 +427,59 @@ enum Msg {
     Done(Result<(), Error>),
 }
 
-fn transfer(id: &str, req: &ScanRequest, tx: mpsc::Sender<Msg>) -> Result<(), Error> {
+/// Upper bound on one WIA COM stream (512 MiB) to guard against malformed headers/runaway streams.
+const MAX_WIA_STREAM_BYTES: u64 = 512 * 1024 * 1024;
+const WIA_TRANSFER_MSG_END_OF_STREAM: u32 = 2;
+const WIA_TRANSFER_MSG_END_OF_TRANSFER: u32 = 3;
+
+#[derive(Clone, Copy)]
+struct WiaAppliedMeta {
+    req_resolution: u32,
+    req_bits: u8,
+    applied_xres: Option<f32>,
+    applied_yres: Option<f32>,
+    applied_type: Option<i32>,
+    applied_depth: Option<i32>,
+}
+
+fn decode_wia_stream(s: &IStream, applied: WiaAppliedMeta) -> Result<(Image16, SourceFacts), Error> {
+    let bytes = read_all(s)?;
+    let (img, mut meta) = decode_with_meta(&bytes)?;
+    drop(bytes);
+    if meta.dpi_provenance == DpiProvenance::Assumed {
+        if let (Some(dx), Some(dy)) = (
+            applied.applied_xres.and_then(SourceFacts::valid_dpi),
+            applied.applied_yres.and_then(SourceFacts::valid_dpi),
+        ) {
+            meta.dpi_x = dx;
+            meta.dpi_y = dy;
+            meta.dpi_provenance = DpiProvenance::Confirmed;
+        }
+    }
+    if let (Some(dt), Some(dp)) = (applied.applied_type, applied.applied_depth) {
+        let confirmed_bits = match (dt as u32, dp) {
+            (WIA_DATA_COLOR, 48) => Some(16),
+            (WIA_DATA_COLOR, 24) => Some(8),
+            (WIA_DATA_GRAYSCALE, 16) => Some(16),
+            (WIA_DATA_GRAYSCALE, 8) => Some(8),
+            (WIA_DATA_THRESHOLD, 1) => Some(1),
+            _ => None,
+        };
+        if let Some(b) = confirmed_bits {
+            if meta.depth_provenance == DepthProvenance::Assumed {
+                meta.bits_per_sample = b;
+                meta.depth_provenance = DepthProvenance::Confirmed;
+            }
+        }
+        if dt as u32 == WIA_DATA_GRAYSCALE && meta.color_model == SourceColorModel::Rgb {
+            meta.color_model = SourceColorModel::Gray;
+        }
+    }
+    meta.reconcile_request(applied.req_resolution, applied.req_bits, Transport::Wia.label());
+    Ok((img, meta))
+}
+
+fn transfer(id: &str, req: &ScanRequest, tx: mpsc::SyncSender<Msg>) -> Result<(), Error> {
     let _com = Com::init();
     let root = open_device(id)?;
     let want = if req.source == Source::AdfDuplex { Source::Adf } else { req.source };
@@ -418,12 +496,14 @@ fn transfer(id: &str, req: &ScanRequest, tx: mpsc::Sender<Msg>) -> Result<(), Er
     write_i32(&ps, WIA_IPA_DEPTH, depth, "bit depth")?;
     write_i32(&ps, WIA_IPS_XRES, req.resolution as i32, "horizontal resolution")?;
     write_i32(&ps, WIA_IPS_YRES, req.resolution as i32, "vertical resolution")?;
-    let applied_xres = read_i32(&ps, WIA_IPS_XRES).filter(|&v| v > 0).map(|v| v as f32);
-    let applied_yres = read_i32(&ps, WIA_IPS_YRES).filter(|&v| v > 0).map(|v| v as f32);
-    let applied_depth = read_i32(&ps, WIA_IPA_DEPTH);
-    let applied_type = read_i32(&ps, WIA_IPA_DATATYPE);
-    // Area: millimetres to pixels at the scan resolution, clamped to what the device allows
-    // at that resolution (it rejects even one pixel past the bed).
+    let applied = WiaAppliedMeta {
+        req_resolution: req.resolution,
+        req_bits: if req.color_mode == ColorMode::BlackWhite { 1 } else { req.bit_depth },
+        applied_xres: read_i32(&ps, WIA_IPS_XRES).filter(|&v| v > 0).map(|v| v as f32),
+        applied_yres: read_i32(&ps, WIA_IPS_YRES).filter(|&v| v > 0).map(|v| v as f32),
+        applied_depth: read_i32(&ps, WIA_IPA_DEPTH),
+        applied_type: read_i32(&ps, WIA_IPA_DATATYPE),
+    };
     let px = |mm: f32| (mm / 25.4 * req.resolution as f32).floor().max(0.0) as i32;
     let limit = |id: u32| match valid(&ps, id) {
         Valid::Range { min, max, .. } => (min, max),
@@ -442,7 +522,6 @@ fn transfer(id: &str, req: &ScanRequest, tx: mpsc::Sender<Msg>) -> Result<(), Er
         return Err(Error::new(ErrorKind::NoDocument, EMPTY_FEEDER));
     }
     if want == Source::Adf {
-        // Every sheet in the feeder (drivers default to one), and both sides when asked.
         write_i32(&ps, WIA_IPS_PAGES, ALL_PAGES as i32, "page count")?;
         if req.source == Source::AdfDuplex {
             let sel = read_i32(&ps, WIA_IPS_DOCUMENT_HANDLING_SELECT).unwrap_or(FEEDER as i32);
@@ -450,70 +529,48 @@ fn transfer(id: &str, req: &ScanRequest, tx: mpsc::Sender<Msg>) -> Result<(), Er
         }
     }
     let transfer: IWiaTransfer = item.cast().map_err(|e| err(e, "transfer"))?;
-    let streams = std::sync::Arc::new(Mutex::new(Vec::new()));
-    let callback: IWiaTransferCallback = Callback { tx: Mutex::new(tx.clone()), streams: streams.clone(), live: Mutex::new(Live::default()) }.into();
+    let current = std::sync::Arc::new(Mutex::new(None::<StreamBox>));
+    let emitted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let first_err = std::sync::Arc::new(Mutex::new(None::<Error>));
+    let callback: IWiaTransferCallback = Callback {
+        tx: Mutex::new(tx.clone()),
+        current: current.clone(),
+        emitted: emitted.clone(),
+        first_err: first_err.clone(),
+        applied,
+        live: Mutex::new(Live::default()),
+    }
+    .into();
     let _ = tx.send(Msg::Started);
     *ACTIVE.lock().unwrap() = Some(SendTransfer(transfer.clone()));
     let r = unsafe { transfer.Download(0, &callback) };
     ACTIVE.lock().unwrap().take();
     if CANCEL.load(Ordering::Relaxed) {
+        let _ = current.lock().unwrap().take();
         return Ok(());
     }
-    let streams: Vec<StreamBox> = std::mem::take(&mut *streams.lock().unwrap());
-    // A feeder reports "paper empty" once the last sheet is through: that ends a good scan.
-    let mut streams = streams;
+    if let Some(e) = first_err.lock().unwrap().take() {
+        let _ = current.lock().unwrap().take();
+        return Err(e);
+    }
+    // Flush any final stream not already finalized by END_OF_STREAM / END_OF_TRANSFER.
+    let leftover = current.lock().unwrap().take();
+    let have_pages = emitted.load(Ordering::Relaxed) > 0 || leftover.as_ref().is_some_and(|s| stream_len(&s.0) > 0);
     match r {
-        Err(e) if want == Source::Adf && !streams.is_empty() && e.code().0 as u32 == 0x8021_0003 => {
-            // The driver opened a stream for a sheet that wasn't there.
-            if streams.last().is_some_and(|s| stream_len(&s.0) == 0) {
-                streams.pop();
-            }
-        }
+        Err(e) if want == Source::Adf && have_pages && e.code().0 as u32 == 0x8021_0003 => {}
         Err(e) if want == Source::Adf && e.code().0 as u32 == 0x8021_0003 => return Err(Error::new(ErrorKind::NoDocument, EMPTY_FEEDER)),
         r => r.map_err(|e| err(e, "scanning"))?,
     }
-    let streams: Vec<StreamBox> = streams.into_iter().filter(|s| stream_len(&s.0) > 0).collect();
-    let req_bits = if req.color_mode == ColorMode::BlackWhite { 1 } else { req.bit_depth };
-    for s in streams {
-        let bytes = read_all(&s.0)?;
-        let (img, mut meta) = decode_with_meta(&bytes)?;
-        // When the BMP/PNG header lacked DPI, prefer WIA's confirmed applied XRES/YRES.
-        if meta.dpi_provenance == DpiProvenance::Assumed {
-            if let (Some(dx), Some(dy)) = (applied_xres.and_then(SourceFacts::valid_dpi), applied_yres.and_then(SourceFacts::valid_dpi)) {
-                meta.dpi_x = dx;
-                meta.dpi_y = dy;
-                meta.dpi_provenance = DpiProvenance::Confirmed;
-            }
-        }
-        if let (Some(dt), Some(dp)) = (applied_type, applied_depth) {
-            let confirmed_bits = match (dt as u32, dp) {
-                (WIA_DATA_COLOR, 48) => Some(16),
-                (WIA_DATA_COLOR, 24) => Some(8),
-                (WIA_DATA_GRAYSCALE, 16) => Some(16),
-                (WIA_DATA_GRAYSCALE, 8) => Some(8),
-                (WIA_DATA_THRESHOLD, 1) => Some(1),
-                _ => None,
-            };
-            if let Some(b) = confirmed_bits {
-                if meta.depth_provenance == DepthProvenance::Assumed {
-                    meta.bits_per_sample = b;
-                    meta.depth_provenance = DepthProvenance::Confirmed;
-                }
-            }
-            if dt as u32 == WIA_DATA_GRAYSCALE && meta.color_model == SourceColorModel::Rgb {
-                meta.color_model = SourceColorModel::Gray;
-            }
-        }
-        meta.reconcile_request(req.resolution, req_bits, Transport::Wia.label());
+    if let Some(s) = leftover.filter(|s| stream_len(&s.0) > 0) {
+        let (img, meta) = decode_wia_stream(&s.0, applied)?;
+        drop(s);
         let _ = tx.send(Msg::Page(img, meta));
     }
     Ok(())
 }
 
-/// An `IStream` kept by the callback until the transfer ends (same thread throughout).
+/// An `IStream` kept by the callback only while its page is actively transferring.
 struct StreamBox(IStream);
-// SAFETY: created, filled and read on the transfer thread; the Arc only shares the Vec between
-// the callback object and `transfer`, which run on that thread.
 unsafe impl Send for StreamBox {}
 
 fn stream_len(s: &IStream) -> u64 {
@@ -523,8 +580,17 @@ fn stream_len(s: &IStream) -> u64 {
 }
 
 fn read_all(s: &IStream) -> Result<Vec<u8>, Error> {
+    let total = stream_len(s);
+    if total == 0 {
+        return Err(Error::new(ErrorKind::Protocol, "WIA delivered an empty page stream"));
+    }
+    if total > MAX_WIA_STREAM_BYTES {
+        return Err(Error::new(ErrorKind::Protocol, format!("WIA stream exceeds {} MiB limit ({total} bytes)", MAX_WIA_STREAM_BYTES >> 20)));
+    }
     unsafe { s.Seek(0, STREAM_SEEK_SET, None) }.map_err(|e| err(e, "reading the page"))?;
     let mut out = Vec::new();
+    out.try_reserve_exact(total as usize)
+        .map_err(|_| Error::new(ErrorKind::Protocol, "cannot allocate WIA stream buffer"))?;
     let mut buf = vec![0u8; 1 << 20];
     loop {
         let mut n = 0u32;
@@ -535,6 +601,9 @@ fn read_all(s: &IStream) -> Result<Vec<u8>, Error> {
         if n == 0 {
             break;
         }
+        if out.len() as u64 + n as u64 > MAX_WIA_STREAM_BYTES {
+            return Err(Error::new(ErrorKind::Protocol, "WIA stream exceeded size limit while reading"));
+        }
         out.extend_from_slice(&buf[..n as usize]);
     }
     Ok(out)
@@ -542,8 +611,11 @@ fn read_all(s: &IStream) -> Result<Vec<u8>, Error> {
 
 #[implement(IWiaTransferCallback)]
 struct Callback {
-    tx: Mutex<mpsc::Sender<Msg>>,
-    streams: std::sync::Arc<Mutex<Vec<StreamBox>>>,
+    tx: Mutex<mpsc::SyncSender<Msg>>,
+    current: std::sync::Arc<Mutex<Option<StreamBox>>>,
+    emitted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    first_err: std::sync::Arc<Mutex<Option<Error>>>,
+    applied: WiaAppliedMeta,
     live: Mutex<Live>,
 }
 
@@ -551,27 +623,46 @@ struct Callback {
 #[derive(Default)]
 struct Live {
     page: usize,
-    /// A second handle on the page stream with its own read position, so reading never moves
-    /// the position the driver writes at.
     reader: Option<StreamBox>,
     layout: Option<crate::decode::BmpLayout>,
-    /// Stored rows decoded so far.
     done: usize,
-    /// Not a BMP this code can stream (the page still arrives whole at the end).
     off: bool,
 }
 
 impl Callback {
-    /// Decodes the rows that have landed in the page stream since the last report and sends
-    /// them as a strip. WIA writes the BMP progressively (headers first, then rows), so the
-    /// page can be drawn as it is scanned.
-    fn stream_rows(&self) {
-        let streams = self.streams.lock().unwrap();
-        let Some(page) = streams.last() else { return };
-        let mut live = self.live.lock().unwrap();
-        if live.page != streams.len() {
-            *live = Live { page: streams.len(), reader: unsafe { page.0.Clone() }.ok().map(StreamBox), ..Live::default() };
+    /// Decodes and emits the currently held COM stream, then releases its `IStream`
+    /// immediately so HGLOBAL memory does not accumulate across feeder sheets.
+    fn finish_current_stream(&self) {
+        let Some(stream) = self.current.lock().unwrap().take() else { return };
+        // Drop live preview reader clone so the COM stream's refcount hits zero once decoded.
+        *self.live.lock().unwrap() = Live::default();
+        if stream_len(&stream.0) == 0 || CANCEL.load(Ordering::Relaxed) {
+            return;
         }
+        match decode_wia_stream(&stream.0, self.applied) {
+            Ok((img, meta)) => {
+                drop(stream);
+                self.emitted.fetch_add(1, Ordering::Relaxed);
+                let _ = self.tx.lock().unwrap().send(Msg::Page(img, meta));
+            }
+            Err(e) => {
+                let mut slot = self.first_err.lock().unwrap();
+                if slot.is_none() {
+                    *slot = Some(e);
+                }
+            }
+        }
+    }
+
+    fn stream_rows(&self) {
+        let cur = self.current.lock().unwrap();
+        let Some(page) = cur.as_ref() else { return };
+        let page_num = self.emitted.load(Ordering::Relaxed) + 1;
+        let mut live = self.live.lock().unwrap();
+        if live.page != page_num {
+            *live = Live { page: page_num, reader: unsafe { page.0.Clone() }.ok().map(StreamBox), ..Live::default() };
+        }
+        drop(cur);
         if live.off {
             return;
         }
@@ -601,7 +692,6 @@ impl Callback {
             match crate::decode::BmpLayout::parse(&b) {
                 Ok(l) if l.offset <= size => live.layout = Some(l),
                 Ok(_) => return,
-                // Too short to tell yet, or not a BMP / an unsupported one: stop trying.
                 Err(_) if b.len() >= 64 * 1024 || (b.len() >= 2 && &b[..2] != b"BM") => live.off = true,
                 Err(_) => return,
             }
@@ -616,28 +706,38 @@ impl Callback {
         let Ok((y, rows)) = l.rows(&data, first, avail - first) else { return };
         let strip = crate::Strip { page: live.page, width: l.w as u32, height: l.h as u32, y: y as u32, rows: std::sync::Arc::new(rows) };
         live.done = avail;
-        let _ = self.tx.lock().unwrap().send(Msg::Rows(strip));
+        let _ = self.tx.lock().unwrap().try_send(Msg::Rows(strip));
     }
 }
 
 impl IWiaTransferCallback_Impl for Callback_Impl {
     fn TransferCallback(&self, _flags: i32, params: *const WiaTransferParams) -> windows::core::Result<()> {
         if let Some(p) = unsafe { params.as_ref() } {
-            if p.lMessage as u32 == WIA_TRANSFER_MSG_STATUS {
-                self.stream_rows();
-                let _ = self.tx.lock().unwrap().send(Msg::Status(p.lPercentComplete.clamp(0, 100) as f32 / 100.0));
+            match p.lMessage as u32 {
+                WIA_TRANSFER_MSG_STATUS => {
+                    self.stream_rows();
+                    let _ = self.tx.lock().unwrap().try_send(Msg::Status(p.lPercentComplete.clamp(0, 100) as f32 / 100.0));
+                }
+                WIA_TRANSFER_MSG_END_OF_STREAM | WIA_TRANSFER_MSG_END_OF_TRANSFER => {
+                    self.finish_current_stream();
+                }
+                _ => {}
             }
         }
-        if CANCEL.load(Ordering::Relaxed) {
-            // S_FALSE asks WIA to cancel the transfer.
+        if CANCEL.load(Ordering::Relaxed) || self.first_err.lock().unwrap().is_some() {
             return Err(windows::core::Error::from_hresult(S_FALSE));
         }
         Ok(())
     }
 
     fn GetNextStream(&self, _flags: i32, _name: &BSTR, _full_name: &BSTR) -> windows::core::Result<IStream> {
+        // Release any previous page stream before allocating the next COM stream.
+        self.finish_current_stream();
+        if CANCEL.load(Ordering::Relaxed) || self.first_err.lock().unwrap().is_some() {
+            return Err(windows::core::Error::from_hresult(S_FALSE));
+        }
         let s = unsafe { CreateStreamOnHGlobal(HGLOBAL::default(), true) }?;
-        self.streams.lock().unwrap().push(StreamBox(s.clone()));
+        *self.current.lock().unwrap() = Some(StreamBox(s.clone()));
         Ok(s)
     }
 }

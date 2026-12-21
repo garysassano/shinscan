@@ -52,13 +52,13 @@ fn tile(k: &Kit, limits: (f32, f32), thumb: Option<&rune::Pixels>, aspect: f32, 
 
 /// Width over height of a page as it will show (turned pages swap until rendered).
 fn aspect(p: &doc::Page) -> f32 {
-    match &p.rendered {
-        Some(r) => {
-            let [x0, y0, x1, y1] = p.crop.map_or([0, 0, r.width, r.height], |c| shinscan_image::crop_pixels(c, r.width, r.height));
+    match p.rendered.as_ref().map(|r| r.size()).or(p.rendered_size) {
+        Some((rw, rh)) => {
+            let [x0, y0, x1, y1] = p.crop.map_or([0, 0, rw, rh], |c| shinscan_image::crop_pixels(c, rw, rh));
             (x1 - x0) as f32 / (y1 - y0) as f32
         }
         None => {
-            let (w, h) = p.original.size();
+            let (w, h) = p.original_size;
             if p.turns % 2 == 1 { h as f32 / w as f32 } else { w as f32 / h as f32 }
         }
     }
@@ -621,7 +621,7 @@ fn crop_group(s: &State, k: &Kit, dpi: f32) -> El {
         body = body.child(crate::ui::reveal_form(hint(k, note).key("angle-note")
             .help("Straightening resamples the image. Turn it off to keep the captured angle.")));
     }
-    let (w, h) = page.original.size();
+    let (w, h) = page.original_size;
     let (in_w_mm, in_h_mm) = page.source_meta.extent_mm(w, h);
     let mm = |px: u32| px as f32 * 25.4 / dpi.max(1.0);
     let source = if page.name.is_empty() { page.req.source.label() } else { "File" };

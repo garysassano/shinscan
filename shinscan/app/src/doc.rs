@@ -16,8 +16,14 @@ use crate::{Busy, State, jobs, tone_for};
 pub struct Page {
     pub(crate) id: u64,
     /// Stable across duplication, reordering and splitting a single scan.
+    /// Indexes into `State.captures` for pixel residency, backing state, and save lifecycle.
     pub(crate) capture_id: u64,
-    pub(crate) original: Arc<Image16>,
+    /// Full-resolution pixel dimensions of the underlying capture (available even when evicted).
+    pub(crate) original_size: (u32, u32),
+    /// Transfer function of the underlying capture (`true` = sRGB, `false` = linear).
+    pub(crate) original_srgb: bool,
+    /// Lightweight reduced overview shared with `CaptureRecord` (always resident).
+    pub(crate) overview: Arc<Image16>,
     /// Trustworthy source facts (DPI + provenance, native depth, color model, route); shared across duplicates/splits.
     pub(crate) source_meta: Arc<shinscan_image::SourceFacts>,
     pub(crate) req: ScanRequest,
@@ -39,11 +45,18 @@ pub struct Page {
     /// Marks removed by hand (brush strokes, page fractions), and `rendered` with them healed.
     pub(crate) marks: Vec<shinscan_image::Mark>,
     pub(crate) marked: Option<Arc<Image16>>,
+    pub(crate) marked_lease: Option<Arc<crate::capture::ResidentImage>>,
+    /// Cache key for incremental mark reuse: `(capture_id, render_rev, marks_len, redactions_len, invert)`.
+    /// Never reused when redactions change or on a different capture/render revision.
+    pub(crate) marked_key: Option<(u64, u64, usize, usize, bool)>,
     /// Areas blacked out (page fractions), burned into `marked` after the marks.
     pub(crate) redactions: Vec<shinscan_image::CropRect>,
     pub(crate) tone: Tone,
     /// The page step's result, developed live on the GPU with `tone`.
     pub(crate) rendered: Option<Arc<Image16>>,
+    /// Dimensions of the last completed render (preserved even when `rendered` is evicted).
+    pub(crate) rendered_size: Option<(u32, u32)>,
+    pub(crate) rendered_lease: Option<Arc<crate::capture::ResidentImage>>,
     /// A reduced copy of `rendered` and the thumbnail made from it with the tone it shows.
     pub(crate) small: Option<Arc<Image16>>,
     pub(crate) thumb: Option<(Tone, rune::Pixels)>,
@@ -68,6 +81,8 @@ pub struct Page {
     pub(crate) original_file: Option<PathBuf>,
     /// The render this page waits for; older results are dropped.
     pub(crate) rev: u64,
+    /// Monotonic LRU tick updated when this page is selected, edited, or rendered.
+    pub(crate) last_used_tick: u64,
 }
 
 impl Page {
@@ -108,8 +123,9 @@ impl Page {
     }
 
     /// Dimensions after the same final hand crop used by the canvas and export.
+    /// Works even when `rendered` has been evicted to save memory.
     pub fn output_pixels(&self) -> Option<(u32, u32)> {
-        let (w, h) = self.rendered.as_ref()?.size();
+        let (w, h) = self.rendered.as_ref().map(|r| r.size()).or(self.rendered_size)?;
         Some(match self.crop {
             None => (w, h),
             Some(crop) => {
@@ -117,6 +133,19 @@ impl Page {
                 (r - l, b - t)
             }
         })
+    }
+
+    /// True if this page has ever been rendered or has a reloadable/resident capture for export.
+    pub(crate) fn exportable(&self, s: &State) -> bool {
+        if self.pending {
+            return false;
+        }
+        if self.rendered.is_some() {
+            return true;
+        }
+        s.captures
+            .get(self.capture_id)
+            .is_some_and(|c| c.is_resident() || c.backing.is_reloadable())
     }
 }
 
@@ -128,9 +157,68 @@ fn finish(p: &Page, img: &mut Image16) {
 }
 
 /// Rebuilds the page as it shows and exports from its rendered page (after a re-render, a new
-/// stroke or box, or an undo).
+/// stroke or box, or an undo), accounting the marked copy under the CPU memory budget.
+///
+/// When only a new brush mark was appended (same capture, render revision, and unchanged
+/// redaction list with no prior redactions to worry about), reuses the unaffected pixels of the
+/// previous marked buffer by applying only the appended mark(s) in place via `Arc::make_mut`
+/// (copy-on-write). Any undo, redaction edit, or render revision change rebuilds cleanly from
+/// `rendered` so stale unredacted pixels are never reused.
+pub fn remark_in(p: &mut Page, cpu: &Arc<crate::memory::CpuBudget>) {
+    p.thumb = None;
+    if p.marks.is_empty() && p.redactions.is_empty() {
+        p.marked = None;
+        p.marked_lease = None;
+        p.marked_key = None;
+        return;
+    }
+    let Some(r) = p.rendered.as_ref() else {
+        p.marked = None;
+        p.marked_lease = None;
+        p.marked_key = None;
+        return;
+    };
+    let next_key = (p.capture_id, p.rev, p.marks.len(), p.redactions.len(), p.tone.invert);
+    let can_append = p.marked_key.is_some_and(|(cid, rev, mlen, rlen, inv)| {
+        cid == p.capture_id
+            && rev == p.rev
+            && rlen == p.redactions.len()
+            && rlen == 0
+            && inv == p.tone.invert
+            && p.marks.len() > mlen
+    });
+    if can_append {
+        if let Some(prev_arc) = p.marked.take() {
+            let prev_len = p.marked_key.unwrap().2;
+            let mut img = match Arc::try_unwrap(prev_arc) {
+                Ok(owned) => owned,
+                Err(shared) => (*shared).clone(),
+            };
+            p.marked_lease = None;
+            shinscan_image::apply_marks(&mut img, &p.marks[prev_len..]);
+            let bytes = (img.data.capacity() as u64).saturating_mul(2);
+            let arc = Arc::new(img);
+            let lease = cpu.account_existing(crate::memory::MemoryOwner::Marked, bytes);
+            p.marked_lease = Some(crate::capture::ResidentImage::new(arc.clone(), lease));
+            p.marked = Some(arc);
+            p.marked_key = Some(next_key);
+            return;
+        }
+    }
+    p.marked_lease = None;
+    let mut img = (**r).clone();
+    finish(p, &mut img);
+    let bytes = (img.data.capacity() as u64).saturating_mul(2);
+    let arc = Arc::new(img);
+    let lease = cpu.account_existing(crate::memory::MemoryOwner::Marked, bytes);
+    p.marked_lease = Some(crate::capture::ResidentImage::new(arc.clone(), lease));
+    p.marked = Some(arc);
+    p.marked_key = Some(next_key);
+}
+
 pub fn remark(p: &mut Page) {
     p.thumb = None;
+    p.marked_lease = None;
     p.marked = match (&p.rendered, p.marks.is_empty() && p.redactions.is_empty()) {
         (Some(r), false) => {
             let mut img = (**r).clone();
@@ -156,7 +244,13 @@ pub fn new_page(s: &mut State, original: Image16, req: ScanRequest, name: String
     new_page_shared_with_meta(s, Arc::new(original), req, meta, name)
 }
 
-pub fn new_page_with_meta(s: &mut State, original: Image16, req: ScanRequest, source_meta: shinscan_image::SourceFacts, name: String) -> Page {
+pub fn new_page_with_meta(
+    s: &mut State,
+    original: Image16,
+    req: ScanRequest,
+    source_meta: shinscan_image::SourceFacts,
+    name: String,
+) -> Page {
     new_page_shared_with_meta(s, Arc::new(original), req, Arc::new(source_meta), name)
 }
 
@@ -166,7 +260,8 @@ pub fn new_page_shared(s: &mut State, original: Arc<Image16>, req: ScanRequest, 
     new_page_shared_with_meta(s, original, req, meta, name)
 }
 
-/// A page on a shared original and shared source facts (the items of one scan or duplicate).
+/// Registers a capture in `s.captures` (in compact native layout) and builds a new [`Page`]
+/// referencing its stable `capture_id`.
 pub fn new_page_shared_with_meta(
     s: &mut State,
     original: Arc<Image16>,
@@ -174,16 +269,74 @@ pub fn new_page_shared_with_meta(
     source_meta: Arc<shinscan_image::SourceFacts>,
     name: String,
 ) -> Page {
-    s.next_id += 1;
+    let capture_id = s.alloc_id();
+    let policy = s.capture_policy();
+    s.captures.insert_from_rgba16(
+        capture_id,
+        &original,
+        source_meta,
+        crate::capture::BackingState::None,
+        crate::OriginalSaveState::Disabled,
+        policy,
+        &s.budgets.cpu,
+    );
+    new_page_for_capture(s, capture_id, req, name, Some(capture_id))
+}
+
+/// Registers an incrementally delivered capture (already compacted on the scan worker) into
+/// `s.captures` with zero extra pixel copy and creates its [`Page`].
+pub fn new_page_from_delivered(
+    s: &mut State,
+    delivered: jobs::DeliveredCapture,
+    req: ScanRequest,
+) -> Page {
+    let capture_id = delivered.capture_id;
+    let save_state = if delivered.save_queued {
+        crate::OriginalSaveState::Queued
+    } else {
+        crate::OriginalSaveState::Disabled
+    };
+    s.captures.insert_resident(
+        capture_id,
+        delivered.capture,
+        delivered.overview,
+        delivered.meta,
+        crate::capture::BackingState::None,
+        save_state,
+        delivered.policy,
+        &s.budgets.cpu,
+    );
+    new_page_for_capture(s, capture_id, req, String::new(), Some(capture_id))
+}
+
+/// Creates a [`Page`] referencing an existing [`crate::capture::CaptureRecord`] in `s.captures`
+/// (used for multi-item splitting and duplicating without duplicating capture pixels).
+pub fn new_page_for_capture(
+    s: &mut State,
+    capture_id: u64,
+    req: ScanRequest,
+    name: String,
+    reuse_id: Option<u64>,
+) -> Page {
+    let id = match reuse_id {
+        Some(id) => id,
+        None => s.alloc_id(),
+    };
+    let tick = s.captures.next_tick();
+    let rec = s.captures.get(capture_id).expect("capture record must exist");
+    let (original_size, original_srgb, overview, source_meta) =
+        (rec.size, rec.srgb, rec.overview.clone(), rec.source_meta.clone());
     let opts = s.default_recipe.as_ref().and_then(|d| d.to_page_options());
     let mut tone = tone_for(Some(req.source));
     if let Some(d) = s.default_recipe.as_ref() {
         d.apply_tone(&mut tone);
     }
     Page {
-        id: s.next_id,
-        capture_id: s.next_id,
-        original,
+        id,
+        capture_id,
+        original_size,
+        original_srgb,
+        overview,
         source_meta,
         region: None,
         opts,
@@ -198,8 +351,12 @@ pub fn new_page_shared_with_meta(
         crop: None,
         marks: Vec::new(),
         marked: None,
+        marked_lease: None,
+        marked_key: None,
         redactions: Vec::new(),
         rendered: None,
+        rendered_size: None,
+        rendered_lease: None,
         small: None,
         thumb: None,
         note: String::new(),
@@ -213,6 +370,7 @@ pub fn new_page_shared_with_meta(
         failover: String::new(),
         original_file: None,
         rev: 0,
+        last_used_tick: tick,
     }
 }
 
@@ -261,24 +419,114 @@ pub(crate) fn binder_paper(s: &State, exclude_id: u64) -> Option<(f32, f32)> {
         .find_map(|p| p.effective_opts().paper)
 }
 
-/// Queues a render of page `id` from its original with its recipe.
+/// Requests an async reload of an evicted capture from its verified backing file.
+/// Returns `true` if a reload is now in flight.
+pub(crate) fn request_reload(s: &mut State, capture_id: u64) -> bool {
+    let Some(rec) = s.captures.get_mut(capture_id) else {
+        return false;
+    };
+    if rec.is_resident() {
+        return false;
+    }
+    if rec.reloading {
+        return true;
+    }
+    if !rec.backing.is_reloadable() {
+        rec.backing_error = Some("Capture pixels are unavailable and have no backing file.".into());
+        return false;
+    }
+    rec.reload_gen = rec.reload_gen.wrapping_add(1);
+    rec.reloading = true;
+    rec.backing_error = None;
+    let reload_gen = rec.reload_gen;
+    let backing = rec.backing.clone();
+    let size = rec.size;
+    let srgb = rec.srgb;
+    jobs::reload_capture(capture_id, reload_gen, backing, size, srgb);
+    true
+}
+
+/// Ensures `capture_id` is resident synchronously (used by headless demos and synchronous tests).
+pub(crate) fn ensure_resident_sync(s: &mut State, capture_id: u64) -> Result<Arc<crate::capture::ResidentCapture>, String> {
+    if let Some(cap) = s.captures.get(capture_id).and_then(|r| r.resident.clone()) {
+        return Ok(cap);
+    }
+    let (backing, size, srgb) = {
+        let rec = s.captures.get(capture_id).ok_or("capture record missing")?;
+        (rec.backing.clone(), rec.size, rec.srgb)
+    };
+    let native = jobs::reload_backing_sync(&backing, size, srgb)?;
+    let bytes = native.capacity_bytes() as u64;
+    let lease = s.budgets.cpu.account_existing(crate::memory::MemoryOwner::DecodedCapture, bytes);
+    let cap = crate::capture::ResidentCapture::new(native, lease);
+    if let Some(rec) = s.captures.get_mut(capture_id) {
+        rec.resident = Some(cap.clone());
+        rec.reloading = false;
+        rec.backing_error = None;
+    }
+    Ok(cap)
+}
+
+/// Queues a render of page `id` from its capture with its recipe.
+/// If the underlying capture was evicted, starts a verified background reload first.
 pub fn render(s: &mut State, id: u64) {
     s.render_rev += 1;
     let rev = s.render_rev;
-    let Some(p) = find_mut(s, id) else { return };
-    p.rev = rev;
-    p.pending = true;
-    jobs::process(jobs::RenderJob { id, rev, original: p.original.clone(), region: p.region, opts: p.opts, turns: p.turns, dpi: p.dpi(), axes: (p.source_meta.dpi_x, p.source_meta.dpi_y) });
+    let tick = s.captures.next_tick();
+    let Some((capture_id, region, opts, turns, dpi, axes)) = find_mut(s, id).map(|p| {
+        p.rev = rev;
+        p.pending = true;
+        p.last_used_tick = tick;
+        (p.capture_id, p.region, p.opts, p.turns, p.dpi(), (p.source_meta.dpi_x, p.source_meta.dpi_y))
+    }) else {
+        return;
+    };
+    s.captures.touch(capture_id);
+    if let Some(cap) = s.captures.get(capture_id).and_then(|r| r.resident.clone()) {
+        jobs::process(jobs::RenderJob { id, rev, capture: cap, region, opts, turns, dpi, axes });
+    } else if !request_reload(s, capture_id) {
+        if let Some(p) = find_mut(s, id) {
+            p.pending = false;
+        }
+        if let Some(err) = s.captures.get(capture_id).and_then(|r| r.backing_error.clone()) {
+            s.status = err;
+        }
+    }
 }
 
 /// Renders on this thread (headless demos, so a `--snap` shows the finished page).
 pub fn render_now(s: &mut State, id: u64) {
-    let Some(p) = find_mut(s, id) else { return };
-    let (img, result) = jobs::render_page_axes(&p.original, p.region, p.opts, p.turns, p.dpi(), (p.source_meta.dpi_x, p.source_meta.dpi_y));
-    p.small = Some(Arc::new(shinscan_image::reduce(&img, jobs::THUMB_MAX)));
-    p.rendered = Some(Arc::new(img));
-    p.update_measurements(&result);
-    remark(p);
+    let Some((capture_id, region, opts, turns, dpi, axes)) = find_mut(s, id).map(|p| {
+        (p.capture_id, p.region, p.opts, p.turns, p.dpi(), (p.source_meta.dpi_x, p.source_meta.dpi_y))
+    }) else {
+        return;
+    };
+    let Ok(cap) = ensure_resident_sync(s, capture_id) else {
+        return;
+    };
+    let Ok(original) = cap.native.to_rgba16() else {
+        return;
+    };
+    let (img, result) = jobs::render_page_axes(&original, region, opts, turns, dpi, axes);
+    drop(original);
+    let small = Arc::new(shinscan_image::reduce(&img, jobs::THUMB_MAX));
+    let render_bytes = (img.data.capacity() as u64).saturating_mul(2);
+    let rendered_arc = Arc::new(img);
+    let lease = s.budgets.cpu.account_existing(crate::memory::MemoryOwner::Render, render_bytes);
+    let res_img = crate::capture::ResidentImage::new(rendered_arc.clone(), lease);
+    let tick = s.captures.next_tick();
+    let cpu = s.budgets.cpu.clone();
+    if let Some(p) = find_mut(s, id) {
+        p.rev = p.rev.wrapping_add(1);
+        p.small = Some(small);
+        p.rendered_size = Some(rendered_arc.size());
+        p.rendered = Some(rendered_arc);
+        p.rendered_lease = Some(res_img);
+        p.last_used_tick = tick;
+        p.update_measurements(&result);
+        remark_in(p, &cpu);
+    }
+    s.evict_to_budget(0);
 }
 
 /// Shows page `i` of the document.
@@ -319,6 +567,19 @@ pub fn show_preview(s: &mut State) {
 /// `refit` fits it to the window.
 pub fn refresh_image(s: &mut State, refit: bool) {
     crate::area_hint::prepare(s);
+    // Touch active page/capture and reload if the shown page's previously completed render was evicted.
+    if let Some((pid, cap_id, needs_render)) = shown(s).map(|p| {
+        (p.id, p.capture_id, p.rendered.is_none() && p.rendered_size.is_some() && !p.pending)
+    }) {
+        let tick = s.captures.next_tick();
+        s.captures.touch(cap_id);
+        if let Some(pm) = find_mut(s, pid) {
+            pm.last_used_tick = tick;
+        }
+        if needs_render {
+            render(s, pid);
+        }
+    }
     let count = s.pages.len();
     let index = selected_index(s);
     let on_preview = on_preview(s);
@@ -341,21 +602,42 @@ pub fn refresh_image(s: &mut State, refit: bool) {
     let items = crate::multi::reviewing(s);
     let hinted = on_preview && area.is_none() && s.area_hint.is_some_and(|(id, h)| id == p.id && h.is_some());
     let glass = items || hinted;
-    let raw_img = if p.region.is_some() {
-        Arc::new(shinscan_image::cut_item(&p.original, p.region.as_ref().unwrap()))
+    let need_raw = flip_before || glass || (on_preview && cropping) || area.is_some() || matches!(compare, CompareMode::Split | CompareMode::SideBySide);
+    let cap_id = p.capture_id;
+    let p_region = p.region;
+    let p_overview = p.overview.clone();
+    let raw_expanded = if need_raw {
+        match s.captures.get(cap_id).and_then(|r| r.resident.as_ref()) {
+            Some(res) => res.native.to_rgba16().ok().map(Arc::new),
+            None => {
+                request_reload(s, cap_id);
+                None
+            }
+        }
     } else {
-        p.original.clone()
+        None
+    };
+    let p = shown(s).unwrap();
+    let raw_full = raw_expanded.unwrap_or_else(|| p_overview.clone());
+    let raw_img = if let Some(reg) = p_region {
+        if raw_full.size() == p.original_size {
+            Arc::new(shinscan_image::cut_item(&raw_full, &reg))
+        } else {
+            raw_full.clone()
+        }
+    } else {
+        raw_full.clone()
     };
     let img = if flip_before {
         Some(raw_img.clone())
     } else if glass || (on_preview && cropping) {
-        Some(p.original.clone())
+        Some(raw_full)
     } else if let Some(a) = area {
-        Some(Arc::new(shinscan_image::crop_fraction(&p.original, a.frac)))
+        Some(Arc::new(shinscan_image::crop_fraction(&raw_full, a.frac)))
     } else if let (Some(c), false, Some(r)) = (p.crop, cropping, p.image()) {
         Some(Arc::new(shinscan_image::crop_fraction(&r, c)))
     } else {
-        p.image()
+        p.image().or_else(|| p.small.clone())
     };
     let found = s.multi_items.as_ref().filter(|(id, _)| items && *id == p.id).map(|(_, v)| v.len());
 
@@ -471,6 +753,7 @@ pub fn delete_selected(s: &mut State) {
         (None, true) => show_preview(s),
         (None, false) => refresh_image(s, true),
     }
+    s.prune_unreferenced_captures();
 }
 
 /// Takes page `id` out of the document (its original file, if kept, stays on disk), keeping
@@ -487,6 +770,7 @@ pub fn remove_page(s: &mut State, id: u64) {
             (None, false) => refresh_image(s, true),
         }
     }
+    s.prune_unreferenced_captures();
 }
 
 /// Moves the selected page `delta` places (−1 up, +1 down).
@@ -507,12 +791,15 @@ pub fn move_selected(s: &mut State, delta: i32) {
 pub fn duplicate_selected(s: &mut State) {
     crate::page_state::set_tool(s, CanvasTool::Move);
     let Some(i) = selected_index(s) else { return };
-    s.next_id += 1;
+    let new_id = s.alloc_id();
+    let tick = s.captures.next_tick();
     let p = &s.pages[i];
     let copy = Page {
-        id: s.next_id,
+        id: new_id,
         capture_id: p.capture_id,
-        original: p.original.clone(),
+        original_size: p.original_size,
+        original_srgb: p.original_srgb,
+        overview: p.overview.clone(),
         source_meta: p.source_meta.clone(),
         region: p.region,
         req: p.req.clone(),
@@ -526,9 +813,13 @@ pub fn duplicate_selected(s: &mut State) {
         crop: p.crop,
         marks: p.marks.clone(),
         marked: p.marked.clone(),
+        marked_lease: p.marked_lease.clone(),
+        marked_key: p.marked_key,
         redactions: p.redactions.clone(),
         tone: p.tone,
         rendered: p.rendered.clone(),
+        rendered_size: p.rendered_size,
+        rendered_lease: p.rendered_lease.clone(),
         small: p.small.clone(),
         thumb: None,
         note: p.note.clone(),
@@ -542,6 +833,7 @@ pub fn duplicate_selected(s: &mut State) {
         failover: p.failover.clone(),
         original_file: p.original_file.clone(),
         rev: 0,
+        last_used_tick: tick,
     };
     let id = copy.id;
     let ready = !copy.pending && copy.rendered.is_some();
@@ -603,15 +895,18 @@ mod tests {
     #[test]
     fn manual_cleanup_survives_render_and_undo_restores_the_original() {
         let mut s = crate::initial_state();
-        let mut page = sheet(&mut s);
-        let id = page.id;
         let mut data = vec![65535; 100 * 100 * 4];
         for x in 0..100 {
             let at = (98 * 100 + x) * 4;
             data[at..at + 3].fill(0);
         }
-        let original = Arc::new(Image16 { width: 100, height: 100, data, srgb: true });
-        page.original = original.clone();
+        let original = Image16 { width: 100, height: 100, data, srgb: true };
+        let req = ScanRequest {
+            source: Source::Flatbed, resolution: 300, color_mode: ColorMode::Color,
+            bit_depth: 8, area_mm: None,
+        };
+        let mut page = new_page(&mut s, original.clone(), req, String::new());
+        let id = page.id;
         page.opts = None;
         page.marks.push(shinscan_image::Mark::WhiteArea([[0.0, 0.96], [1.0, 0.97], [1.0, 1.0], [0.0, 1.0]]));
         s.pages.push(page);
@@ -683,7 +978,7 @@ mod tests {
         let ep: Vec<jobs::ExportPage> = single
             .into_iter()
             .map(|p| jobs::ExportPage {
-                image: p.image().unwrap(),
+                source: jobs::ExportSource::Ready(p.image().unwrap()),
                 crop: p.crop,
                 tone: p.tone,
                 dpi_x: p.rendered_dpi().0,
@@ -695,11 +990,20 @@ mod tests {
             })
             .collect();
         let out = {
-            let developed: Vec<Vec<u16>> = ep.iter().map(|p| shinscan_image::develop_rgb16(&p.image, &p.tone)).collect();
+            let developed: Vec<Vec<u16>> = ep
+                .iter()
+                .map(|p| {
+                    let jobs::ExportSource::Ready(img) = &p.source else { unreachable!() };
+                    shinscan_image::develop_rgb16(img, &p.tone)
+                })
+                .collect();
             let pdf_pages: Vec<shinscan_image::PdfPage> = ep
                 .iter()
                 .zip(&developed)
-                .map(|(p, d)| shinscan_image::PdfPage { width: p.image.width, height: p.image.height, rgb16: d, dpi: p.dpi_x, sheet: p.sheet })
+                .map(|(p, d)| {
+                    let jobs::ExportSource::Ready(img) = &p.source else { unreachable!() };
+                    shinscan_image::PdfPage { width: img.width, height: img.height, rgb16: d, dpi: p.dpi_x, sheet: p.sheet }
+                })
                 .collect();
             shinscan_image::save_pdf_pages_with_info(&pdf_path, &pdf_pages, &[]).unwrap();
             std::fs::read(&pdf_path).unwrap()
@@ -753,6 +1057,8 @@ pub fn rotate(s: &mut State, quarters: i32) {
     p.marks = p.marks.iter().map(|m| m.turned(quarters)).collect();
     p.redactions = p.redactions.iter().map(|&b| shinscan_image::turn_crop(b, quarters)).collect();
     p.marked = None;
+    p.marked_lease = None;
+    p.marked_key = None;
     let id = p.id;
     render(s, id);
 }
@@ -840,7 +1146,7 @@ fn start_export(s: &mut State) {
         s.status = "Nothing to export yet: scan or open some pages first.".into();
         return;
     }
-    if let Some(p) = targets.iter().find(|p| p.pending || p.rendered.is_none()) {
+    if let Some(p) = targets.iter().find(|p| !p.exportable(s)) {
         let num = s.pages.iter().position(|q| q.id == p.id).map_or(1, |i| i + 1);
         s.status = format!("Page {num} is still being prepared; export in a moment.");
         return;
@@ -892,6 +1198,43 @@ pub fn export_to(s: &mut State, path: std::path::PathBuf, opts: shinscan_image::
     export_with_consent(s, path, opts, None);
 }
 
+/// Builds an [`jobs::ExportPage`] for `p`, using its resident rendered/marked buffer when
+/// present or a deferred reload-and-render descriptor when evicted to verified backing.
+pub(crate) fn build_export_page(s: &State, p: &Page) -> Option<jobs::ExportPage> {
+    let source = if let Some(img) = p.image() {
+        jobs::ExportSource::Ready(img)
+    } else {
+        let rec = s.captures.get(p.capture_id)?;
+        if !rec.is_resident() && !rec.backing.is_reloadable() {
+            return None;
+        }
+        jobs::ExportSource::Deferred {
+            resident: rec.resident.clone(),
+            backing: rec.backing.clone(),
+            size: rec.size,
+            srgb: rec.srgb,
+            region: p.region,
+            opts: p.opts,
+            turns: p.turns,
+            dpi: p.dpi(),
+            axes: (p.source_meta.dpi_x, p.source_meta.dpi_y),
+            marks: p.marks.clone(),
+            invert: p.tone.invert,
+        }
+    };
+    Some(jobs::ExportPage {
+        source,
+        crop: p.crop,
+        tone: p.tone,
+        dpi_x: p.rendered_dpi().0,
+        dpi_y: p.rendered_dpi().1,
+        blended_sheet_mm: crate::page_state::blended_sheet_mm_for(p),
+        sheet: crate::page_state::pdf_sheet_for(p),
+        redactions: p.redactions.clone(),
+        source_path: p.original_file.clone(),
+    })
+}
+
 fn export_with_consent(
     s: &mut State, path: std::path::PathBuf, opts: shinscan_image::ExportOptions,
     confirmed: Option<std::path::PathBuf>,
@@ -907,25 +1250,16 @@ fn export_with_consent(
     }
     let single_num = s.export_page_id.and_then(|id| s.pages.iter().position(|p| p.id == id).map(|i| i + 1));
     let targets = export_targets(s);
-    if targets.is_empty() || targets.iter().any(|p| p.pending || p.rendered.is_none()) {
+    if targets.is_empty() || targets.iter().any(|p| !p.exportable(s)) {
         s.export_page_id = None;
         s.status = "A page is still updating. Export when the preview is ready.".into();
         return;
     }
-    let pages: Vec<jobs::ExportPage> = targets
-        .into_iter()
-        .map(|p| jobs::ExportPage {
-            image: p.image().unwrap(),
-            crop: p.crop,
-            tone: p.tone,
-            dpi_x: p.rendered_dpi().0,
-            dpi_y: p.rendered_dpi().1,
-            blended_sheet_mm: crate::page_state::blended_sheet_mm_for(p),
-            sheet: crate::page_state::pdf_sheet_for(p),
-            redactions: p.redactions.clone(),
-            source_path: p.original_file.clone(),
-        })
-        .collect();
+    let Some(pages): Option<Vec<jobs::ExportPage>> = targets.into_iter().map(|p| build_export_page(s, p)).collect() else {
+        s.export_page_id = None;
+        s.status = "A page's source pixels are unavailable for export.".into();
+        return;
+    };
     let count = pages.len();
     s.export_page_id = None;
     s.busy = Busy::Saving;
@@ -940,7 +1274,8 @@ fn export_with_consent(
             _ => None,
         })).collect();
     let policy = jobs::ExportPolicy { protected, confirmed };
-    s.workers.export = Some(jobs::export(pages, path, opts, std::mem::take(&mut s.export_keep), policy));
+    s.cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    s.workers.export = Some(jobs::export(pages, path, opts, std::mem::take(&mut s.export_keep), policy, s.cancel.clone()));
 }
 
 /// Open: images become pages (files are never changed).
@@ -988,13 +1323,18 @@ pub fn is_pdf(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
 }
 
-/// Opens several files in order (Open, or files dropped on the window).
+/// Opens several files in exact drop order off the UI thread (images and PDFs mixed).
 pub fn open_files(s: &mut State, paths: &[std::path::PathBuf]) {
-    for p in paths {
-        if let Err(e) = open_file(s, p, None, false) {
-            s.status = e;
-        }
+    if paths.is_empty() {
+        return;
     }
+    let n = paths.len();
+    s.status = if n == 1 {
+        format!("Opening {}…", paths[0].file_name().unwrap_or_default().to_string_lossy())
+    } else {
+        format!("Opening {n} files…")
+    };
+    jobs::open_files_ordered(paths.to_vec());
 }
 
 /// Adds an opened image (a file, or a rendered PDF page) with its trustworthy [`SourceFacts`].
@@ -1013,6 +1353,15 @@ pub fn add_opened_with_meta(s: &mut State, original: Image16, meta: shinscan_ima
     };
     let mut page = new_page_with_meta(s, original, req, meta, name);
     page.original_file = Some(path.to_path_buf());
+    if !is_pdf(path) {
+        if let Some(rec) = s.captures.get_mut(page.capture_id) {
+            let bytes = std::fs::metadata(path).map_or(0, |m| m.len());
+            rec.backing = crate::capture::BackingState::OpenedFile {
+                path: path.to_path_buf(),
+                bytes,
+            };
+        }
+    }
     let id = page.id;
     s.pages.push(page);
     if now {

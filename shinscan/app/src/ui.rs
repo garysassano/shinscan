@@ -135,7 +135,7 @@ pub fn keys(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
         (Key::Escape, _) if s.compare != CompareMode::Off => set_compare(s, CompareMode::Off),
         (Key::Text(t), false) if matches!(s.tool, CanvasTool::Brush(_)) && t.as_str() == "[" => crate::brush::resize(s, 0.8),
         (Key::Text(t), false) if matches!(s.tool, CanvasTool::Brush(_)) && t.as_str() == "]" => crate::brush::resize(s, 1.25),
-        (Key::Escape, _) if matches!(s.busy, Busy::Scanning { .. }) => s.cancel.store(true, Ordering::Relaxed),
+        (Key::Escape, _) if matches!(s.busy, Busy::Scanning { .. } | Busy::Saving) => s.cancel.store(true, Ordering::Relaxed),
         (Key::Escape, _) if s.busy == Busy::WaitingForPaper => crate::stop_waiting(s),
         _ => return false,
     }
@@ -1501,6 +1501,40 @@ fn originals_settings_block(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(label(k, "Originals folder"))
         .child(row().w_full().gap(8.0).items_end().child(col().grow(1.0).min_w(0.0).child(settings::control(p, LENS, options::ORIGINALS_FOLDER, false, k, layer))).child(browse_orig))
         .child(row().w_full().center_y().gap(6.0).child(col().grow(1.0).min_w(0.0).child(hint(k, status))).child(reveal_btn));
+    if failed > 0 {
+        blk = blk.child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    Button::new(format!("Retry failed ({failed})"))
+                        .control_size(rune_kit::ControlSize::Small)
+                        .variant(ButtonVariant::Contrast)
+                        .help("Retry writing failed original files to the current Originals folder")
+                        .on_press(|s: &mut State| {
+                            crate::retry_failed_originals(s, None);
+                        })
+                        .build(k)
+                        .key("retry-originals"),
+                )
+                .child(
+                    Button::new("Save elsewhere…")
+                        .control_size(rune_kit::ControlSize::Small)
+                        .variant(ButtonVariant::Neutral)
+                        .help("Choose another folder to save the failed original files")
+                        .on_press(|_s: &mut State, tx: &mut Tx| {
+                            let o = rune::FileDialogOptions { title: "Save failed originals in…".into(), ..Default::default() };
+                            tx.open_folder(o, |s: &mut State, r, _: &mut Tx| match r {
+                                Ok(Some(dir)) => crate::retry_failed_originals(s, Some(dir)),
+                                Ok(None) => {}
+                                Err(e) => s.status = format!("Couldn't open the folder picker: {e}"),
+                            });
+                        })
+                        .build(k)
+                        .key("save-originals-elsewhere"),
+                ),
+        );
+    }
     if !s.skipped_blanks.is_empty() {
         blk = blk.child(
             Button::new(format!("Restore skipped blank page ({})", s.skipped_blanks.len()))

@@ -12,24 +12,36 @@ pub use profile::{ItemProfile, deepen_receipt, fit_profile, fit_scan};
 mod marks;
 mod io;
 pub mod meta;
+pub mod native;
 pub mod orient;
 pub mod page;
 pub mod resample;
 pub mod sampler;
 
 pub use sampler::auto as auto_levels;
-pub use develop::{develop_pre_levels, develop_px, develop_rgb16, histogram};
+pub use develop::{
+    DevelopedCropAnalysis, analyze_developed_crop_8bit, develop_crop_rows_rgb16, develop_pre_levels,
+    develop_px, develop_rgb16, histogram, is_developed_crop_gray8, is_developed_crop_gray16,
+    sample_developed_crop_u8_rows,
+};
 pub use io::{
-    JPEG_QUALITY, MasterFormat, PdfColorSpace, PdfPage, PdfSheet, PdfStreamWriter, crc32_file,
-    inspect_master_rgba16, verify_master, save_jpeg, save_jpeg_mode, save_original_rgba16, save_pdf,
-    save_pdf_pages, save_pdf_pages_with_info, save_png1_bw_dpi, save_png16_axes_dpi,
-    save_png16_dpi, save_png8, save_png8_axes_dpi, save_png8_dpi, save_tiff16,
-    save_tiff16_axes_dpi, save_tiff16_dpi, save_tiff8_from_rgb16, save_tiff8_gray_dpi, save_tiff8_rgb_dpi, write_atomic,
+    JPEG_QUALITY, MasterFormat, PdfColorSpace, PdfPage, PdfSheet, PdfStreamWriter, crc32_bytes,
+    crc32_file, inspect_master_native, inspect_master_rgba16, load_master_native, save_jpeg,
+    save_jpeg_mode, save_original_native, save_original_rgba16, save_pdf, save_pdf_pages,
+    save_pdf_pages_with_info, save_png1_bw_dpi, save_png8, save_png8_axes_dpi, save_png8_dpi,
+    save_png8_streamed, save_png8_streamed_with_sample, save_png16_axes_dpi, save_png16_dpi,
+    save_png16_streamed, save_tiff16, save_tiff16_axes_dpi, save_tiff16_dpi,
+    save_tiff8_from_rgb16, save_tiff8_gray_dpi, save_tiff8_rgb_dpi, save_tiff_streamed,
+    verify_master, verify_master_native, write_atomic, zlib_compress_fast, zlib_decompress,
 };
 pub use meta::{DEFAULT_ASSUMED_DPI, DepthProvenance, DpiProvenance, SourceColorModel, SourceFacts};
+pub use native::{
+    NativeImage, NativePixelLayout, checked_byte_len, checked_pixel_count, checked_rgba16_bytes,
+};
 pub use resample::{
     ExportDpi, ExportEncoding, ExportFormat, ExportOptions, ResampleMethod,
-    reapply_redactions_rgb16, resample_rgb16, rgb16_to_gray_in_place, threshold_to_bw1_packed,
+    reapply_redactions_rgb16, resample_rgb16, rgb16_to_gray_in_place, stream_export_rgb16_bands,
+    stream_export_rgb16_bands_exact_px, threshold_to_bw1_packed,
 };
 pub use document::{Cleanup, Ink, ItemEdges, Placement, Strength, center_content, clean_borders, clean_document, clean_document_at, clean_document_with, remove_specks_at, remove_staple_marks, place_on_paper_fed, place_on_paper_axes, place_on_sheet_axes, place_on_sheet_aligned, content_bounds, find_item, place_on_paper, ink, keep_printing, remove_specks, remove_stains};
 pub use curve::{CURVE_MAX, Curve};

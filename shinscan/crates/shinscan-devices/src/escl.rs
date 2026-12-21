@@ -369,6 +369,10 @@ impl Escl {
     }
 }
 
+/// Hard upper bound on one encoded eSCL HTTP page response (256 MiB) so malformed or
+/// runaway responses cannot exhaust host RAM before decode.
+const MAX_ESCL_RESPONSE_BYTES: u64 = 256 * 1024 * 1024;
+
 impl Scanner for Escl {
     fn capabilities(&mut self) -> Result<Capabilities, Error> {
         Ok(Capabilities { sources: self.caps()?.sources.iter().map(|s| s.caps.clone()).collect() })
@@ -384,6 +388,24 @@ impl Scanner for Escl {
     }
 
     fn scan_with_meta(&mut self, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Vec<(Image16, SourceFacts)>, Error> {
+        let mut pages = Vec::new();
+        let route = Route { transport: Transport::EsclNetwork, address: self.base.clone() };
+        self.scan_incremental(0, &route, req, cancel, progress, &mut |p| {
+            pages.push((p.image, p.meta));
+            Ok(())
+        })?;
+        Ok(pages)
+    }
+
+    fn scan_incremental(
+        &mut self,
+        job_id: u64,
+        route: &Route,
+        req: &ScanRequest,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(Progress),
+        on_page: &mut dyn FnMut(crate::DeliveredPage) -> Result<(), Error>,
+    ) -> Result<usize, Error> {
         let src = self.caps()?.sources.iter().find(|s| s.caps.source == req.source).cloned().ok_or_else(|| Error::new(ErrorKind::Rejected, format!("no {} on this device", req.source.label())))?;
         let (settings, negotiated_format) = scan_settings_with_format(req, &src)?;
         let http = agent(Duration::from_secs(120));
@@ -391,7 +413,8 @@ impl Scanner for Escl {
         let location = resp.header("Location").ok_or_else(|| Error::new(ErrorKind::Protocol, "scan job created without a Location"))?.to_owned();
         let job = self.job_url(&location);
         progress(Progress::Started);
-        let mut pages = Vec::new();
+        let mut delivered = 0usize;
+        let req_bits = if req.color_mode == ColorMode::BlackWhite { 1 } else { req.bit_depth };
         loop {
             if cancel.load(Ordering::Relaxed) {
                 let _ = http.delete(&job).call();
@@ -399,22 +422,45 @@ impl Scanner for Escl {
             }
             match http.get(&format!("{job}/NextDocument")).call() {
                 Ok(r) => {
+                    if let Some(cl) = r.header("Content-Length").and_then(|v| v.parse::<u64>().ok()) {
+                        if cl > MAX_ESCL_RESPONSE_BYTES {
+                            let _ = http.delete(&job).call();
+                            return Err(Error::new(ErrorKind::Protocol, format!("eSCL page exceeds {} MiB limit ({cl} bytes)", MAX_ESCL_RESPONSE_BYTES >> 20)));
+                        }
+                    }
                     let mut bytes = Vec::new();
-                    r.into_reader().read_to_end(&mut bytes).map_err(|e| Error::new(ErrorKind::Unreachable, format!("page download: {e}")))?;
+                    let mut limited = r.into_reader().take(MAX_ESCL_RESPONSE_BYTES + 1);
+                    limited.read_to_end(&mut bytes).map_err(|e| Error::new(ErrorKind::Unreachable, format!("page download: {e}")))?;
+                    if bytes.len() as u64 > MAX_ESCL_RESPONSE_BYTES {
+                        let _ = http.delete(&job).call();
+                        return Err(Error::new(ErrorKind::Protocol, format!("eSCL page exceeded {} MiB response cap", MAX_ESCL_RESPONSE_BYTES >> 20)));
+                    }
                     let (img, mut meta) = decode_with_meta(&bytes)?;
+                    drop(bytes); // Release encoded HTTP response before handing off or requesting next page.
                     if negotiated_format == "image/jpeg" {
                         meta.lossy_transport = true;
                     }
-                    let req_bits = if req.color_mode == ColorMode::BlackWhite { 1 } else { req.bit_depth };
-                    meta.reconcile_request(req.resolution, req_bits, Transport::EsclNetwork.label());
-                    pages.push((img, meta));
-                    progress(Progress::Page(pages.len()));
+                    meta.reconcile_request(req.resolution, req_bits, route.transport.label());
+                    let sequence = delivered + 1;
+                    progress(Progress::Page(sequence));
+                    if let Err(e) = on_page(crate::DeliveredPage {
+                        job_id,
+                        sequence,
+                        side: crate::PageSide::for_request(req.source, sequence),
+                        route: route.clone(),
+                        image: img,
+                        meta,
+                    }) {
+                        let _ = http.delete(&job).call();
+                        return Err(e);
+                    }
+                    delivered += 1;
                     if req.source == Source::Flatbed {
                         break;
                     }
                 }
                 // No more pages.
-                Err(ureq::Error::Status(404, _)) if !pages.is_empty() => break,
+                Err(ureq::Error::Status(404, _)) if delivered > 0 => break,
                 Err(ureq::Error::Status(404, _)) if matches!(req.source, Source::Adf | Source::AdfDuplex) => {
                     return Err(Error::new(ErrorKind::NoDocument, "the feeder is empty"));
                 }
@@ -423,7 +469,7 @@ impl Scanner for Escl {
                 Err(e) => return Err(http_err(e, "page")),
             }
         }
-        Ok(pages)
+        Ok(delivered)
     }
 }
 

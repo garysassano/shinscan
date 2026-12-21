@@ -19,7 +19,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 pub use decode::{decode, decode_with_meta};
-pub use registry::{FAILURE_KEPT_SECS, Registry, RouteFailure, ScanOutcome};
+pub use registry::{FAILURE_KEPT_SECS, Registry, RouteFailure, ScanCompletion, ScanOutcome};
 pub use shinscan_image::{DepthProvenance, DpiProvenance, Image16, SourceColorModel, SourceFacts};
 
 /// How a route reaches a device. Declared in the default ranking order (§5): earlier is
@@ -393,6 +393,44 @@ pub trait Backend: Send + Sync {
     fn open(&self, route: &Route) -> Result<Box<dyn Scanner>, Error>;
 }
 
+/// Which side of a sheet a delivered page came from, when the route knows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PageSide {
+    #[default]
+    Unknown,
+    Front,
+    Back,
+}
+
+impl PageSide {
+    /// Infers front/back for 1-based sequence numbers on duplex feeder jobs.
+    pub fn for_request(source: Source, sequence: usize) -> Self {
+        match source {
+            Source::AdfDuplex => {
+                if sequence % 2 == 1 {
+                    Self::Front
+                } else {
+                    Self::Back
+                }
+            }
+            Source::Flatbed | Source::Adf | Source::Film => Self::Front,
+        }
+    }
+}
+
+/// One completed page handed off incrementally by a device route.
+pub struct DeliveredPage {
+    /// Stable scan job ID shared by all pages from one acquisition.
+    pub job_id: u64,
+    /// 1-based delivery sequence within the job.
+    pub sequence: usize,
+    pub side: PageSide,
+    /// Actual route that produced this page.
+    pub route: Route,
+    pub image: Image16,
+    pub meta: SourceFacts,
+}
+
 /// An open connection to a device.
 pub trait Scanner: Send {
     fn capabilities(&mut self) -> Result<Capabilities, Error>;
@@ -411,6 +449,37 @@ pub trait Scanner: Send {
             .into_iter()
             .map(|img| (img, SourceFacts::from_request(req.resolution, bits, color, "")))
             .collect())
+    }
+    /// Delivers completed pages one at a time via `on_page`, allowing callers to apply
+    /// backpressure, compact storage, and start verified writes before the next sheet feeds.
+    /// Returns the number of pages accepted by `on_page`.
+    fn scan_incremental(
+        &mut self,
+        job_id: u64,
+        route: &Route,
+        req: &ScanRequest,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(Progress),
+        on_page: &mut dyn FnMut(DeliveredPage) -> Result<(), Error>,
+    ) -> Result<usize, Error> {
+        let items = self.scan_with_meta(req, cancel, progress)?;
+        let mut delivered = 0usize;
+        for (idx, (image, meta)) in items.into_iter().enumerate() {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(Error::new(ErrorKind::Cancelled, "cancelled"));
+            }
+            let sequence = idx + 1;
+            on_page(DeliveredPage {
+                job_id,
+                sequence,
+                side: PageSide::for_request(req.source, sequence),
+                route: route.clone(),
+                image,
+                meta,
+            })?;
+            delivered += 1;
+        }
+        Ok(delivered)
     }
     /// Whether the feeder holds paper, from its sensor; `None` when the device can't tell.
     fn feeder_loaded(&mut self) -> Option<bool> {

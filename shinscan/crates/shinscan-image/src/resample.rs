@@ -510,6 +510,303 @@ fn resample_bands(
     out
 }
 
+/// Like [`stream_export_rgb16_bands`], taking an exact pixel crop rectangle `crop_px`
+/// (`[x0, y0, x1, y1]` in `img` pixels) without fractional rounding — used for exact-white outer
+/// margin omission in sparse Blend PDFs at 1:1 resolution.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_export_rgb16_bands_exact_px(
+    img: &crate::Image16,
+    crop_px: [u32; 4],
+    tone: &crate::Tone,
+    redactions: &[CropRect],
+    force_gray: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+    mut sink: impl FnMut(usize, usize, &[u16]) -> Result<(), String>,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    let [cx0, cy0, cx1, cy1] = crop_px;
+    let dw = (cx1 - cx0) as usize;
+    let dh = (cy1 - cy0) as usize;
+    if dw == 0 || dh == 0 {
+        return Ok(());
+    }
+    let budget_rows = (8 << 20) / (dw * 3 * size_of::<f32>()).max(1);
+    let band = budget_rows.clamp(1, 128);
+    let (fw, fh) = (img.width as f32, img.height as f32);
+    let mut out_redacts = Vec::new();
+    for &[rl, rt, rr, rb] in redactions {
+        let bx0 = (rl * fw).floor().max(cx0 as f32) as usize;
+        let by0 = (rt * fh).floor().max(cy0 as f32) as usize;
+        let bx1 = (rr * fw).ceil().min(cx1 as f32) as usize;
+        let by1 = (rb * fh).ceil().min(cy1 as f32) as usize;
+        if bx1 > bx0 && by1 > by0 {
+            out_redacts.push([bx0 - cx0 as usize, by0 - cy0 as usize, bx1 - cx0 as usize, by1 - cy0 as usize]);
+        }
+    }
+    let mut dev_band = Vec::new();
+    let mut y0 = 0usize;
+    while y0 < dh {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Export cancelled.".into());
+        }
+        let y1 = (y0 + band).min(dh);
+        crate::develop_crop_rows_rgb16(img, crop_px, y0, y1, tone, &mut dev_band);
+        apply_redaction_rects_band(&mut dev_band, dw, y0, y1, &out_redacts);
+        if force_gray {
+            rgb16_to_gray_in_place(&mut dev_band);
+        }
+        sink(y0, y1, &dev_band)?;
+        y0 = y1;
+    }
+    Ok(())
+}
+
+/// Streams cropped, tone-developed, optionally resampled, outward-redacted RGB16 bands
+/// (`y0..y1`, `dst_w * (y1 - y0) * 3` samples) directly into `sink` without materializing
+/// full-page cropped, developed, or resampled buffers.
+///
+/// Output samples are bit-for-bit identical to `crop_fraction -> develop_rgb16 -> resample_rgb16
+/// -> reapply_redactions_rgb16 -> rgb16_to_gray_in_place`.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_export_rgb16_bands(
+    img: &crate::Image16,
+    crop: Option<CropRect>,
+    tone: &crate::Tone,
+    dst_w: u32,
+    dst_h: u32,
+    method: ResampleMethod,
+    redactions: &[CropRect],
+    force_gray: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+    mut sink: impl FnMut(usize, usize, &[u16]) -> Result<(), String>,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    let crop_px = crop.map_or([0, 0, img.width, img.height], |c| crate::crop_pixels(c, img.width, img.height));
+    let sw = (crop_px[2] - crop_px[0]) as usize;
+    let sh = (crop_px[3] - crop_px[1]) as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return Ok(());
+    }
+
+    // Target ~8 MiB scratch window per band.
+    let budget_rows = (8 << 20) / (dw * 3 * size_of::<f32>()).max(1);
+    let band = (budget_rows * dh / sh.max(1)).clamp(1, 128);
+
+    // Precompute output-space outward-rounded redaction pixel rects once.
+    let out_redacts = compute_redaction_rects(dst_w, dst_h, crop, redactions);
+
+    if (sw, sh) == (dw, dh) {
+        let mut dev_band = Vec::new();
+        let mut y0 = 0usize;
+        while y0 < dh {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Export cancelled.".into());
+            }
+            let y1 = (y0 + band).min(dh);
+            crate::develop_crop_rows_rgb16(img, crop_px, y0, y1, tone, &mut dev_band);
+            apply_redaction_rects_band(&mut dev_band, dw, y0, y1, &out_redacts);
+            if force_gray {
+                rgb16_to_gray_in_place(&mut dev_band);
+            }
+            sink(y0, y1, &dev_band)?;
+            y0 = y1;
+        }
+        return Ok(());
+    }
+
+    let anti_ring = method == ResampleMethod::Lanczos3AntiRing;
+    let h_taps = build_taps(sw, dw, method);
+    let v_taps = build_taps(sh, dh, method);
+
+    // Rolling horizontal-resampled row window: source rows [win_first..win_end) stored as f32 RGB.
+    let mut win_first = 0usize;
+    let mut win_end = 0usize;
+    let mut h_window: Vec<f32> = Vec::new();
+    let mut dev_scratch: Vec<u16> = Vec::new();
+    let mut out_band: Vec<u16> = Vec::new();
+
+    let mut y0 = 0usize;
+    while y0 < dh {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Export cancelled.".into());
+        }
+        let y1 = (y0 + band).min(dh);
+        let first = v_taps.starts[y0];
+        let end = v_taps.starts[y1 - 1] + v_taps.counts[y1 - 1];
+
+        // Shift overlapping rows already horizontally resampled from the previous band.
+        let overlap_start = first.max(win_first);
+        let overlap_end = end.min(win_end);
+        let new_len = (end - first) * dw * 3;
+        if overlap_start < overlap_end && overlap_start == first {
+            let keep_rows = overlap_end - overlap_start;
+            let src_off = (overlap_start - win_first) * dw * 3;
+            h_window.copy_within(src_off..src_off + keep_rows * dw * 3, 0);
+            h_window.resize(new_len, 0.0);
+            let need_start = overlap_end;
+            if need_start < end {
+                crate::develop_crop_rows_rgb16(img, crop_px, need_start, end, tone, &mut dev_scratch);
+                let dst_slice = &mut h_window[keep_rows * dw * 3..];
+                horizontal_resample_rows(&dev_scratch, sw, dw, &h_taps, anti_ring, dst_slice);
+            }
+        } else {
+            h_window.resize(new_len, 0.0);
+            crate::develop_crop_rows_rgb16(img, crop_px, first, end, tone, &mut dev_scratch);
+            horizontal_resample_rows(&dev_scratch, sw, dw, &h_taps, anti_ring, &mut h_window);
+        }
+        win_first = first;
+        win_end = end;
+
+        out_band.resize((y1 - y0) * dw * 3, 0);
+        out_band.par_chunks_mut(dw * 3).enumerate().for_each(|(dy, out_row)| {
+            let y = y0 + dy;
+            let s0 = v_taps.starts[y] - first;
+            let cnt = v_taps.counts[y];
+            let ws = &v_taps.weights[v_taps.offsets[y]..v_taps.offsets[y] + cnt];
+            let c0 = v_taps.clamp_starts[y] - first;
+            let c1 = c0 + v_taps.clamp_counts[y];
+            for x in 0..dw {
+                let mut acc = [0.0f32; 3];
+                for (k, &w) in ws.iter().enumerate() {
+                    let p = &h_window[((s0 + k) * dw + x) * 3..][..3];
+                    acc[0] += p[0] * w;
+                    acc[1] += p[1] * w;
+                    acc[2] += p[2] * w;
+                }
+                if anti_ring {
+                    let mut lo = [f32::MAX; 3];
+                    let mut hi = [f32::MIN; 3];
+                    for s in c0..c1 {
+                        let p = &h_window[(s * dw + x) * 3..][..3];
+                        for ch in 0..3 {
+                            let v = p[ch];
+                            if v < lo[ch] { lo[ch] = v; }
+                            if v > hi[ch] { hi[ch] = v; }
+                        }
+                    }
+                    for ch in 0..3 {
+                        acc[ch] = acc[ch].clamp(lo[ch], hi[ch]);
+                    }
+                }
+                out_row[x * 3] = acc[0].round().clamp(0.0, 65535.0) as u16;
+                out_row[x * 3 + 1] = acc[1].round().clamp(0.0, 65535.0) as u16;
+                out_row[x * 3 + 2] = acc[2].round().clamp(0.0, 65535.0) as u16;
+            }
+        });
+
+        apply_redaction_rects_band(&mut out_band, dw, y0, y1, &out_redacts);
+        if force_gray {
+            rgb16_to_gray_in_place(&mut out_band);
+        }
+        sink(y0, y1, &out_band)?;
+        y0 = y1;
+    }
+    Ok(())
+}
+
+fn horizontal_resample_rows(
+    src_rgb16: &[u16],
+    sw: usize,
+    dw: usize,
+    h_taps: &TapTable,
+    anti_ring: bool,
+    dst_f32: &mut [f32],
+) {
+    dst_f32.par_chunks_mut(dw * 3).enumerate().for_each(|(ry, out_row)| {
+        let src_row = &src_rgb16[ry * sw * 3..(ry + 1) * sw * 3];
+        for x in 0..dw {
+            let s0 = h_taps.starts[x];
+            let cnt = h_taps.counts[x];
+            let ws = &h_taps.weights[h_taps.offsets[x]..h_taps.offsets[x] + cnt];
+            let mut acc = [0.0f32; 3];
+            for (k, &w) in ws.iter().enumerate() {
+                let p = &src_row[(s0 + k) * 3..][..3];
+                acc[0] += p[0] as f32 * w;
+                acc[1] += p[1] as f32 * w;
+                acc[2] += p[2] as f32 * w;
+            }
+            if anti_ring {
+                let c0 = h_taps.clamp_starts[x];
+                let c1 = c0 + h_taps.clamp_counts[x];
+                let mut lo = [f32::MAX; 3];
+                let mut hi = [f32::MIN; 3];
+                for s in c0..c1 {
+                    let p = &src_row[s * 3..][..3];
+                    for ch in 0..3 {
+                        let v = p[ch] as f32;
+                        if v < lo[ch] { lo[ch] = v; }
+                        if v > hi[ch] { hi[ch] = v; }
+                    }
+                }
+                for ch in 0..3 {
+                    acc[ch] = acc[ch].clamp(lo[ch], hi[ch]);
+                }
+            }
+            out_row[x * 3] = acc[0].clamp(0.0, 65535.0);
+            out_row[x * 3 + 1] = acc[1].clamp(0.0, 65535.0);
+            out_row[x * 3 + 2] = acc[2].clamp(0.0, 65535.0);
+        }
+    });
+}
+
+fn compute_redaction_rects(
+    dst_w: u32,
+    dst_h: u32,
+    crop: Option<CropRect>,
+    redactions: &[CropRect],
+) -> Vec<[usize; 4]> {
+    if redactions.is_empty() || dst_w == 0 || dst_h == 0 {
+        return Vec::new();
+    }
+    let [cl, ct, cr, cb] = crop.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+    let cw = (cr - cl).max(1e-6);
+    let ch = (cb - ct).max(1e-6);
+    let w = dst_w as usize;
+    let h = dst_h as usize;
+    let mut rects = Vec::new();
+    for &[rl, rt, rr, rb] in redactions {
+        let il = rl.max(cl);
+        let it = rt.max(ct);
+        let ir = rr.min(cr);
+        let ib = rb.min(cb);
+        if ir <= il || ib <= it {
+            continue;
+        }
+        let u0 = ((il - cl) / cw).clamp(0.0, 1.0);
+        let v0 = ((it - ct) / ch).clamp(0.0, 1.0);
+        let u1 = ((ir - cl) / cw).clamp(0.0, 1.0);
+        let v1 = ((ib - ct) / ch).clamp(0.0, 1.0);
+        let x0 = (u0 * dst_w as f32).floor().max(0.0) as usize;
+        let y0 = (v0 * dst_h as f32).floor().max(0.0) as usize;
+        let x1 = ((u1 * dst_w as f32).ceil() as usize).min(w);
+        let y1 = ((v1 * dst_h as f32).ceil() as usize).min(h);
+        if x1 > x0 && y1 > y0 {
+            rects.push([x0, y0, x1, y1]);
+        }
+    }
+    rects
+}
+
+fn apply_redaction_rects_band(
+    band_rgb16: &mut [u16],
+    dst_w: usize,
+    y0: usize,
+    y1: usize,
+    rects: &[[usize; 4]],
+) {
+    for &[x0, ry0, x1, ry1] in rects {
+        let by0 = ry0.max(y0);
+        let by1 = ry1.min(y1);
+        for y in by0..by1 {
+            let start = ((y - y0) * dst_w + x0) * 3;
+            let end = ((y - y0) * dst_w + x1) * 3;
+            band_rgb16[start..end].fill(0);
+        }
+    }
+}
+
 /// Re-applies cropped, scaled redaction boxes onto the final developed/resampled RGB16 raster
 /// with **outward rounding** (`floor` for top/left, `ceil` for bottom/right) so resampling taps
 /// or tone curves can never lighten a redaction edge or leak pixels from underneath.
@@ -767,5 +1064,76 @@ mod tests {
         assert!(ExportFormat::Jpeg.check_encoding(ExportEncoding::Gray8).is_ok());
         assert!(ExportFormat::Jpeg.check_encoding(ExportEncoding::Bw1).is_err());
         assert!(ExportFormat::Jpeg.check_encoding(ExportEncoding::Rgb16).is_err());
+    }
+
+    #[test]
+    fn streaming_export_pipeline_matches_full_materialized_reference_bit_for_bit() {
+        use std::sync::atomic::AtomicBool;
+        let (w, h) = (173u32, 239u32);
+        let mut data = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                data.push(((x * 389 + y * 97) % 65536) as u16);
+                data.push(((x * 131 + y * 521) % 65536) as u16);
+                data.push(((x * 733 ^ y * 211) % 65536) as u16);
+                data.push(u16::MAX);
+            }
+        }
+        let img = crate::Image16 { width: w, height: h, data, srgb: true };
+        let tone = crate::Tone { exposure: 0.25, black: 0.02, white: 0.96, gamma: 1.1, ..Default::default() };
+        let crop = Some([0.07, 0.11, 0.91, 0.89]);
+        let redactions = vec![[0.2, 0.25, 0.55, 0.6]];
+
+        for force_gray in [false, true] {
+            for (dw, dh) in [(91u32, 123u32), (145u32, 187u32)] {
+                let cropped = crate::crop_fraction(&img, crop.unwrap());
+                let developed = crate::develop_rgb16(&cropped, &tone);
+                let mut ref_out = if (dw, dh) != (cropped.width, cropped.height) {
+                    resample_rgb16(cropped.width, cropped.height, &developed, dw, dh, ResampleMethod::Lanczos3AntiRing)
+                } else {
+                    developed
+                };
+                reapply_redactions_rgb16(&mut ref_out, dw, dh, crop, &redactions);
+                if force_gray {
+                    rgb16_to_gray_in_place(&mut ref_out);
+                }
+
+                let mut streamed = Vec::new();
+                stream_export_rgb16_bands(
+                    &img,
+                    crop,
+                    &tone,
+                    dw,
+                    dh,
+                    ResampleMethod::Lanczos3AntiRing,
+                    &redactions,
+                    force_gray,
+                    &AtomicBool::new(false),
+                    |_y0, _y1, band| {
+                        streamed.extend_from_slice(band);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert_eq!(streamed, ref_out, "streaming export diverged for {dw}×{dh} gray={force_gray}");
+            }
+        }
+
+        // Mid-page cancellation stops immediately with an error.
+        let cancel = AtomicBool::new(true);
+        let err = stream_export_rgb16_bands(
+            &img,
+            crop,
+            &tone,
+            91,
+            123,
+            ResampleMethod::Lanczos3AntiRing,
+            &redactions,
+            false,
+            &cancel,
+            |_y0, _y1, _band| Ok(()),
+        )
+        .unwrap_err();
+        assert!(err.contains("cancelled"));
     }
 }

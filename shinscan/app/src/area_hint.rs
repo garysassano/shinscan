@@ -24,11 +24,14 @@ fn wanted(s: &State) -> Option<&doc::Page> {
 /// Works the suggestion out once per preview (called when the image refreshes).
 pub(crate) fn prepare(s: &mut State) {
     let Some(p) = wanted(s) else { return };
-    if s.area_hint.is_some_and(|(id, _)| id == p.id) {
+    let (id, cap_id, dpi, overview) = (p.id, p.capture_id, p.dpi(), p.overview.clone());
+    if s.area_hint.is_some_and(|(hid, _)| hid == id) {
         return;
     }
-    let hint = shinscan_image::suggest_area(&p.original, p.dpi());
-    s.area_hint = Some((p.id, hint));
+    let expanded = s.captures.get(cap_id).and_then(|r| r.expand_rgba16().ok().flatten());
+    let img = expanded.unwrap_or(overview);
+    let hint = shinscan_image::suggest_area(&img, dpi);
+    s.area_hint = Some((id, hint));
 }
 
 /// The glass size in mm of the preview, and the suggestion.
@@ -39,7 +42,7 @@ fn current(s: &State) -> Option<(&doc::Page, [f32; 4])> {
 }
 
 fn mm(p: &doc::Page, r: [f32; 4]) -> [f32; 4] {
-    let (gw, gh) = (p.original.width as f32 / p.dpi() * 25.4, p.original.height as f32 / p.dpi() * 25.4);
+    let (gw, gh) = (p.original_size.0 as f32 / p.dpi() * 25.4, p.original_size.1 as f32 / p.dpi() * 25.4);
     [r[0] * gw, r[1] * gh, (r[2] - r[0]) * gw, (r[3] - r[1]) * gh]
 }
 

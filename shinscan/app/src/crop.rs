@@ -112,7 +112,7 @@ pub fn finish(s: &mut State, keep: bool) {
     if keep && on_area(s) {
         let whole = e.rect.iter().zip(WHOLE).all(|(a, b)| (a - b).abs() < 1e-4);
         if let Some(p) = doc::shown(s) {
-            let (gw, gh) = (p.original.width as f32 / p.dpi() * 25.4, p.original.height as f32 / p.dpi() * 25.4);
+            let (gw, gh) = (p.original_size.0 as f32 / p.dpi() * 25.4, p.original_size.1 as f32 / p.dpi() * 25.4);
             let r = e.rect;
             let area = ScanArea { frac: r, mm: [r[0] * gw, r[1] * gh, (r[2] - r[0]) * gw, (r[3] - r[1]) * gh], source: p.req.source };
             s.scan_area = (!whole).then_some(area);

@@ -26,15 +26,24 @@ pub(crate) fn available(p: &doc::Page) -> bool {
 }
 
 pub(crate) fn find(s: &mut State) {
-    let Some(p) = doc::shown(s).filter(|p| !doc::on_preview(s) && available(p)) else {
+    let Some((id, cap_id, dpi, kind, orig_size)) = doc::shown(s)
+        .filter(|p| !doc::on_preview(s) && available(p))
+        .map(|p| (p.id, p.capture_id, p.dpi(), p.kind, p.original_size))
+    else {
         return;
     };
-    let items = shinscan_image::find_items(&p.original, p.dpi())
+    let Ok(res) = doc::ensure_resident_sync(s, cap_id) else {
+        return;
+    };
+    let Ok(orig) = res.native.to_rgba16() else {
+        return;
+    };
+    let items = shinscan_image::find_items(&orig, dpi)
         .into_iter()
-        .filter(|it| it.size[0] * it.size[1] < p.original.width as f32 * p.original.height as f32 * 0.9)
-        .map(|region| Candidate { region, kind: p.kind })
+        .filter(|it| it.size[0] * it.size[1] < orig_size.0 as f32 * orig_size.1 as f32 * 0.9)
+        .map(|region| Candidate { region, kind })
         .collect();
-    s.multi_items = Some((p.id, items));
+    s.multi_items = Some((id, items));
     doc::refresh_image(s, true);
 }
 
@@ -53,11 +62,12 @@ pub(crate) fn split(s: &mut State) {
     }
     let paper = p.opts.and_then(|o| o.paper).or_else(|| doc::binder_paper(s, p.id));
     let capture_id = p.capture_id;
-    let (req, original, source_meta, path, name) = (p.req.clone(), p.original.clone(), p.source_meta.clone(), p.original_file.clone(), p.name.clone());
+    let first_id = p.id;
+    let (req, path, name) = (p.req.clone(), p.original_file.clone(), p.name.clone());
     let mut pages = Vec::new();
-    for it in items {
-        let mut item = doc::new_page_shared_with_meta(s, original.clone(), req.clone(), source_meta.clone(), name.clone());
-        item.capture_id = capture_id;
+    for (idx, it) in items.into_iter().enumerate() {
+        // Keep the first ID for an original file save still in flight.
+        let mut item = doc::new_page_for_capture(s, capture_id, req.clone(), name.clone(), (idx == 0).then_some(first_id));
         item.region = Some(it.region);
         item.kind = it.kind;
         item.opts = paper.map(|_| shinscan_image::PageOptions { paper, ..Default::default() });
@@ -65,8 +75,6 @@ pub(crate) fn split(s: &mut State) {
         item.original_file = path.clone();
         pages.push(item);
     }
-    // Keep the first ID for an original file save still in flight.
-    pages[0].id = s.pages[i].id;
     let ids: Vec<_> = pages.iter().map(|p| p.id).collect();
     s.pages.splice(i..=i, pages);
     for id in ids {
@@ -80,7 +88,7 @@ pub(crate) fn overlay(s: &State, k: &Kit) -> Option<El> {
         return None;
     }
     let p = doc::shown(s)?;
-    let (w, h) = (p.original.width as f32, p.original.height as f32);
+    let (w, h) = (p.original_size.0 as f32, p.original_size.1 as f32);
     let items = s.multi_items.as_ref().filter(|(id, _)| *id == p.id).map(|(_, v)| v.clone())?;
     let corners: Vec<[[f32; 2]; 4]> = items
         .iter()

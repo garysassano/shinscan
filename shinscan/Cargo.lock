@@ -1798,6 +1798,7 @@ name = "shinscan-image"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "fax",
  "flate2",
  "jpeg-decoder",
  "jpeg-encoder",

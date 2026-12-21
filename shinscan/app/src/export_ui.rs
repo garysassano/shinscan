@@ -16,7 +16,7 @@ pub(crate) fn export_summary(targets: &[&doc::Page], opts: ExportOptions) -> Str
     }
     if targets.len() == 1 {
         let p = targets[0];
-        let (sw, sh) = p.output_pixels().unwrap_or_else(|| p.original.size());
+        let (sw, sh) = p.output_pixels().unwrap_or(p.original_size);
         let (sx, sy) = p.rendered_dpi();
         let blended = crate::page_state::blended_sheet_mm_for(p);
         let ((dw, dh), phys_mm, (ox, _oy)) = opts.dpi.target_geometry(sw, sh, sx, sy, blended);
@@ -52,7 +52,7 @@ pub(crate) fn export_summary(targets: &[&doc::Page], opts: ExportOptions) -> Str
     let mut reduced = 0usize;
     let mut unchanged = 0usize;
     for p in targets {
-        let (sw, sh) = p.output_pixels().unwrap_or_else(|| p.original.size());
+        let (sw, sh) = p.output_pixels().unwrap_or(p.original_size);
         let (sx, sy) = p.rendered_dpi();
         let blended = crate::page_state::blended_sheet_mm_for(p);
         let ((dw, dh), _, (ox, _)) = opts.dpi.target_geometry(sw, sh, sx, sy, blended);
@@ -310,6 +310,7 @@ mod tests {
         let mut s = crate::initial_state();
         let req600 = ScanRequest { source: Source::Flatbed, resolution: 600, color_mode: ColorMode::Color, bit_depth: 8, area_mm: None };
         let req150 = ScanRequest { source: Source::Flatbed, resolution: 150, color_mode: ColorMode::Color, bit_depth: 8, area_mm: None };
+        let p1_orig = std::sync::Arc::new(Image16 { width: 4961, height: 7016, data: vec![65535; 4], srgb: true });
         let mut p1 = doc::new_page_with_meta(
             &mut s,
             Image16 { width: 4961, height: 7016, data: vec![65535; 4], srgb: true },
@@ -317,10 +318,12 @@ mod tests {
             SourceFacts::confirmed(600.0, 8, SourceColorModel::Rgb, "eSCL"),
             "p1".into(),
         );
-        p1.rendered = Some(p1.original.clone());
+        p1.rendered = Some(p1_orig);
+        p1.rendered_size = Some((4961, 7016));
         p1.opts = Some(PageOptions { paper: Some((210.0, 297.0)), sheet_mode: SheetMode::Blend, ..Default::default() });
         p1.placement = Some(((210.0, 297.0), shinscan_image::Placement::Placed { item_mm: (210.0, 297.0) }));
 
+        let p2_orig = std::sync::Arc::new(Image16 { width: 1240, height: 1754, data: vec![65535; 4], srgb: true });
         let mut p2 = doc::new_page_with_meta(
             &mut s,
             Image16 { width: 1240, height: 1754, data: vec![65535; 4], srgb: true },
@@ -328,7 +331,8 @@ mod tests {
             SourceFacts::confirmed(150.0, 8, SourceColorModel::Rgb, "eSCL"),
             "p2".into(),
         );
-        p2.rendered = Some(p2.original.clone());
+        p2.rendered = Some(p2_orig);
+        p2.rendered_size = Some((1240, 1754));
 
         let opts = ExportOptions { format: ExportFormat::Pdf, dpi: ExportDpi::Max(300), encoding: ExportEncoding::MatchPage, ..Default::default() };
         let one = export_summary(&[&p1], opts);

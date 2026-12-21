@@ -14,8 +14,69 @@ pub fn decode(bytes: &[u8]) -> Result<Image16, Error> {
     decode_with_meta(bytes).map(|(img, _)| img)
 }
 
+/// Maximum decoded image dimensions & pixel count accepted from device or file inputs.
+const MAX_DECODE_DIM: u32 = 65_535;
+const MAX_DECODE_PIXELS: u64 = 250_000_000;
+
+fn check_decode_dims(w: u32, h: u32, what: &str) -> Result<usize, Error> {
+    let bad = |m: String| Error::new(ErrorKind::Protocol, format!("page image: {m}"));
+    if w == 0 || h == 0 || w > MAX_DECODE_DIM || h > MAX_DECODE_DIM {
+        return Err(bad(format!("unsupported {what} dimensions {w}×{h}")));
+    }
+    let pixels = (w as u64).checked_mul(h as u64).ok_or_else(|| bad("dimensions overflow".into()))?;
+    if pixels > MAX_DECODE_PIXELS {
+        return Err(bad(format!("unsupported {what} dimensions {w}×{h} ({pixels} px exceeds limit)")));
+    }
+    usize::try_from(pixels).map_err(|_| bad("dimensions exceed addressable memory".into()))
+}
+
+fn expand_row_into_rgba16(
+    src: &[u8],
+    dst_row: &mut [u16],
+    channels: usize,
+    is_16bit: bool,
+) {
+    if is_16bit {
+        let stride = channels * 2;
+        for (o, px) in dst_row.chunks_exact_mut(4).zip(src.chunks_exact(stride)) {
+            let s = |k: usize| u16::from_be_bytes([px[k * 2], px[k * 2 + 1]]);
+            match channels {
+                1 => {
+                    let g = s(0);
+                    o.copy_from_slice(&[g, g, g, u16::MAX]);
+                }
+                2 => {
+                    let g = s(0);
+                    o.copy_from_slice(&[g, g, g, s(1)]);
+                }
+                3 => o.copy_from_slice(&[s(0), s(1), s(2), u16::MAX]),
+                _ => o.copy_from_slice(&[s(0), s(1), s(2), s(3)]),
+            }
+        }
+    } else {
+        for (o, px) in dst_row.chunks_exact_mut(4).zip(src.chunks_exact(channels)) {
+            match channels {
+                1 => {
+                    let g = px[0] as u16 * 257;
+                    o.copy_from_slice(&[g, g, g, u16::MAX]);
+                }
+                2 => {
+                    let g = px[0] as u16 * 257;
+                    o.copy_from_slice(&[g, g, g, px[1] as u16 * 257]);
+                }
+                3 => o.copy_from_slice(&[px[0] as u16 * 257, px[1] as u16 * 257, px[2] as u16 * 257, u16::MAX]),
+                _ => o.copy_from_slice(&[px[0] as u16 * 257, px[1] as u16 * 257, px[2] as u16 * 257, px[3] as u16 * 257]),
+            }
+        }
+    }
+}
+
 /// Decodes a PNG, JPEG or BMP page to RGBA16 together with header resolution, sample depth,
 /// and native color model metadata.
+///
+/// Ordinary non-interlaced PNGs stream row-by-row directly into the destination buffer
+/// without allocating a second full encoded frame buffer. Interlaced PNG, JPEG, and BMP
+/// validate dimensions before allocating.
 pub fn decode_with_meta(bytes: &[u8]) -> Result<(Image16, SourceFacts), Error> {
     let bad = |e: String| Error::new(ErrorKind::Protocol, format!("page image: {e}"));
     if bytes.starts_with(b"\x89PNG") {
@@ -23,6 +84,7 @@ pub fn decode_with_meta(bytes: &[u8]) -> Result<(Image16, SourceFacts), Error> {
         dec.set_transformations(png::Transformations::EXPAND);
         let mut reader = dec.read_info().map_err(|e| bad(e.to_string()))?;
         let ihdr = reader.info();
+        let (w, h, interlaced) = (ihdr.width, ihdr.height, ihdr.interlaced);
         let src_bits = match ihdr.bit_depth {
             png::BitDepth::One => 1,
             png::BitDepth::Two => 2,
@@ -49,20 +111,53 @@ pub fn decode_with_meta(bytes: &[u8]) -> Result<(Image16, SourceFacts), Error> {
         if (dpi_x - dpi_y).abs() > 0.5 && source_note.is_none() {
             source_note = Some(format!("unequal axes ({dpi_x:.0}×{dpi_y:.0} dpi)"));
         }
-        let pixels = (ihdr.width as u64).checked_mul(ihdr.height as u64).ok_or_else(|| bad("dimensions overflow".into()))?;
-        if pixels == 0 || pixels > 250_000_000 {
-            return Err(bad(format!("unsupported PNG dimensions {}×{}", ihdr.width, ihdr.height)));
-        }
-        let mut buf = vec![0; reader.output_buffer_size().ok_or_else(|| bad("too large".into()))?];
-        let info = reader.next_frame(&mut buf).map_err(|e| bad(e.to_string()))?;
-        let channels = info.color_type.samples();
-        let (w, h) = (info.width, info.height);
-        let buf = &buf[..info.buffer_size()];
-        let img = if info.bit_depth == png::BitDepth::Sixteen {
-            let s: Vec<u16> = buf.chunks_exact(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect();
-            Image16::from_samples(w, h, channels, Samples::U16(&s)).map_err(bad)?
+        let pixels = check_decode_dims(w, h, "PNG")?;
+        let (out_color, out_depth) = reader.output_color_type();
+        let channels = out_color.samples();
+        let is_16 = out_depth == png::BitDepth::Sixteen;
+        let img = if !interlaced {
+            // Stream row-by-row directly into the destination RGBA16 buffer (zero full-frame scratch!).
+            let len_u16 = pixels.checked_mul(4).ok_or_else(|| bad("RGBA16 size overflow".into()))?;
+            let mut data = Vec::new();
+            data.try_reserve_exact(len_u16)
+                .map_err(|_| bad(format!("cannot allocate PNG buffer ({w}×{h})")))?;
+            data.resize(len_u16, u16::MAX);
+            let expected_row = w as usize * channels * if is_16 { 2 } else { 1 };
+            for y in 0..h as usize {
+                let row = reader
+                    .next_row()
+                    .map_err(|e| bad(e.to_string()))?
+                    .ok_or_else(|| bad("truncated PNG row".into()))?;
+                if row.data().len() != expected_row {
+                    return Err(bad("unexpected PNG row stride".into()));
+                }
+                expand_row_into_rgba16(row.data(), &mut data[y * w as usize * 4..(y + 1) * w as usize * 4], channels, is_16);
+            }
+            reader.finish().map_err(|e| bad(e.to_string()))?;
+            Image16 { width: w, height: h, data, srgb: true }
         } else {
-            Image16::from_samples(w, h, channels, Samples::U8(buf)).map_err(bad)?
+            // Separately bounded frame path for interlaced PNGs.
+            let frame_bytes = reader.output_buffer_size().ok_or_else(|| bad("PNG too large".into()))?;
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(frame_bytes)
+                .map_err(|_| bad(format!("cannot allocate interlaced PNG frame ({frame_bytes} B)")))?;
+            buf.resize(frame_bytes, 0);
+            let info = reader.next_frame(&mut buf).map_err(|e| bad(e.to_string()))?;
+            let row_stride = info.line_size;
+            let len_u16 = pixels.checked_mul(4).ok_or_else(|| bad("RGBA16 size overflow".into()))?;
+            let mut data = Vec::new();
+            data.try_reserve_exact(len_u16)
+                .map_err(|_| bad(format!("cannot allocate interlaced PNG output ({w}×{h})")))?;
+            data.resize(len_u16, u16::MAX);
+            for y in 0..h as usize {
+                expand_row_into_rgba16(
+                    &buf[y * row_stride..(y + 1) * row_stride],
+                    &mut data[y * w as usize * 4..(y + 1) * w as usize * 4],
+                    channels,
+                    is_16,
+                );
+            }
+            Image16 { width: w, height: h, data, srgb: true }
         };
         let meta = SourceFacts {
             dpi_x,
@@ -89,19 +184,37 @@ pub fn decode_with_meta(bytes: &[u8]) -> Result<(Image16, SourceFacts), Error> {
             source_note = Some(format!("unequal axes ({dpi_x:.0}×{dpi_y:.0} dpi)"));
         }
         let mut dec = jpeg_decoder::Decoder::new(Cursor::new(bytes));
+        // Validate dimensions from SOF header BEFORE allocating decode buffers.
+        dec.read_info().map_err(|e| bad(e.to_string()))?;
+        let pre_info = dec.info().ok_or_else(|| bad("no JPEG info".into()))?;
+        let (w, h) = (pre_info.width as u32, pre_info.height as u32);
+        let pixels = check_decode_dims(w, h, "JPEG")?;
         let px = dec.decode().map_err(|e| bad(e.to_string()))?;
         let info = dec.info().ok_or_else(|| bad("no JPEG info".into()))?;
-        let (w, h) = (info.width as u32, info.height as u32);
         let (img, bits_per_sample, color_model) = match info.pixel_format {
             jpeg_decoder::PixelFormat::L8 => (Image16::from_samples(w, h, 1, Samples::U8(&px)).map_err(bad)?, 8, SourceColorModel::Gray),
             jpeg_decoder::PixelFormat::RGB24 => (Image16::from_samples(w, h, 3, Samples::U8(&px)).map_err(bad)?, 8, SourceColorModel::Rgb),
             jpeg_decoder::PixelFormat::L16 => {
-                let s: Vec<u16> = px.chunks_exact(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect();
-                (Image16::from_samples(w, h, 1, Samples::U16(&s)).map_err(bad)?, 16, SourceColorModel::Gray)
+                let len_u16 = pixels.checked_mul(4).ok_or_else(|| bad("JPEG size overflow".into()))?;
+                let mut data = vec![u16::MAX; len_u16];
+                for (o, b) in data.chunks_exact_mut(4).zip(px.chunks_exact(2)) {
+                    let g = u16::from_be_bytes([b[0], b[1]]);
+                    o[0] = g;
+                    o[1] = g;
+                    o[2] = g;
+                }
+                (Image16 { width: w, height: h, data, srgb: true }, 16, SourceColorModel::Gray)
             }
             jpeg_decoder::PixelFormat::CMYK32 => {
-                let rgb: Vec<u8> = px.chunks_exact(4).flat_map(|p| { let k = 255 - p[3] as u32; [p[0], p[1], p[2]].map(|c| ((255 - c as u32) * k / 255) as u8) }).collect();
-                (Image16::from_samples(w, h, 3, Samples::U8(&rgb)).map_err(bad)?, 8, SourceColorModel::Rgb)
+                let len_u16 = pixels.checked_mul(4).ok_or_else(|| bad("JPEG size overflow".into()))?;
+                let mut data = vec![u16::MAX; len_u16];
+                for (o, p) in data.chunks_exact_mut(4).zip(px.chunks_exact(4)) {
+                    let k = 255 - p[3] as u32;
+                    o[0] = (((255 - p[0] as u32) * k / 255) as u16) * 257;
+                    o[1] = (((255 - p[1] as u32) * k / 255) as u16) * 257;
+                    o[2] = (((255 - p[2] as u32) * k / 255) as u16) * 257;
+                }
+                (Image16 { width: w, height: h, data, srgb: true }, 8, SourceColorModel::Rgb)
             }
         };
         let meta = SourceFacts {
@@ -164,17 +277,24 @@ impl BmpLayout {
             return Err(format!("unsupported BMP ({w}x{h_raw}, {bpp} bits, compression {compression})"));
         }
         let (w, h, top_down) = (w as usize, h_raw.unsigned_abs() as usize, h_raw < 0);
+        if w > MAX_DECODE_DIM as usize || h > MAX_DECODE_DIM as usize || (w as u64).saturating_mul(h as u64) > MAX_DECODE_PIXELS {
+            return Err(format!("unsupported BMP dimensions {w}×{h}"));
+        }
+        let stride = w.checked_mul(bpp).ok_or("BMP stride overflow")?.div_ceil(32).checked_mul(4).ok_or("BMP stride overflow")?;
         let colors = match u32le(46) as usize {
             0 if bpp <= 8 => 1 << bpp,
             n => n,
         };
+        if bpp <= 8 && colors > 256 {
+            return Err(format!("invalid BMP palette size {colors}"));
+        }
         let palette: Vec<[u8; 3]> = if bpp <= 8 {
             need(14 + header + colors * 4)?;
             (0..colors).map(|i| { let o = 14 + header + i * 4; [b[o + 2], b[o + 1], b[o]] }).collect()
         } else {
             Vec::new()
         };
-        Ok(BmpLayout { w, h, top_down, bpp, stride: (w * bpp).div_ceil(32) * 4, offset, palette, x_ppm, y_ppm })
+        Ok(BmpLayout { w, h, top_down, bpp, stride, offset, palette, x_ppm, y_ppm })
     }
 
     pub(crate) fn source_facts(&self) -> SourceFacts {
@@ -243,26 +363,37 @@ impl BmpLayout {
         }
     }
 
-    /// Decodes stored rows `first..first + n` (their bytes in `data`) into an image of those
-    /// rows in top-to-bottom order, and returns it with its top image row.
+    /// Decodes stored rows `first..first + n` (their bytes in `data`) directly into RGBA16
+    /// without an intermediate full-frame RGB16 buffer, in top-to-bottom order.
     pub(crate) fn rows(&self, data: &[u8], first: usize, n: usize) -> Result<(usize, Image16), String> {
-        if data.len() < n * self.stride {
+        let need_bytes = n.checked_mul(self.stride).ok_or("BMP row byte overflow")?;
+        if data.len() < need_bytes {
             return Err("BMP rows truncated".into());
         }
-        let mut rgb = vec![0u16; self.w * n * 3];
+        let len_u16 = self.w.checked_mul(n).and_then(|p| p.checked_mul(4)).ok_or("BMP RGBA16 overflow")?;
+        let mut rgba = Vec::new();
+        rgba.try_reserve_exact(len_u16).map_err(|_| "cannot allocate BMP output buffer")?;
+        rgba.resize(len_u16, u16::MAX);
+        let mut tmp_row = vec![0u16; self.w * 3];
         for i in 0..n {
             // Bottom-up files store the image upside down: reverse within the strip.
             let dst = if self.top_down { i } else { n - 1 - i };
-            self.row(&data[i * self.stride..], &mut rgb[dst * self.w * 3..][..self.w * 3]);
+            self.row(&data[i * self.stride..], &mut tmp_row);
+            let out_row = &mut rgba[dst * self.w * 4..(dst + 1) * self.w * 4];
+            for (o, px) in out_row.chunks_exact_mut(4).zip(tmp_row.chunks_exact(3)) {
+                o[0] = px[0];
+                o[1] = px[1];
+                o[2] = px[2];
+            }
         }
         let top = if self.top_down { first } else { self.image_row(first + n - 1) };
-        Ok((top, Image16::from_samples(self.w as u32, n as u32, 3, Samples::U16(&rgb))?))
+        Ok((top, Image16 { width: self.w as u32, height: n as u32, data: rgba, srgb: true }))
     }
 }
 
 fn bmp_with_meta(b: &[u8]) -> Result<(Image16, SourceFacts), String> {
     let l = BmpLayout::parse(b)?;
-    let end = l.offset + l.stride * l.h;
+    let end = l.offset.checked_add(l.stride.checked_mul(l.h).ok_or("BMP size overflow")?).ok_or("BMP offset overflow")?;
     if b.len() < end {
         return Err(format!("BMP truncated at {end}"));
     }

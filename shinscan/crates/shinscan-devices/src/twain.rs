@@ -183,7 +183,43 @@ enum Msg {
     Done,
 }
 
-fn read_scan(out: impl Read, tx: mpsc::Sender<Msg>) {
+/// Hard upper bound for one TWAIN helper image payload (512 MiB).
+const MAX_TWAIN_PAGE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_TWAIN_DIM: u32 = 65_535;
+
+fn validate_twain_header(w: f64, hh: f64, ch: f64, bits: f64, n: f64) -> Result<(u32, u32, usize, u8, usize), String> {
+    if !w.is_finite() || !hh.is_finite() || !ch.is_finite() || !bits.is_finite() || !n.is_finite() {
+        return Err("non-finite TWAIN header values".into());
+    }
+    if w < 1.0 || hh < 1.0 || w > MAX_TWAIN_DIM as f64 || hh > MAX_TWAIN_DIM as f64 {
+        return Err(format!("invalid TWAIN dimensions {w}×{hh}"));
+    }
+    let (w_u32, h_u32) = (w as u32, hh as u32);
+    let ch_u = ch as usize;
+    if !matches!(ch_u, 1 | 3 | 4) {
+        return Err(format!("unsupported TWAIN channel count {ch_u}"));
+    }
+    let bits_u8 = bits.round().clamp(1.0, 16.0) as u8;
+    if !matches!(bits_u8, 1 | 8 | 16) {
+        return Err(format!("unsupported TWAIN bit depth {bits_u8}"));
+    }
+    if n < 0.0 || n > MAX_TWAIN_PAGE_BYTES as f64 {
+        return Err(format!("TWAIN payload length {n} exceeds {} MiB limit", MAX_TWAIN_PAGE_BYTES >> 20));
+    }
+    let n_usize = n as usize;
+    let bps = if bits_u8 == 16 { 2u64 } else { 1u64 };
+    let expected = (w_u32 as u64)
+        .checked_mul(h_u32 as u64)
+        .and_then(|px| px.checked_mul(ch_u as u64))
+        .and_then(|s| s.checked_mul(bps))
+        .ok_or("TWAIN payload size overflow")?;
+    if (n_usize as u64) != expected {
+        return Err(format!("TWAIN payload length {n_usize} != expected {expected} for {w_u32}×{h_u32}×{ch_u} ({bits_u8}-bit)"));
+    }
+    Ok((w_u32, h_u32, ch_u, bits_u8, n_usize))
+}
+
+fn read_scan(out: impl Read, tx: mpsc::SyncSender<Msg>) {
     let mut r = BufReader::new(out);
     let mut line = String::new();
     loop {
@@ -204,17 +240,31 @@ fn read_scan(out: impl Read, tx: mpsc::Sender<Msg>) {
                 let _ = tx.send(Msg::Error("bad image header from the TWAIN helper".into()));
                 return;
             };
-            let mut data = vec![0u8; n as usize];
+            let (w, hh, ch, bits_u8, n_usize) = match validate_twain_header(w, hh, ch, bits, n) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    let _ = tx.send(Msg::Page(Err(e)));
+                    return;
+                }
+            };
+            let mut data = Vec::new();
+            if data.try_reserve_exact(n_usize).is_err() {
+                let _ = tx.send(Msg::Page(Err(format!("cannot allocate {n_usize} bytes for TWAIN page"))));
+                return;
+            }
+            data.resize(n_usize, 0);
             if r.read_exact(&mut data).is_err() {
                 let _ = tx.send(Msg::Error("the TWAIN helper stopped mid-page".into()));
                 return;
             }
-            let (w, hh, ch, bits_u8) = (w as u32, hh as u32, ch as usize, bits.round().clamp(1.0, 16.0) as u8);
             let img = if bits_u8 == 16 {
                 let s: Vec<u16> = data.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+                drop(data);
                 Image16::from_samples(w, hh, ch, shinscan_image::Samples::U16(&s))
             } else {
-                Image16::from_samples(w, hh, ch, shinscan_image::Samples::U8(&data))
+                let res = Image16::from_samples(w, hh, ch, shinscan_image::Samples::U8(&data));
+                drop(data);
+                res
             };
             let color_model = match (ch, bits_u8) {
                 (1, 1) => SourceColorModel::BlackWhite,
@@ -239,7 +289,9 @@ fn read_scan(out: impl Read, tx: mpsc::Sender<Msg>) {
                 source_note: None,
                 pdf_page_mm: None,
             };
-            let _ = tx.send(Msg::Page(img.map(|im| (im, meta))));
+            if tx.send(Msg::Page(img.map(|im| (im, meta)))).is_err() {
+                return;
+            }
         } else if let Some(e) = l.strip_prefix("E ") {
             let _ = tx.send(Msg::Error(e.to_owned()));
             return;
@@ -260,6 +312,24 @@ impl Scanner for TwainScanner {
     }
 
     fn scan_with_meta(&mut self, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Vec<(Image16, SourceFacts)>, Error> {
+        let mut pages = Vec::new();
+        let route = Route { transport: Transport::Twain, address: self.name.clone() };
+        self.scan_incremental(0, &route, req, cancel, progress, &mut |p| {
+            pages.push((p.image, p.meta));
+            Ok(())
+        })?;
+        Ok(pages)
+    }
+
+    fn scan_incremental(
+        &mut self,
+        job_id: u64,
+        route: &Route,
+        req: &ScanRequest,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(Progress),
+        on_page: &mut dyn FnMut(crate::DeliveredPage) -> Result<(), Error>,
+    ) -> Result<usize, Error> {
         let source = match req.source {
             Source::Flatbed => "flatbed",
             Source::Adf => "adf",
@@ -277,10 +347,11 @@ impl Scanner for TwainScanner {
         }
         let mut child = spawn(&self.exe, &args)?;
         let out = child.stdout.take().expect("piped");
-        let (tx, rx) = mpsc::channel();
+        // Bounded channel(1): helper cannot outrun downstream consumer/writer.
+        let (tx, rx) = mpsc::sync_channel(1);
         std::thread::spawn(move || read_scan(out, tx));
         progress(Progress::Started);
-        let mut pages = Vec::new();
+        let mut delivered = 0usize;
         let mut last = Instant::now();
         let req_bits = if req.color_mode == ColorMode::BlackWhite { 1 } else { req.bit_depth };
         let result = loop {
@@ -295,14 +366,25 @@ impl Scanner for TwainScanner {
                 Ok(Msg::Page(Ok((img, mut meta)))) => {
                     last = Instant::now();
                     meta.reconcile_request(req.resolution, req_bits, Transport::Twain.label());
-                    pages.push((img, meta));
-                    progress(Progress::Page(pages.len()));
+                    let sequence = delivered + 1;
+                    progress(Progress::Page(sequence));
+                    if let Err(e) = on_page(crate::DeliveredPage {
+                        job_id,
+                        sequence,
+                        side: crate::PageSide::for_request(req.source, sequence),
+                        route: route.clone(),
+                        image: img,
+                        meta,
+                    }) {
+                        break Err(e);
+                    }
+                    delivered += 1;
                 }
                 Ok(Msg::Page(Err(e))) => break Err(Error::new(ErrorKind::Protocol, format!("TWAIN: {e}"))),
                 Ok(Msg::Error(e)) => {
                     let err = error(&e);
                     // A feeder running out after some pages is the normal end.
-                    break if err.kind == ErrorKind::NoDocument && !pages.is_empty() { Ok(()) } else { Err(err) };
+                    break if err.kind == ErrorKind::NoDocument && delivered > 0 { Ok(()) } else { Err(err) };
                 }
                 Ok(Msg::Done) => break Ok(()),
                 Err(mpsc::RecvTimeoutError::Timeout) if last.elapsed() > Duration::from_secs(240) => break Err(Error::new(ErrorKind::Unreachable, "the TWAIN driver stopped answering")),
@@ -312,7 +394,7 @@ impl Scanner for TwainScanner {
         };
         let _ = child.kill();
         let _ = child.wait();
-        result.map(|()| pages)
+        result.map(|()| delivered)
     }
 }
 

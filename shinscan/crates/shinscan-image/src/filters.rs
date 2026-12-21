@@ -81,76 +81,12 @@ fn filter(img: &mut Image16, f: Filters, dpi: f32) {
     if f.descreen {
         // Selective halftone descreening (85–133 lpi): merges periodic printing dots into smooth
         // tone while protecting crisp text strokes and sharp macro-edges from blurring.
-        // Buffer lifetimes are shortened and planes reused to cap peak scratch memory.
+        // Runs in overlapping horizontal bands (including full combined support radius of all
+        // consecutive passes, clamping ONLY at true image edges 0 and h-1) so peak scratch is
+        // O(band_height * w) instead of multiple full-page float planes.
         let period = dpi / 133.0;
         if period >= 1.5 {
-            let sigma = 0.5 * period;
-            let lum: Vec<f32> = img
-                .data
-                .par_chunks(4)
-                .map(|p| (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0)
-                .collect();
-            let mut lum_blur = lum.clone();
-            gauss(&mut lum_blur, w, h, sigma);
-
-            // Halftone dots oscillate symmetrically above and below the local mean; isolated
-            // text strokes create strong directional gradients in the smoothed luminance.
-            let mut pos = vec![0.0f32; w * h];
-            let mut neg = vec![0.0f32; w * h];
-            for i in 0..w * h {
-                let d = lum[i] - lum_blur[i];
-                if d > 0.0 {
-                    pos[i] = d;
-                } else {
-                    neg[i] = -d;
-                }
-            }
-            drop(lum);
-            let r_osc = (period * 1.5).round().clamp(2.0, 12.0) as usize;
-            box_blur(&mut pos, w, h, r_osc);
-            box_blur(&mut neg, w, h, r_osc);
-
-            let step = (period * 0.5).round().max(1.0) as usize;
-            let mut grad = vec![0.0f32; w * h];
-            for y in 0..h {
-                let ym = y.saturating_sub(step);
-                let yp = (y + step).min(h - 1);
-                for x in 0..w {
-                    let xm = x.saturating_sub(step);
-                    let xp = (x + step).min(w - 1);
-                    let gx = lum_blur[y * w + xp] - lum_blur[y * w + xm];
-                    let gy = lum_blur[yp * w + x] - lum_blur[ym * w + x];
-                    grad[y * w + x] = gx.hypot(gy);
-                }
-            }
-            drop(lum_blur);
-            // Dilate macro-gradient by `step` so the exact centerline of a thin text stroke
-            // (where centered differences pass through zero) stays 100% protected from blurring.
-            let grad_max = dilate_box(&grad, w, h, step);
-            drop(grad);
-            // Reuse `pos` in place as the halftone mask.
-            let mut mask = pos;
-            for i in 0..w * h {
-                let osc = mask[i].min(neg[i]);
-                let is_halftone = ((osc - 0.025) / 0.055).clamp(0.0, 1.0);
-                let edge_protect = ((grad_max[i] - 0.08) / (osc * 2.2 + 0.08)).clamp(0.0, 1.0);
-                mask[i] = is_halftone * (1.0 - edge_protect);
-            }
-            drop((neg, grad_max));
-            box_blur(&mut mask, w, h, step);
-
-            for c in 0..3 {
-                let mut blurred = plane(img, c);
-                gauss(&mut blurred, w, h, sigma);
-                img.data.par_chunks_mut(4).enumerate().for_each(|(i, px)| {
-                    let m = mask[i];
-                    if m > 0.0 {
-                        let orig = px[c] as f32 / 65535.0;
-                        let v = orig * (1.0 - m) + blurred[i] * m;
-                        px[c] = (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
-                    }
-                });
-            }
+            descreen_banded(img, w, h, period, 192);
         }
     }
     if f.grain > 0 {
@@ -158,27 +94,313 @@ fn filter(img: &mut Image16, f: Filters, dpi: f32) {
         // Grain is about 10–25 µm on film: a radius of 1–3 px at 1200 dpi, scaled with dpi.
         let r = ((dpi / 1200.0) * level).round().clamp(1.0, 12.0) as usize;
         let eps = [0.02f32, 0.035, 0.05][f.grain.min(3) as usize - 1].powi(2);
-        for c in 0..3 {
-            let mut p = plane(img, c);
-            guided(&mut p, w, h, r, eps);
-            put(img, c, &p);
-        }
+        guided_banded(img, w, h, r, eps, 192);
     }
     if f.sharpen > 0 {
         let amount = [0.4f32, 0.75, 1.2][f.sharpen.min(3) as usize - 1];
         // About 0.1 mm: text strokes and photo detail, not paper texture.
         let sigma = (0.1 * dpi / 25.4).clamp(0.7, 3.0);
-        sharpen(img, amount, sigma, 0.01);
+        sharpen_banded(img, amount, sigma, 0.01, 192);
     }
 }
 
-/// Channel `c` as 0..1 floats.
-fn plane(img: &Image16, c: usize) -> Vec<f32> {
-    img.data.par_chunks(4).map(|p| p[c] as f32 / 65535.0).collect()
+fn gauss_radius(sigma: f32) -> usize {
+    (((12.0 * sigma * sigma / 3.0 + 1.0).sqrt() - 1.0) / 2.0).round().max(1.0) as usize
 }
 
-fn put(img: &mut Image16, c: usize, p: &[f32]) {
-    img.data.par_chunks_mut(4).zip(p.par_iter()).for_each(|(px, v)| px[c] = (v.clamp(0.0, 1.0) * 65535.0).round() as u16);
+/// Banded selective halftone descreening matching the full-image algorithm across all band heights.
+fn descreen_banded(img: &mut Image16, w: usize, h: usize, period: f32, band_h: usize) {
+    let sigma = 0.5 * period;
+    let r_gauss = gauss_radius(sigma);
+    let r_osc = (period * 1.5).round().clamp(2.0, 12.0) as usize;
+    let step = (period * 0.5).round().max(1.0) as usize;
+    // Combined support radius of all consecutive passes:
+    // lum_blur (3*r_gauss) -> pos/neg (r_osc) & grad (step) -> dilate (step) -> mask blur (step)
+    let halo = 3 * r_gauss + r_osc.max(2 * step) + step;
+
+    // Preserve a rolling `halo`-row tail of unmodified pre-descreen RGBA16 rows so band `k+1`
+    // reads the true original pixels in its top overlap rather than band `k`'s modified output.
+    let mut prev_tail: Vec<u16> = Vec::new();
+    let row_u16 = w * 4;
+    fn row_slice<'a>(img_data: &'a [u16], prev_tail: &'a [u16], halo: usize, row_u16: usize, y_out: usize, sy: usize) -> &'a [u16] {
+        if sy < y_out && !prev_tail.is_empty() {
+            let tail_start = y_out - halo;
+            let idx = sy - tail_start;
+            &prev_tail[idx * row_u16..(idx + 1) * row_u16]
+        } else {
+            &img_data[sy * row_u16..(sy + 1) * row_u16]
+        }
+    }
+
+    let mut y_out = 0usize;
+    while y_out < h {
+        let y_end = (y_out + band_h).min(h);
+        let in0 = y_out as isize - halo as isize;
+        let in1 = y_end as isize + halo as isize;
+        let bh = (in1 - in0) as usize;
+        let out_off = (y_out as isize - in0) as usize;
+        let out_rows = y_end - y_out;
+
+        // Snapshot the next band's top `halo` rows BEFORE writing into `img.data[y_out..y_end]`.
+        let next_tail: Vec<u16> = if y_end < h && halo > 0 {
+            let mut nt = vec![0u16; halo * row_u16];
+            for k in 0..halo {
+                let sy = (y_end as isize - halo as isize + k as isize).clamp(0, h as isize - 1) as usize;
+                nt[k * row_u16..(k + 1) * row_u16].copy_from_slice(row_slice(&img.data, &prev_tail, halo, row_u16, y_out, sy));
+            }
+            nt
+        } else {
+            Vec::new()
+        };
+
+        let mut lum = vec![0.0f32; bh * w];
+        lum.par_chunks_mut(w).enumerate().for_each(|(ry, dst)| {
+            let sy = (in0 + ry as isize).clamp(0, h as isize - 1) as usize;
+            let src = row_slice(&img.data, &prev_tail, halo, row_u16, y_out, sy);
+            for (x, p) in src.chunks_exact(4).enumerate() {
+                dst[x] = (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0;
+            }
+        });
+        let mut lum_blur = lum.clone();
+        gauss(&mut lum_blur, w, bh, sigma);
+
+        let mut pos = vec![0.0f32; w * bh];
+        let mut neg = vec![0.0f32; w * bh];
+        for i in 0..w * bh {
+            let d = lum[i] - lum_blur[i];
+            if d > 0.0 {
+                pos[i] = d;
+            } else {
+                neg[i] = -d;
+            }
+        }
+        drop(lum);
+        box_blur(&mut pos, w, bh, r_osc);
+        box_blur(&mut neg, w, bh, r_osc);
+
+        let mut grad = vec![0.0f32; w * bh];
+        for y in 0..bh {
+            let ym = y.saturating_sub(step);
+            let yp = (y + step).min(bh - 1);
+            for x in 0..w {
+                let xm = x.saturating_sub(step);
+                let xp = (x + step).min(w - 1);
+                let gx = lum_blur[y * w + xp] - lum_blur[y * w + xm];
+                let gy = lum_blur[yp * w + x] - lum_blur[ym * w + x];
+                grad[y * w + x] = gx.hypot(gy);
+            }
+        }
+        drop(lum_blur);
+        let grad_max = dilate_box(&grad, w, bh, step);
+        drop(grad);
+
+        let mut mask = pos;
+        for i in 0..w * bh {
+            let osc = mask[i].min(neg[i]);
+            let is_halftone = ((osc - 0.025) / 0.055).clamp(0.0, 1.0);
+            let edge_protect = ((grad_max[i] - 0.08) / (osc * 2.2 + 0.08)).clamp(0.0, 1.0);
+            mask[i] = is_halftone * (1.0 - edge_protect);
+        }
+        drop((neg, grad_max));
+        box_blur(&mut mask, w, bh, step);
+
+        // Blur each RGB channel across the band's Gaussian footprint (3*r_gauss) and blend.
+        let ch_halo = 3 * r_gauss;
+        let cin0 = y_out as isize - ch_halo as isize;
+        let cin1 = y_end as isize + ch_halo as isize;
+        let cbh = (cin1 - cin0) as usize;
+        let cout_off = (y_out as isize - cin0) as usize;
+
+        for c in 0..3 {
+            let mut blurred = vec![0.0f32; cbh * w];
+            blurred.par_chunks_mut(w).enumerate().for_each(|(ry, dst)| {
+                let sy = (cin0 + ry as isize).clamp(0, h as isize - 1) as usize;
+                let src = row_slice(&img.data, &prev_tail, halo, row_u16, y_out, sy);
+                for (x, p) in src.chunks_exact(4).enumerate() {
+                    dst[x] = p[c] as f32 / 65535.0;
+                }
+            });
+            gauss(&mut blurred, w, cbh, sigma);
+            let mask_slice = &mask[out_off * w..(out_off + out_rows) * w];
+            let blur_slice = &blurred[cout_off * w..(cout_off + out_rows) * w];
+            img.data[y_out * row_u16..y_end * row_u16]
+                .par_chunks_mut(4)
+                .enumerate()
+                .for_each(|(i, px)| {
+                    let m = mask_slice[i];
+                    if m > 0.0 {
+                        let orig = px[c] as f32 / 65535.0;
+                        let v = orig * (1.0 - m) + blur_slice[i] * m;
+                        px[c] = (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
+                    }
+                });
+        }
+        prev_tail = next_tail;
+        y_out = y_end;
+    }
+}
+
+/// Banded self-guided filter (`q = mean(a)*I + mean(b)`), using halo = `2 * r` (exact support of
+/// two consecutive radius-`r` box passes) with edge clamping only at true image edges.
+fn guided_banded(img: &mut Image16, w: usize, h: usize, r: usize, eps: f32, band_h: usize) {
+    let halo = 2 * r;
+    for c in 0..3 {
+        // Because guided_banded writes channel `c` back into `img` as each band completes,
+        // keep a rolling `halo`-row tail of the original pre-filtered rows for the next band's
+        // top overlap! That uses only `halo * w` floats instead of a full-page copy.
+        let mut prev_tail: Vec<f32> = Vec::new();
+        let mut y_out = 0usize;
+        while y_out < h {
+            let y_end = (y_out + band_h).min(h);
+            let in0 = y_out as isize - halo as isize;
+            let in1 = y_end as isize + halo as isize;
+            let bh = (in1 - in0) as usize;
+            let out_off = (y_out as isize - in0) as usize;
+            let out_rows = y_end - y_out;
+
+            let mut p = vec![0.0f32; bh * w];
+            for ry in 0..bh {
+                let sy = (in0 + ry as isize).clamp(0, h as isize - 1) as usize;
+                let dst = &mut p[ry * w..(ry + 1) * w];
+                if sy < y_out && !prev_tail.is_empty() {
+                    let tail_start = y_out - halo;
+                    let idx = sy - tail_start;
+                    dst.copy_from_slice(&prev_tail[idx * w..(idx + 1) * w]);
+                } else {
+                    let src = &img.data[sy * w * 4..(sy + 1) * w * 4];
+                    for (x, px) in src.chunks_exact(4).enumerate() {
+                        dst[x] = px[c] as f32 / 65535.0;
+                    }
+                }
+            }
+            // Save the bottom `halo` un-overwritten rows of this output band for the next band.
+            if y_end < h && halo > 0 {
+                let save_start = y_end.saturating_sub(halo);
+                let save_rows = y_end - save_start;
+                prev_tail.resize(halo * w, 0.0);
+                // If output band was shorter than halo, shift existing tail? Normally band_h >= halo,
+                // and for any small band_h we read from `p` (which holds exact pre-filter values!).
+                for k in 0..halo {
+                    let target_y = y_end as isize - halo as isize + k as isize;
+                    let py = (target_y - in0).clamp(0, bh as isize - 1) as usize;
+                    prev_tail[k * w..(k + 1) * w].copy_from_slice(&p[py * w..(py + 1) * w]);
+                }
+                let _ = save_rows;
+            }
+
+            guided(&mut p, w, bh, r, eps);
+            let out_slice = &p[out_off * w..(out_off + out_rows) * w];
+            img.data[y_out * w * 4..y_end * w * 4]
+                .par_chunks_mut(4)
+                .zip(out_slice.par_iter())
+                .for_each(|(px, &v)| {
+                    px[c] = (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
+                });
+            y_out = y_end;
+        }
+    }
+}
+
+/// Banded unsharp mask on luminance: computes luminance, Gaussian blur, and local min/max clamp
+/// in overlapping horizontal bands (`halo = 3 * r_gauss` for blur, `r_ext` for extrema), so
+/// sharpening never allocates full-page float planes!
+fn sharpen_banded(img: &mut Image16, amount: f32, sigma: f32, threshold: f32, band_h: usize) {
+    const MARGIN: f32 = 0.03;
+    let (w, h) = (img.width as usize, img.height as usize);
+    let r_gauss = gauss_radius(sigma);
+    let r = sigma.round().max(1.0) as usize;
+    let halo = (3 * r_gauss).max(r);
+
+    // Keep rolling pre-sharpen luminance tail for top overlap of the next band.
+    let mut prev_lum_tail: Vec<f32> = Vec::new();
+    let mut y0 = 0usize;
+    while y0 < h {
+        let y1 = (y0 + band_h).min(h);
+        let in0 = y0 as isize - halo as isize;
+        let in1 = y1 as isize + halo as isize;
+        let bh = (in1 - in0) as usize;
+        let out_off = (y0 as isize - in0) as usize;
+
+        let mut lum = vec![0.0f32; bh * w];
+        for ry in 0..bh {
+            let sy = (in0 + ry as isize).clamp(0, h as isize - 1) as usize;
+            let dst = &mut lum[ry * w..(ry + 1) * w];
+            if sy < y0 && !prev_lum_tail.is_empty() {
+                let tail_start = y0 - halo;
+                let idx = sy - tail_start;
+                dst.copy_from_slice(&prev_lum_tail[idx * w..(idx + 1) * w]);
+            } else {
+                let src = &img.data[sy * w * 4..(sy + 1) * w * 4];
+                for (x, p) in src.chunks_exact(4).enumerate() {
+                    dst[x] = (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0;
+                }
+            }
+        }
+        if y1 < h && halo > 0 {
+            prev_lum_tail.resize(halo * w, 0.0);
+            for k in 0..halo {
+                let target_y = y1 as isize - halo as isize + k as isize;
+                let py = (target_y - in0).clamp(0, bh as isize - 1) as usize;
+                prev_lum_tail[k * w..(k + 1) * w].copy_from_slice(&lum[py * w..(py + 1) * w]);
+            }
+        }
+
+        let mut blur = lum.clone();
+        gauss(&mut blur, w, bh, sigma);
+
+        let ext_start = out_off - r;
+        let ext_end = out_off + (y1 - y0) + r;
+        let ext_rows = ext_end - ext_start;
+        let mut hmin = vec![0.0f32; ext_rows * w];
+        let mut hmax = vec![0.0f32; ext_rows * w];
+        hmin.par_chunks_mut(w).zip(hmax.par_chunks_mut(w)).enumerate().for_each(|(ry, (rmin, rmax))| {
+            let row = &lum[(ext_start + ry) * w..(ext_start + ry + 1) * w];
+            for x in 0..w {
+                let x0 = x.saturating_sub(r);
+                let x1 = (x + r + 1).min(w);
+                let mut mn = row[x0];
+                let mut mx = row[x0];
+                for &v in &row[x0 + 1..x1] {
+                    if v < mn { mn = v; }
+                    if v > mx { mx = v; }
+                }
+                rmin[x] = mn;
+                rmax[x] = mx;
+            }
+        });
+
+        img.data[y0 * w * 4..y1 * w * 4]
+            .par_chunks_mut(w * 4)
+            .enumerate()
+            .for_each(|(dy, row_px)| {
+                let by = out_off + dy;
+                let ey_lo = dy;
+                let ey_hi = dy + 2 * r;
+                for x in 0..w {
+                    let i = by * w + x;
+                    let l = lum[i];
+                    let b = blur[i];
+                    let d = l - b;
+                    let d = d * (d.abs() / threshold).min(1.0);
+                    let mut lo = f32::MAX;
+                    let mut hi = f32::MIN;
+                    for ey in ey_lo..=ey_hi {
+                        let mn = hmin[ey * w + x];
+                        let mx = hmax[ey * w + x];
+                        if mn < lo { lo = mn; }
+                        if mx > hi { hi = mx; }
+                    }
+                    let target = (l + amount * d).clamp(lo - MARGIN, hi + MARGIN);
+                    let delta = target - l;
+                    let p = &mut row_px[x * 4..x * 4 + 4];
+                    for c in 0..3 {
+                        let v = (p[c] as f32 / 65535.0 + delta).clamp(0.0, 1.0);
+                        p[c] = (v * 65535.0).round() as u16;
+                    }
+                }
+            });
+        y0 = y1;
+    }
 }
 
 /// Mean over a (2r+1)² box, clamped at the edges, in place.
@@ -309,75 +531,6 @@ fn guided(p: &mut [f32], w: usize, h: usize, r: usize, eps: f32) {
     p.par_iter_mut().zip(a.par_iter().zip(b.par_iter())).for_each(|(v, (a, b))| *v = a * *v + b);
 }
 
-/// Unsharp mask on luminance: each channel gains `amount × (L − blur(L))` where that detail is
-/// above `threshold`, limited to the local range of luminance (the darkest and lightest within
-/// about `sigma`) plus a small margin: edges get steeper without halos beside them.
-/// Computes local extrema in horizontal bands so no extra full-page min/max planes are allocated.
-fn sharpen(img: &mut Image16, amount: f32, sigma: f32, threshold: f32) {
-    const MARGIN: f32 = 0.03;
-    const BAND: usize = 128;
-    let (w, h) = (img.width as usize, img.height as usize);
-    let lum: Vec<f32> = img.data.par_chunks(4).map(|p| (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0).collect();
-    let mut blur = lum.clone();
-    gauss(&mut blur, w, h, sigma);
-    let r = sigma.round().max(1.0) as usize;
-
-    let mut y0 = 0usize;
-    while y0 < h {
-        let y1 = (y0 + BAND).min(h);
-        let in0 = y0.saturating_sub(r);
-        let in1 = (y1 + r).min(h);
-        let in_rows = in1 - in0;
-        let mut hmin = vec![0.0f32; in_rows * w];
-        let mut hmax = vec![0.0f32; in_rows * w];
-        hmin.par_chunks_mut(w).zip(hmax.par_chunks_mut(w)).enumerate().for_each(|(ry, (rmin, rmax))| {
-            let row = &lum[(in0 + ry) * w..(in0 + ry + 1) * w];
-            for x in 0..w {
-                let x0 = x.saturating_sub(r);
-                let x1 = (x + r + 1).min(w);
-                let mut mn = row[x0];
-                let mut mx = row[x0];
-                for &v in &row[x0 + 1..x1] {
-                    if v < mn { mn = v; }
-                    if v > mx { mx = v; }
-                }
-                rmin[x] = mn;
-                rmax[x] = mx;
-            }
-        });
-        img.data[y0 * w * 4..y1 * w * 4]
-            .par_chunks_mut(w * 4)
-            .enumerate()
-            .for_each(|(dy, out_row)| {
-                let y = y0 + dy;
-                let vy0 = y.saturating_sub(r) - in0;
-                let vy1 = (y + r + 1).min(h) - in0;
-                for x in 0..w {
-                    let mut lo = hmin[vy0 * w + x];
-                    let mut hi = hmax[vy0 * w + x];
-                    for ry in vy0 + 1..vy1 {
-                        let a = hmin[ry * w + x];
-                        let b = hmax[ry * w + x];
-                        if a < lo { lo = a; }
-                        if b > hi { hi = b; }
-                    }
-                    let i = y * w + x;
-                    let (l, b) = (lum[i], blur[i]);
-                    let d = l - b;
-                    let d = d * (d.abs() / threshold).min(1.0);
-                    let to = (l + amount * d).clamp(lo - MARGIN, hi + MARGIN);
-                    let add = to - l;
-                    let px = &mut out_row[x * 4..x * 4 + 4];
-                    for c in 0..3 {
-                        let v = px[c] as f32 / 65535.0 + add;
-                        px[c] = (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
-                    }
-                }
-            });
-        y0 = y1;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -505,5 +658,44 @@ mod tests {
         apply_filters(&mut out, Filters { grain: 2, ..Default::default() }, 300.0);
         assert!(spread(&out, 10, 45, 15, 65) < spread(&doc, 10, 45, 15, 65) * 0.75, "paper noise must drop");
         assert!(at(&out, 61, 40) < 0.18, "text stroke must stay dark/sharp under grain reduction, got {}", at(&out, 61, 40));
+    }
+
+    #[test]
+    fn banded_filters_match_full_frame_without_seams_across_band_heights() {
+        // Non-trivial texture + sharp edges + gradient; verify band_h = 17, 43 match full-frame (band_h = h).
+        let (w, h) = (96usize, 130usize);
+        let base = img(w, h, |x, y| {
+            let grad = (x as f32 / w as f32) * 0.4 + (y as f32 / h as f32) * 0.3;
+            let dot = if ((x as f32 / 4.5).fract() < 0.5) ^ ((y as f32 / 4.5).fract() < 0.5) { 0.15 } else { -0.15 };
+            let stem = if (68..=71).contains(&x) && (10..120).contains(&y) { 0.05 } else { grad + dot + 0.25 };
+            stem.clamp(0.0, 1.0)
+        });
+
+        let mut d_full = base.clone();
+        descreen_banded(&mut d_full, w, h, 600.0 / 133.0, h);
+        for bh in [17usize, 43] {
+            let mut d_band = base.clone();
+            descreen_banded(&mut d_band, w, h, 600.0 / 133.0, bh);
+            let max_diff = d_full.data.iter().zip(&d_band.data).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
+            assert!(max_diff <= 1, "descreen seam/drift at band_h={bh}: max_diff={max_diff}");
+        }
+
+        let mut g_full = base.clone();
+        guided_banded(&mut g_full, w, h, 3, 0.035_f32.powi(2), h);
+        for bh in [17usize, 43] {
+            let mut g_band = base.clone();
+            guided_banded(&mut g_band, w, h, 3, 0.035_f32.powi(2), bh);
+            let max_diff = g_full.data.iter().zip(&g_band.data).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
+            assert!(max_diff <= 1, "guided seam/drift at band_h={bh}: max_diff={max_diff}");
+        }
+
+        let mut s_full = base.clone();
+        sharpen_banded(&mut s_full, 0.75, 1.5, 0.01, h);
+        for bh in [17usize, 43] {
+            let mut s_band = base.clone();
+            sharpen_banded(&mut s_band, 0.75, 1.5, 0.01, bh);
+            let max_diff = s_full.data.iter().zip(&s_band.data).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
+            assert!(max_diff <= 1, "sharpen seam/drift at band_h={bh}: max_diff={max_diff}");
+        }
     }
 }

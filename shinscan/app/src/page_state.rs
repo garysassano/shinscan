@@ -104,7 +104,7 @@ pub(crate) fn blended_sheet_mm_for(page: &doc::Page) -> Option<(f32, f32)> {
     if !matches!(placed, shinscan_image::Placement::Placed { .. } | shinscan_image::Placement::Framed { .. }) {
         return None;
     }
-    let (rw, rh) = page.rendered.as_ref()?.size();
+    let (rw, rh) = page.rendered.as_ref().map(|r| r.size()).or(page.rendered_size)?;
     let (short, long) = (paper.0.min(paper.1), paper.0.max(paper.1));
     let (dx, dy) = page.rendered_dpi();
     Some(if rw as f32 / dx > rh as f32 / dy { (long, short) } else { (short, long) })
@@ -565,7 +565,7 @@ pub(crate) fn record(s: &State) {
         .chain(s.preview.iter())
         .map(|p| {
             json!({
-                "id": p.id, "capture": p.capture_id, "input_px": p.original.size(), "dpi": p.req.resolution,
+                "id": p.id, "capture": p.capture_id, "input_px": p.original_size, "dpi": p.req.resolution,
                 "output_px": p.output_pixels(),
                 "source": p.req.source.label(), "revision": p.rev, "pending": p.pending,
                 "edits": {
@@ -642,7 +642,7 @@ mod state_machine_tests {
             .collect()
     }
 
-    fn assert_invariants(s: &State, originals: &BTreeMap<u64, Arc<Image16>>) {
+    fn assert_invariants(s: &State, originals: &BTreeMap<u64, Arc<crate::capture::ResidentCapture>>) {
         // Selection is never dangling.
         match s.selection {
             Selection::None => assert!(doc::shown(s).is_none()),
@@ -654,7 +654,8 @@ mod state_machine_tests {
         for p in s.pages.iter().chain(s.preview.iter()) {
             assert!(seen.insert(p.id), "duplicate page id {}", p.id);
             if let Some(orig) = originals.get(&p.capture_id) {
-                assert!(Arc::ptr_eq(&p.original, orig), "capture {} original mutated", p.capture_id);
+                let res = s.captures.get(p.capture_id).and_then(|c| c.resident.as_ref()).expect("capture resident");
+                assert!(Arc::ptr_eq(res, orig), "capture {} original mutated", p.capture_id);
             }
             let t = p.tone;
             assert!((0.0..=0.5).contains(&t.black), "black out of range: {}", t.black);
@@ -673,7 +674,7 @@ mod state_machine_tests {
         let mut rng = Rng(0x5EED_CAFE_BABE_1234);
 
         let mut s = crate::initial_state();
-        let mut originals: BTreeMap<u64, Arc<Image16>> = BTreeMap::new();
+        let mut originals: BTreeMap<u64, Arc<crate::capture::ResidentCapture>> = BTreeMap::new();
 
         for step in 0..2000 {
             let before = snap_all(&s);
@@ -683,7 +684,8 @@ mod state_machine_tests {
                 // Add a new page (up to 6 pages).
                 0 if s.pages.len() < 6 => {
                     let p = make_page(&mut s, (step as u16).wrapping_mul(257));
-                    originals.insert(p.capture_id, p.original.clone());
+                    let res = s.captures.get(p.capture_id).unwrap().resident.clone().unwrap();
+                    originals.insert(p.capture_id, res);
                     let id = p.id;
                     s.pages.push(p);
                     doc::select_id(&mut s, id);
@@ -691,7 +693,8 @@ mod state_machine_tests {
                 // Add or replace preview.
                 1 => {
                     let p = make_page(&mut s, (step as u16).wrapping_mul(131));
-                    originals.insert(p.capture_id, p.original.clone());
+                    let res = s.captures.get(p.capture_id).unwrap().resident.clone().unwrap();
+                    originals.insert(p.capture_id, res);
                     s.preview = Some(p);
                     doc::show_preview(&mut s);
                 }

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use shinscan_image::{Image16, synthetic_negative, synthetic_print};
 
-use crate::{Backend, Capabilities, ColorMode, Error, ErrorKind, Found, Progress, Route, ScanRequest, Scanner, Source, SourceCaps, SourceColorModel, SourceFacts, Transport, pixels};
+use crate::{Backend, Capabilities, ColorMode, DeliveredPage, Error, ErrorKind, Found, PageSide, Progress, Route, ScanRequest, Scanner, Source, SourceCaps, SourceColorModel, SourceFacts, Transport, pixels};
 
 const ADDRESS: &str = "shinscan-test-scanner";
 
@@ -124,6 +124,24 @@ impl Scanner for Synthetic {
     }
 
     fn scan_with_meta(&mut self, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Vec<(Image16, SourceFacts)>, Error> {
+        let mut out = Vec::new();
+        let route = Route { transport: Transport::Synthetic, address: ADDRESS.into() };
+        self.scan_incremental(0, &route, req, cancel, progress, &mut |p| {
+            out.push((p.image, p.meta));
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    fn scan_incremental(
+        &mut self,
+        job_id: u64,
+        route: &Route,
+        req: &ScanRequest,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(Progress),
+        on_page: &mut dyn FnMut(DeliveredPage) -> Result<(), Error>,
+    ) -> Result<usize, Error> {
         let pages = self.scan(req, cancel, progress)?;
         let color = match req.color_mode {
             ColorMode::Color => SourceColorModel::Rgb,
@@ -131,10 +149,21 @@ impl Scanner for Synthetic {
             ColorMode::BlackWhite => SourceColorModel::BlackWhite,
         };
         let bits = if req.color_mode == ColorMode::BlackWhite { 1 } else { req.bit_depth };
-        Ok(pages
-            .into_iter()
-            .map(|img| (img, SourceFacts::confirmed(req.resolution as f32, bits, color, Transport::Synthetic.label())))
-            .collect())
+        let mut delivered = 0usize;
+        for (idx, image) in pages.into_iter().enumerate() {
+            let sequence = idx + 1;
+            let meta = SourceFacts::confirmed(req.resolution as f32, bits, color, Transport::Synthetic.label());
+            on_page(DeliveredPage {
+                job_id,
+                sequence,
+                side: PageSide::for_request(req.source, sequence),
+                route: route.clone(),
+                image,
+                meta,
+            })?;
+            delivered += 1;
+        }
+        Ok(delivered)
     }
 }
 

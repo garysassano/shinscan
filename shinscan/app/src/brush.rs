@@ -190,31 +190,35 @@ fn commit_area(s: &mut State, mut q: [[f32; 2]; 4]) {
 }
 
 fn commit(s: &mut State, mark: Mark) {
+    let cpu = s.budgets.cpu.clone();
     let Some(p) = doc::shown_mut(s) else { return };
     p.marks.push(mark);
-    doc::remark(p);
+    doc::remark_in(p, &cpu);
     let n = p.marks.len();
     doc::refresh_image(s, false);
+    s.evict_to_budget(0);
     s.status = format!("{n} manual edit{} on this page. Ctrl+Z to undo.", if n == 1 { "" } else { "s" });
 }
 
 /// Takes the last stroke back (Ctrl+Z). Whether there was one.
 pub fn undo(s: &mut State) -> bool {
     if active_brush_mut(s).is_some_and(|b| b.corners.pop().is_some()) { return true; }
+    let cpu = s.budgets.cpu.clone();
     let Some(p) = doc::shown_mut(s) else { return false };
     if p.marks.pop().is_none() {
         return false;
     }
-    doc::remark(p);
+    doc::remark_in(p, &cpu);
     doc::refresh_image(s, false);
     true
 }
 
 pub fn clear(s: &mut State) {
     if let Some(b) = active_brush_mut(s) { b.corners.clear(); }
+    let cpu = s.budgets.cpu.clone();
     let Some(p) = doc::shown_mut(s) else { return };
     p.marks.clear();
-    doc::remark(p);
+    doc::remark_in(p, &cpu);
     doc::refresh_image(s, false);
 }
 
