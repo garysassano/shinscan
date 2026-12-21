@@ -1,6 +1,6 @@
 # ShinScan · Scan quality and export plan
 
-Proposal for ShinScan after the [upstream Rune update](https://github.com/anomalyco/rune/commit/5829e585e00e5fc57e385350ac45af458e11abe5). The original measurements used ShinScan `edc8b11` with Rune `fd70f132`. See [SPEC](SPEC.md) and [CONTROLS](CONTROLS.md) for existing behavior. The capture and export features below remain proposals.
+Proposal for ShinScan after the [upstream Rune update](https://github.com/anomalyco/rune/commit/f10c0374c26aa45871e176c2a4971c1cf9f95ff6). The original measurements used ShinScan `edc8b11` with Rune `fd70f132`. See [SPEC](SPEC.md) and [CONTROLS](CONTROLS.md) for existing behavior. The remaining items below build on Steps 1–3.
 
 ## Recommendation
 
@@ -54,7 +54,7 @@ Measure speed across the actual workflow. A small cost repeated per tile or fram
 
 ## Rune integration and follow-up
 
-The workspace now pins upstream Rune `5829e585e`. Fresh clones should initialize `third_party/rune` from `anomalyco/rune`. Existing checkouts should verify the submodule URL before updating. This revision no longer supplies the previous workspace's five Cargo patches.
+The workspace now pins upstream Rune `f10c0374c`. Fresh clones should initialize `third_party/rune` from `anomalyco/rune`. Existing checkouts should verify the submodule URL before updating. This revision no longer supplies the previous workspace's five Cargo patches.
 
 | Area | Decision for ShinScan | Verification |
 |---|---|---|
@@ -207,7 +207,7 @@ Avoid a blanket rule such as “everything above 245 becomes white.” No automa
 ## Verification and release
 
 - **Test across scanners.** Cover multiple manufacturers and the WIA, TWAIN and eSCL backends. Include flatbeds, document feeders, duplex devices, network scanners and photo or film sources where available. Record results by model, driver version, backend and source. Use simulated capabilities in CI for missing modes, mismatched depth and resolution, and switching between sources. Track hardware coverage separately. For sources without both 300 and 600 dpi, test available settings and confirm unavailable presets stay disabled.
-- **Baseline.** At the merged Rune `5829e585e` pin, `cargo test --release --locked --workspace -j 6 --no-fail-fast -- --test-threads=3` from `shinscan/` passed 147 tests (including legacy preference JSON-object round-trip coverage), `cargo check --release --no-default-features -p shinscan -j 6` succeeded for the distribution feature set, and `pwsh -File shinscan/tools/preflight.ps1` passed across all six layouts, startup silhouettes, narrow Split-compare, minimum window, and per-page state isolation. Hardware-dependent tests return early without their opt-in environment variables, and no live hardware scan was performed for this proposal.
+- **Baseline.** At the merged Rune `f10c0374c` pin on Windows, `cargo test --release --locked --workspace -j 6 --no-fail-fast -- --test-threads=3` from `shinscan/` passed 173 tests (including Milestone 1 resampling/encoding, Windows atomic-sync writes, and GPU texture-limit fallback), `cargo check --release --locked --no-default-features -p shinscan -j 6` succeeded for the distribution feature set, and `pwsh -File shinscan/tools/preflight.ps1` passed across all six layouts, startup silhouettes, narrow Split-compare, minimum window, light theme, ExportDialog end-to-end flow, and per-page state isolation. Hardware-dependent tests return early without their opt-in environment variables, and no live hardware scan was performed for this proposal.
 - **Test the quality claim.** Scan the same [printed chart and six feeder pages](print/README.md) at 300 and 600 dpi on the same route with identical settings. Repeat three times. Compare direct 300, 600 reduced to 300 and native 600. First disable cleanup, sharpening and automatic levels, then repeat with the intended document recipe. Compare at identical physical size and 100% output pixels. Record scan time, export time, peak memory, bytes, measured DPI, paper noise, edge halos, tiny text, punctuation, rules and colored stamps. Use `shinscan-target analyse FILE 300` on both 300 dpi outputs. A plain-paper print limits absolute sharpness measurements. Promote 600 → 300 only where repeated comparisons justify the extra time.
 - **Protect content.** Pair each positive filter test with a preservation test. Include the synthetic faint line, a pencil note, 6 pt bottom line, decimal points, dashed rules, a pale blue footer, shaded forms, thermal print and a photograph. Verify no change to the original and no cumulative loss across repeated exports. Check that selecting a single page never includes metadata or content from other pages.
 - **Check geometry and privacy.** Cover portrait and landscape, rotation, split items, hand crop, Embed offsets, Blend, No frame, mixed DPI and a too-large item. Require exact expected raster dimensions, PDF geometry within 0.01 point of its intended value and raster size within rounding tolerance. Compare two pages differing only beneath a redaction with identical edits. Their exported visible pixels must agree. Check decoded streams and metadata as well as screenshots.
