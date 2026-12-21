@@ -22,6 +22,8 @@
 use rayon::prelude::*;
 
 use crate::Image16;
+use crate::planes::{box_blur, brightness, channel, dilate, extremes_along, higher, lower};
+use crate::wide::wide;
 
 /// The filters a page asks for. `sharpen` and `grain`: 0 off, 1 light, 2 medium, 3 strong.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -69,9 +71,16 @@ fn to_domain(img: &mut Image16, d: Domain, into: bool) {
         (Domain::Density, true) => |v| 1.0 + v.max(1.0 / 65536.0).log2() / 16.0,
         (Domain::Density, false) => |v| ((v - 1.0) * 16.0).exp2(),
     };
-    img.data.par_chunks_mut(4).for_each(|p| {
-        for c in 0..3 {
-            p[c] = (f(p[c] as f32 / 65535.0).clamp(0.0, 1.0) * 65535.0).round() as u16;
+    // A sample has only so many values: work each out once.
+    let table: Vec<u16> = (0..=65535u16)
+        .into_par_iter()
+        .with_min_len(4096)
+        .map(|v| (f(v as f32 / 65535.0).clamp(0.0, 1.0) * 65535.0).round() as u16)
+        .collect();
+    let table: &[u16; 65536] = table.as_slice().try_into().unwrap();
+    img.data.par_chunks_mut(4 * 8192).for_each(|part| {
+        for p in part.as_chunks_mut::<4>().0 {
+            *p = [table[p[0] as usize], table[p[1] as usize], table[p[2] as usize], p[3]];
         }
     });
 }
@@ -108,6 +117,97 @@ fn gauss_radius(sigma: f32) -> usize {
     (((12.0 * sigma * sigma / 3.0 + 1.0).sqrt() - 1.0) / 2.0).round().max(1.0) as usize
 }
 
+/// Rows of the page around the band being filtered, as they were before filtering: bands are
+/// written in place, so the rows above that the next band still needs are set aside.
+struct Around {
+    /// The rows just above the band, `halo` of them, once there is a band above.
+    above: Vec<u16>,
+    halo: usize,
+    row: usize,
+    h: usize,
+}
+
+impl Around {
+    fn new(img: &Image16, halo: usize) -> Self {
+        Self { above: Vec::new(), halo, row: img.width as usize * 4, h: img.height as usize }
+    }
+
+    /// Row `y`, repeating the first and last, for the band that starts at `y0`.
+    fn row<'a>(&'a self, data: &'a [u16], y0: usize, y: isize) -> &'a [u16] {
+        let y = y.clamp(0, self.h as isize - 1) as usize;
+        if y < y0 {
+            &self.above[(y + self.halo - y0) * self.row..][..self.row]
+        } else {
+            &data[y * self.row..][..self.row]
+        }
+    }
+
+    /// What the band after `y1` will need, taken before the band `y0..y1` is written.
+    fn next(&self, data: &[u16], y0: usize, y1: usize, out: &mut Vec<u16>) {
+        out.clear();
+        if y1 < self.h {
+            (0..self.halo).for_each(|k| out.extend_from_slice(self.row(data, y0, (y1 + k) as isize - self.halo as isize)));
+        }
+    }
+}
+
+wide! {
+    /// Splits what differs from the blurred page into brighter and darker.
+    fn swings(lum: &[f32], blur: &[f32], pos: &mut [f32], neg: &mut [f32]) {
+        for (((l, b), p), n) in lum.iter().zip(blur).zip(pos).zip(neg) {
+            let d = l - b;
+            *p = if d > 0.0 { d } else { 0.0 };
+            *n = if d > 0.0 { 0.0 } else { -d };
+        }
+    }
+}
+
+wide! {
+    /// How steep the blurred page is, over `step` pixels to all sides.
+    fn steepness(row: &[f32], above: &[f32], below: &[f32], step: usize, out: &mut [f32]) {
+        let w = row.len();
+        let length = |gx: f32, gy: f32| ((gx as f64 * gx as f64 + gy as f64 * gy as f64).sqrt()) as f32;
+        let mut middle = 0..0;
+        if w > 2 * step {
+            middle = step..w - step;
+            let (left, right) = (&row[..w - 2 * step], &row[2 * step..]);
+            for ((((out, l), r), a), b) in out[middle.clone()].iter_mut().zip(left).zip(right).zip(&above[middle.clone()]).zip(&below[middle.clone()]) {
+                *out = length(r - l, b - a);
+            }
+        }
+        for x in (0..middle.start).chain(middle.end..w) {
+            let gx = row[(x + step).min(w - 1)] - row[x.saturating_sub(step)];
+            out[x] = length(gx, below[x] - above[x]);
+        }
+    }
+}
+
+wide! {
+    /// Where printing dots are: `pos` swings both ways, and no steep edge is near.
+    fn dots(pos: &mut [f32], neg: &[f32], steep: &[f32]) {
+        for ((m, n), g) in pos.iter_mut().zip(neg).zip(steep) {
+            let osc = m.min(*n);
+            let is_halftone = ((osc - 0.025) / 0.055).clamp(0.0, 1.0);
+            let edge_protect = ((g - 0.08) / (osc * 2.2 + 0.08)).clamp(0.0, 1.0);
+            *m = is_halftone * (1.0 - edge_protect);
+        }
+    }
+}
+
+wide! {
+    /// Channel `c` towards its blurred self where the mask says so.
+    fn blend(px: &mut [u16], c: usize, mask: &[f32], blur: &[f32]) {
+        let c = c & 3;
+        for ((p, m), b) in px.as_chunks_mut::<4>().0.iter_mut().zip(mask).zip(blur) {
+            if *m > 0.0 {
+                let orig = p[c] as f32 / 65535.0;
+                let v = orig * (1.0 - m) + b * m;
+                p[c] = (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
+            }
+        }
+    }
+}
+
 /// Banded selective halftone descreening matching the full-image algorithm across all band heights.
 fn descreen_banded(img: &mut Image16, w: usize, h: usize, period: f32, band_h: usize) {
     let sigma = 0.5 * period;
@@ -118,417 +218,175 @@ fn descreen_banded(img: &mut Image16, w: usize, h: usize, period: f32, band_h: u
     // lum_blur (3*r_gauss) -> pos/neg (r_osc) & grad (step) -> dilate (step) -> mask blur (step)
     let halo = 3 * r_gauss + r_osc.max(2 * step) + step;
 
-    // Preserve a rolling `halo`-row tail of unmodified pre-descreen RGBA16 rows so band `k+1`
-    // reads the true original pixels in its top overlap rather than band `k`'s modified output.
-    let mut prev_tail: Vec<u16> = Vec::new();
-    let row_u16 = w * 4;
-    fn row_slice<'a>(img_data: &'a [u16], prev_tail: &'a [u16], halo: usize, row_u16: usize, y_out: usize, sy: usize) -> &'a [u16] {
-        if sy < y_out && !prev_tail.is_empty() {
-            let tail_start = y_out - halo;
-            let idx = sy - tail_start;
-            &prev_tail[idx * row_u16..(idx + 1) * row_u16]
-        } else {
-            &img_data[sy * row_u16..(sy + 1) * row_u16]
-        }
-    }
+    // The working planes are kept from band to band.
+    let mut around = Around::new(img, halo);
+    let mut next = Vec::new();
+    let [mut lum, mut blur, mut pos, mut neg, mut grad, mut steep, mut spare]: [Vec<f32>; 7] = Default::default();
+    for y0 in (0..h).step_by(band_h) {
+        let y1 = (y0 + band_h).min(h);
+        let bh = y1 - y0 + 2 * halo;
+        let top = y0 as isize - halo as isize;
+        around.next(&img.data, y0, y1, &mut next);
 
-    let mut y_out = 0usize;
-    while y_out < h {
-        let y_end = (y_out + band_h).min(h);
-        let in0 = y_out as isize - halo as isize;
-        let in1 = y_end as isize + halo as isize;
-        let bh = (in1 - in0) as usize;
-        let out_off = (y_out as isize - in0) as usize;
-        let out_rows = y_end - y_out;
-
-        // Snapshot the next band's top `halo` rows BEFORE writing into `img.data[y_out..y_end]`.
-        let next_tail: Vec<u16> = if y_end < h && halo > 0 {
-            let mut nt = vec![0u16; halo * row_u16];
-            for k in 0..halo {
-                let sy = (y_end as isize - halo as isize + k as isize).clamp(0, h as isize - 1) as usize;
-                nt[k * row_u16..(k + 1) * row_u16].copy_from_slice(row_slice(&img.data, &prev_tail, halo, row_u16, y_out, sy));
-            }
-            nt
-        } else {
-            Vec::new()
-        };
-
-        let mut lum = vec![0.0f32; bh * w];
-        lum.par_chunks_mut(w).enumerate().for_each(|(ry, dst)| {
-            let sy = (in0 + ry as isize).clamp(0, h as isize - 1) as usize;
-            let src = row_slice(&img.data, &prev_tail, halo, row_u16, y_out, sy);
-            for (x, p) in src.chunks_exact(4).enumerate() {
-                dst[x] = (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0;
-            }
+        let n = bh * w;
+        [&mut lum, &mut blur, &mut pos, &mut neg, &mut grad].into_iter().for_each(|p| p.resize(n, 0.0));
+        lum.par_chunks_mut(w).zip(blur.par_chunks_mut(w)).enumerate().for_each(|(ry, (lum, blur))| {
+            brightness(around.row(&img.data, y0, top + ry as isize), lum);
+            blur.copy_from_slice(lum);
         });
-        let mut lum_blur = lum.clone();
-        gauss(&mut lum_blur, w, bh, sigma);
+        gauss(&mut blur[..n], &mut spare, w, sigma);
+        let lum_blur = &blur[..n];
+        pos[..n].par_chunks_mut(w).zip(neg[..n].par_chunks_mut(w)).zip(grad[..n].par_chunks_mut(w)).enumerate().for_each(|(y, ((pos, neg), grad))| {
+            let row = |y: usize| &lum_blur[y * w..][..w];
+            swings(&lum[y * w..][..w], row(y), pos, neg);
+            steepness(row(y), row(y.saturating_sub(step)), row((y + step).min(bh - 1)), step, grad);
+        });
+        box_blur(&mut pos[..n], &mut spare, w, r_osc);
+        box_blur(&mut neg[..n], &mut spare, w, r_osc);
+        dilate(&grad[..n], &mut spare, &mut steep, w, step);
+        let mask = &mut pos[..n];
+        mask.par_chunks_mut(w).zip(neg.par_chunks(w)).zip(steep.par_chunks(w)).for_each(|((m, n), g)| dots(m, n, g));
+        box_blur(mask, &mut spare, w, step);
+        let mask = &mask[halo * w..][..(y1 - y0) * w];
 
-        let mut pos = vec![0.0f32; w * bh];
-        let mut neg = vec![0.0f32; w * bh];
-        for i in 0..w * bh {
-            let d = lum[i] - lum_blur[i];
-            if d > 0.0 {
-                pos[i] = d;
-            } else {
-                neg[i] = -d;
-            }
-        }
-        drop(lum);
-        box_blur(&mut pos, w, bh, r_osc);
-        box_blur(&mut neg, w, bh, r_osc);
-
-        let mut grad = vec![0.0f32; w * bh];
-        for y in 0..bh {
-            let ym = y.saturating_sub(step);
-            let yp = (y + step).min(bh - 1);
-            for x in 0..w {
-                let xm = x.saturating_sub(step);
-                let xp = (x + step).min(w - 1);
-                let gx = lum_blur[y * w + xp] - lum_blur[y * w + xm];
-                let gy = lum_blur[yp * w + x] - lum_blur[ym * w + x];
-                grad[y * w + x] = gx.hypot(gy);
-            }
-        }
-        drop(lum_blur);
-        let grad_max = dilate_box(&grad, w, bh, step);
-        drop(grad);
-
-        let mut mask = pos;
-        for i in 0..w * bh {
-            let osc = mask[i].min(neg[i]);
-            let is_halftone = ((osc - 0.025) / 0.055).clamp(0.0, 1.0);
-            let edge_protect = ((grad_max[i] - 0.08) / (osc * 2.2 + 0.08)).clamp(0.0, 1.0);
-            mask[i] = is_halftone * (1.0 - edge_protect);
-        }
-        drop((neg, grad_max));
-        box_blur(&mut mask, w, bh, step);
-
-        // Blur each RGB channel across the band's Gaussian footprint (3*r_gauss) and blend.
-        let ch_halo = 3 * r_gauss;
-        let cin0 = y_out as isize - ch_halo as isize;
-        let cin1 = y_end as isize + ch_halo as isize;
-        let cbh = (cin1 - cin0) as usize;
-        let cout_off = (y_out as isize - cin0) as usize;
-
-        for c in 0..3 {
-            let mut blurred = vec![0.0f32; cbh * w];
-            blurred.par_chunks_mut(w).enumerate().for_each(|(ry, dst)| {
-                let sy = (cin0 + ry as isize).clamp(0, h as isize - 1) as usize;
-                let src = row_slice(&img.data, &prev_tail, halo, row_u16, y_out, sy);
-                for (x, p) in src.chunks_exact(4).enumerate() {
-                    dst[x] = p[c] as f32 / 65535.0;
-                }
-            });
-            gauss(&mut blurred, w, cbh, sigma);
-            let mask_slice = &mask[out_off * w..(out_off + out_rows) * w];
-            let blur_slice = &blurred[cout_off * w..(cout_off + out_rows) * w];
-            img.data[y_out * row_u16..y_end * row_u16]
-                .par_chunks_mut(4)
-                .enumerate()
-                .for_each(|(i, px)| {
-                    let m = mask_slice[i];
-                    if m > 0.0 {
-                        let orig = px[c] as f32 / 65535.0;
-                        let v = orig * (1.0 - m) + blur_slice[i] * m;
-                        px[c] = (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
-                    }
+        // Blur each RGB channel across the band's Gaussian footprint (3*r_gauss) and blend. Most
+        // bands of most pages have no dots.
+        if mask.par_chunks(w).any(|row| row.iter().any(|&m| m > 0.0)) {
+            let reach = 3 * r_gauss;
+            let n = (y1 - y0 + 2 * reach) * w;
+            for c in 0..3 {
+                blur[..n].par_chunks_mut(w).enumerate().for_each(|(ry, dst)| {
+                    channel(around.row(&img.data, y0, y0 as isize - reach as isize + ry as isize), c, dst);
                 });
+                gauss(&mut blur[..n], &mut spare, w, sigma);
+                let rows = mask.par_chunks(w).zip(blur[reach * w..].par_chunks(w));
+                img.data[y0 * w * 4..y1 * w * 4].par_chunks_mut(w * 4).zip(rows).for_each(|(px, (m, b))| blend(px, c, m, b));
+            }
         }
-        prev_tail = next_tail;
-        y_out = y_end;
+        std::mem::swap(&mut around.above, &mut next);
     }
 }
 
-/// Banded self-guided filter (`q = mean(a)*I + mean(b)`), using halo = `2 * r` (exact support of
-/// two consecutive radius-`r` box passes) with edge clamping only at true image edges.
+wide! {
+    fn squares(p: &[f32], out: &mut [f32]) {
+        out.iter_mut().zip(p).for_each(|(o, v)| *o = v * v);
+    }
+}
+
+wide! {
+    /// `a = var / (var + eps)` into `sq` and `b = (1 − a)·mean` into `mean`.
+    fn weights(sq: &mut [f32], mean: &mut [f32], eps: f32) {
+        for (s, m) in sq.iter_mut().zip(mean) {
+            let mean_v = *m;
+            let var = (*s - mean_v * mean_v).max(0.0);
+            let a = var / (var + eps);
+            *s = a;
+            *m = (1.0 - a) * mean_v;
+        }
+    }
+}
+
+wide! {
+    fn guide(px: &mut [u16], c: usize, p: &[f32], a: &[f32], b: &[f32]) {
+        let c = c & 3;
+        for (((px, v), a), b) in px.as_chunks_mut::<4>().0.iter_mut().zip(p).zip(a).zip(b) {
+            px[c] = ((a * v + b).clamp(0.0, 1.0) * 65535.0).round() as u16;
+        }
+    }
+}
+
+/// Banded self-guided filter: `q = mean(a)·I + mean(b)`, `a = var / (var + eps)`,
+/// `b = (1 − a)·mean`. The halo of `2 * r` is the exact support of two consecutive radius-`r`
+/// box passes, with edge clamping only at true image edges.
 fn guided_banded(img: &mut Image16, w: usize, h: usize, r: usize, eps: f32, band_h: usize) {
     let halo = 2 * r;
-    for c in 0..3 {
-        // Because guided_banded writes channel `c` back into `img` as each band completes,
-        // keep a rolling `halo`-row tail of the original pre-filtered rows for the next band's
-        // top overlap! That uses only `halo * w` floats instead of a full-page copy.
-        let mut prev_tail: Vec<f32> = Vec::new();
-        let mut y_out = 0usize;
-        while y_out < h {
-            let y_end = (y_out + band_h).min(h);
-            let in0 = y_out as isize - halo as isize;
-            let in1 = y_end as isize + halo as isize;
-            let bh = (in1 - in0) as usize;
-            let out_off = (y_out as isize - in0) as usize;
-            let out_rows = y_end - y_out;
+    let mut around = Around::new(img, halo);
+    let mut next = Vec::new();
+    let [mut p, mut mean, mut sq, mut spare]: [Vec<f32>; 4] = Default::default();
+    for y0 in (0..h).step_by(band_h) {
+        let y1 = (y0 + band_h).min(h);
+        let n = (y1 - y0 + 2 * halo) * w;
+        around.next(&img.data, y0, y1, &mut next);
+        [&mut p, &mut mean, &mut sq].into_iter().for_each(|v| v.resize(n, 0.0));
+        for c in 0..3 {
+            p.par_chunks_mut(w).zip(mean.par_chunks_mut(w)).zip(sq.par_chunks_mut(w)).enumerate().for_each(|(ry, ((p, mean), sq))| {
+                channel(around.row(&img.data, y0, (y0 + ry) as isize - halo as isize), c, p);
+                mean.copy_from_slice(p);
+                squares(p, sq);
+            });
+            box_blur(&mut mean, &mut spare, w, r);
+            box_blur(&mut sq, &mut spare, w, r);
+            sq.par_chunks_mut(w).zip(mean.par_chunks_mut(w)).for_each(|(s, m)| weights(s, m, eps));
+            box_blur(&mut sq, &mut spare, w, r);
+            box_blur(&mut mean, &mut spare, w, r);
+            let rows = p[halo * w..].par_chunks(w).zip(sq[halo * w..].par_chunks(w).zip(mean[halo * w..].par_chunks(w)));
+            img.data[y0 * w * 4..y1 * w * 4].par_chunks_mut(w * 4).zip(rows).for_each(|(px, (p, (a, b)))| guide(px, c, p, a, b));
+        }
+        std::mem::swap(&mut around.above, &mut next);
+    }
+}
 
-            let mut p = vec![0.0f32; bh * w];
-            for ry in 0..bh {
-                let sy = (in0 + ry as isize).clamp(0, h as isize - 1) as usize;
-                let dst = &mut p[ry * w..(ry + 1) * w];
-                if sy < y_out && !prev_tail.is_empty() {
-                    let tail_start = y_out - halo;
-                    let idx = sy - tail_start;
-                    dst.copy_from_slice(&prev_tail[idx * w..(idx + 1) * w]);
-                } else {
-                    let src = &img.data[sy * w * 4..(sy + 1) * w * 4];
-                    for (x, px) in src.chunks_exact(4).enumerate() {
-                        dst[x] = px[c] as f32 / 65535.0;
-                    }
-                }
-            }
-            // Save the bottom `halo` un-overwritten rows of this output band for the next band.
-            if y_end < h && halo > 0 {
-                let save_start = y_end.saturating_sub(halo);
-                let save_rows = y_end - save_start;
-                prev_tail.resize(halo * w, 0.0);
-                // If output band was shorter than halo, shift existing tail? Normally band_h >= halo,
-                // and for any small band_h we read from `p` (which holds exact pre-filter values!).
-                for k in 0..halo {
-                    let target_y = y_end as isize - halo as isize + k as isize;
-                    let py = (target_y - in0).clamp(0, bh as isize - 1) as usize;
-                    prev_tail[k * w..(k + 1) * w].copy_from_slice(&p[py * w..(py + 1) * w]);
-                }
-                let _ = save_rows;
-            }
-
-            guided(&mut p, w, bh, r, eps);
-            let out_slice = &p[out_off * w..(out_off + out_rows) * w];
-            img.data[y_out * w * 4..y_end * w * 4]
-                .par_chunks_mut(4)
-                .zip(out_slice.par_iter())
-                .for_each(|(px, &v)| {
-                    px[c] = (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
-                });
-            y_out = y_end;
+wide! {
+    fn unsharp(px: &mut [u16], lum: &[f32], blur: &[f32], lo: &[f32], hi: &[f32], amount: f32, threshold: f32) {
+        const MARGIN: f32 = 0.03;
+        for ((((p, l), b), lo), hi) in px.as_chunks_mut::<4>().0.iter_mut().zip(lum).zip(blur).zip(lo).zip(hi) {
+            let d = l - b;
+            let d = d * (d.abs() / threshold).min(1.0);
+            let delta = (l + amount * d).clamp(lo - MARGIN, hi + MARGIN) - l;
+            let alpha = p[3];
+            *p = p.map(|v| ((v as f32 / 65535.0 + delta).clamp(0.0, 1.0) * 65535.0).round() as u16);
+            p[3] = alpha;
         }
     }
 }
 
 /// Banded unsharp mask on luminance: computes luminance, Gaussian blur, and local min/max clamp
-/// in overlapping horizontal bands (`halo = 3 * r_gauss` for blur, `r_ext` for extrema), so
+/// in overlapping horizontal bands (`halo = 3 * r_gauss` for blur, `r` for extrema), so
 /// sharpening never allocates full-page float planes!
 fn sharpen_banded(img: &mut Image16, amount: f32, sigma: f32, threshold: f32, band_h: usize) {
-    const MARGIN: f32 = 0.03;
     let (w, h) = (img.width as usize, img.height as usize);
-    let r_gauss = gauss_radius(sigma);
     let r = sigma.round().max(1.0) as usize;
-    let halo = (3 * r_gauss).max(r);
+    let halo = (3 * gauss_radius(sigma)).max(r);
 
-    // Keep rolling pre-sharpen luminance tail for top overlap of the next band.
-    let mut prev_lum_tail: Vec<f32> = Vec::new();
-    let mut y0 = 0usize;
-    while y0 < h {
+    let mut around = Around::new(img, halo);
+    let mut next = Vec::new();
+    let [mut lum, mut blur, mut lo, mut hi, mut spare]: [Vec<f32>; 5] = Default::default();
+    for y0 in (0..h).step_by(band_h) {
         let y1 = (y0 + band_h).min(h);
-        let in0 = y0 as isize - halo as isize;
-        let in1 = y1 as isize + halo as isize;
-        let bh = (in1 - in0) as usize;
-        let out_off = (y0 as isize - in0) as usize;
-
-        let mut lum = vec![0.0f32; bh * w];
-        for ry in 0..bh {
-            let sy = (in0 + ry as isize).clamp(0, h as isize - 1) as usize;
-            let dst = &mut lum[ry * w..(ry + 1) * w];
-            if sy < y0 && !prev_lum_tail.is_empty() {
-                let tail_start = y0 - halo;
-                let idx = sy - tail_start;
-                dst.copy_from_slice(&prev_lum_tail[idx * w..(idx + 1) * w]);
-            } else {
-                let src = &img.data[sy * w * 4..(sy + 1) * w * 4];
-                for (x, p) in src.chunks_exact(4).enumerate() {
-                    dst[x] = (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0;
-                }
-            }
-        }
-        if y1 < h && halo > 0 {
-            prev_lum_tail.resize(halo * w, 0.0);
-            for k in 0..halo {
-                let target_y = y1 as isize - halo as isize + k as isize;
-                let py = (target_y - in0).clamp(0, bh as isize - 1) as usize;
-                prev_lum_tail[k * w..(k + 1) * w].copy_from_slice(&lum[py * w..(py + 1) * w]);
-            }
-        }
-
-        let mut blur = lum.clone();
-        gauss(&mut blur, w, bh, sigma);
-
-        let ext_start = out_off - r;
-        let ext_end = out_off + (y1 - y0) + r;
-        let ext_rows = ext_end - ext_start;
-        let mut hmin = vec![0.0f32; ext_rows * w];
-        let mut hmax = vec![0.0f32; ext_rows * w];
-        hmin.par_chunks_mut(w).zip(hmax.par_chunks_mut(w)).enumerate().for_each(|(ry, (rmin, rmax))| {
-            let row = &lum[(ext_start + ry) * w..(ext_start + ry + 1) * w];
-            for x in 0..w {
-                let x0 = x.saturating_sub(r);
-                let x1 = (x + r + 1).min(w);
-                let mut mn = row[x0];
-                let mut mx = row[x0];
-                for &v in &row[x0 + 1..x1] {
-                    if v < mn { mn = v; }
-                    if v > mx { mx = v; }
-                }
-                rmin[x] = mn;
-                rmax[x] = mx;
-            }
+        let n = (y1 - y0 + 2 * halo) * w;
+        around.next(&img.data, y0, y1, &mut next);
+        [&mut lum, &mut blur, &mut lo, &mut hi].into_iter().for_each(|p| p.resize(n, 0.0));
+        let planes = lum.par_chunks_mut(w).zip(blur.par_chunks_mut(w)).zip(lo.par_chunks_mut(w).zip(hi.par_chunks_mut(w)));
+        planes.enumerate().for_each(|(ry, ((lum, blur), (lo, hi)))| {
+            brightness(around.row(&img.data, y0, (y0 + ry) as isize - halo as isize), lum);
+            blur.copy_from_slice(lum);
+            extremes_along(lum, r, lo, hi);
         });
-
-        img.data[y0 * w * 4..y1 * w * 4]
-            .par_chunks_mut(w * 4)
-            .enumerate()
-            .for_each(|(dy, row_px)| {
-                let by = out_off + dy;
-                let ey_lo = dy;
-                let ey_hi = dy + 2 * r;
-                for x in 0..w {
-                    let i = by * w + x;
-                    let l = lum[i];
-                    let b = blur[i];
-                    let d = l - b;
-                    let d = d * (d.abs() / threshold).min(1.0);
-                    let mut lo = f32::MAX;
-                    let mut hi = f32::MIN;
-                    for ey in ey_lo..=ey_hi {
-                        let mn = hmin[ey * w + x];
-                        let mx = hmax[ey * w + x];
-                        if mn < lo { lo = mn; }
-                        if mx > hi { hi = mx; }
-                    }
-                    let target = (l + amount * d).clamp(lo - MARGIN, hi + MARGIN);
-                    let delta = target - l;
-                    let p = &mut row_px[x * 4..x * 4 + 4];
-                    for c in 0..3 {
-                        let v = (p[c] as f32 / 65535.0 + delta).clamp(0.0, 1.0);
-                        p[c] = (v * 65535.0).round() as u16;
-                    }
+        gauss(&mut blur, &mut spare, w, sigma);
+        img.data[y0 * w * 4..y1 * w * 4].par_chunks_mut(w * 4).enumerate().for_each_init(
+            || (vec![0f32; w], vec![0f32; w]),
+            |(least, most), (dy, px)| {
+                let row = |y: usize| y * w..(y + 1) * w;
+                let y = halo + dy;
+                least.copy_from_slice(&lo[row(y)]);
+                most.copy_from_slice(&hi[row(y)]);
+                for yy in (y - r..y).chain(y + 1..=y + r) {
+                    lower(least, &lo[row(yy)]);
+                    higher(most, &hi[row(yy)]);
                 }
-            });
-        y0 = y1;
+                unsharp(px, &lum[row(y)], &blur[row(y)], least, most, amount, threshold);
+            },
+        );
+        std::mem::swap(&mut around.above, &mut next);
     }
-}
-
-/// Mean over a (2r+1)² box, clamped at the edges, in place.
-fn box_blur(p: &mut [f32], w: usize, h: usize, r: usize) {
-    if r == 0 {
-        return;
-    }
-    // Rows.
-    p.par_chunks_mut(w).for_each(|row| {
-        let src = row.to_vec();
-        let at = |i: isize| src[i.clamp(0, w as isize - 1) as usize];
-        let n = (2 * r + 1) as f32;
-        let mut sum: f32 = (-(r as isize)..=r as isize).map(at).sum();
-        for x in 0..w {
-            row[x] = sum / n;
-            sum += at(x as isize + r as isize + 1) - at(x as isize - r as isize);
-        }
-    });
-    // Columns: sliding row window with per-column running sums so vertical blur never
-    // allocates a second full-page plane.
-    if h == 0 || w == 0 {
-        return;
-    }
-    let n = (2 * r + 1) as f32;
-    let ring_len = r + 1;
-    // Keep the `r + 1` rows we are about to overwrite so trailing subtraction reads pre-blur values.
-    let mut ring = vec![0.0f32; ring_len * w];
-    let mut sum = vec![0.0f32; w];
-    // Initial window for y = 0: rows -r..=r (clamped to 0..h-1).
-    for dy in -(r as isize)..=(r as isize) {
-        let sy = dy.clamp(0, h as isize - 1) as usize;
-        let row = &p[sy * w..(sy + 1) * w];
-        for x in 0..w {
-            sum[x] += row[x];
-        }
-    }
-    // Preload top row into ring slots representing rows <= 0.
-    let top_row = p[..w].to_vec();
-    for slot in 0..ring_len {
-        ring[slot * w..(slot + 1) * w].copy_from_slice(&top_row);
-    }
-    for y in 0..h {
-        let slot = y % ring_len;
-        // Save original row `y` before overwriting it.
-        ring[slot * w..(slot + 1) * w].copy_from_slice(&p[y * w..(y + 1) * w]);
-        let dst = &mut p[y * w..(y + 1) * w];
-        for x in 0..w {
-            dst[x] = sum[x] / n;
-        }
-        if y + 1 < h {
-            let add_y = (y + r + 1).min(h - 1);
-            let sub_is_clamped_zero = y < r;
-            let sub_slot = if sub_is_clamped_zero { 0 } else { (y - r) % ring_len };
-            let sub_row = if sub_is_clamped_zero { &top_row[..] } else { &ring[sub_slot * w..(sub_slot + 1) * w] };
-            let add_row = &p[add_y * w..(add_y + 1) * w];
-            for x in 0..w {
-                sum[x] += add_row[x] - sub_row[x];
-            }
-        }
-    }
-}
-
-/// Separable max-dilation over a (2r+1)² box, clamped at image edges.
-fn dilate_box(p: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
-    if r == 0 || w == 0 || h == 0 {
-        return p.to_vec();
-    }
-    let mut horiz = vec![0.0f32; w * h];
-    horiz.par_chunks_mut(w).enumerate().for_each(|(y, out)| {
-        let row = &p[y * w..(y + 1) * w];
-        for x in 0..w {
-            let x0 = x.saturating_sub(r);
-            let x1 = (x + r).min(w - 1);
-            let mut m = row[x0];
-            for &v in &row[x0 + 1..=x1] {
-                if v > m {
-                    m = v;
-                }
-            }
-            out[x] = m;
-        }
-    });
-    let mut out = vec![0.0f32; w * h];
-    out.par_chunks_mut(w).enumerate().for_each(|(y, row_out)| {
-        let y0 = y.saturating_sub(r);
-        let y1 = (y + r).min(h - 1);
-        for x in 0..w {
-            let mut m = horiz[y0 * w + x];
-            for yy in y0 + 1..=y1 {
-                let v = horiz[yy * w + x];
-                if v > m {
-                    m = v;
-                }
-            }
-            row_out[x] = m;
-        }
-    });
-    out
 }
 
 /// Close to a Gaussian of `sigma` px: three box passes of the matching width.
-fn gauss(p: &mut [f32], w: usize, h: usize, sigma: f32) {
-    let r = (((12.0 * sigma * sigma / 3.0 + 1.0).sqrt() - 1.0) / 2.0).round().max(1.0) as usize;
+fn gauss(p: &mut [f32], spare: &mut Vec<f32>, w: usize, sigma: f32) {
+    let r = gauss_radius(sigma);
     for _ in 0..3 {
-        box_blur(p, w, h, r);
+        box_blur(p, spare, w, r);
     }
-}
-
-/// Self-guided filter: `q = mean(a)·I + mean(b)`, `a = var / (var + eps)`, `b = (1 − a)·mean`.
-/// Reuses `sq` for `a` and `mean` for `b` in place to halve peak memory.
-fn guided(p: &mut [f32], w: usize, h: usize, r: usize, eps: f32) {
-    let mut mean = p.to_vec();
-    box_blur(&mut mean, w, h, r);
-    let mut sq: Vec<f32> = p.par_iter().map(|v| v * v).collect();
-    box_blur(&mut sq, w, h, r);
-    // Compute `a` in place in `sq` and `b` in place in `mean`.
-    sq.par_iter_mut().zip(mean.par_iter_mut()).for_each(|(s, m)| {
-        let mean_v = *m;
-        let var = (*s - mean_v * mean_v).max(0.0);
-        let a = var / (var + eps);
-        *s = a;
-        *m = (1.0 - a) * mean_v;
-    });
-    let mut a = sq;
-    let mut b = mean;
-    box_blur(&mut a, w, h, r);
-    box_blur(&mut b, w, h, r);
-    p.par_iter_mut().zip(a.par_iter().zip(b.par_iter())).for_each(|(v, (a, b))| *v = a * *v + b);
 }
 
 #[cfg(test)]
@@ -556,11 +414,26 @@ mod tests {
     #[test]
     fn box_blur_keeps_flat_areas_and_averages() {
         let mut p = vec![0.5f32; 40 * 30];
-        box_blur(&mut p, 40, 30, 3);
+        box_blur(&mut p, &mut Vec::new(), 40, 3);
         assert!(p.iter().all(|v| (v - 0.5).abs() < 1e-5));
         let mut q: Vec<f32> = (0..40 * 30).map(|i| if i % 40 < 20 { 0.0 } else { 1.0 }).collect();
-        box_blur(&mut q, 40, 30, 2);
+        box_blur(&mut q, &mut Vec::new(), 40, 2);
         assert!((q[15 * 40 + 19] - 0.4).abs() < 1e-5 && (q[15 * 40 + 20] - 0.6).abs() < 1e-5, "{} {}", q[15 * 40 + 19], q[15 * 40 + 20]);
+    }
+
+    #[test]
+    fn steepness_is_the_length_of_the_slope() {
+        // Worked out in double precision, to the bit what `hypot` gives.
+        let v: Vec<f32> = (0..200_001u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 8) as f32 / (1 << 24) as f32 - 0.3).collect();
+        let (above, below) = (vec![0.1; v.len()], v.iter().rev().copied().collect::<Vec<_>>());
+        let mut out = vec![0.0; v.len()];
+        for step in [1, 4] {
+            steepness(&v, &above, &below, step, &mut out);
+            for x in 0..v.len() {
+                let gx = v[(x + step).min(v.len() - 1)] - v[x.saturating_sub(step)];
+                assert_eq!(out[x], gx.hypot(below[x] - above[x]), "at {x}");
+            }
+        }
     }
 
     #[test]
