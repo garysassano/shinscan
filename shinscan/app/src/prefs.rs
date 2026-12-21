@@ -276,6 +276,12 @@ pub struct Saved {
     pub clean_advanced: bool,
     /// Saved whole-app default scan recipe applied to newly scanned or opened pages.
     pub default_recipe: Option<DefaultRecipe>,
+    /// Export format preference ("pdf", "tiff", "png", "jpeg"); empty defaults to "pdf".
+    pub export_format: String,
+    /// Export output resolution cap ("original" or integer DPI); empty defaults to "original".
+    pub export_dpi: String,
+    /// Export color/bit-depth preference ("match", "rgb8", "rgb16", "gray8", "gray16", "bw1").
+    pub export_encoding: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -436,6 +442,9 @@ pub fn snapshot(s: &State) -> Saved {
         capture_open: Some(s.capture_open),
         clean_advanced: s.clean_advanced,
         default_recipe: s.default_recipe.clone(),
+        export_format: s.export_opts.format.key().into(),
+        export_dpi: s.export_opts.dpi.key(),
+        export_encoding: s.export_opts.encoding.key().into(),
         failed_routes: match crate::jobs::registry_if_ready() {
             Some(r) => r.failures().iter().map(FailedRoute::from).collect(),
             None => s.saved.as_ref().map_or(Vec::new(), |p| p.failed_routes.clone()),
@@ -474,6 +483,18 @@ pub fn apply_start(s: &mut State, saved: &Saved) {
     }
     s.clean_advanced = saved.clean_advanced;
     s.default_recipe = saved.default_recipe.clone();
+    let export_format = shinscan_image::ExportFormat::from_key(&saved.export_format).unwrap_or(shinscan_image::ExportFormat::Pdf);
+    let export_dpi = shinscan_image::ExportDpi::from_key(&saved.export_dpi);
+    let mut export_encoding = shinscan_image::ExportEncoding::from_key(&saved.export_encoding);
+    if export_format.check_encoding(export_encoding).is_err() {
+        export_encoding = shinscan_image::ExportEncoding::MatchPage;
+    }
+    s.export_opts = shinscan_image::ExportOptions {
+        format: export_format,
+        dpi: export_dpi,
+        encoding: export_encoding,
+        ..Default::default()
+    };
     s.scan_rate = saved.scan_rate.iter().map(|(k, v)| (k.clone(), *v)).collect();
     s.capture = saved.capture.clone();
     s.last_device = saved.device.clone();
@@ -644,7 +665,38 @@ mod tests {
         assert_eq!(back.appearance, "light");
         assert!(back.settings.is_empty() && back.recipe_w.is_none());
         assert!(back.show_bounds.is_none() && back.inspector_style.is_empty() && back.capture_place.is_empty() && back.default_recipe.is_none());
+        assert!(back.export_format.is_empty() && back.export_dpi.is_empty() && back.export_encoding.is_empty());
+        let mut s = crate::initial_state();
+        apply_start(&mut s, &back);
+        assert_eq!(s.export_opts.format, shinscan_image::ExportFormat::Pdf);
+        assert_eq!(s.export_opts.dpi, shinscan_image::ExportDpi::Original);
+        assert_eq!(s.export_opts.encoding, shinscan_image::ExportEncoding::MatchPage);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn export_prefs_round_trip_and_sanitize_incompatible_combinations() {
+        let mut s = crate::initial_state();
+        s.export_opts.format = shinscan_image::ExportFormat::Png;
+        s.export_opts.dpi = shinscan_image::ExportDpi::Max(300);
+        s.export_opts.encoding = shinscan_image::ExportEncoding::Gray16;
+        let snap = snapshot(&s);
+        assert_eq!(snap.export_format, "png");
+        assert_eq!(snap.export_dpi, "300");
+        assert_eq!(snap.export_encoding, "gray16");
+
+        let mut s2 = crate::initial_state();
+        apply_start(&mut s2, &snap);
+        assert_eq!(s2.export_opts.format, shinscan_image::ExportFormat::Png);
+        assert_eq!(s2.export_opts.dpi, shinscan_image::ExportDpi::Max(300));
+        assert_eq!(s2.export_opts.encoding, shinscan_image::ExportEncoding::Gray16);
+
+        // Incompatible saved pair (e.g. JPEG + B&W 1) falls back cleanly to MatchPage.
+        let bad = Saved { export_format: "jpeg".into(), export_dpi: "300".into(), export_encoding: "bw1".into(), ..Default::default() };
+        apply_start(&mut s2, &bad);
+        assert_eq!(s2.export_opts.format, shinscan_image::ExportFormat::Jpeg);
+        assert_eq!(s2.export_opts.dpi, shinscan_image::ExportDpi::Max(300));
+        assert_eq!(s2.export_opts.encoding, shinscan_image::ExportEncoding::MatchPage);
     }
 
     #[test]

@@ -65,6 +65,12 @@ fn short(v: &str) -> String {
     if v.chars().count() > 48 { format!("{}…", v.chars().take(47).collect::<String>()) } else { v.to_string() }
 }
 
+fn cancel(s: &mut State) {
+    s.modal = ActiveModal::None;
+    s.export_page_id = None;
+    s.export_keep.clear();
+}
+
 pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<rune::El>) {
     let ActiveModal::ExportHidden(c) = &s.modal else { return };
     let mut body = col().w_full().gap(10.0).child(crate::ui::hint(k, "Pages from PDFs are exported as pictures of the pages. What the files held besides their look is left out:"));
@@ -91,7 +97,7 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<rune::El>) {
         .w_full()
         .gap(8.0)
         .justify_end()
-        .child(Button::new("Cancel").variant(ButtonVariant::Ghost).shortcut("Esc").on_press(|s: &mut State| s.modal = ActiveModal::None).build(k))
+        .child(Button::new("Cancel").variant(ButtonVariant::Ghost).shortcut("Esc").on_press(|s: &mut State| cancel(s)).build(k))
         .child(Button::new("Choose where…").variant(ButtonVariant::Submit).shortcut("Enter").on_press(|s: &mut State, tx: &mut Tx| go(s, tx)).build(k));
     Dialog::new("export-hidden", "Hidden data left out")
         .open(true)
@@ -100,6 +106,6 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<rune::El>) {
         .body_padded(true)
         .child(body)
         .footer(footer)
-        .on_close(|s: &mut State| s.modal = ActiveModal::None)
+        .on_close(|s: &mut State| cancel(s))
         .build(k, layer);
 }

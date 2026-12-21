@@ -1405,6 +1405,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Before an export, whichever tab is showing.
     crate::panels::size_gallery(s, &k, &mut layer, width, height);
     crate::identify::gallery(s, &k, &mut layer, width, height);
+    crate::export_ui::dialog(s, &k, &mut layer);
     crate::hidden::dialog(s, &k, &mut layer);
     root(body, layer)
 }

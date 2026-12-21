@@ -9,8 +9,7 @@ colour accuracy.
 
 ## `shinscan-feeder-test.pdf`: 6 pages for the document feeder
 
-Load the stack **printed side up, page 1 on top** (on the HP OfficeJet 5200 the feeder reads
-the side facing up). Scan with the *Document* purpose, page size A4.
+Load the stack **printed side up, page 1 on top** (on the HP OfficeJet 5200 the feeder reads the side facing up). Scan from the **ADF** source at 300 dpi (or 600 dpi to compare 600 → 300 output resampling), then choose **Document** in Identify and **A4** in Page layout.
 
 | Page | What it checks | What a correct result looks like |
 |---|---|---|

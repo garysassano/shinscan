@@ -5,10 +5,10 @@ Rule: **Every setting or action has ONE canonical UI home and ONE state mutation
 | Control / Action | State Owned By | Canonical Location | Notes / Shortcuts |
 |---|---|---|---|
 | Scanner picker & Refresh | `State.device` / `jobs::discover` | **Scan** (top) | — |
-| Source, Resolution, Bit depth, Auto-feed, Skip blank | `State.panel` (`input.*`) | **Scan** | Acquisition only (always captures Color when supported); never mutates pages |
+| Source, Scan resolution, Bit depth, Auto-feed, Skip blank | `State.panel` (`input.*`) | **Scan** | Acquisition only (always captures Color when supported; valid per-profile combinations); never mutates pages |
 | Capture presets (select / save / update / remove) | `State.purpose`, `State.own_purposes` | **Scan** | Acquisition settings only |
 | Scan page / Cancel / Open files / Preview | `State.busy` / `jobs` | **Scan** (bottom) | `Ctrl+Enter`, `Esc`, `Ctrl+O`, `Ctrl+P` |
-| Export | `doc::export` | **Top bar** (right of tabs) | `Ctrl+E` / `Ctrl+S` |
+| Export & Export dialog (Scope, Format, Output resolution, Color & depth) | `State.export_opts`, `doc::export` | **Top bar** → `ActiveModal::ExportDialog` | `Ctrl+E` / `Ctrl+S` (all), `Ctrl+Shift+E` (page); defaults `Original` + `Match page` |
 | Pages strip (select, drag reorder, turn, move, duplicate, delete) | `State.pages`, `State.selection` | **Pages panel** (bottom or left) | `Ctrl+R`, `Ctrl+Shift+R`, `Ctrl+D`, `Delete`, `Alt+Arrows` |
 | Canvas tools: Move, Manual cleanup, Redact, Crop/Scan area, Before/After | `State.tool`, `State.compare` | **Canvas tool rail** (left) + floating **Compare bar** (`Flip` / `Split` / `Side by side`) | `Esc`, `Enter`, `\`, `Ctrl+Z` (undo) |
 | Items on page (One item / Several / Split) | `State.multi_items` | **Identify** | Flatbed unedited pages only |
@@ -26,5 +26,5 @@ Rule: **Every setting or action has ONE canonical UI home and ONE state mutation
 | Tone sliders: Brightness, Black point, White point, Midtones, Reset all, Copy to all | `Page.tone` | **Light and color** | Enforces `black <= white - 0.02` via `ToneEdit` |
 | Tone curve (RGB / R / G / B + Reset) | `Page.tone.curve`, `channel_curves` | **Light and color** | Synchronous `ToneEdit` |
 | Film: Negative invert, Pick film base, Density range | `Page.tone` | **Light and color** | Shown for film or inverted pages |
-| App settings: Pages position, Text size, Folder, File name, Keep originals | `State.pages_left`, `State.text_size`, `State.panel` (`output.*`) | **Top bar → Settings popover** | Persisted via `prefs.rs` |
+| App settings: Layout, Appearance, Text size, Default recipe, Folder, File name, Keep originals, Originals folder / Reveal / Restore blank | `State.panel` (`output.*`), `State.original_saves`, `State.skipped_blanks` | **Status bar → Settings popover** | Persisted via `prefs.rs`; originals verified into dedicated archive |
 | Zoom (− / % / + / Fit) & Appearance (System / Light / Dark) | `State.view`, `State.appearance` | **Status bar** | `Ctrl+0`, `Ctrl+1`, `Ctrl+=`, `Ctrl+-` |

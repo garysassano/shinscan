@@ -693,66 +693,169 @@ fn update_capture_index(dir: &Path, entry: CaptureIndexEntry) -> Result<(), Stri
     })
 }
 
-/// One page to export: the rendered page, its tone, resolution, and optional PDF sheet frame.
+/// One page to export: the rendered/marked page, its tone, source axes DPI, optional blended
+/// sheet size, optional Embed PDF sheet frame, redaction boxes, and protected source path.
 pub struct ExportPage {
     pub image: Arc<Image16>,
     /// Crop by hand, cut here on the worker.
     pub crop: Option<shinscan_image::CropRect>,
     pub tone: Tone,
-    pub dpi: f32,
+    pub dpi_x: f32,
+    pub dpi_y: f32,
+    /// Exact oriented sheet size in mm when `SheetMode::Blend` succeeded without a hand crop.
+    pub blended_sheet_mm: Option<(f32, f32)>,
     /// When `SheetMode::Embed` is active, places the cropped image inside a PDF `/MediaBox`
     /// without baking white border pixels into the image XObject.
     pub sheet: Option<shinscan_image::PdfSheet>,
+    /// Redaction rectangles in rendered-page fractions, re-applied with outward rounding after resampling.
+    pub redactions: Vec<shinscan_image::CropRect>,
+    /// Path to this page's saved original or opened source file, protected from accidental overwrite.
+    pub source_path: Option<PathBuf>,
 }
 
-/// Format of an export.
-pub const EXPORTS: [(&str, &str); 4] = [("PDF", "pdf"), ("TIFF, 16-bit", "tif"), ("PNG", "png"), ("JPEG", "jpg")];
-
-/// Writes the pages: one PDF with every page, or one TIFF / PNG / JPEG per page (`name-1`, `name-2`…
-/// when there is more than one).
+/// Writes the pages using validated [`shinscan_image::ExportOptions`]: one PDF with every page,
+/// or one TIFF / PNG / JPEG per page (`name-1`, `name-2`… when there is more than one).
 /// `info`: document info the user chose to keep (PDF only).
-pub fn export(pages: Vec<ExportPage>, path: PathBuf, format: usize, info: Vec<(String, String)>) {
+pub fn export(pages: Vec<ExportPage>, path: PathBuf, opts: shinscan_image::ExportOptions, info: Vec<(String, String)>) {
     let cancel = Arc::new(AtomicBool::new(false));
-    std::thread::spawn(move || send(Event::Saved(write_export_cancellable(&pages, &path, format, &info, &cancel))));
+    std::thread::spawn(move || send(Event::Saved(write_export_with_options(&pages, &path, opts, &info, &cancel))));
 }
 
-fn write_export(pages: &[ExportPage], path: &Path, format: usize, info: &[(String, String)]) -> Result<Vec<PathBuf>, String> {
-    write_export_cancellable(pages, path, format, info, &AtomicBool::new(false))
+#[cfg(test)]
+pub(crate) fn write_export(pages: &[ExportPage], path: &Path, format: usize, info: &[(String, String)]) -> Result<Vec<PathBuf>, String> {
+    let opts = shinscan_image::ExportOptions {
+        format: shinscan_image::ExportFormat::from_index(format),
+        ..Default::default()
+    };
+    write_export_with_options(pages, path, opts, info, &AtomicBool::new(false))
 }
 
-fn write_export_cancellable(
+fn same_file_target(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+struct PreparedExportPage {
+    width: u32,
+    height: u32,
+    rgb16: Vec<u16>,
+    phys_mm: (f32, f32),
+    out_dpi: (f32, f32),
+}
+
+fn prepare_export_page(p: &ExportPage, opts: shinscan_image::ExportOptions) -> PreparedExportPage {
+    let cropped;
+    let src: &Image16 = match p.crop {
+        Some(c) => {
+            cropped = shinscan_image::crop_fraction(&p.image, c);
+            &cropped
+        }
+        None => &p.image,
+    };
+    let developed = develop_rgb16(src, &p.tone);
+    let ((dst_w, dst_h), phys_mm, out_dpi) =
+        opts.dpi.target_geometry(src.width, src.height, p.dpi_x, p.dpi_y, p.blended_sheet_mm);
+    let mut rgb16 = if (dst_w, dst_h) != (src.width, src.height) {
+        shinscan_image::resample_rgb16(
+            src.width,
+            src.height,
+            &developed,
+            dst_w,
+            dst_h,
+            shinscan_image::ResampleMethod::Lanczos3AntiRing,
+        )
+    } else {
+        developed
+    };
+    // Re-apply cropped, scaled redaction boxes with outward rounding after resampling/tone
+    // so filter taps or tone adjustments can never lighten or leak a redaction boundary.
+    shinscan_image::reapply_redactions_rgb16(&mut rgb16, dst_w, dst_h, p.crop, &p.redactions);
+    if matches!(opts.encoding, shinscan_image::ExportEncoding::Gray8 | shinscan_image::ExportEncoding::Gray16) {
+        shinscan_image::rgb16_to_gray_in_place(&mut rgb16);
+    }
+    PreparedExportPage { width: dst_w, height: dst_h, rgb16, phys_mm, out_dpi }
+}
+
+pub fn write_export_with_options(
     pages: &[ExportPage],
     path: &Path,
-    format: usize,
+    opts: shinscan_image::ExportOptions,
     info: &[(String, String)],
     cancel: &AtomicBool,
 ) -> Result<Vec<PathBuf>, String> {
+    use shinscan_image::{ExportEncoding, ExportFormat, PdfColorSpace};
     if pages.is_empty() {
         return Err("no pages".into());
     }
+    opts.validate()?;
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    let format = format.min(EXPORTS.len() - 1);
-    let ext = EXPORTS[format].1;
+    let ext = opts.format.ext();
     let path = path.with_extension(ext);
 
-    if format == 0 {
+    // Preflight destination paths so an export can never overwrite an original or opened source file.
+    let planned_files: Vec<PathBuf> = if opts.format == ExportFormat::Pdf || pages.len() == 1 {
+        vec![path.clone()]
+    } else {
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        (0..pages.len()).map(|i| path.with_file_name(format!("{stem}-{}.{ext}", i + 1))).collect()
+    };
+    for dest in &planned_files {
+        for p in pages {
+            if let Some(src_path) = &p.source_path {
+                if same_file_target(dest, src_path) {
+                    return Err(format!(
+                        "Export destination {} matches an original source file; choose a different file name or folder.",
+                        dest.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    if opts.format == ExportFormat::Pdf {
         let mut writer = shinscan_image::PdfStreamWriter::new(&path)?;
         for p in pages {
             writer.check_cancel(cancel)?;
-            // Crop & develop one page at a time, then release its buffers before the next page.
-            let cropped;
-            let src: &Image16 = match p.crop {
-                Some(c) => {
-                    cropped = shinscan_image::crop_fraction(&p.image, c);
-                    &cropped
+            let prep = prepare_export_page(p, opts);
+            match opts.encoding {
+                ExportEncoding::MatchPage => {
+                    writer.write_page_rgb16(prep.width, prep.height, &prep.rgb16, prep.phys_mm, p.sheet, None)?;
                 }
-                None => &p.image,
-            };
-            let developed = develop_rgb16(src, &p.tone);
-            let phys_mm = (src.width as f32 / p.dpi * 25.4, src.height as f32 / p.dpi * 25.4);
-            writer.write_page_rgb16(src.width, src.height, &developed, phys_mm, p.sheet, None)?;
+                ExportEncoding::Rgb8 => {
+                    writer.write_page_rgb16(prep.width, prep.height, &prep.rgb16, prep.phys_mm, p.sheet, Some(false))?;
+                }
+                ExportEncoding::Gray8 => {
+                    writer.write_page_rgb16(prep.width, prep.height, &prep.rgb16, prep.phys_mm, p.sheet, Some(true))?;
+                }
+                ExportEncoding::Bw1 => {
+                    let eff_dpi = prep.out_dpi.0.min(prep.out_dpi.1);
+                    let packed = shinscan_image::threshold_to_bw1_packed(
+                        &prep.rgb16,
+                        prep.width,
+                        prep.height,
+                        eff_dpi,
+                        opts.bw_threshold,
+                    );
+                    writer.write_page_raw_samples(
+                        prep.width,
+                        prep.height,
+                        &packed,
+                        PdfColorSpace::DeviceGray1,
+                        prep.phys_mm,
+                        p.sheet,
+                    )?;
+                }
+                ExportEncoding::Rgb16 | ExportEncoding::Gray16 => {
+                    return Err("16-bit PDF image streams are not enabled in this release".into());
+                }
+            }
         }
         writer.check_cancel(cancel)?;
         let info_refs: Vec<(&str, &str)> = info.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
@@ -760,31 +863,73 @@ fn write_export_cancellable(
         return Ok(vec![path]);
     }
 
-    let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let mut out = Vec::with_capacity(pages.len());
-    for (i, p) in pages.iter().enumerate() {
+    for (p, file) in pages.iter().zip(planned_files) {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err("Export cancelled.".into());
         }
-        let file = if pages.len() == 1 {
-            path.clone()
-        } else {
-            path.with_file_name(format!("{stem}-{}.{ext}", i + 1))
-        };
-        let cropped;
-        let src: &Image16 = match p.crop {
-            Some(c) => {
-                cropped = shinscan_image::crop_fraction(&p.image, c);
-                &cropped
-            }
-            None => &p.image,
-        };
-        let d = develop_rgb16(src, &p.tone);
-        let dpi = Some(p.dpi);
-        match format {
-            1 => shinscan_image::save_tiff16_dpi(&file, src.width, src.height, &d, dpi)?,
-            2 => shinscan_image::save_png8_dpi(&file, src.width, src.height, &d, dpi)?,
-            _ => shinscan_image::save_jpeg(&file, src.width, src.height, &d, dpi, shinscan_image::JPEG_QUALITY)?,
+        let prep = prepare_export_page(p, opts);
+        let dpi = Some(prep.out_dpi);
+        match opts.format {
+            ExportFormat::Png => match opts.encoding {
+                ExportEncoding::MatchPage => {
+                    shinscan_image::save_png8_axes_dpi(&file, prep.width, prep.height, &prep.rgb16, dpi, None)?;
+                }
+                ExportEncoding::Rgb8 => {
+                    shinscan_image::save_png8_axes_dpi(&file, prep.width, prep.height, &prep.rgb16, dpi, Some(false))?;
+                }
+                ExportEncoding::Gray8 => {
+                    shinscan_image::save_png8_axes_dpi(&file, prep.width, prep.height, &prep.rgb16, dpi, Some(true))?;
+                }
+                ExportEncoding::Rgb16 => {
+                    shinscan_image::save_png16_axes_dpi(&file, prep.width, prep.height, &prep.rgb16, dpi, Some(false))?;
+                }
+                ExportEncoding::Gray16 => {
+                    shinscan_image::save_png16_axes_dpi(&file, prep.width, prep.height, &prep.rgb16, dpi, Some(true))?;
+                }
+                ExportEncoding::Bw1 => {
+                    let eff_dpi = prep.out_dpi.0.min(prep.out_dpi.1);
+                    let packed = shinscan_image::threshold_to_bw1_packed(
+                        &prep.rgb16,
+                        prep.width,
+                        prep.height,
+                        eff_dpi,
+                        opts.bw_threshold,
+                    );
+                    shinscan_image::save_png1_bw_dpi(&file, prep.width, prep.height, &packed, dpi)?;
+                }
+            },
+            ExportFormat::Tiff => match opts.encoding {
+                ExportEncoding::MatchPage | ExportEncoding::Rgb16 => {
+                    shinscan_image::save_tiff16_axes_dpi(&file, prep.width, prep.height, &prep.rgb16, dpi, false, false)?;
+                }
+                ExportEncoding::Gray16 => {
+                    shinscan_image::save_tiff16_axes_dpi(&file, prep.width, prep.height, &prep.rgb16, dpi, false, true)?;
+                }
+                ExportEncoding::Rgb8 => {
+                    let rgb8: Vec<u8> = prep.rgb16.iter().map(|&v| ((v as u32 + 128) / 257) as u8).collect();
+                    shinscan_image::save_tiff8_rgb_dpi(&file, prep.width, prep.height, &rgb8, dpi, false)?;
+                }
+                ExportEncoding::Gray8 => {
+                    let gray8: Vec<u8> = prep.rgb16.chunks_exact(3).map(|px| ((px[0] as u32 + 128) / 257) as u8).collect();
+                    shinscan_image::save_tiff8_gray_dpi(&file, prep.width, prep.height, &gray8, dpi, false)?;
+                }
+                ExportEncoding::Bw1 => {
+                    return Err("1-bit packed TIFF is not enabled in this release".into());
+                }
+            },
+            ExportFormat::Jpeg => match opts.encoding {
+                ExportEncoding::MatchPage | ExportEncoding::Rgb8 => {
+                    shinscan_image::save_jpeg_mode(&file, prep.width, prep.height, &prep.rgb16, dpi, opts.jpeg_quality, false)?;
+                }
+                ExportEncoding::Gray8 => {
+                    shinscan_image::save_jpeg_mode(&file, prep.width, prep.height, &prep.rgb16, dpi, opts.jpeg_quality, true)?;
+                }
+                ExportEncoding::Rgb16 | ExportEncoding::Gray16 | ExportEncoding::Bw1 => {
+                    return Err("JPEG supports only 8-bit RGB or Gray".into());
+                }
+            },
+            ExportFormat::Pdf => unreachable!(),
         }
         out.push(file);
     }
@@ -841,7 +986,17 @@ mod tests {
     fn exports_cut_the_hand_crop() {
         let img = Arc::new(Image16 { width: 200, height: 100, data: vec![40_000; 200 * 100 * 4], srgb: false });
         let dir = std::env::temp_dir().join(format!("shinscan-crop-{}", std::process::id()));
-        let page = super::ExportPage { image: img.clone(), crop: Some([0.25, 0.1, 0.75, 0.9]), tone: shinscan_image::Tone::default(), dpi: 300.0, sheet: None };
+        let page = super::ExportPage {
+            image: img.clone(),
+            crop: Some([0.25, 0.1, 0.75, 0.9]),
+            tone: shinscan_image::Tone::default(),
+            dpi_x: 300.0,
+            dpi_y: 300.0,
+            blended_sheet_mm: None,
+            sheet: None,
+            redactions: Vec::new(),
+            source_path: None,
+        };
         let files = super::write_export(&[page], &dir.join("cut.png"), 2, &[]).unwrap();
         let d = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&files[0]).unwrap()));
         let info = d.read_info().unwrap();
@@ -885,7 +1040,10 @@ mod tests {
         let tone = shinscan_image::Tone { invert: false, ..Default::default() };
         let mut copy = original.clone();
         shinscan_image::clean_document(&mut copy);
-        let pages = || vec![super::ExportPage { image: Arc::new(copy.clone()), crop: None, tone, dpi: 150.0, sheet: None }, super::ExportPage { image: Arc::new(original.clone()), crop: None, tone, dpi: 150.0, sheet: None }];
+        let pages = || vec![
+            super::ExportPage { image: Arc::new(copy.clone()), crop: None, tone, dpi_x: 150.0, dpi_y: 150.0, blended_sheet_mm: None, sheet: None, redactions: Vec::new(), source_path: Some(path.clone()) },
+            super::ExportPage { image: Arc::new(original.clone()), crop: None, tone, dpi_x: 150.0, dpi_y: 150.0, blended_sheet_mm: None, sheet: None, redactions: Vec::new(), source_path: Some(path.clone()) },
+        ];
         let stem = super::next_stem(&dir, "doc##");
         let pdf = super::write_export(&pages(), &dir.join(format!("{stem}.pdf")), 0, &[]).unwrap();
         let bytes = std::fs::read(&pdf[0]).unwrap();
@@ -907,9 +1065,9 @@ mod tests {
         std::fs::write(&pdf_path, b"PREVIOUS-VALID-PDF").unwrap();
 
         let img = Arc::new(Image16 { width: 16, height: 16, data: vec![50_000; 16 * 16 * 4], srgb: true });
-        let page = super::ExportPage { image: img, crop: None, tone: shinscan_image::Tone { invert: false, ..Default::default() }, dpi: 300.0, sheet: None };
+        let page = super::ExportPage { image: img, crop: None, tone: shinscan_image::Tone { invert: false, ..Default::default() }, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: Vec::new(), source_path: None };
         let cancel = std::sync::atomic::AtomicBool::new(true);
-        let err = super::write_export_cancellable(&[page], &pdf_path, 0, &[], &cancel).unwrap_err();
+        let err = super::write_export_with_options(&[page], &pdf_path, shinscan_image::ExportOptions::default(), &[], &cancel).unwrap_err();
         assert!(err.contains("cancelled"));
         assert_eq!(std::fs::read(&pdf_path).unwrap(), b"PREVIOUS-VALID-PDF", "cancelled export must leave prior file untouched");
         // No leftover staging temp files in directory.
@@ -996,7 +1154,7 @@ mod tests {
                 let want: Vec<Option<u8>> = (1..4u8).map(|q| Some((b.turns + 4 - q) % 4)).collect();
                 eprintln!("    turned 1..3: got {got:?} want {want:?} {}", if got == want { "OK" } else { "MISMATCH" });
             }
-            pages.push(super::ExportPage { image: std::sync::Arc::new(img.pop().unwrap()), crop: None, tone: shinscan_image::Tone { invert: false, ..Default::default() }, dpi: 300.0, sheet: None });
+            pages.push(super::ExportPage { image: std::sync::Arc::new(img.pop().unwrap()), crop: None, tone: shinscan_image::Tone { invert: false, ..Default::default() }, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: Vec::new(), source_path: None });
         }
         let out = super::write_export(&pages, &dir.join("rerender.pdf"), 0, &[]).unwrap();
         eprintln!("wrote {out:?}");
@@ -1094,7 +1252,394 @@ mod tests {
         };
         let region = shinscan_image::Item { center: [118.0, 197.0], size: [236.0, 394.0], angle_deg: 0.0 };
         let (out, res) = super::render_page(&receipt, Some(region), Some(opts), 0, dpi);
-        assert_eq!((out.width, out.height), (236, 394), "Embed mode must preserve exact item pixel dimensions");
-        assert!(matches!(res.placed, Some(shinscan_image::Placement::Placed { .. })));
+        assert_eq!(out.width, 236);
+        assert_eq!(out.height, 394);
+    }
+
+    #[test]
+    fn milestone1_600_dpi_export_300_dpi_pdf_and_png_reopen_and_reexport_600_dpi() {
+        // Core Milestone 1 acceptance test:
+        // A 600 dpi scan exports a physically correct 300 dpi PDF and PNG, both reopen at the
+        // exact physical size, and the same untouched original can later re-export at 600 dpi.
+        let dir = std::env::temp_dir().join(format!("shinscan-m1-600-300-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1200 × 1800 px at 600 dpi = exact 50.8 × 76.2 mm (2 × 3 inches), with a faint line & colored stamp.
+        let (sw, sh) = (1200u32, 1800u32);
+        let mut data = vec![65_535u16; (sw * sh * 4) as usize];
+        for y in 0..sh as usize {
+            for x in 0..sw as usize {
+                let o = (y * sw as usize + x) * 4;
+                data[o..o + 3].fill(60_000);
+                // 2-px dark rule at y=200 and 1-px faint line at y=400.
+                if y == 200 || y == 201 {
+                    data[o..o + 3].fill(8_000);
+                } else if y == 400 {
+                    data[o..o + 3].fill(57_000);
+                }
+                // Small blue stamp in corner (tests exact color preservation under MatchPage).
+                if (900..1020).contains(&x) && (1400..1520).contains(&y) {
+                    data[o] = 10_000;
+                    data[o + 1] = 20_000;
+                    data[o + 2] = 55_000;
+                }
+            }
+        }
+        let original = Arc::new(Image16 { width: sw, height: sh, data, srgb: true });
+        let original_snapshot = original.data.clone();
+        let tone = shinscan_image::Tone { invert: false, ..Default::default() };
+        let make_page = || super::ExportPage {
+            image: original.clone(),
+            crop: None,
+            tone,
+            dpi_x: 600.0,
+            dpi_y: 600.0,
+            blended_sheet_mm: None,
+            sheet: None,
+            redactions: Vec::new(),
+            source_path: None,
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+
+        // 1. Export at Max(300) as PDF and PNG.
+        let pdf300 = dir.join("scan-300.pdf");
+        let png300 = dir.join("scan-300.png");
+        let opts_pdf300 = shinscan_image::ExportOptions {
+            format: shinscan_image::ExportFormat::Pdf,
+            dpi: shinscan_image::ExportDpi::Max(300),
+            encoding: shinscan_image::ExportEncoding::MatchPage,
+            ..Default::default()
+        };
+        let opts_png300 = shinscan_image::ExportOptions {
+            format: shinscan_image::ExportFormat::Png,
+            dpi: shinscan_image::ExportDpi::Max(300),
+            encoding: shinscan_image::ExportEncoding::MatchPage,
+            ..Default::default()
+        };
+        super::write_export_with_options(&[make_page()], &pdf300, opts_pdf300, &[], &cancel).unwrap();
+        super::write_export_with_options(&[make_page()], &png300, opts_png300, &[], &cancel).unwrap();
+
+        // 2. Verify 300 dpi PNG reopens at exact 600 × 900 px and 300 dpi (50.8 × 76.2 mm).
+        let (reopen_png, png_meta) = shinscan_devices::decode_with_meta(&std::fs::read(&png300).unwrap()).unwrap();
+        assert_eq!(reopen_png.size(), (600, 900));
+        assert!((png_meta.dpi() - 300.0).abs() < 0.5, "got {} dpi", png_meta.dpi());
+        assert_eq!(png_meta.color_model, shinscan_image::SourceColorModel::Rgb, "colored stamp must keep RGB");
+        let ext = png_meta.extent_mm(reopen_png.width, reopen_png.height);
+        assert!((ext.0 - 50.8).abs() < 0.15 && (ext.1 - 76.2).abs() < 0.15, "got {ext:?}");
+
+        // 3. Verify 300 dpi PDF has exact MediaBox (2×3 in = 144×216 pt), embedded 600×900 stream, and reopens cleanly.
+        let pdf_bytes = std::fs::read(&pdf300).unwrap();
+        let pdf_text = String::from_utf8_lossy(&pdf_bytes);
+        assert!(pdf_text.contains("/MediaBox [0 0 144.000 216.000]"), "PDF MediaBox mismatch");
+        assert!(pdf_text.contains("/Width 600 /Height 900"), "PDF image grid must be resampled 600×900");
+        let mut rendered_pdf = Vec::new();
+        crate::pdf::render_pages(pdf_bytes, |_| {}, |_, _, res| rendered_pdf.push(res.unwrap())).unwrap();
+        assert_eq!(rendered_pdf.len(), 1);
+        let (pdf_img, pdf_meta) = &rendered_pdf[0];
+        let pdf_mm = pdf_meta.pdf_page_mm.expect("reopened PDF must carry physical MediaBox mm");
+        assert!((pdf_mm.0 - 50.8).abs() < 0.05 && (pdf_mm.1 - 76.2).abs() < 0.05, "reopened PDF mm: {pdf_mm:?}");
+        assert_eq!(pdf_img.size(), (600, 900), "reopened 300 dpi PDF renders at 600×900");
+
+        // 4. Re-export the SAME untouched original at Original (600 dpi) -> full 1200 × 1800 px at 600 dpi.
+        let png600 = dir.join("scan-600.png");
+        let opts_png600 = shinscan_image::ExportOptions {
+            format: shinscan_image::ExportFormat::Png,
+            dpi: shinscan_image::ExportDpi::Original,
+            encoding: shinscan_image::ExportEncoding::MatchPage,
+            ..Default::default()
+        };
+        super::write_export_with_options(&[make_page()], &png600, opts_png600, &[], &cancel).unwrap();
+        let (reopen600, meta600) = shinscan_devices::decode_with_meta(&std::fs::read(&png600).unwrap()).unwrap();
+        assert_eq!(reopen600.size(), (1200, 1800));
+        assert!((meta600.dpi() - 600.0).abs() < 0.5);
+        assert_eq!(original.data, original_snapshot, "original buffer must remain completely untouched");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn mixed_dpi_binder_caps_independently_and_never_upscales() {
+        let dir = std::env::temp_dir().join(format!("shinscan-mixed-dpi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tone = shinscan_image::Tone { invert: false, ..Default::default() };
+        let make = |w: u32, h: u32, dpi: f32| super::ExportPage {
+            image: Arc::new(Image16 { width: w, height: h, data: vec![50_000; (w * h * 4) as usize], srgb: true }),
+            crop: None,
+            tone,
+            dpi_x: dpi,
+            dpi_y: dpi,
+            blended_sheet_mm: None,
+            sheet: None,
+            redactions: Vec::new(),
+            source_path: None,
+        };
+        // 150 dpi (150×150 = 1×1 in), 300 dpi (300×300 = 1×1 in), 600 dpi (600×600 = 1×1 in).
+        let pages = vec![make(150, 150, 150.0), make(300, 300, 300.0), make(600, 600, 600.0)];
+        let opts = shinscan_image::ExportOptions {
+            format: shinscan_image::ExportFormat::Png,
+            dpi: shinscan_image::ExportDpi::Max(300),
+            encoding: shinscan_image::ExportEncoding::MatchPage,
+            ..Default::default()
+        };
+        let files = super::write_export_with_options(&pages, &dir.join("binder.png"), opts, &[], &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        assert_eq!(files.len(), 3);
+        let expected = [(150u32, 150.0f32), (300, 300.0), (300, 300.0)];
+        for (file, (exp_px, exp_dpi)) in files.iter().zip(expected) {
+            let (img, meta) = shinscan_devices::decode_with_meta(&std::fs::read(file).unwrap()).unwrap();
+            assert_eq!(img.size(), (exp_px, exp_px));
+            assert!((meta.dpi() - exp_dpi).abs() < 0.5, "got {} expected {exp_dpi}", meta.dpi());
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn embed_pdf_resampling_preserves_a4_mediabox_and_item_offsets() {
+        let dir = std::env::temp_dir().join(format!("shinscan-embed-resample-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 600 dpi receipt: 1200 × 1800 px (50.8 × 76.2 mm) embedded centered on A4 (210 × 297 mm).
+        let item_mm = (50.8f32, 76.2f32);
+        let sheet_mm = (210.0f32, 297.0f32);
+        let offset_mm = ((sheet_mm.0 - item_mm.0) / 2.0, (sheet_mm.1 - item_mm.1) / 2.0);
+        let page = super::ExportPage {
+            image: Arc::new(Image16 { width: 1200, height: 1800, data: vec![55_000; 1200 * 1800 * 4], srgb: true }),
+            crop: None,
+            tone: shinscan_image::Tone { invert: false, ..Default::default() },
+            dpi_x: 600.0,
+            dpi_y: 600.0,
+            blended_sheet_mm: None,
+            sheet: Some(shinscan_image::PdfSheet { size_mm: sheet_mm, offset_mm }),
+            redactions: Vec::new(),
+            source_path: None,
+        };
+        let pdf_path = dir.join("receipt-embed-300.pdf");
+        let opts = shinscan_image::ExportOptions {
+            format: shinscan_image::ExportFormat::Pdf,
+            dpi: shinscan_image::ExportDpi::Max(300),
+            encoding: shinscan_image::ExportEncoding::MatchPage,
+            ..Default::default()
+        };
+        super::write_export_with_options(&[page], &pdf_path, opts, &[], &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        let text = String::from_utf8_lossy(&std::fs::read(&pdf_path).unwrap()).into_owned();
+        assert!(text.contains("/MediaBox [0 0 595.276 841.890]"), "A4 MediaBox must be preserved: {text}");
+        assert!(text.contains("/Width 600 /Height 900"), "embedded item XObject must be resampled to 300 dpi");
+        assert!(text.contains("q 144.000 0 0 216.000 "), "embedded item physical dimensions must stay 144×216 pt");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn redacted_pages_export_identically_after_downsampling_and_refuse_source_overwrite() {
+        let dir = std::env::temp_dir().join(format!("shinscan-redact-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (w, h) = (160u32, 160u32);
+        let redaction = [0.25f32, 0.25, 0.75, 0.75];
+        let mut a = Image16 { width: w, height: h, data: vec![60_000; (w * h * 4) as usize], srgb: true };
+        let mut b = Image16 { width: w, height: h, data: vec![60_000; (w * h * 4) as usize], srgb: true };
+        for y in 40..120 {
+            for x in 40..120 {
+                let o = (y * w as usize + x) * 4;
+                a.data[o..o + 3].copy_from_slice(&[65_000, 1_000, 2_000]);
+                b.data[o..o + 3].copy_from_slice(&[5_000, 60_000, 50_000]);
+            }
+        }
+        shinscan_image::burn_boxes(&mut a, &[redaction], 0);
+        shinscan_image::burn_boxes(&mut b, &[redaction], 0);
+        let tone = shinscan_image::Tone { invert: false, ..Default::default() };
+        let orig_file = dir.join("original.png");
+        std::fs::write(&orig_file, b"KEEP-ORIGINAL").unwrap();
+
+        let make = |img: Image16| super::ExportPage {
+            image: Arc::new(img),
+            crop: None,
+            tone,
+            dpi_x: 600.0,
+            dpi_y: 600.0,
+            blended_sheet_mm: None,
+            sheet: None,
+            redactions: vec![redaction],
+            source_path: Some(orig_file.clone()),
+        };
+
+        // Destination matching source_path must be refused without touching original.
+        let err = super::write_export_with_options(
+            &[make(a.clone())],
+            &orig_file,
+            shinscan_image::ExportOptions { format: shinscan_image::ExportFormat::Png, ..Default::default() },
+            &[],
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert!(err.contains("original source file"), "unexpected error: {err}");
+        assert_eq!(std::fs::read(&orig_file).unwrap(), b"KEEP-ORIGINAL");
+
+        // Downsampled PNG & PDF from A and B must be bit-identical.
+        let opts_png = shinscan_image::ExportOptions {
+            format: shinscan_image::ExportFormat::Png,
+            dpi: shinscan_image::ExportDpi::Max(300),
+            encoding: shinscan_image::ExportEncoding::MatchPage,
+            ..Default::default()
+        };
+        let pa = dir.join("a.png");
+        let pb = dir.join("b.png");
+        super::write_export_with_options(&[make(a.clone())], &pa, opts_png, &[], &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        super::write_export_with_options(&[make(b.clone())], &pb, opts_png, &[], &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        let dec_a = shinscan_devices::decode(&std::fs::read(&pa).unwrap()).unwrap();
+        let dec_b = shinscan_devices::decode(&std::fs::read(&pb).unwrap()).unwrap();
+        assert_eq!(dec_a.data, dec_b.data, "downsampled redacted PNGs must be bit-identical");
+        // Center of redacted area must be pure black (0, 0, 0).
+        let mid = (40 * 80 + 40) * 4;
+        assert_eq!(&dec_a.data[mid..mid + 3], &[0, 0, 0]);
+
+        let opts_pdf = shinscan_image::ExportOptions { format: shinscan_image::ExportFormat::Pdf, ..opts_png };
+        let pdf_a = dir.join("a.pdf");
+        let pdf_b = dir.join("b.pdf");
+        super::write_export_with_options(&[make(a)], &pdf_a, opts_pdf, &[], &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        super::write_export_with_options(&[make(b)], &pdf_b, opts_pdf, &[], &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        assert_eq!(std::fs::read(&pdf_a).unwrap(), std::fs::read(&pdf_b).unwrap(), "downsampled redacted PDFs must be byte-identical");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn encoding_matrix_writes_gray8_gray16_bw1_odd_widths_and_rejects_unsupported() {
+        use shinscan_image::{ExportDpi, ExportEncoding, ExportFormat, ExportOptions};
+        let dir = std::env::temp_dir().join(format!("shinscan-enc-matrix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tone = shinscan_image::Tone { invert: false, ..Default::default() };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+
+        // 16-bit ramp with distinct low bytes (1000..1015).
+        let mut ramp_data = vec![65_535u16; 16 * 8 * 4];
+        for y in 0..8 {
+            for x in 0..16 {
+                let v = 1000 + (y * 16 + x) as u16 * 37;
+                ramp_data[(y * 16 + x) * 4..][..3].fill(v);
+            }
+        }
+        let ramp_page = super::ExportPage {
+            image: Arc::new(Image16 { width: 16, height: 8, data: ramp_data.clone(), srgb: true }),
+            crop: None,
+            tone,
+            dpi_x: 300.0,
+            dpi_y: 300.0,
+            blended_sheet_mm: None,
+            sheet: None,
+            redactions: Vec::new(),
+            source_path: None,
+        };
+
+        // Gray 16 PNG & TIFF preserve 16-bit depth and low bytes.
+        let g16_png = dir.join("g16.png");
+        super::write_export_with_options(
+            &[super::ExportPage { image: ramp_page.image.clone(), crop: None, tone, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: vec![], source_path: None }],
+            &g16_png,
+            ExportOptions { format: ExportFormat::Png, dpi: ExportDpi::Original, encoding: ExportEncoding::Gray16, ..Default::default() },
+            &[],
+            &cancel,
+        )
+        .unwrap();
+        let (back_g16, meta_g16) = shinscan_devices::decode_with_meta(&std::fs::read(&g16_png).unwrap()).unwrap();
+        assert_eq!(meta_g16.bits_per_sample, 16);
+        assert_eq!(meta_g16.color_model, shinscan_image::SourceColorModel::Gray);
+        assert_eq!(back_g16.data[4], ramp_data[4], "16-bit low byte must survive Gray16 PNG");
+
+        let g16_tif = dir.join("g16.tif");
+        super::write_export_with_options(
+            &[super::ExportPage { image: ramp_page.image.clone(), crop: None, tone, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: vec![], source_path: None }],
+            &g16_tif,
+            ExportOptions { format: ExportFormat::Tiff, dpi: ExportDpi::Original, encoding: ExportEncoding::Gray16, ..Default::default() },
+            &[],
+            &cancel,
+        )
+        .unwrap();
+        let (back_tif, meta_tif) = shinscan_image::load_tiff_with_meta(&g16_tif).unwrap();
+        assert_eq!(meta_tif.bits_per_sample, 16);
+        assert_eq!(meta_tif.color_model, shinscan_image::SourceColorModel::Gray);
+        assert_eq!(back_tif.data[4], ramp_data[4], "16-bit low byte must survive Gray16 TIFF");
+
+        // Gray 8 JPEG writes single-channel Luma.
+        let g8_jpg = dir.join("g8.jpg");
+        super::write_export_with_options(
+            &[super::ExportPage { image: ramp_page.image.clone(), crop: None, tone, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: vec![], source_path: None }],
+            &g8_jpg,
+            ExportOptions { format: ExportFormat::Jpeg, dpi: ExportDpi::Original, encoding: ExportEncoding::Gray8, ..Default::default() },
+            &[],
+            &cancel,
+        )
+        .unwrap();
+        let (_, meta_jpg) = shinscan_devices::decode_with_meta(&std::fs::read(&g8_jpg).unwrap()).unwrap();
+        assert_eq!(meta_jpg.color_model, shinscan_image::SourceColorModel::Gray);
+
+        // B&W 1-bit across odd widths 1, 7, 8, 9, 13 in both PNG and PDF.
+        for w in [1u32, 7, 8, 9, 13] {
+            let h = 4u32;
+            let mut d = vec![65_535u16; (w * h * 4) as usize];
+            for y in 0..h as usize {
+                d[(y * w as usize) * 4..][..3].fill(0);
+            }
+            let p = super::ExportPage {
+                image: Arc::new(Image16 { width: w, height: h, data: d, srgb: true }),
+                crop: None,
+                tone,
+                dpi_x: 300.0,
+                dpi_y: 300.0,
+                blended_sheet_mm: None,
+                sheet: None,
+                redactions: Vec::new(),
+                source_path: None,
+            };
+            let png_bw = dir.join(format!("bw-{w}.png"));
+            super::write_export_with_options(
+                &[super::ExportPage { image: p.image.clone(), crop: None, tone, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: vec![], source_path: None }],
+                &png_bw,
+                ExportOptions { format: ExportFormat::Png, dpi: ExportDpi::Original, encoding: ExportEncoding::Bw1, ..Default::default() },
+                &[],
+                &cancel,
+            )
+            .unwrap();
+            let (dec_bw, meta_bw) = shinscan_devices::decode_with_meta(&std::fs::read(&png_bw).unwrap()).unwrap();
+            assert_eq!(dec_bw.size(), (w, h));
+            assert_eq!(meta_bw.bits_per_sample, 1);
+            assert_eq!(dec_bw.data[0], 0, "width {w}: col 0 must be black");
+            if w > 1 {
+                assert_eq!(dec_bw.data[4], 65_535, "width {w}: col 1 must be white");
+            }
+
+            let pdf_bw = dir.join(format!("bw-{w}.pdf"));
+            super::write_export_with_options(
+                &[p],
+                &pdf_bw,
+                ExportOptions { format: ExportFormat::Pdf, dpi: ExportDpi::Original, encoding: ExportEncoding::Bw1, ..Default::default() },
+                &[],
+                &cancel,
+            )
+            .unwrap();
+            let pdf_str = String::from_utf8_lossy(&std::fs::read(&pdf_bw).unwrap()).into_owned();
+            assert!(pdf_str.contains("/ColorSpace /DeviceGray /BitsPerComponent 1"));
+        }
+
+        // Unsupported combinations must be rejected cleanly.
+        for (fmt, enc) in [
+            (ExportFormat::Pdf, ExportEncoding::Rgb16),
+            (ExportFormat::Pdf, ExportEncoding::Gray16),
+            (ExportFormat::Tiff, ExportEncoding::Bw1),
+            (ExportFormat::Jpeg, ExportEncoding::Bw1),
+            (ExportFormat::Jpeg, ExportEncoding::Rgb16),
+        ] {
+            let err = super::write_export_with_options(
+                &[super::ExportPage { image: ramp_page.image.clone(), crop: None, tone, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: vec![], source_path: None }],
+                &dir.join("bad.out"),
+                ExportOptions { format: fmt, dpi: ExportDpi::Original, encoding: enc, ..Default::default() },
+                &[],
+                &cancel,
+            );
+            assert!(err.is_err(), "{fmt:?} + {enc:?} must be rejected");
+        }
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

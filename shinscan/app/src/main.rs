@@ -15,6 +15,7 @@
 //! show (used by `tools/ui-test.ps1`).
 
 mod doc;
+mod export_ui;
 mod gpu;
 mod icons;
 mod jobs;
@@ -218,6 +219,8 @@ pub struct State {
     pub(crate) text_size: f32,
     /// Info fields chosen to keep in the exported PDF.
     export_keep: Vec<(String, String)>,
+    /// Export format, output DPI cap, and sample encoding (independent of scanner capture DPI).
+    pub(crate) export_opts: shinscan_image::ExportOptions,
     /// When `Some(id)`, the active Export flow saves only that single page instead of all pages.
     pub(crate) export_page_id: Option<u64>,
     auto_started: bool,
@@ -327,6 +330,7 @@ fn initial_state() -> State {
         pdf_hidden: std::collections::HashMap::new(),
         text_size: 1.0,
         export_keep: Vec::new(),
+        export_opts: shinscan_image::ExportOptions::default(),
         export_page_id: None,
         auto_started: false,
         panel_tab: 0,
@@ -1153,8 +1157,16 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     }
     if s.auto_export.is_some() && s.busy == Busy::Idle && !s.pages.is_empty() && s.pages.iter().all(|p| !p.pending && p.rendered.is_some()) {
         let path = s.auto_export.take().unwrap();
-        let format = jobs::EXPORTS.iter().position(|(_, e)| path.extension().is_some_and(|x| x.eq_ignore_ascii_case(e))).unwrap_or(0);
-        doc::export_to(s, path, format);
+        let mut opts = s.export_opts;
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            if let Some(fmt) = shinscan_image::ExportFormat::from_key(ext) {
+                opts.format = fmt;
+                if fmt.check_encoding(opts.encoding).is_err() {
+                    opts.encoding = shinscan_image::ExportEncoding::MatchPage;
+                }
+            }
+        }
+        doc::export_to(s, path, opts);
     }
     changed |= doc::update_thumbs(s);
     if std::mem::take(&mut s.reveal_page) {

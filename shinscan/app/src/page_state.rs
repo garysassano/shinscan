@@ -90,6 +90,25 @@ impl Default for CanvasTool {
     }
 }
 
+/// Returns the exact oriented sheet size in mm when a page was successfully blended onto a sheet
+/// without a manual crop (so 600 → 300 dpi A4 rounds directly to 2480 × 3508).
+pub(crate) fn blended_sheet_mm_for(page: &doc::Page) -> Option<(f32, f32)> {
+    if page.crop.is_some() {
+        return None;
+    }
+    let o = page.opts?;
+    if o.sheet_mode != SheetMode::Blend {
+        return None;
+    }
+    let (paper, placed) = page.placement?;
+    if !matches!(placed, shinscan_image::Placement::Placed { .. } | shinscan_image::Placement::Framed { .. }) {
+        return None;
+    }
+    let (rw, rh) = page.rendered.as_ref()?.size();
+    let (short, long) = (paper.0.min(paper.1), paper.0.max(paper.1));
+    Some(if rw > rh { (long, short) } else { (short, long) })
+}
+
 /// Active modal dialog. At most one dialog can be open at a time.
 pub(crate) enum ActiveModal {
     None,
@@ -97,6 +116,7 @@ pub(crate) enum ActiveModal {
     SizeGallery { group: usize },
     CustomSize([rune::TextEdit; 2]),
     SavePreset(rune::TextEdit),
+    ExportDialog,
     ExportHidden(hidden::Check),
 }
 

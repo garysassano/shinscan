@@ -677,14 +677,24 @@ mod tests {
         let pdf_path = dir.join("page2.pdf");
         let ep: Vec<jobs::ExportPage> = single
             .into_iter()
-            .map(|p| jobs::ExportPage { image: p.image().unwrap(), crop: p.crop, tone: p.tone, dpi: p.dpi(), sheet: None })
+            .map(|p| jobs::ExportPage {
+                image: p.image().unwrap(),
+                crop: p.crop,
+                tone: p.tone,
+                dpi_x: p.source_meta.dpi_x,
+                dpi_y: p.source_meta.dpi_y,
+                blended_sheet_mm: crate::page_state::blended_sheet_mm_for(p),
+                sheet: None,
+                redactions: p.redactions.clone(),
+                source_path: p.original_file.clone(),
+            })
             .collect();
         let out = {
             let developed: Vec<Vec<u16>> = ep.iter().map(|p| shinscan_image::develop_rgb16(&p.image, &p.tone)).collect();
             let pdf_pages: Vec<shinscan_image::PdfPage> = ep
                 .iter()
                 .zip(&developed)
-                .map(|(p, d)| shinscan_image::PdfPage { width: p.image.width, height: p.image.height, rgb16: d, dpi: p.dpi, sheet: p.sheet })
+                .map(|(p, d)| shinscan_image::PdfPage { width: p.image.width, height: p.image.height, rgb16: d, dpi: p.dpi_x, sheet: p.sheet })
                 .collect();
             shinscan_image::save_pdf_pages_with_info(&pdf_path, &pdf_pages, &[]).unwrap();
             std::fs::read(&pdf_path).unwrap()
@@ -795,14 +805,14 @@ pub(crate) fn export_targets(s: &State) -> Vec<&Page> {
     }
 }
 
-/// Export: asks where, then writes every page (one PDF, or a TIFF / PNG per page).
-pub fn export(s: &mut State, tx: &mut Tx) {
+/// Export: opens the Export dialog for every page (format, output resolution, color & depth).
+pub fn export(s: &mut State, _tx: &mut Tx) {
     s.export_page_id = None;
-    start_export(s, tx);
+    start_export(s);
 }
 
 /// Export only the currently selected document page (without affecting other pages in the binder).
-pub fn export_selected(s: &mut State, tx: &mut Tx) {
+pub fn export_selected(s: &mut State, _tx: &mut Tx) {
     let Some(id) = (match s.selection {
         Selection::Page(id) => Some(id),
         Selection::None | Selection::Preview => None,
@@ -811,10 +821,10 @@ pub fn export_selected(s: &mut State, tx: &mut Tx) {
         return;
     };
     s.export_page_id = Some(id);
-    start_export(s, tx);
+    start_export(s);
 }
 
-fn start_export(s: &mut State, tx: &mut Tx) {
+fn start_export(s: &mut State) {
     crate::page_state::set_tool(s, CanvasTool::Move);
     if s.busy != Busy::Idle {
         return;
@@ -831,45 +841,49 @@ fn start_export(s: &mut State, tx: &mut Tx) {
         return;
     }
     s.export_keep.clear();
-    if !crate::hidden::start(s) {
-        ask_where(s, tx);
-    }
+    crate::page_state::open_modal(s, crate::page_state::ActiveModal::ExportDialog);
 }
 
-/// The export's save dialog (after the hidden-data dialog, when there is one).
+/// The export's save dialog (after the Export dialog and optional hidden-data dialog).
 pub fn ask_where(s: &mut State, tx: &mut Tx) {
     let plan = crate::save_plan(s);
     let stem = jobs::next_stem(&plan.folder, &plan.pattern);
+    let opts = s.export_opts;
+    let ext = opts.format.ext();
     let (title, file_name) = match s.export_page_id.filter(|_| s.pages.len() > 1) {
         Some(id) => {
             let num = s.pages.iter().position(|p| p.id == id).map_or(1, |i| i + 1);
-            (format!("Export page {num}"), format!("{stem}-p{num}.pdf"))
+            (format!("Export page {num}"), format!("{stem}-p{num}.{ext}"))
         }
-        None => ("Export".into(), format!("{stem}.pdf")),
+        None => ("Export".into(), format!("{stem}.{ext}")),
     };
-    let mut o = rune::FileDialogOptions { title, directory: Some(plan.folder.clone()), file_name: Some(file_name), ..Default::default() };
-    for (name, ext) in jobs::EXPORTS {
-        o = o.filter(name, &[ext]);
-    }
-    tx.save_file_with_filter(o, |s: &mut State, r, _: &mut Tx| match r {
+    let o = rune::FileDialogOptions { title, directory: Some(plan.folder.clone()), file_name: Some(file_name), ..Default::default() }
+        .filter(opts.format.filter_label(), &[ext]);
+    tx.save_file_with_filter(o, move |s: &mut State, r, _: &mut Tx| match r {
         Ok(Some(choice)) => {
-            let format = choice.filter_index.or_else(|| jobs::EXPORTS.iter().position(|(_, e)| choice.path.extension().is_some_and(|x| x.eq_ignore_ascii_case(e)))).unwrap_or(0);
-            export_to(s, choice.path, format);
+            export_to(s, choice.path, opts);
         }
         Ok(None) => {
             s.export_page_id = None;
+            s.export_keep.clear();
         }
         Err(e) => {
             s.export_page_id = None;
+            s.export_keep.clear();
             s.status = format!("Couldn't open the save dialog: {e}");
         }
     });
 }
 
 /// Exports targeted pages (all pages, or the single selected page when `s.export_page_id` is set)
-/// to `path` in `jobs::EXPORTS[format]`.
-pub fn export_to(s: &mut State, path: std::path::PathBuf, format: usize) {
+/// to `path` using the validated [`shinscan_image::ExportOptions`].
+pub fn export_to(s: &mut State, path: std::path::PathBuf, opts: shinscan_image::ExportOptions) {
     crate::page_state::set_tool(s, CanvasTool::Move);
+    if let Err(err) = opts.validate() {
+        s.export_page_id = None;
+        s.status = err;
+        return;
+    }
     let single_num = s.export_page_id.and_then(|id| s.pages.iter().position(|p| p.id == id).map(|i| i + 1));
     let targets = export_targets(s);
     if targets.is_empty() || targets.iter().any(|p| p.pending || p.rendered.is_none()) {
@@ -883,8 +897,12 @@ pub fn export_to(s: &mut State, path: std::path::PathBuf, format: usize) {
             image: p.image().unwrap(),
             crop: p.crop,
             tone: p.tone,
-            dpi: p.dpi(),
+            dpi_x: p.source_meta.dpi_x,
+            dpi_y: p.source_meta.dpi_y,
+            blended_sheet_mm: crate::page_state::blended_sheet_mm_for(p),
             sheet: crate::page_state::pdf_sheet_for(p),
+            redactions: p.redactions.clone(),
+            source_path: p.original_file.clone(),
         })
         .collect();
     let count = pages.len();
@@ -894,7 +912,7 @@ pub fn export_to(s: &mut State, path: std::path::PathBuf, format: usize) {
         Some(num) if s.pages.len() > 1 => format!("Exporting page {num}…"),
         _ => format!("Exporting {count} page{}…", if count == 1 { "" } else { "s" }),
     };
-    jobs::export(pages, path, format, std::mem::take(&mut s.export_keep));
+    jobs::export(pages, path, opts, std::mem::take(&mut s.export_keep));
 }
 
 /// Open: images become pages (files are never changed).
