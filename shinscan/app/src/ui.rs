@@ -1328,10 +1328,10 @@ pub(crate) fn status_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32) ->
     if let Some(f) = progress.filter(|_| width >= sz(420.0) + 120.0) {
         let w = if width < sz(760.0) { 80.0 } else { 142.0 };
         let pct = f.map(|n| format!("{:.0}%", n * 100.0)).unwrap_or_default();
-        bar = bar.child(col().w(w).child(Progress::new(f).build(k)))
-            .child(text(pct).font(k.ty.text_xsmall_medium).color(k.c.text_base).w(sz(40.0)));
+        bar = bar.child(col().key("status-progress").w(w).child(Progress::new(f).build(k)))
+            .child(text(pct).key("status-progress-pct").font(k.ty.text_xsmall_medium).color(k.c.text_base).w(sz(40.0)));
     }
-    let mut zoom = row().w(sz(158.0)).gap(7.0).center_y().justify_end();
+    let mut zoom = row().key("status-zoom").w(sz(158.0)).gap(7.0).center_y().justify_end();
     if s.image.is_some() {
         let z = match (s.view.zoom, &s.image) {
             (z, _) if z > 0.0 => z,

@@ -849,6 +849,11 @@ pub fn ask_where(s: &mut State, tx: &mut Tx) {
     let plan = crate::save_plan(s);
     let stem = jobs::next_stem(&plan.folder, &plan.pattern);
     let opts = s.export_opts;
+    #[cfg(any(debug_assertions, feature = "dev-tools"))]
+    if let Some(dest) = std::env::var_os("SHINSCAN_EXPORT_DEST").filter(|v| !v.is_empty()).map(std::path::PathBuf::from) {
+        export_to(s, dest, opts);
+        return;
+    }
     let ext = opts.format.ext();
     let (title, file_name) = match s.export_page_id.filter(|_| s.pages.len() > 1) {
         Some(id) => {

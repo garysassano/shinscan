@@ -17,6 +17,8 @@
        - Asserts concise status bar (<= 75 chars) and Clean up Advanced collapsed by default.
     5. Startup loading silhouette checks (SHINSCAN_DEMO=loading in TopBar and LeftDock).
     6. Narrow-window (900x600) Split-compare & minimum-window (720x500) sanity checks.
+    7. ExportDialog end-to-end flow (scope toggle, format/DPI/encoding matrix, disabled states,
+       Escape cleanup, real file export) and Light-theme visual check.
 
 .EXAMPLE
   pwsh -File shinscan\tools\preflight.ps1
@@ -277,6 +279,102 @@ if ($code -eq 0) {
   $gear = (Find-Key $mt 'settings-trigger') | Select-Object -First 1
   Check ($null -ne $win -and $null -ne $bar -and $null -ne $zin -and (Rect-Inside $zin.rect $bar.rect 2.0)) '[min-720x500] status bar & zoom fit cleanly inside 720x500'
   Check ($null -ne $win -and $null -ne $gear -and (Rect-Inside $gear.rect $win.rect 2.0)) '[min-720x500] Settings gear stays inside window at 720x500'
+}
+
+Write-Host '=== 7. Export Dialog Flow & Light Theme Checks ==='
+$exportOut = Join-Path $tmp 'preflight-export.png'
+$exportEvents = @(
+  @{ t = 0.30; type = 'click'; key = 'duplicate-page'; wait_s = 3 },
+  @{ t = 0.65; type = 'click'; key = 'export'; wait_s = 3 },
+  @{ t = 0.90; type = 'click'; key = 'export-all-menu'; wait_s = 3 },
+  # t=1.20 -> snapshot 0: default PDF, All 2 pages, 16-bit PDF disabled
+  @{ t = 1.40; type = 'click'; key = 'export-scope-page'; wait_s = 3 },
+  @{ t = 1.65; type = 'click'; key = 'export-fmt-jpeg'; wait_s = 3 },
+  # t=1.95 -> snapshot 1: single page, JPEG, B&W1 / Gray16 / RGB16 disabled
+  @{ t = 2.15; type = 'click'; key = 'export-fmt-png'; wait_s = 3 },
+  @{ t = 2.40; type = 'click'; key = 'export-dpi-300'; wait_s = 3 },
+  @{ t = 2.65; type = 'click'; key = 'export-enc-gray8'; wait_s = 3 },
+  # t=2.95 -> snapshot 2: PNG, 300 dpi, Gray 8, B&W1 enabled + dark dialog screenshot
+  @{ t = 3.20; type = 'key'; name = 'Escape' },
+  # t=3.50 -> snapshot 3: dialog closed cleanly via Escape
+  @{ t = 3.75; type = 'click'; key = 'export'; wait_s = 3 },
+  @{ t = 4.00; type = 'click'; key = 'export-page-menu'; wait_s = 3 },
+  @{ t = 4.30; type = 'click'; key = 'export-continue'; wait_s = 3 }
+  # t=5.50 -> snapshot 4: dialog closed and exported PNG written to SHINSCAN_EXPORT_DEST
+)
+$exportScript = Join-Path $tmp 'export-dialog.json'
+ConvertTo-Json -InputObject $exportEvents -Depth 4 | Set-Content -Encoding utf8 $exportScript
+$exportTree = Join-Path $tmp 'export-dialog.tree.json'
+$exportPng = Join-Path $Out 'stress-export-dialog-dark.png'
+$env:SHINSCAN_DEMO = 'glass'
+$env:SHINSCAN_DPI = '300'
+$env:SHINSCAN_FOLDER = Join-Path $tmp 'folder'
+$env:RUNE_PREFS_DIR = Join-Path $tmp 'prefs-export'
+$env:SHINSCAN_INSPECTOR = 'tabs'
+$env:SHINSCAN_CAPTURE = 'top'
+$env:SHINSCAN_REDUCED_MOTION = '1'
+$env:SHINSCAN_EXPORT_DEST = $exportOut
+$log = & $Exe --script $exportScript --realtime --at 2.95 --snap $exportPng --tree $exportTree --tree-at 1.2,1.95,2.95,3.5,5.5 --size 1366x768 --scale 1 --theme dark --text-scale 1 2>&1 | ForEach-Object { $_ }
+$code = $LASTEXITCODE
+Remove-Item Env:SHINSCAN_DEMO, Env:SHINSCAN_DPI, Env:SHINSCAN_FOLDER, Env:RUNE_PREFS_DIR, Env:SHINSCAN_INSPECTOR, Env:SHINSCAN_CAPTURE, Env:SHINSCAN_REDUCED_MOTION, Env:SHINSCAN_EXPORT_DEST -ErrorAction SilentlyContinue
+Check ($code -eq 0) "[export-dialog] replay exited cleanly (exit $code)"
+if ($code -ne 0) {
+  $log | Select-Object -Last 10 | ForEach-Object { Write-Host "       $_" }
+} else {
+  Check ((Test-Path $exportPng) -and (Get-Item $exportPng).Length -gt 10000) '[export-dialog] dark screenshot written'
+  $e0 = Get-Content -Raw (Join-Path $tmp 'export-dialog.tree.0.json') | ConvertFrom-Json -Depth 200
+  $e1 = Get-Content -Raw (Join-Path $tmp 'export-dialog.tree.1.json') | ConvertFrom-Json -Depth 200
+  $e2 = Get-Content -Raw (Join-Path $tmp 'export-dialog.tree.2.json') | ConvertFrom-Json -Depth 200
+  $e3 = Get-Content -Raw (Join-Path $tmp 'export-dialog.tree.3.json') | ConvertFrom-Json -Depth 200
+  $e4 = Get-Content -Raw (Join-Path $tmp 'export-dialog.tree.4.json') | ConvertFrom-Json -Depth 200
+  Check-TreeWarnings $e0 'export-pdf'
+  Check-TreeWarnings $e1 'export-jpeg'
+  Check-TreeWarnings $e2 'export-png'
+  Check-TreeWarnings $e3 'export-esc'
+  Check-TreeWarnings $e4 'export-saved'
+
+  $continue0 = (Find-Key $e0 'export-continue') | Select-Object -First 1
+  $scopeAll = (Find-Key $e0 'export-scope-all') | Select-Object -First 1
+  $scopePage = (Find-Key $e0 'export-scope-page') | Select-Object -First 1
+  $pdfRgb16 = (Find-Key $e0 'export-enc-rgb16') | Select-Object -First 1
+  $pdfGray16 = (Find-Key $e0 'export-enc-gray16') | Select-Object -First 1
+  $sum0 = @($e0.elements | Where-Object { $_.path -like '*/export-summary/*' -and $_.text }) | Select-Object -First 1
+  Check ($null -ne $continue0 -and $null -ne $scopeAll -and $null -ne $scopePage) '[export-dialog] opened with multi-page scope controls'
+  Check ($null -ne $sum0 -and $sum0.text -like 'PDF *2 pages*') "[export-dialog] default summary shows PDF 2 pages ($($sum0.text))"
+  Check ($null -ne $pdfRgb16 -and $pdfRgb16.disabled -eq $true -and $null -ne $pdfGray16 -and $pdfGray16.disabled -eq $true) '[export-dialog] PDF disables unsupported 16-bit encodings'
+
+  $jpgBw1 = (Find-Key $e1 'export-enc-bw1') | Select-Object -First 1
+  $jpgRgb16 = (Find-Key $e1 'export-enc-rgb16') | Select-Object -First 1
+  $sum1 = @($e1.elements | Where-Object { $_.path -like '*/export-summary/*' -and $_.text }) | Select-Object -First 1
+  Check ($null -ne $sum1 -and $sum1.text -like 'JPEG *' -and $sum1.text -notlike '*2 pages*') "[export-dialog] single-page JPEG scope updates summary ($($sum1.text))"
+  Check ($null -ne $jpgBw1 -and $jpgBw1.disabled -eq $true -and $null -ne $jpgRgb16 -and $jpgRgb16.disabled -eq $true) '[export-dialog] JPEG disables B&W 1 and 16-bit encodings'
+
+  $pngBw1 = (Find-Key $e2 'export-enc-bw1') | Select-Object -First 1
+  $sum2 = @($e2.elements | Where-Object { $_.path -like '*/export-summary/*' -and $_.text }) | Select-Object -First 1
+  Check ($null -ne $sum2 -and $sum2.text -like 'PNG *Gray 8*') "[export-dialog] PNG + Gray 8 updates summary ($($sum2.text))"
+  Check ($null -ne $pngBw1 -and $pngBw1.disabled -ne $true) '[export-dialog] PNG re-enables B&W 1 encoding'
+
+  Check (((Find-Key $e3 'export-continue').Count) -eq 0) '[export-dialog] Escape closes dialog cleanly'
+  Check (((Find-Key $e4 'export-continue').Count) -eq 0) '[export-dialog] Continue closes dialog cleanly'
+  Check ((Test-Path $exportOut) -and (Get-Item $exportOut).Length -gt 10000) "[export-dialog] end-to-end save wrote exported PNG ($(if (Test-Path $exportOut) { (Get-Item $exportOut).Length } else { 0 }) bytes)"
+}
+
+# Light theme visual & warning check
+$lightTree = Join-Path $tmp 'light-theme.tree.json'
+$lightPng = Join-Path $Out 'stress-light-theme.png'
+$env:SHINSCAN_DEMO = 'glass'
+$env:SHINSCAN_FOLDER = Join-Path $tmp 'folder'
+$env:RUNE_PREFS_DIR = Join-Path $tmp 'prefs-light'
+$env:SHINSCAN_INSPECTOR = 'accordion'
+$env:SHINSCAN_CAPTURE = 'dock'
+$log = & $Exe --at 0.5 --snap $lightPng --tree $lightTree --size 1366x768 --scale 1 --theme light --text-scale 1 2>&1 | ForEach-Object { $_ }
+$code = $LASTEXITCODE
+Remove-Item Env:SHINSCAN_DEMO, Env:SHINSCAN_FOLDER, Env:RUNE_PREFS_DIR, Env:SHINSCAN_INSPECTOR, Env:SHINSCAN_CAPTURE -ErrorAction SilentlyContinue
+Check ($code -eq 0) "[light-theme] ran cleanly (exit $code)"
+if ($code -eq 0) {
+  $lt = Get-Content -Raw $lightTree | ConvertFrom-Json -Depth 200
+  Check-TreeWarnings $lt 'light-theme'
+  Check ((Test-Path $lightPng) -and (Get-Item $lightPng).Length -gt 10000) '[light-theme] screenshot written'
 }
 
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
