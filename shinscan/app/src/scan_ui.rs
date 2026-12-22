@@ -120,6 +120,7 @@ pub(crate) fn scanner_button(s: &State, k: &Kit, layer: &mut Vec<El>, w: f32) ->
         .surface_fill(l.popover)
         .trigger(trigger)
         .open(open)
+        .close_on_escape(true)
         .on_close(|s: &mut State| {
             if s.menu == OpenMenu::Scan && !s.panel.picking() {
                 s.menu = OpenMenu::None;
