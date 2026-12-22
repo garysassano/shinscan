@@ -66,6 +66,8 @@ pub(crate) struct SavedPage {
     /// Never optional: a page must not come back without what was blacked out.
     redactions: Vec<CropRect>,
     tone: Tone,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tone_aside: Option<Tone>,
 }
 
 impl SavedPage {
@@ -90,6 +92,7 @@ impl SavedPage {
         p.marks = self.marks.clone();
         p.redactions = self.redactions.clone();
         p.tone = self.tone;
+        p.tone_aside = self.tone_aside;
     }
 }
 
@@ -209,6 +212,7 @@ fn snapshot(s: &State, p: &doc::Page, folder: &Path) -> Option<SavedPage> {
         marks: p.marks.clone(),
         redactions: p.redactions.clone(),
         tone: p.tone,
+        tone_aside: p.tone_aside,
     })
 }
 

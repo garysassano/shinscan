@@ -107,7 +107,7 @@ pub(crate) fn settle(s: &mut State) -> bool {
 }
 
 /// The size of a finished page's picture at `dpi`.
-fn pixels_at(p: &doc::Page, dpi: f32) -> Option<(u32, u32)> {
+pub(crate) fn pixels_at(p: &doc::Page, dpi: f32) -> Option<(u32, u32)> {
     let ((w, h), (dx, dy)) = (p.output_pixels()?, p.rendered_dpi());
     Some(((w as f32 * dpi / dx).round().max(1.0) as u32, (h as f32 * dpi / dy).round().max(1.0) as u32))
 }
@@ -147,21 +147,25 @@ pub(crate) fn parts(p: &doc::Page) -> Vec<shinscan_image::CropRect> {
 
 /// The finished page with its hand crop and marks, at `dpi`.
 fn picture(p: &doc::Page, dpi: f32) -> Option<Image16> {
-    let img = p.image()?;
+    Some(sized(&*p.image()?, p.crop, pixels_at(p, dpi)?))
+}
+
+/// `img` cut to `crop`, at `to` pixels.
+pub(crate) fn sized(img: impl std::borrow::Borrow<Image16>, crop: Option<shinscan_image::CropRect>, to: (u32, u32)) -> Image16 {
+    let img = img.borrow();
     let (w, h) = img.size();
-    let [l, t, r, b] = p.crop.map_or([0, 0, w, h], |c| shinscan_image::crop_pixels(c, w, h));
+    let [l, t, r, b] = crop.map_or([0, 0, w, h], |c| shinscan_image::crop_pixels(c, w, h));
     let (cw, ch) = (r - l, b - t);
     let mut data = Vec::with_capacity(cw as usize * ch as usize * 4);
     for y in t..b {
         data.extend_from_slice(&img.data[((y * w + l) * 4) as usize..((y * w + r) * 4) as usize]);
     }
-    let to = pixels_at(p, dpi)?;
     if to != (cw, ch) {
         let rgb: Vec<u16> = data.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
         let rgb = shinscan_image::resample_rgb16(cw, ch, &rgb, to.0, to.1, shinscan_image::ResampleMethod::Lanczos3AntiRing);
         data = rgb.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], u16::MAX]).collect();
     }
-    Some(Image16 { width: to.0, height: to.1, data, srgb: img.srgb })
+    Image16 { width: to.0, height: to.1, data, srgb: img.srgb }
 }
 
 /// `a` above `b`, both centered, on white (or on `paper`, the sample that shows as white).
@@ -213,7 +217,7 @@ pub(crate) fn join(s: &mut State, i: usize) -> bool {
     };
     let mut meta = (*front.source_meta).clone();
     (meta.dpi_x, meta.dpi_y) = (dpi, dpi);
-    let (req, name, kind, tone) = (front.req.clone(), front.name.clone(), front.kind, front.tone);
+    let (req, name, kind, tone) = (front.req.clone(), front.name.clone(), front.kind, (front.tone, front.tone_aside));
     let size = [img.width as f32, img.height as f32];
     let mut page = doc::new_page_shared_with_meta(s, Arc::new(img), req, Arc::new(meta), name);
     // The whole picture is the item: nothing on it is looked for, cut or turned again.
@@ -225,7 +229,7 @@ pub(crate) fn join(s: &mut State, i: usize) -> bool {
         sheet_align: SheetAlign::Center,
         ..Default::default()
     });
-    (page.kind, page.tone) = (kind, tone);
+    (page.kind, (page.tone, page.tone_aside)) = (kind, tone);
     page.sides = s.pages.drain(i..=j).collect();
     for p in &mut page.sides {
         // Made again when the pages are taken apart.
@@ -274,7 +278,7 @@ pub(crate) fn change(s: &mut State, change: Change) {
         return;
     }
     let p = &mut s.pages[i];
-    (p.id, p.opts, p.tone, p.kind, p.manual) = (old.id, old.opts, old.tone, old.kind, old.manual);
+    (p.id, p.opts, p.tone, p.tone_aside, p.kind, p.manual) = (old.id, old.opts, old.tone, old.tone_aside, old.kind, old.manual);
     doc::render(s, old.id);
     doc::select(s, i);
     s.prune_unreferenced_captures();
@@ -570,6 +574,19 @@ mod tests {
         let half = img.data.len() / 2;
         img.data[half..].fill(u16::MAX);
         assert_eq!(exported(&s, true, Default::default()).0, 1);
+    }
+
+    /// "Before" is put together from the two scans again; with nothing changed on them that must
+    /// give the very same picture, also with an item turned and the page turned as a whole.
+    #[test]
+    fn a_joined_page_before_its_changes_has_both_items_in_their_places() {
+        let mut s = joined((85.6, 54.0), (80.0, 50.0), [50_000, 40_000]);
+        change(&mut s, Change::Turn(1));
+        s.pages[0].turns = 1;
+        done(&mut s);
+        let before = crate::before::make_now(&mut s);
+        let after = s.pages[0].image().unwrap();
+        assert_eq!((before.size(), differing(&before, &after)), (after.size(), 0));
     }
 
     #[test]

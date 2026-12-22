@@ -1005,7 +1005,7 @@ fn main() {
             let t0 = Instant::now();
             let page_idx = step % n_pages;
             app::select_page(&mut s, page_idx);
-            app::set_split_compare(&mut s, step % 6 == 3);
+            app::show_before(&mut s, step % 6 == 3);
             if let Some(img_sz) = app::shown_image_size(&s) {
                 let mut v = View::fit(img_sz, viewport);
                 v.zoom_at([600.0, 420.0], viewport, 1.0 / v.zoom.max(0.01)); // 1:1
@@ -1016,7 +1016,7 @@ fn main() {
             }
             zoom_latencies.push(t0.elapsed().as_secs_f64() * 1e3);
         }
-        app::set_split_compare(&mut s, false);
+        app::show_before(&mut s, false);
     }
     zoom_latencies.sort_by(f64::total_cmp);
     let mem_zoom = read_proc_mem();

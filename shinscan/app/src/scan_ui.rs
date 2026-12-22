@@ -7,7 +7,7 @@ use shinscan_devices::{Device, Source};
 use shinscan_settings as settings;
 
 use crate::chrome::{Style, button, caption, font, hline, look, px, switch_row};
-use crate::page_state::{ActiveModal, OpenMenu, open_modal};
+use crate::page_state::OpenMenu;
 use crate::ui::hint;
 use crate::{Busy, LENS, State, current_source, device, doc, icons, jobs, options, select_device, start_scan};
 
@@ -253,9 +253,7 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>, on_canvas: bool) -> El {
     for &i in &rows {
         let Some(dpi) = dpi_of(&names[i]) else { continue };
         let on = i == chosen;
-        let time = megapixels(s, dpi).and_then(|mp| crate::scan_estimate(s, mp)).map(|secs| {
-            if secs < 90.0 { format!("{:.0} s", secs.max(1.0)) } else { format!("{:.0} min", secs / 60.0) }
-        }).unwrap_or_default();
+        let time = megapixels(s, dpi).and_then(|mp| crate::scan_time(s, mp)).unwrap_or_default();
         let line = row()
             .key(format!("detail-{dpi}"))
             .w_full()

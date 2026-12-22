@@ -9,19 +9,6 @@ use shinscan_image::{Curve, Filters, ItemProfile, Levels, PageOptions, PdfSheet,
 /// Smallest allowed gap between black and white points (shared by markers and sliders).
 pub(crate) const LEVELS_GAP: f32 = 0.02;
 
-/// Canvas A/B comparison mode.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum CompareMode {
-    #[default]
-    Off,
-    /// Single-canvas A/B blink showing the untouched Original.
-    Flip,
-    /// Single-canvas A/B blink showing the Edited result while keeping the compare pill open.
-    Edited,
-    Split,
-    SideBySide,
-}
-
 /// Geometry for live `SheetMode::Embed` preview (in pixels at the page's DPI, plus mm).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct EmbedSheetPx {
@@ -247,6 +234,8 @@ pub(crate) enum ToneEdit {
     Gamma(f32),
     Dmax(f32),
     ToggleInvert,
+    /// Switches the light and color settings off, or back on as they were.
+    Toggle,
     ResetLevels,
     ResetAll,
     CopyToAll,
@@ -324,7 +313,7 @@ pub(crate) fn section_changed(p: &doc::Page, section: usize) -> bool {
     section_fields(section).iter().any(|f| p.manual.contains(f))
         || match section {
             workspace::CROP => p.crop.is_some(),
-            workspace::LIGHT => p.tone != tone_for(Some(p.req.source)),
+            workspace::LIGHT => p.tone != tone_for(Some(p.req.source)) || p.tone_aside.is_some(),
             workspace::LAYOUT => o.sheet_orientation != SheetOrientation::Auto || o.sheet_align != SheetAlign::Center,
             _ => false,
         }
@@ -400,31 +389,10 @@ pub(crate) fn set_tool(s: &mut State, next: CanvasTool) {
         }
         CanvasTool::Move | CanvasTool::Redact(_) | CanvasTool::Sample(_) => {}
     }
-    if !matches!(next, CanvasTool::Move) && s.compare != CompareMode::Off {
-        s.compare = CompareMode::Off;
-        doc::refresh_image(s, false);
+    if !matches!(next, CanvasTool::Move) {
+        crate::before::off(s);
     }
     s.tool = next;
-}
-
-/// Switches Compare mode cleanly (closing any active canvas editing tool).
-pub(crate) fn set_compare(s: &mut State, mode: CompareMode) {
-    if matches!(mode, CompareMode::Split | CompareMode::SideBySide) {
-        s.last_compare = mode;
-    }
-    if mode != CompareMode::Off {
-        set_tool(s, CanvasTool::Move);
-    }
-    if s.compare != mode {
-        s.compare = mode;
-        doc::refresh_image(s, true);
-    }
-}
-
-/// Toggles Compare mode on/off (restoring the last used mode, default Split).
-pub(crate) fn toggle_compare(s: &mut State) {
-    let next = if s.compare == CompareMode::Off { s.last_compare } else { CompareMode::Off };
-    set_compare(s, next);
 }
 
 /// Toggles an eyedropper sampler through the single `CanvasTool` state machine.
@@ -591,10 +559,7 @@ pub(crate) fn edit_page(s: &mut State, edit: PageEdit) -> bool {
             diff
         }
     };
-    if s.compare == CompareMode::Flip {
-        s.compare = CompareMode::Off;
-        doc::refresh_image(s, false);
-    }
+    crate::before::off(s);
     if changed {
         doc::render(s, id);
     }
@@ -605,11 +570,11 @@ pub(crate) fn edit_page(s: &mut State, edit: PageEdit) -> bool {
 /// Enforces consistent clamping (`black <= white - LEVELS_GAP`) across both markers and sliders.
 pub(crate) fn edit_tone(s: &mut State, edit: ToneEdit) -> bool {
     if let ToneEdit::CopyToAll = edit {
-        let Some(t) = doc::shown(s).map(|p| p.tone) else {
+        let Some(t) = doc::shown(s).map(|p| (p.tone, p.tone_aside)) else {
             return false;
         };
         for p in &mut s.pages {
-            p.tone = t;
+            (p.tone, p.tone_aside) = t;
         }
         s.status = "Color and tone copied to every page.".into();
         return true;
@@ -617,10 +582,20 @@ pub(crate) fn edit_tone(s: &mut State, edit: ToneEdit) -> bool {
     let Some(page) = doc::shown_mut(s) else {
         return false;
     };
-    let prev = page.tone;
+    let prev = (page.tone, page.tone_aside);
     let source = page.req.source;
+    match page.tone_aside.take() {
+        // Any other change works on the settings, so it brings them back.
+        Some(t) => page.tone = t,
+        None if edit == ToneEdit::Toggle => {
+            let plain = page.plain_tone();
+            page.tone_aside = Some(std::mem::replace(&mut page.tone, plain)).filter(|t| *t != plain);
+        }
+        None => {}
+    }
     let t = &mut page.tone;
     match edit {
+        ToneEdit::Toggle => {}
         ToneEdit::Exposure(v) => t.exposure = v.clamp(-2.0, 2.0),
         ToneEdit::Black(v) => t.black = v.clamp(0.0, 0.5_f32.min(t.white - LEVELS_GAP)),
         ToneEdit::White(v) => t.white = v.clamp(0.5_f32.max(t.black + LEVELS_GAP), 1.0),
@@ -645,10 +620,9 @@ pub(crate) fn edit_tone(s: &mut State, edit: ToneEdit) -> bool {
         }
         ToneEdit::CopyToAll => unreachable!(),
     }
-    let changed = page.tone != prev;
-    if changed && s.compare == CompareMode::Flip {
-        s.compare = CompareMode::Off;
-        doc::refresh_image(s, false);
+    let changed = (page.tone, page.tone_aside) != prev;
+    if changed {
+        crate::before::off(s);
     }
     changed
 }
@@ -691,7 +665,7 @@ pub(crate) fn record(s: &State) {
         .collect();
     let selected = doc::shown(s).map(|p| p.id);
     let row = json!({
-        "tab": crate::workspace::get(s.panel_tab).name, "before": s.compare != CompareMode::Off,
+        "tab": crate::workspace::get(s.panel_tab).name, "before": s.compare,
         "selected": selected, "owner": selected,
         "pages": pages
     });
@@ -892,7 +866,7 @@ mod state_machine_tests {
                         14 => PageEdit::ResetSection(rng.range(workspace::ALL.len())),
                         _ => PageEdit::RestoreTypeDefaults,
                     };
-                    s.compare = if rng.range(2) == 0 { CompareMode::Flip } else { CompareMode::Off };
+                    s.compare = rng.range(2) == 0;
                     let changed = edit_page(&mut s, edit);
                     let after = snap_all(&s);
                     for (id, prev) in &before {
@@ -901,7 +875,7 @@ mod state_machine_tests {
                         }
                     }
                     if changed {
-                        assert_ne!(s.compare, CompareMode::Flip, "step {step}: edit should leave flip-before mode");
+                        assert!(!s.compare, "step {step}: edit should leave flip-before mode");
                     }
                 }
                 // Apply random ToneEdit (including extreme out-of-range values to test clamping).

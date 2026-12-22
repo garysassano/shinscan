@@ -66,10 +66,6 @@ pub fn end(s: &mut State) {
     }
 }
 
-pub fn toggle(s: &mut State) {
-    if matches!(s.tool, CanvasTool::Brush(_)) { end(s) } else { choose(s, Tool::Heal) }
-}
-
 pub fn resize(s: &mut State, factor: f32) {
     if let Some(b) = active_brush_mut(s) {
         b.size = (b.size * factor).clamp(*SIZES.start(), *SIZES.end()).round();

@@ -10,12 +10,12 @@ use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 
 use rune::{Cx, Drag, El, Key, KeyEvent, LiveRegion, Phase, Tx, WheelEvent, col, row, text};
-use rune_kit::{Button, ButtonVariant, Callout, IconButton, Kit, PaletteFocus, PaletteSeed, Progress, glyphs, root};
+use rune_kit::{Button, ButtonVariant, Callout, Kit, PaletteFocus, PaletteSeed, Progress, glyphs, root};
 use shinscan_gpu as gw;
 use shinscan_image::View;
 
 use crate::chrome::{self, Style, button, px};
-use crate::page_state::{ActiveModal, CanvasTool, CompareMode, set_compare, set_tool, toggle_compare};
+use crate::page_state::{ActiveModal, CanvasTool, set_tool};
 use crate::{Busy, State, doc, gpu, icons, options, sides, start_scan, workspace};
 
 /// The kit's controls are drawn for 13-point text and ShinScan's for 14, before the system's own
@@ -145,7 +145,11 @@ pub fn keys(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
         (Key::Command('z'), true) | (Key::Text(_), true) if is_char(e, 'z') => return crate::brush::undo(s),
         (Key::Escape, _) if matches!(s.tool, CanvasTool::Crop(_)) => crate::crop::finish(s, false),
         (Key::Escape, _) if !matches!(s.tool, CanvasTool::Move) => set_tool(s, CanvasTool::Move),
-        (Key::Escape, _) if s.compare != CompareMode::Off => set_compare(s, CompareMode::Off),
+        (Key::Escape, _) if s.compare => crate::before::off(s),
+        (Key::Text(t), false) if t.as_str() == "\\" && !tx.text_focused() => crate::before::toggle(s),
+        // Space held over the page moves it, whatever tool is open. A control reached with the
+        // keyboard keeps its Space.
+        (Key::Text(t), false) if t.as_str() == " " && s.over_canvas && !tx.text_focused() && !tx.focus_visible() => s.hand = true,
         (Key::Text(t), false) if matches!(s.tool, CanvasTool::Brush(_)) && t.as_str() == "[" => crate::brush::resize(s, 0.8),
         (Key::Text(t), false) if matches!(s.tool, CanvasTool::Brush(_)) && t.as_str() == "]" => crate::brush::resize(s, 1.25),
         (Key::Escape, _) if matches!(s.busy, Busy::Scanning { .. } | Busy::Saving) => s.cancel.store(true, Ordering::Relaxed),
@@ -266,7 +270,7 @@ fn canvas_rect(s: &State, [x0, y0, x1, y1]: [f32; 4]) -> Option<[f32; 4]> {
 /// Clamped strictly to the logical canvas slot bounds `[0..sw, 0..sh]` so zooming in never
 /// paints over adjacent panels or docks.
 fn embed_backdrop(s: &State) -> Option<El> {
-    if s.compare == CompareMode::Flip || s.rect_px.0 <= 0.0 || s.rect_px.1 <= 0.0 || s.scale <= 0.0 {
+    if s.rect_px.0 <= 0.0 || s.rect_px.1 <= 0.0 || s.scale <= 0.0 {
         return None;
     }
     let sh = s.active_embed_sheet()?;
@@ -304,7 +308,7 @@ fn embed_backdrop(s: &State) -> Option<El> {
 fn detected_bounds_overlay(s: &State, k: &Kit) -> Option<El> {
     if !s.show_detected
         || !matches!(s.panel_tab, workspace::IDENTIFY | workspace::CROP)
-        || s.compare != CompareMode::Off
+        || s.compare
         || !matches!(s.tool, CanvasTool::Move)
         || s.live_size.is_some()
         || doc::on_preview(s)
@@ -405,7 +409,7 @@ fn detected_bounds_overlay(s: &State, k: &Kit) -> Option<El> {
 /// everywhere when disabled (or while an interactive canvas tool / compare mode is active).
 fn bounds_overlay(s: &State, k: &Kit) -> Option<El> {
     if !s.show_bounds
-        || s.compare != CompareMode::Off
+        || s.compare
         || !matches!(s.tool, CanvasTool::Move)
         || s.live_size.is_some()
     {
@@ -515,64 +519,6 @@ fn canvas_badge(k: &Kit, label: &str, left: Option<f32>, right: Option<f32>) -> 
         .child(text(label.to_owned()).font(k.ty.text_xsmall_medium).color(k.c.text_base))
 }
 
-/// Floating A/B compare pill at the bottom of the canvas: Split | Side by side | Before | After | ×.
-fn compare_bar(s: &State, k: &Kit) -> Option<El> {
-    if s.compare == CompareMode::Off || s.image.is_none() {
-        return None;
-    }
-    let l = chrome::look(k);
-    let btn = |mode: CompareMode, title: &'static str, key: &'static str, help: &'static str| {
-        let on = s.compare == mode;
-        row()
-            .key(key)
-            .px(px(10.0))
-            .h(px(28.0))
-            .center()
-            .radius(px(7.0))
-            .fill(if on { l.selected } else { rune::Color::TRANSPARENT })
-            .hover_fill(if on { l.selected } else { l.raised })
-            .focusable(true)
-            .role("button")
-            .checked(on)
-            .label(title)
-            .help(help)
-            .on_press(move |s: &mut State| set_compare(s, mode))
-            .child(text(title).font(chrome::font(12.0, 500.0)).color(if on { k.c.text_base } else { k.c.text_muted }))
-    };
-    Some(
-        row()
-            .pin(None, None, None, Some(8.0))
-            .w_full()
-            .justify_center()
-            .child(chrome::floating(
-                row()
-                    .key("compare-bar")
-                    .gap(px(2.0))
-                    .padding(px(4.0))
-                    .center_y()
-                    .radius(px(11.0))
-                    .fill(k.c.bg_base)
-                    .border(1.0, l.edge_strong)
-                    .role("toolbar")
-                    .label("Compare")
-                    .child(btn(CompareMode::Split, "Split", "compare-split", "Drag the divider between before (left) and after (right)"))
-                    .child(btn(CompareMode::SideBySide, "Side by side", "compare-side", "View before and after side by side"))
-                    .child(btn(CompareMode::Flip, "Before", "compare-flip", "Show the untouched original scan"))
-                    .child(btn(CompareMode::Edited, "After", "compare-after", "Show the edited result"))
-                    .child(col().w(1.0).h(px(16.0)).fill(l.edge).a11y_hidden())
-                    .child(
-                        IconButton::new(&glyphs::CLOSE)
-                            .label("Close compare")
-                            .shortcut("Esc")
-                            .help("Exit compare mode (Esc)")
-                            .on_press(|s: &mut State| set_compare(s, CompareMode::Off))
-                            .build(k)
-                            .key("compare-done"),
-                    ),
-            )),
-    )
-}
-
 fn attach_canvas_input(el: El, s: &State) -> El {
     let mut area = el
         .role("img")
@@ -585,12 +531,25 @@ fn attach_canvas_input(el: El, s: &State) -> El {
                 Key::Right => { s.view.center[0] += step; tx.instant(); }
                 Key::Up => { s.view.center[1] -= step; tx.instant(); }
                 Key::Down => { s.view.center[1] += step; tx.instant(); }
-                Key::Text(t) if t.as_str() == "\\" => toggle_compare(s),
                 _ => return false,
             }
             true
         })
         .on_drag(|s: &mut State, d: &mut Drag, tx: &mut Tx| {
+            if d.phase == Phase::Down {
+                s.panning = s.hand || matches!(s.tool, CanvasTool::Move);
+            }
+            if s.panning {
+                match d.phase {
+                    Phase::Down if d.clicks == 2 => { s.view.zoom = 0.0; tx.instant(); }
+                    Phase::Down => s.drag_center = s.view.center,
+                    Phase::Move => {
+                        s.view.center = [s.drag_center[0] - d.dx * s.scale / s.view.zoom, s.drag_center[1] - d.dy * s.scale / s.view.zoom];
+                    }
+                    _ => s.panning = false,
+                }
+                return;
+            }
             match &s.tool {
                 CanvasTool::Crop(_) => return crate::crop::drag(s, d),
                 CanvasTool::Brush(_) => return crate::brush::drag(s, d),
@@ -600,17 +559,8 @@ fn attach_canvas_input(el: El, s: &State) -> El {
                         let p = [d.x * s.scale, d.y * s.scale];
                         crate::sample_at(s, s.view.to_image(p, s.rect_px));
                     }
-                    return;
                 }
                 CanvasTool::Move => {}
-            }
-            match d.phase {
-                Phase::Down if d.clicks == 2 => { s.view.zoom = 0.0; tx.instant(); }
-                Phase::Down => s.drag_center = s.view.center,
-                Phase::Move => {
-                    s.view.center = [s.drag_center[0] - d.dx * s.scale / s.view.zoom, s.drag_center[1] - d.dy * s.scale / s.view.zoom];
-                }
-                _ => {}
             }
         })
         .on_wheel(|s: &mut State, e: WheelEvent, tx: &mut Tx| {
@@ -621,55 +571,53 @@ fn attach_canvas_input(el: El, s: &State) -> El {
             tx.instant();
             true
         });
-    if !matches!(s.tool, CanvasTool::Move) {
-        area = area.cursor(rune::Cursor::Crosshair);
-    }
     if matches!(s.tool, CanvasTool::Brush(_)) {
-        area = area.on_pointer_move_local(crate::brush::hover)
-            .on_hover_change(|s: &mut State, inside, _| {
-                if !inside { crate::brush::leave(s); }
-            });
+        area = area.on_pointer_move_local(crate::brush::hover);
     }
-    area
+    area.cursor(if s.panning {
+        rune::Cursor::Grabbing
+    } else if s.hand || matches!(s.tool, CanvasTool::Move) {
+        rune::Cursor::Grab
+    } else {
+        rune::Cursor::Crosshair
+    })
+    .on_hover_change(|s: &mut State, inside, _| {
+        s.over_canvas = inside;
+        if !inside { crate::brush::leave(s); }
+    })
 }
 
-/// The page's tools and its zoom, floating over the bottom of the canvas in every style.
-/// `room` is the canvas width: the names go first, then what the keyboard and the wheel also do.
+/// How the page is looked at: before its changes, its image bounds and the zoom, floating over
+/// the bottom of the canvas in every style. What changes the page is in the panel.
+/// `room` is the canvas width: with little of it, what the keyboard and the wheel also do goes.
 pub(crate) fn tool_bar(s: &State, k: &Kit, room: f32) -> Option<El> {
     if s.image.is_none() || s.error.is_some() {
         return None;
     }
     let l = chrome::look(k);
-    let (named, tiny) = (room >= px(690.0), room < px(440.0));
-    // Eight buttons, the rule and the padding always fit.
-    let side = if tiny { ((room / px(1.0) - 16.0) / 8.0).clamp(20.0, 28.0) } else { 36.0 };
-    let tool = |icon: &'static rune::Icon, name: &'static str, help: &'static str, keys: &'static str, on: bool, key: &'static str, f: fn(&mut State)| {
-        let mut b = Button::new(name).icon(icon).help(help).pressed(on).on_press(move |s: &mut State| f(s));
-        if !keys.is_empty() {
-            b = b.shortcut(keys);
-        }
-        let ink = if on { k.c.text_base } else { l.soft };
-        let skin = rune_kit::ButtonSkin::for_variant(k, ButtonVariant::Ghost)
-            .fill(if on { l.selected } else { rune::Color::TRANSPARENT })
-            .hover(if on { l.selected } else { l.raised })
-            .ink(ink).icon(ink);
-        if named {
-            b.skin(skin).build(k).h(px(36.0)).px(px(12.0)).radius(px(8.0)).key(key)
+    let tiny = room < px(380.0);
+    let side = if tiny { 28.0 } else { 36.0 };
+    let can = s.compare || crate::before::available(s);
+    let before = {
+        let help = if can { "Show the page before cleanup and color changes" } else { "Nothing on this page has been cleaned or recolored" };
+        let ink = if s.compare { k.c.text_base } else { l.soft };
+        let fill = if s.compare { l.selected } else { rune::Color::TRANSPARENT };
+        let b = if tiny {
+            chrome::icon_button(k, &icons::COMPARE, "Before", side, side).help(help).pressed(s.compare).disabled(!can)
+                .on_press(crate::before::toggle).build(k).fill(fill)
         } else {
-            chrome::icon_button(k, icon, name, side, side).help(help).pressed(on).on_press(move |s: &mut State| f(s)).build(k)
-                .fill(if on { l.selected } else { rune::Color::TRANSPARENT }).radius(px(8.0)).key(key)
-        }
-    };
-    let icon = |icon: &'static rune::Icon, name: &'static str, help: &'static str, on: bool, key: &'static str, f: fn(&mut State)| {
-        chrome::icon_button(k, icon, name, side, side).help(help).pressed(on).on_press(move |s: &mut State| f(s)).build(k)
-            .fill(if on { l.selected } else { rune::Color::TRANSPARENT }).radius(px(8.0)).key(key)
+            let skin = rune_kit::ButtonSkin::for_variant(k, ButtonVariant::Ghost)
+                .fill(fill).hover(if s.compare { l.selected } else { l.raised }).ink(ink).icon(ink);
+            Button::new("Before").icon(&icons::COMPARE).shortcut("\\").help(help).pressed(s.compare).disabled(!can)
+                .on_press(crate::before::toggle).skin(skin).build(k).h(px(36.0)).px(px(12.0))
+        };
+        b.radius(px(8.0)).key("tool-compare")
     };
     let zoom = |glyph: &'static rune::Icon, name: &'static str, keys: &'static str, by: f32, key: &'static str| {
         chrome::icon_button(k, glyph, name, side - 4.0, side).shortcut(keys)
             .on_press(move |s: &mut State, tx: &mut Tx| { zoom_by(s, by); tx.instant(); }).build(k).radius(px(8.0)).key(key)
     };
     let rule = || col().w(1.0).h(px(20.0)).mx(px(if tiny { 1.0 } else { 5.0 })).fill(l.edge).a11y_hidden();
-    let brush = crate::brush::available(s) || matches!(s.tool, CanvasTool::Brush(_));
     let mut bar = row()
         .key("canvas-tools")
         .h(px(if tiny { 40.0 } else { 48.0 }))
@@ -680,13 +628,11 @@ pub(crate) fn tool_bar(s: &State, k: &Kit, room: f32) -> Option<El> {
         .fill(k.c.bg_base)
         .border(1.0, l.edge_strong)
         .role("toolbar")
-        .label("Tools")
-        .child(tool(&icons::HAND, "Move", "Drag to move around the page, scroll to zoom", "", matches!(s.tool, CanvasTool::Move), "tool-move", |s| set_tool(s, CanvasTool::Move)))
-        .child(tool(&icons::CROP, "Crop", "Crop the page by hand", "", matches!(s.tool, CanvasTool::Crop(_)), "tool-crop", crate::crop::toggle))
-        .child(tool(&icons::BRUSH, "Heal", "Heal or erase marks on the page", "", matches!(s.tool, CanvasTool::Brush(_)), "tool-brush", crate::brush::toggle).disabled(!brush).opacity(if brush { 1.0 } else { 0.4 }))
-        .child(tool(&icons::REDACT, "Redact", "Black out what others should not read", "", matches!(s.tool, CanvasTool::Redact(_)), "tool-redact", crate::redact::toggle))
-        .child(tool(&icons::COMPARE, "Compare", "See the page beside its original", "\\", s.compare != CompareMode::Off, "tool-compare", toggle_compare))
-        .child(icon(&icons::BOUNDS, "Show image bounds", "Outline exactly what is stored as an image in the PDF", s.show_bounds, "tool-bounds", |s| s.show_bounds = !s.show_bounds))
+        .label("View")
+        .child(before)
+        .child(chrome::icon_button(k, &icons::BOUNDS, "Show image bounds", side, side).help("Outline exactly what is stored as an image in the PDF")
+            .pressed(s.show_bounds).on_press(|s: &mut State| s.show_bounds = !s.show_bounds).build(k)
+            .fill(if s.show_bounds { l.selected } else { rune::Color::TRANSPARENT }).radius(px(8.0)).key("tool-bounds"))
         .child(rule())
         .child(zoom(&glyphs::MINUS, "Zoom out", "Ctrl+-", 0.8, "zoom-out"));
     if !tiny {
@@ -762,35 +708,6 @@ pub(crate) fn canvas_stage(s: &State, k: &Kit, layer: &mut Vec<El>, dark: bool, 
             (_, true) => waiting(k, "Preparing the page…", "Applying its settings.", true),
             _ => crate::scan_ui::first_scan(s, k, layer),
         }
-    } else if s.compare == CompareMode::SideBySide && s.live_size.is_none() {
-        below = if short { 58.0 } else { 80.0 };
-        let left_pane = col()
-            .key("compare-left")
-            .w(0.0)
-            .grow(1.0)
-            .h_full()
-            .clip_x()
-            .clip_y()
-            .child(gw::slot(s.gpu_ready, gpu::BEFORE_SLOT, "before", || col().center().child(text("Preparing original…"))).w_full().grow(1.0))
-            .child(canvas_badge(k, "Original", Some(12.0), None));
-        let mut right_pane = col()
-            .key("compare-right")
-            .w(0.0)
-            .grow(1.0)
-            .h_full()
-            .clip_x()
-            .clip_y();
-        if let Some(bg) = embed_backdrop(s) {
-            right_pane = right_pane.child(bg);
-        }
-        right_pane = right_pane
-            .child(gw::slot(s.gpu_ready, gpu::IMAGE_SLOT, "image", || col().center().child(text("Preparing image…"))).w_full().grow(1.0))
-            .child(canvas_badge(k, "Edited", None, Some(12.0)));
-        let right_pane = attach_canvas_input(right_pane, s);
-        col()
-            .w_full()
-            .grow(1.0)
-            .child(row().w_full().grow(1.0).gap(8.0).child(left_pane).child(right_pane))
     } else {
         below = if short { 58.0 } else { 80.0 };
         let mut stage_box = col().w_full().grow(1.0).clip_x().clip_y();
@@ -802,53 +719,9 @@ pub(crate) fn canvas_stage(s: &State, k: &Kit, layer: &mut Vec<El>, dark: bool, 
                 .w_full()
                 .grow(1.0),
         );
-        if s.compare == CompareMode::Split && s.live_size.is_none() {
-            let slot_w = if s.rect_px.0 > 0.0 && s.scale > 0.0 { s.rect_px.0 / s.scale } else { available.max(100.0) };
-            let split_x = (slot_w * s.compare_split).clamp(16.0, (slot_w - 16.0).max(16.0));
-            let before_clip = gw::slot(s.gpu_ready, gpu::BEFORE_SLOT, "before", || col().fill(grey))
-                .pin(Some(0.0), Some(0.0), None, Some(0.0))
-                .w(split_x)
-                .inert();
-            let divider = col()
-                .key("compare-divider")
-                .absolute(split_x - 10.0, 0.0)
-                .w(20.0)
-                .h_full()
-                .center()
-                .cursor(rune::Cursor::ResizeColumn)
-                .role("slider")
-                .label("Compare split divider")
-                .on_drag(|s: &mut State, d: &mut Drag, _: &mut Tx| {
-                    match d.phase {
-                        Phase::Down => d.data = s.compare_split,
-                        Phase::Move => {
-                            let w = if s.rect_px.0 > 0.0 && s.scale > 0.0 { s.rect_px.0 / s.scale } else { 1.0 };
-                            s.compare_split = (d.data + d.dx / w.max(1.0)).clamp(0.05, 0.95);
-                        }
-                        _ => {}
-                    }
-                })
-                .child(col().w(2.0).h_full().fill(rune::Color::WHITE.alpha(0.95)).border(0.5, rune::Color::BLACK.alpha(0.35)).inert().a11y_hidden())
-                .child(
-                    col()
-                        .absolute(2.0, (if s.rect_px.1 > 0.0 && s.scale > 0.0 { s.rect_px.1 / s.scale * 0.5 } else { 160.0 }) - 14.0)
-                        .w(16.0)
-                        .h(28.0)
-                        .radius(8.0)
-                        .fill(k.c.bg_contrast)
-                        .border(1.5, k.c.bg_base)
-                        .inert()
-                        .a11y_hidden(),
-                );
-            stage_box = stage_box
-                .child(before_clip)
-                .child(divider)
-                .child(canvas_badge(k, "Original", Some(12.0), None))
-                .child(canvas_badge(k, "Edited", None, Some(12.0)));
-        } else if s.compare == CompareMode::Flip {
-            stage_box = stage_box.child(canvas_badge(k, "Original", Some(12.0), None));
-        } else if s.compare == CompareMode::Edited {
-            stage_box = stage_box.child(canvas_badge(k, "Edited", None, Some(12.0)));
+        if s.compare {
+            let ready = crate::before::showing(s).is_some();
+            stage_box = stage_box.child(canvas_badge(k, if ready { "Before" } else { "Preparing…" }, Some(12.0), None).key("before-badge"));
         }
         attach_canvas_input(stage_box, s)
     };
@@ -857,9 +730,6 @@ pub(crate) fn canvas_stage(s: &State, k: &Kit, layer: &mut Vec<El>, dark: bool, 
     }
     if let Some(o) = bounds_overlay(s, k) {
         area = area.child(o);
-    }
-    if let Some(b) = compare_bar(s, k) {
-        area = area.child(b);
     }
     if let Some(o) = crate::brush::overlay(s) {
         area = area.child(o);
@@ -975,7 +845,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             doc::open_files(s, files);
         })
         .accepts_extensions(&doc::OPENABLE)
-        .on_drop_hover(|s: &mut State, over: bool, _: &mut Tx| s.drop_over = over);
+        .on_drop_hover(|s: &mut State, over: bool, _: &mut Tx| s.drop_over = over)
+        .on_key_up(|s: &mut State, e: &KeyEvent, _: &mut Tx| {
+            matches!(&e.key, Key::Text(t) if t.as_str() == " ") && std::mem::take(&mut s.hand)
+        });
     if s.drop_over {
         layer.push(drop_hint(&k));
     }

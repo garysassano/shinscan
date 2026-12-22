@@ -11,18 +11,22 @@ Rule: **Every setting or action has ONE canonical UI home and ONE state mutation
 | Pages (select, drag reorder, turn, duplicate, remove) | `State.pages`, `State.selection` | **Pages panel** (left); the buttons are on the selected page's card | `Ctrl+R`, `Ctrl+Shift+R`, `Ctrl+D`, `Delete`, `Alt+Arrows` |
 | Copy page image | `desktop::copy_page` | **Page right-click menu** | `Ctrl+C` while the pages panel has focus; copies what an export would contain |
 | Page right-click menu | `desktop::page_menu` | **Pages panel**, on a page | Shortcut only: apart from Copy, every entry calls the function its button calls |
-| Canvas tools: Move, Crop / Scan area, Heal, Redact, Compare, Show image bounds | `State.tool`, `State.compare`, `State.show_bounds` | **Canvas tool bar** (bottom of the canvas), same place in every panel style; Compare opens the floating **Compare bar** (`Split` / `Side by side` / `Before` / `After`) | `Esc`, `Enter`, `\`, `Ctrl+Z` (undo marks) |
+| Moving the page | `State.view`, `State.hand` | **Canvas** | Drag; with a tool open, hold `Space` and drag. There is no Move button |
+| Before / after | `State.compare`, `State.before` (`before.rs`) | **Canvas tool bar** | `\`, `Esc`. The same page without cleanup, filters, marks and color, at the same size and place; crop, straightening and turns stay, redactions stay black |
+| Show image bounds | `State.show_bounds` | **Canvas tool bar** | The bar is only for viewing: nothing in it changes the page |
+| Crop by hand / Draw the area to scan (preview) | `CanvasTool::Crop`, `Page.crop`, `State.scan_area` | **Crop and rotate** | `Enter`, `Esc` |
 | Items on page (One item / Several / Split) | `State.multi_items` | **Document type** | Flatbed unedited pages only; cards are preset to `ID or bank card`; a scan of only cards splits by itself, with **Undo split** |
 | Two items on one sheet (Scan other side / Put pages on one sheet / Turn / Swap / Separate) | `Page.sides`, `State.other_side` | **Document type** | Same-size items that fit one above the other; other side needs the flatbed. Crop, marks and redactions on the joined page must be undone before its items change |
 | Document type / Use the recognized type / Clear / Restore defaults | `Page.kind`, `Page.opts`, `Page.manual` | **Document type** | The type card opens the gallery; preserves `Page.manual` overrides |
 | Upright, Crop edges, Straighten, Show detected edges, unframed Center | `Page.opts` + `Page.manual` | **Crop and rotate** | Item geometry only; turns run before sheet placement |
 | Output size (A4, A5, No frame, Presets, Custom) | `Page.opts.paper` | **Page layout** | Only sheet selector in the app |
 | PDF & canvas mode (`Embed on sheet` / `Blend onto white`), Orientation, Position | `Page.opts.sheet_mode`, `sheet_orientation`, `sheet_align` | **Page layout** | Synchronous `PageEdit` |
-| Manual cleanup tools (Heal, Eraser, Rectangle, 4 corners, Radius, Undo, Clear) | `CanvasTool::Brush`, `Page.marks` | **Clean up** | **Heal** in the canvas tool bar opens this |
+| Manual cleanup tools (Heal, Eraser, Rectangle, 4 corners, Radius, Undo, Clear) | `CanvasTool::Brush`, `Page.marks` | **Clean up** | `Ctrl+Z`, `[`, `]`, `Esc` |
+| Redact: Black out an area, list (hover highlight, remove) | `CanvasTool::Redact`, `Page.redactions` | **Clean up** | `Ctrl+Z`, `Esc` |
 | Clean paper, Dust & specks, Rust & stains, Grayscale, Strength | `Page.opts` + `Page.manual` | **Clean up** | Synchronous `PageEdit` |
 | Filters: Descreen, Grain & noise, Sharpen | `Page.opts.filters` + `Page.manual` | **Clean up** | Synchronous `PageEdit` |
 | Histogram + draggable Black/Grey/White markers | `Page.tone` (`black`, `gamma`, `white`) | **Light and color** | Shares `ToneEdit` with Tone sliders |
-| Redactions list (hover highlight, remove) | `Page.redactions` | **Light and color** | Shown when redactions exist |
+| Light and color on / off | `Page.tone_aside` | **Light and color** | Keeps the settings while off; also exported off |
 | Color: Auto, Clear, White / Gray / Black samplers | `Page.tone.levels`, `CanvasTool::Sample` | **Light and color** | **Only** home for samplers |
 | Tone sliders: Brightness, Black point, White point, Midtones | `Page.tone` | **Light and color** | Enforces `black <= white - 0.02` via `ToneEdit` |
 | Tone curve (RGB / R / G / B + Reset) | `Page.tone.curve`, `channel_curves` | **Light and color** | Synchronous `ToneEdit` |

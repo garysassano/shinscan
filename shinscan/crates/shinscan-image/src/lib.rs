@@ -51,7 +51,7 @@ pub use resample::{
     reapply_redactions_rgb16, resample_rgb16, rgb16_to_gray_in_place, stream_export_rgb16_bands,
     stream_export_rgb16_bands_exact_px, threshold_to_bw1_packed,
 };
-pub use document::{Cleanup, Ink, ItemEdges, Placement, Strength, center_content, clean_borders, clean_document, clean_document_at, clean_document_with, remove_specks_at, place_on_paper_fed, place_on_paper_axes, place_on_sheet_axes, place_on_sheet_aligned, content_bounds, find_item, place_on_paper, ink, keep_printing, remove_specks, remove_stains};
+pub use document::{Cleanup, Ink, ItemEdges, Placement, Strength, center_content, center_content_with, clean_borders, clean_document, clean_document_at, clean_document_with, remove_specks_at, place_on_paper_fed, place_on_paper_axes, place_on_sheet_axes, place_on_sheet_aligned, content_bounds, find_item, place_on_paper, ink, keep_printing, remove_specks, remove_stains};
 pub use cards::{CARD_MM, CARD_RADIUS_MM, Card, card_at, card_marks, cut_card, find_cards, lone_card, only_cards, synthetic_cards};
 pub use curve::{CURVE_MAX, Curve};
 pub use filters::{Filters, apply_filters};

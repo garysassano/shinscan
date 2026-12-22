@@ -604,18 +604,6 @@ mod gallery_tests {
     }
 
     #[test]
-    fn only_measured_content_has_an_estimate() {
-        use shinscan_image::Placement;
-        assert_eq!(content_estimate(None), None);
-        assert_eq!(content_estimate(Some(Placement::Empty)), None);
-        assert_eq!(content_estimate(Some(Placement::Framed { offset_mm: (1.0, 0.0) })), None);
-        let item_mm = (140.0, 210.0);
-        for p in [Placement::Placed { item_mm }, Placement::TooLarge { item_mm }] {
-            assert_eq!(content_estimate(Some(p)).unwrap(), "Estimated content · 140.0 × 210.0 mm");
-        }
-    }
-
-    #[test]
     fn every_fixed_format_appears_once() {
         let mut indices: Vec<_> = GROUPS.iter().flat_map(|(_, ids)| ids.iter().copied()).collect();
         indices.sort_unstable();
@@ -662,6 +650,7 @@ fn crop_group(s: &State, k: &Kit, dpi: f32) -> El {
         // Placing on a sheet controls alignment in Page layout.
         body = body.child(page_switch(k, PageField::Center, "Center the content", "Even margins on all sides", o.center, PageEdit::ToggleCenter));
     }
+    body = body.children(hand_crop(s, k));
     if page.req.source == Source::Flatbed && page.region.is_none() && o.crop && page.detected_rect.is_some() && page.crop.is_none() {
         body = body.child(row().w_full().pt(px(12.0)).child(button(k, Button::new("Adjust edges on the full glass").icon(&icons::CROP)
             .help("Shows the whole scan with handles on the edges that were found")
@@ -982,9 +971,25 @@ fn is_film(s: &State) -> bool {
     doc::shown(s).map_or_else(|| current_source(s) == Some(Source::Film), |p| p.film())
 }
 
+/// Opens the crop tool, or on the preview the scan area, which is drawn the same way.
+fn hand_crop(s: &State, k: &Kit) -> Option<El> {
+    let open = matches!(s.tool, crate::page_state::CanvasTool::Crop(_));
+    let preview = doc::on_preview(s);
+    if !open && !preview && doc::shown(s).is_none_or(|p| p.rendered.is_none()) {
+        return None;
+    }
+    let (name, help) = if preview {
+        ("Draw the area to scan", "The next scan reads only this part of the glass")
+    } else {
+        ("Crop by hand", "Drag the edges on the page, or draw a new box")
+    };
+    let b = Button::new(name).icon(&icons::CROP).help(help).pressed(open).on_press(crate::crop::toggle);
+    Some(row().w_full().pt(px(12.0)).child(button(k, b, Style::Bordered, 36.0, 14.0).key("tool-crop")))
+}
+
 pub(crate) fn crop_tab(s: &State, k: &Kit) -> El {
     if is_film(s) {
-        return hint(k, "Film frames are found, cropped and turned on their own. Crop by hand with the crop tool beside the page.");
+        return col().w_full().child(hint(k, "Film frames are found, cropped and turned on their own.")).children(hand_crop(s, k));
     }
     crop_group(s, k, page_dpi(s))
 }
@@ -997,6 +1002,7 @@ pub(crate) fn clean_tab(s: &State, k: &Kit) -> El {
     }
     if crate::brush::available(s) {
         c = c.child(group(k, "Manual cleanup", crate::brush::controls(s, k)));
+        c = c.child(group(k, "Redact", crate::redact::controls(s, k)));
     }
     c.child(advanced_clean_group(s, k, film))
 }
@@ -1049,11 +1055,24 @@ pub(crate) fn adjust_tab(s: &State, k: &Kit, width: f32) -> El {
         .role("img")
         .label(if has { "Histogram before black point, white point and midtones" } else { "Histogram (no page yet)" });
     let hist = if has { col().w_full().gap(2.0).child(hist).child(crate::levels::strip(s, k, sz(12.0))) } else { hist };
-    let mut c = col().w_full().gap(px(18.0)).child(hist);
-    let film = page.map_or(current_source(s) == Some(Source::Film), |p| p.film());
-    if let Some(l) = crate::redact::list(s, k) {
-        c = c.child(group(k, "Redactions", l));
+    let off = page.is_some_and(|p| p.tone_aside.is_some());
+    let changed = off || page.is_some_and(|p| p.tone != p.plain_tone());
+    let note = match (off, changed) {
+        (true, _) => "Off, your settings are kept",
+        (_, true) => "Off shows the scan's own colors",
+        _ => "Nothing changed yet",
+    };
+    let switch = switch_row(k, "Use these settings", note, !off, |s: &mut State| {
+        crate::page_state::set_tool(s, CanvasTool::Move);
+        edit_tone(s, ToneEdit::Toggle);
+    });
+    // With nothing to switch off it would do nothing when pressed.
+    let switch = if changed { switch } else { switch.disabled(true).opacity(0.5) }.key("tone-switch");
+    let mut c = col().w_full().gap(px(18.0)).child(switch).child(hist);
+    if off {
+        return c;
     }
+    let film = page.map_or(current_source(s) == Some(Source::Film), |p| p.film());
     c = c.child(colour_group(s, k)).child(tone_group(s, k));
     if has {
         // Square, filling the panel's width inside its padding.

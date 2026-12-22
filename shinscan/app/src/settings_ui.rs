@@ -41,9 +41,10 @@ const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
         ("Zoom in, zoom out", "Ctrl+=, Ctrl+-"),
         ("Fit the page", "Ctrl+0"),
         ("Actual pixels", "Ctrl+1"),
-        ("Compare with the original", "\\"),
+        ("Show the page before its changes", "\\"),
     ]),
     ("Tools", &[
+        ("Move the page with a tool open", "Space"),
         ("Finish a crop", "Enter"),
         ("Leave a tool", "Esc"),
         ("Undo a mark or a black box", "Ctrl+Z"),

@@ -983,9 +983,9 @@ mod tests {
         edit_page(&mut s, PageEdit::ToggleStraighten); // Receipt turned it on; now off
         edit_page(&mut s, PageEdit::SetColor(shinscan_image::OutputColor::Color)); // Receipt turned Gray on; now Color
         edit_page(&mut s, PageEdit::SetPaper(Some((158.5, 245.))));
-        s.compare = crate::page_state::CompareMode::Flip;
+        s.compare = true;
         edit_tone(&mut s, ToneEdit::Exposure(0.75));
-        assert_eq!(s.compare, crate::page_state::CompareMode::Off);
+        assert!(!s.compare);
         doc::duplicate_selected(&mut s);
         assert_eq!(s.pages[1].capture_id, s.pages[0].capture_id);
         assert_ne!(s.pages[1].id, s.pages[0].id);

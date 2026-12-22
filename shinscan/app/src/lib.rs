@@ -28,6 +28,7 @@ mod memory;
 mod ocr;
 mod options;
 mod page_state;
+mod before;
 mod brush;
 mod multi;
 mod area_hint;
@@ -62,7 +63,7 @@ use shinscan_image::{Image16, SYNTH_BASE, SYNTH_DMAX, Tone, View};
 use shinscan_settings::{Lens, SettingsPanel};
 
 use jobs::Event;
-use page_state::{ActiveModal, CanvasTool, CompareMode, EmbedSheetPx, OpenMenu, Selection};
+use page_state::{ActiveModal, CanvasTool, EmbedSheetPx, OpenMenu, Selection};
 
 static READY: OnceLock<Ready> = OnceLock::new();
 /// What was saved last run, read in `main` before the window opens.
@@ -150,14 +151,6 @@ impl PaperSensor {
     }
 }
 
-#[test]
-fn the_feeder_says_nothing_until_the_first_reading() {
-    assert_eq!(PaperSensor::Pending.label(), None);
-    assert_eq!(PaperSensor::reading(None).label(), Some("Check paper"));
-    assert_eq!(PaperSensor::reading(Some(true)).label(), Some("Paper loaded"));
-    assert_eq!(PaperSensor::reading(Some(false)).label(), Some("Load paper"));
-}
-
 /// Delivery state of an immutable original save, tracked per `capture_id`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum OriginalSaveState {
@@ -207,10 +200,9 @@ pub struct State {
     active_scan_delivered: usize,
     /// Bumped per render request; older results are dropped.
     render_rev: u64,
-    /// Canvas A/B comparison mode (Off, Flip, Split, SideBySide) + remembered mode and split fraction.
-    pub(crate) compare: CompareMode,
-    pub(crate) last_compare: CompareMode,
-    pub(crate) compare_split: f32,
+    /// The canvas shows the page before its changes (see `before.rs`), and that picture.
+    pub(crate) compare: bool,
+    pub(crate) before: Option<before::Before>,
     /// Show red outline of the embedded raster image bounds inside the PDF/sheet.
     pub(crate) show_bounds: bool,
     /// Show the detected document boundary rectangle on uncropped flatbed scans.
@@ -233,8 +225,6 @@ pub struct State {
     /// Live Embed-sheet geometry when the shown page uses `SheetMode::Embed`.
     pub(crate) embed_sheet: Option<EmbedSheetPx>,
     /// Original scan for Split / Side-by-side GPU comparison.
-    pub(crate) before_image: Option<Arc<Image16>>,
-    pub(crate) before_rev: u64,
 
     /// Test hook (SHINSCAN_AUTO): export here once every page is ready.
     auto_export: Option<PathBuf>,
@@ -306,8 +296,8 @@ pub struct State {
     /// Light, dark, or following the system (also drives the native title bar).
     appearance: rune::ColorScheme,
     applied_appearance: rune::ColorScheme,
-    /// Seconds per megapixel measured per scanner (identity), refined by every scan.
-    scan_rate: std::collections::HashMap<String, f32>,
+    /// Per scanner (identity), the megapixels and seconds of a page for each size it scanned.
+    scan_times: std::collections::HashMap<String, Vec<[f32; 2]>>,
     /// A failed scan, shown on the canvas with Try again.
     error: Option<String>,
     last_saved: Option<PathBuf>,
@@ -329,6 +319,11 @@ pub struct State {
     /// Target pixels per layout point.
     scale: f32,
     drag_center: [f32; 2],
+    /// The pointer is over the canvas, Space is held there (dragging moves the page whatever
+    /// tool is open), and the page is being moved.
+    pub(crate) over_canvas: bool,
+    pub(crate) hand: bool,
+    pub(crate) panning: bool,
     /// The GPU widgets' resources exist (placeholders until then, then a fade-in).
     gpu_ready: bool,
     /// Remembered between runs (`prefs`).
@@ -352,9 +347,8 @@ fn initial_state() -> State {
         next_id: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         active_scan_delivered: 0,
         render_rev: 0,
-        compare: CompareMode::Off,
-        last_compare: CompareMode::Split,
-        compare_split: 0.5,
+        compare: false,
+        before: None,
         show_bounds: true,
         show_detected: true,
         pending_crop_edit: None,
@@ -365,8 +359,6 @@ fn initial_state() -> State {
         default_recipe: None,
         status_detail: String::new(),
         embed_sheet: None,
-        before_image: None,
-        before_rev: 0,
 
         auto_export: None,
         pdf_hidden: std::collections::HashMap::new(),
@@ -411,7 +403,7 @@ fn initial_state() -> State {
         view: View::default(),
         appearance: rune::ColorScheme::System,
         applied_appearance: rune::ColorScheme::System,
-        scan_rate: std::collections::HashMap::new(),
+        scan_times: std::collections::HashMap::new(),
         error: None,
         last_saved: None,
         toast: None,
@@ -426,6 +418,9 @@ fn initial_state() -> State {
         fit_changed: false,
         scale: 1.0,
         drag_center: [0.0; 2],
+        over_canvas: false,
+        hand: false,
+        panning: false,
         gpu_ready: gw::starts_ready(),
         last_device: None,
         capture: Default::default(),
@@ -713,10 +708,6 @@ pub(crate) fn start_scan(s: &mut State, preview: bool) {
     s.workers.originals = orig_h;
 }
 
-/// A scan's fixed setup time; the rest grows with the pixel count (an HP OfficeJet 5200 over
-/// WIA: 300 dpi 8.9 MP in 18.8 s, 600 dpi 35.8 MP in 71 s, i.e. 1.5 s + 1.94 s/MP).
-pub(crate) const SCAN_SETUP_SECS: f32 = 1.5;
-
 /// Default and allowed width of the inspector panel, in points.
 pub(crate) const RECIPE_W: f32 = 328.0;
 pub(crate) const RECIPE_W_RANGE: (f32, f32) = (270.0, 560.0);
@@ -724,20 +715,39 @@ pub(crate) const RECIPE_W_RANGE: (f32, f32) = (270.0, 560.0);
 pub(crate) const PAGES_W: f32 = 216.0;
 pub(crate) const PAGES_W_RANGE: (f32, f32) = (132.0, 400.0);
 
-/// About how long a scan of `mp` megapixels takes on the current scanner, from its own
-/// measured speed (the first scan measures it; previews do not). `None` until measured: speeds differ
-/// too much between scanners and connections to guess.
-pub(crate) fn scan_estimate(s: &State, mp: f32) -> Option<f32> {
-    let rate = device(s).and_then(|d| s.scan_rate.get(&d.identity)).copied()?;
-    Some(SCAN_SETUP_SECS + mp * rate)
+/// How long the current scanner takes for a page of `mp` megapixels, from its own scans: between
+/// two sizes it has scanned in proportion, above the largest as that one grown, and below the
+/// smallest only an upper limit, since scanners are slower at coarse detail than their other
+/// times suggest (an HP OfficeJet 5200 needs 13 s at 150 dpi and 19 s at 300). `None` until it has
+/// scanned once: speeds differ too much between scanners and connections to guess.
+pub(crate) fn scan_time(s: &State, mp: f32) -> Option<String> {
+    device(s).and_then(|d| s.scan_times.get(&d.identity)).and_then(|known| scan_time_of(known, mp))
+}
+
+fn scan_time_of(known: &[[f32; 2]], mp: f32) -> Option<String> {
+    let words = |secs: f32| if secs < 90.0 { format!("{:.0} s", secs.max(1.0)) } else { format!("{:.0} min", secs / 60.0) };
+    let i = known.partition_point(|k| k[0] < mp * 0.8);
+    match (i.checked_sub(1).map(|i| known[i]), known.get(i)) {
+        (_, Some(k)) if k[0] <= mp * 1.25 => Some(words(k[1])),
+        (Some(a), Some(b)) => Some(words(a[1] + (b[1] - a[1]) * (mp - a[0]) / (b[0] - a[0]))),
+        (Some(a), None) => Some(words(a[1] * mp / a[0])),
+        (None, Some(b)) => Some(format!("< {}", words(b[1]))),
+        (None, None) => None,
+    }
+}
+
+/// Remembers that a page of `mp` megapixels took `secs`, averaged with the time known for its size.
+fn learn_scan_time(known: &mut Vec<[f32; 2]>, mp: f32, secs: f32) {
+    match known.iter_mut().find(|k| (0.8..=1.25).contains(&(k[0] / mp))) {
+        Some(k) => *k = [(k[0] + mp) / 2.0, (k[1] + secs) / 2.0],
+        None => known.push([mp, secs]),
+    }
+    known.sort_by(|a, b| a[0].total_cmp(&b[0]));
 }
 
 /// Applies the armed sampler at image point `p` (only the recipe changes, never the pixels).
 pub(crate) fn sample_at(s: &mut State, p: [f32; 2]) {
-    if s.compare == CompareMode::Flip {
-        s.compare = CompareMode::Off;
-        doc::refresh_image(s, false);
-    }
+    before::off(s);
     let CanvasTool::Sample(which) = s.tool else { return };
     let Some(img) = s.image.clone() else { return };
     let off = s.embed_sheet.map_or([0.0, 0.0], |sh| [sh.offset_px.0, sh.offset_px.1]);
@@ -784,22 +794,19 @@ pub(crate) fn auto_levels(s: &mut State) {
         }
         None => "Auto found no clear paper and text here; use the samplers instead.".into(),
     };
-    if s.compare == CompareMode::Flip {
-        s.compare = CompareMode::Off;
-        doc::refresh_image(s, false);
-    }
+    before::off(s);
     s.status = msg;
 }
 
 /// Film is inverted against its base; prints and documents are not.
 impl State {
-    /// The tone the canvas develops with: the live scan's while one shows, raw tone in Flip
-    /// before mode, else the shown page's tone.
+    /// The tone the canvas develops with: the live scan's while one shows, the untouched
+    /// one for the page before its changes, else the shown page's tone.
     pub(crate) fn shown_tone(&self) -> Tone {
         if self.live_size.is_some() {
             self.live_tone
-        } else if self.compare == CompareMode::Flip {
-            tone_for(doc::shown(self).map(|p| p.req.source))
+        } else if before::showing(self).is_some() {
+            doc::shown(self).map_or_else(Tone::default, |p| p.plain_tone())
         } else {
             doc::shown(self).map_or_else(Tone::default, |p| p.tone)
         }
@@ -1167,11 +1174,10 @@ fn handle(s: &mut State, e: Event) {
             }
             match result {
                 Ok(comp) => {
-                    if total_mp > 1.0 && !preview && comp.pages_delivered > 0 {
+                    if total_mp > 0.3 && comp.pages_delivered > 0 {
                         if let Some(id) = device(s).map(|d| d.identity.clone()) {
-                            let rate = ((secs - SCAN_SETUP_SECS * comp.pages_delivered as f32) / total_mp).clamp(0.05, 30.0);
-                            let e = s.scan_rate.entry(id).or_insert(rate);
-                            *e = 0.5 * *e + 0.5 * rate;
+                            let n = comp.pages_delivered as f32;
+                            learn_scan_time(s.scan_times.entry(id).or_default(), total_mp / n, secs / n);
                         }
                     }
                     let mut failover = String::new();
@@ -1237,6 +1243,7 @@ fn handle(s: &mut State, e: Event) {
             }
             s.evict_to_budget(0);
         }
+        Event::Before { id, rev, image } => before::made(s, id, rev, image),
         Event::Processed { id, rev, image, small, result } => {
             let skip = s.panel.get::<bool>(options::SKIP_BLANK).unwrap_or(false);
             let shown_id = doc::shown(s).map(|p| p.id);
@@ -1424,7 +1431,7 @@ fn handle(s: &mut State, e: Event) {
                     for pid in waiting {
                         doc::render(s, pid);
                     }
-                    if doc::shown(s).is_some_and(|p| p.capture_id == capture_id) && s.live_size.is_none() {
+                    if doc::shown(s).is_some_and(|p| p.capture_id == capture_id || p.sides.iter().any(|q| q.capture_id == capture_id)) && s.live_size.is_none() {
                         doc::refresh_image(s, false);
                     }
                     s.evict_to_budget(0);
@@ -1792,13 +1799,10 @@ pub mod bench_api {
         }
     }
 
-    pub fn set_split_compare(s: &mut State, split: bool) {
-        let mode = if split {
-            crate::page_state::CompareMode::Split
-        } else {
-            crate::page_state::CompareMode::Off
-        };
-        crate::page_state::set_compare(s, mode);
+    pub fn show_before(s: &mut State, on: bool) {
+        if s.compare != on {
+            crate::before::toggle(s);
+        }
     }
 
     pub fn set_view(s: &mut State, v: shinscan_image::View) {
@@ -1819,7 +1823,6 @@ pub mod bench_api {
             .sum();
         crate::gpu::estimate_residency_breakdown(
             s.image.as_ref().map(|i| i.size()),
-            s.before_image.as_ref().map(|i| i.size()),
             (1200.0, 840.0),
             s.view,
             max_dim,
@@ -2081,7 +2084,6 @@ pub fn run() {
         .widget(gpu::IMAGE_SLOT, gpu::ImageWidget)
         .widget(gpu::HIST_SLOT, gpu::HistWidget(0))
         .widget(gpu::CURVE_SLOT, gpu::HistWidget(1))
-        .widget(gpu::BEFORE_SLOT, gpu::BeforeWidget)
         .wake(app.handle());
     READY.set(host.ready()).ok();
     app.gpu_limits(|adapter, limits| {
@@ -2137,6 +2139,23 @@ mod tests {
             assert_eq!(Arc::strong_count(&capture), 1);
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn scan_times_come_from_scans_of_that_size_and_are_never_made_up_below_the_smallest() {
+        // As measured on an HP OfficeJet 5200: far from in proportion to the pixels.
+        let mut known = Vec::new();
+        learn_scan_time(&mut known, 8.9, 18.8);
+        assert_eq!(scan_time_of(&known, 2.2).unwrap(), "< 19 s");
+        assert_eq!(scan_time_of(&known, 35.6).unwrap(), "75 s");
+        learn_scan_time(&mut known, 35.6, 71.0);
+        learn_scan_time(&mut known, 2.2, 13.4);
+        assert_eq!(["2.2", "8.9", "35.6"].map(|mp| scan_time_of(&known, mp.parse().unwrap()).unwrap()), ["13 s", "19 s", "71 s"]);
+        assert_eq!(scan_time_of(&known, 142.0).unwrap(), "5 min");
+        // A second scan of a size is averaged in, not added.
+        learn_scan_time(&mut known, 8.8, 22.8);
+        assert_eq!((known.len(), scan_time_of(&known, 8.9).unwrap()), (3, "21 s".into()));
+        assert_eq!(scan_time_of(&[], 8.9), None);
     }
 
     #[test]

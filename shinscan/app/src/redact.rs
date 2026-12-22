@@ -125,8 +125,19 @@ pub fn overlay(s: &State) -> Option<El> {
     Some(frame().child(el().absolute(a[0] - 3.0, a[1] - 3.0).w(b[0] - a[0] + 6.0).h(b[1] - a[1] + 6.0).radius(3.0).border(2.0, red)))
 }
 
-/// The page's boxes, for the Adjust tab; `None` when it has none.
-pub fn list(s: &State, k: &Kit) -> Option<El> {
+/// Opens the tool, with the page's boxes under it. The controls live in Clean up.
+pub fn controls(s: &State, k: &Kit) -> El {
+    let open = matches!(s.tool, CanvasTool::Redact(_));
+    let start = Button::new("Black out an area").icon(&crate::icons::REDACT).pressed(open)
+        .help("Drag over what others should not read").on_press(toggle)
+        .dress(k, Style::Quiet).key("tool-redact").w_full().h(crate::chrome::px(36.0))
+        .radius(crate::chrome::px(8.0)).border(1.0, crate::chrome::look(k).edge);
+    let below = list(s, k).unwrap_or_else(|| crate::ui::hint(k, "Hides private text in every export of this page."));
+    col().w_full().gap(8.0).child(start).child(below)
+}
+
+/// The page's boxes; `None` when it has none.
+fn list(s: &State, k: &Kit) -> Option<El> {
     let p = doc::shown(s)?;
     if p.redactions.is_empty() {
         return None;

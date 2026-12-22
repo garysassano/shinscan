@@ -17,7 +17,7 @@
        - Asserts tool-bounds lives on the canvas toolbar and remains visible on Clean up.
        - Asserts concise status bar (<= 75 chars) and Clean up Advanced collapsed by default.
     5. Startup loading silhouette checks (SHINSCAN_DEMO=loading).
-    6. Narrow-window (900x600) Split-compare & minimum-window (720x500) sanity checks.
+    6. Narrow-window (900x600) before/after & minimum-window (720x500) sanity checks.
     7. ExportDialog end-to-end flow (scope toggle, format/DPI/encoding matrix, disabled states,
        Escape cleanup, real file export) and Light-theme visual check.
 
@@ -236,33 +236,34 @@ if ($code -eq 0) {
   Check ($null -ne ((Find-Key $lt 'capture-skeleton') | Select-Object -First 1)) "[startup] capture control skeletons shown"
 }
 
-Write-Host '=== 6. Narrow (900x600) Split-Compare & Minimum (720x500) Window Checks ==='
-$splitEvents = @(
-  @{ t = 0.25; type = 'click'; key = 'tool-compare'; wait_s = 3 },
-  @{ t = 0.55; type = 'click'; key = 'compare-split'; wait_s = 3 },
-  @{ t = 0.85; type = 'click'; key = 'zoom-in'; wait_s = 3 },
-  @{ t = 1.00; type = 'click'; key = 'zoom-in'; wait_s = 3 },
-  @{ t = 1.20; type = 'move'; x = 10; y = 10 }
+Write-Host '=== 6. Narrow (900x600) Before/After & Minimum (720x500) Window Checks ==='
+$beforeEvents = @(
+  @{ t = 0.10; type = 'click'; key = 'ws-clean'; wait_s = 3 },
+  @{ t = 0.20; type = 'click'; key = 'page.clean'; wait_s = 3 },
+  @{ t = 0.90; type = 'click'; key = 'zoom-in'; wait_s = 3 },
+  @{ t = 1.10; type = 'click'; key = 'tool-compare'; wait_s = 3 },
+  @{ t = 1.30; type = 'move'; x = 10; y = 10 }
 )
-$splitScript = Join-Path $tmp 'narrow-split.json'
-ConvertTo-Json -InputObject $splitEvents -Depth 4 | Set-Content -Encoding utf8 $splitScript
+$beforeScript = Join-Path $tmp 'narrow-before.json'
+ConvertTo-Json -InputObject $beforeEvents -Depth 4 | Set-Content -Encoding utf8 $beforeScript
 $env:SHINSCAN_DEMO = 'glass'
 $env:SHINSCAN_FOLDER = Join-Path $tmp 'folder'
 $env:RUNE_PREFS_DIR = Join-Path $tmp 'prefs'
 $env:SHINSCAN_INSPECTOR = 'tabs'
 $env:SHINSCAN_REDUCED_MOTION = '1'
-$splitTree = Join-Path $tmp 'narrow-split.tree.json'
-$splitPng = Join-Path $Out 'stress-narrow-split.png'
-$log = & $Exe --script $splitScript --at 1.6 --snap $splitPng --tree $splitTree --size 900x600 --scale 1 --theme dark --text-scale 1 2>&1 | ForEach-Object { $_ }
+$beforeTree = Join-Path $tmp 'narrow-before.tree.json'
+$beforePng = Join-Path $Out 'stress-narrow-before.png'
+$log = & $Exe --script $beforeScript --realtime --at 4 --snap $beforePng --tree $beforeTree --size 900x600 --scale 1 --theme dark --text-scale 1 2>&1 | ForEach-Object { $_ }
 $code = $LASTEXITCODE
 Remove-Item Env:SHINSCAN_DEMO, Env:SHINSCAN_FOLDER, Env:RUNE_PREFS_DIR, Env:SHINSCAN_INSPECTOR, Env:SHINSCAN_REDUCED_MOTION -ErrorAction SilentlyContinue
-Check ($code -eq 0) "[narrow-split] ran cleanly (exit $code)"
+Check ($code -eq 0) "[narrow-before] ran cleanly (exit $code)"
 if ($code -eq 0) {
-  $st = Get-Content -Raw $splitTree | ConvertFrom-Json -Depth 200
-  Check-TreeWarnings $st 'narrow-split'
-  $div = (Find-Key $st 'compare-divider') | Select-Object -First 1
+  $st = Get-Content -Raw $beforeTree | ConvertFrom-Json -Depth 200
+  Check-TreeWarnings $st 'narrow-before'
+  Check ($null -ne ((Find-Key $st 'before-badge') | Select-Object -First 1)) '[narrow-before] the page before its changes is shown and labeled at 900x600'
   $slot = (Find-Key $st 'canvas-slot') | Select-Object -First 1
-  Check ($null -ne $div -and $null -ne $slot -and (Rect-Inside $div.rect $slot.rect 4.0)) '[narrow-split] compare-divider stays inside canvas-slot at 900x600'
+  $tools = (Find-Key $st 'canvas-tools') | Select-Object -First 1
+  Check ($null -ne $slot -and $null -ne $tools -and (Rect-Inside $tools.rect $slot.rect 4.0)) '[narrow-before] canvas tools stay inside canvas-slot at 900x600'
 }
 
 # Minimum window size (720x500) sanity check

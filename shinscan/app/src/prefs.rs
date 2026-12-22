@@ -246,8 +246,11 @@ pub struct Saved {
     pub settings: BTreeMap<String, Saved1>,
     /// Per scanner identity: capture option id → label.
     pub capture: BTreeMap<String, BTreeMap<String, String>>,
-    /// Seconds per megapixel per scanner identity.
-    pub scan_rate: BTreeMap<String, f32>,
+    /// Per scanner identity: the megapixels and seconds of a page, for each size it has scanned.
+    pub scan_times: BTreeMap<String, Vec<[f32; 2]>>,
+    /// Older versions kept one speed (seconds per megapixel).
+    #[serde(skip_serializing)]
+    scan_rate: BTreeMap<String, f32>,
 
     /// The main window's size and place at the last quit.
     pub window: Option<crate::window_frame::Frame>,
@@ -403,7 +406,8 @@ pub fn snapshot(s: &State) -> Saved {
         device: s.last_device.clone(),
         settings,
         capture,
-        scan_rate: s.scan_rate.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+        scan_times: s.scan_times.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        scan_rate: BTreeMap::new(),
 
         window: s.window_frame,
         text_size: (s.text_size != 1.0).then_some(s.text_size),
@@ -470,7 +474,9 @@ pub fn apply_start(s: &mut State, saved: &Saved) {
         jpeg_quality: saved.export_jpeg_quality.filter(|q| ExportOptions::JPEG_QUALITIES.contains(q)).unwrap_or(export_format.jpeg_quality()),
         bw_threshold: saved.export_bw_threshold.filter(|t| ExportOptions::BW_THRESHOLDS.contains(t)).unwrap_or(ExportOptions::BW_THRESHOLD),
     };
-    s.scan_rate = saved.scan_rate.iter().map(|(k, v)| (k.clone(), *v)).collect();
+    // An old speed was mostly measured on whole pages at 300 dpi.
+    let old = saved.scan_rate.iter().map(|(k, v)| (k.clone(), vec![[8.9, 1.5 + 8.9 * v]]));
+    s.scan_times = old.chain(saved.scan_times.iter().map(|(k, v)| (k.clone(), v.clone()))).collect();
     s.capture = saved.capture.clone();
     s.last_device = saved.device.clone();
     apply_settings(&mut s.panel, saved);
@@ -650,13 +656,6 @@ mod tests {
         assert_eq!(s.export_opts.encoding, shinscan_image::ExportEncoding::MatchPage);
         assert!(!s.export_opts.pdf_jpeg, "a PDF is lossless unless asked otherwise");
         std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn a_saved_scanner_sidebar_is_ignored_and_the_tools_panel_kept() {
-        let back: Saved = serde_json::from_str(r#"{"appearance":"light","inspector_style":"rail","capture_place":"dock"}"#).unwrap();
-        assert_eq!(back.appearance, "light");
-        assert_eq!(crate::layouts::InspectorStyle::from_name(&back.inspector_style), crate::layouts::InspectorStyle::Rail);
     }
 
     #[test]

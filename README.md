@@ -25,9 +25,9 @@
 - **Exports what you need.** PDF, TIFF, PNG or JPEG, at the resolution you choose. One page, all of them in one PDF, or a separate PDF for each. Three ready-made qualities, or set every detail yourself.
 - **Stays on your computer.** No account, no cloud, no upload.
 
-| Compare with the original | Choose how to scan |
+| Before and after | Choose how to scan |
 |---|---|
-| ![A crooked gray receipt on the left, the cleaned one on the right](docs/images/compare-receipt.png) | ![The scan settings: scanner, source, detail and bit depth](docs/images/scan-settings.png) |
+| ![The same receipt before and after: gray paper on the left, clean and white on the right](docs/images/before-after.png) | ![The scan settings: scanner, source, detail and bit depth](docs/images/scan-settings.png) |
 
 ## Install
 
@@ -45,7 +45,7 @@ To remove ShinScan, delete the folder. Your settings are in `%APPDATA%\ShinScan`
 
 1. **Scan.** Place the page and press **Scan**. The button beside it shows your scanner. Click it to choose the feeder or the resolution. Your choices are remembered. You can also open images and PDFs, or drop them on the window. The clock beside **Pages** opens an earlier scan as you left it.
 2. **Adjust.** Pages are listed on the left, their settings are on the right. A dot marks a section you changed. **Reset** takes the changes back, **Use on all pages** copies them to every page.
-3. **Fix by hand if needed.** Below the page are the tools to crop, heal marks, black out private text and compare with the original.
+3. **Fix by hand if needed.** **Crop and rotate** has a crop by hand, **Clean up** heals marks and blacks out private text. **Before** below the page switches all changes off and on, so you see what they do. Drag to move around the page; with a tool open, hold `Space`.
 4. **Export.** The button at the top right exports every page, the one below a page only that page. Choose the file type and the quality. The file goes to your scans folder, or anywhere else with **Change…**.
 
 | Shortcut | |
@@ -58,7 +58,7 @@ To remove ShinScan, delete the folder. Your settings are in `%APPDATA%\ShinScan`
 | `Ctrl+R` | Turn the page right |
 | `Ctrl+D` | Duplicate the page |
 | `Delete` | Remove the page |
-| `\` | Compare with the original |
+| `\` | Show the page before its changes |
 | `Ctrl+0` | Fit the page in the window |
 
 **Settings**, at the bottom left, has the light and dark theme, the text size, the export folder and three styles for the panel on the right. **About** shows which version you have.

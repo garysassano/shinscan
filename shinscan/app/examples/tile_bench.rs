@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use shinscan::tile_cache::{
     DEFAULT_TILE_CACHE_BYTES, DiskTileCache, MAX_DETAIL_TEX_BYTES, TileCache, TileDiskCodec,
-    TileSlot, plan_detail_viewport, visible_image_rect,
+    plan_detail_viewport, visible_image_rect,
 };
 use shinscan_image::{Image16, NativeImage, SourceFacts, View};
 
@@ -71,7 +71,7 @@ fn bench_pan_sweep(img: &Image16, tile_size: u32, max_dim: u32) {
         let reuse = current_region.as_ref().is_some_and(|r: &shinscan::tile_cache::DetailRegion| r.contains_visible(vis));
         if !reuse {
             if let Some(region) = plan_detail_viewport(full, overview, viewport, view, tile_size, 1, max_dim, MAX_DETAIL_TEX_BYTES) {
-                let _buf = cache.assemble_region(img, 1, TileSlot::Main, &region);
+                let _buf = cache.assemble_region(img, 1, &region);
                 current_region = Some(region);
                 uploads += 1;
             }

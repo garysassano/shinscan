@@ -31,6 +31,8 @@ pub struct DeliveredCapture {
 pub enum Event {
     /// A page's picture for the clipboard; `seq` is the request's number.
     PageCopied { number: usize, seq: u64, result: Result<rune::ClipboardImage, String> },
+    /// A page before its changes (`None`: it couldn't be made).
+    Before { id: u64, rev: u64, image: Option<Arc<Image16>> },
     Devices(Vec<Device>),
     Caps { identity: String, result: Result<Capabilities, Error> },
     /// The feeder's paper sensor changed (`None`: the device can't tell).
@@ -525,6 +527,45 @@ pub struct RenderJob {
     pub axes: (f32, f32),
 }
 
+/// One item of a "before" picture: a page's own, or one of the two on a joined page, which is
+/// then cut by hand as it was and brought to `size`.
+pub struct BeforePart {
+    pub capture: Arc<crate::capture::ResidentCapture>,
+    pub region: Option<shinscan_image::Item>,
+    pub opts: Option<PageOptions>,
+    pub turns: u8,
+    pub dpi: f32,
+    pub axes: (f32, f32),
+    pub crop: Option<shinscan_image::CropRect>,
+    pub size: (u32, u32),
+}
+
+impl BeforePart {
+    fn picture(&self) -> Option<Image16> {
+        let original = self.capture.native.to_rgba16().ok()?;
+        Some(render_before(&original, self.region, self.opts, self.turns, self.dpi, self.axes))
+    }
+}
+
+/// The page `part` describes before its changes. For a joined page `sides` are its two items and
+/// the color and height of the picture they were laid on.
+pub fn before_picture(part: &BeforePart, sides: Option<&([BeforePart; 2], u16, u32)>) -> Option<Image16> {
+    let Some(([a, b], paper, height)) = sides else { return part.picture() };
+    let [a, b] = [a, b].map(|p| Some(crate::sides::sized(p.picture()?, p.crop, p.size)));
+    let (a, b) = (a?, b?);
+    let gap = height.checked_sub(a.height + b.height)?;
+    let joined = crate::sides::stack(&a, &b, gap, *paper);
+    Some(render_before(&joined, part.region, part.opts, part.turns, part.dpi, part.axes))
+}
+
+/// Makes a page's "before" picture beside the page renders, and posts [`Event::Before`].
+pub fn before(id: u64, rev: u64, part: BeforePart, sides: Option<([BeforePart; 2], u16, u32)>) {
+    std::thread::spawn(move || {
+        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| before_picture(&part, sides.as_ref())));
+        send(Event::Before { id, rev, image: made.ok().flatten().map(Arc::new) });
+    });
+}
+
 /// Reloads a capture synchronously from its verified [`crate::capture::BackingState`],
 /// checking file existence, CRC32 (when recorded), and exact pixel dimensions.
 pub fn reload_backing_sync(
@@ -777,6 +818,25 @@ pub fn render_page_axes(
     original: &Image16, region: Option<shinscan_image::Item>, opts: Option<PageOptions>,
     turns: u8, dpi: f32, axes: (f32, f32),
 ) -> (Image16, PageResult) {
+    render_with(original, region, opts, turns, dpi, axes, &mut None)
+}
+
+/// The page before cleaning, filters and color changes: cut, straightened, turned and placed
+/// exactly as [`render_page_axes`] does it, so the two lie on each other pixel for pixel.
+pub fn render_before(
+    original: &Image16, region: Option<shinscan_image::Item>, opts: Option<PageOptions>,
+    turns: u8, dpi: f32, axes: (f32, f32),
+) -> Image16 {
+    let mut before = Some(None);
+    let (img, _) = render_with(original, region, opts, turns, dpi, axes, &mut before);
+    before.flatten().unwrap_or(img)
+}
+
+/// `before` is `Some` when the page without its changes is wanted as well.
+fn render_with(
+    original: &Image16, region: Option<shinscan_image::Item>, opts: Option<PageOptions>,
+    turns: u8, dpi: f32, axes: (f32, f32), before: &mut Option<Option<Image16>>,
+) -> (Image16, PageResult) {
     let is_card = opts.is_some_and(|o| o.profile == shinscan_image::ItemProfile::Card);
     // Copied when it is first written to: a straightened page needs no copy before.
     let mut img = match region {
@@ -790,13 +850,19 @@ pub fn render_page_axes(
     let mut item_hint: Option<[usize; 4]> = None;
     let mut result = match opts.filter(|o| o.fixes()) {
         Some(o) => {
-            let (r, was_fitted, hint) = fix_item(&mut img, o, dpi, region.is_some());
+            let (r, was_fitted, hint) = fix_item(&mut img, o, dpi, region.is_some(), before);
             fitted = was_fitted;
             item_hint = hint;
             r
         }
-        None => PageResult::default(),
+        None => {
+            if let Some(b) = before {
+                *b = Some(img.clone().into_owned());
+            }
+            PageResult::default()
+        }
     };
+    let mut before = before.as_mut().and_then(|b| b.as_mut());
     let plain = (region.is_none() && opts.is_none()).then(|| recognize(original, dpi, result.ink));
     let mut detected_rect = if let Some((rect, ..)) = plain {
         rect
@@ -823,6 +889,9 @@ pub fn render_page_axes(
     if total_turns != 0 {
         let (ow, oh) = (img.width as usize, img.height as usize);
         img = Cow::Owned(shinscan_image::rotate_quarters(&img, total_turns));
+        if let Some(b) = &mut before {
+            **b = shinscan_image::rotate_quarters(b, total_turns);
+        }
         item_hint = item_hint.map(|r| rotate_rect(r, ow, oh, total_turns));
         detected_rect = detected_rect.map(|r| rotate_frac_rect(r, total_turns));
     }
@@ -842,7 +911,11 @@ pub fn render_page_axes(
             if !fitted && !o.fed && o.sheet_mode == shinscan_image::SheetMode::Embed {
                 if let Some([x0, y0, x1, y1]) = item_hint.filter(|r| r[2] > r[0] && r[3] > r[1]) {
                     let (w, h) = (img.width as f32, img.height as f32);
-                    img = Cow::Owned(shinscan_image::crop_fraction(&img, [x0 as f32 / w, y0 as f32 / h, x1 as f32 / w, y1 as f32 / h]));
+                    let part = [x0 as f32 / w, y0 as f32 / h, x1 as f32 / w, y1 as f32 / h];
+                    img = Cow::Owned(shinscan_image::crop_fraction(&img, part));
+                    if let Some(b) = &mut before {
+                        **b = shinscan_image::crop_fraction(b, part);
+                    }
                     fitted = true;
                 }
             }
@@ -858,14 +931,14 @@ pub fn render_page_axes(
                 }
                 shinscan_image::SheetMode::Blend => {
                     if fitted {
-                        shinscan_image::place_on_sheet_axes(img.to_mut(), (dx, dy), sheet_mm, o.sheet_align)
+                        shinscan_image::place_on_sheet_axes(img.to_mut(), (dx, dy), sheet_mm, o.sheet_align, before)
                     } else {
-                        shinscan_image::place_on_paper_axes(img.to_mut(), (dx, dy), sheet_mm, item_hint, o.fed)
+                        shinscan_image::place_on_paper_axes(img.to_mut(), (dx, dy), sheet_mm, item_hint, o.fed, before)
                     }
                 }
             });
         } else if o.center {
-            result.moved = shinscan_image::center_content(img.to_mut(), dpi);
+            result.moved = shinscan_image::center_content_with(img.to_mut(), dpi, before);
         }
     }
     (img.into_owned(), result)
@@ -893,7 +966,9 @@ fn fix_pages(pages: &mut [Image16], opts: PageOptions, dpi: f32) -> Vec<PageResu
         .collect()
 }
 
-fn fix_item(img: &mut Cow<Image16>, opts: PageOptions, dpi: f32, separate_item: bool) -> (PageResult, bool, Option<[usize; 4]>) {
+fn fix_item(
+    img: &mut Cow<Image16>, opts: PageOptions, dpi: f32, separate_item: bool, before: &mut Option<Option<Image16>>,
+) -> (PageResult, bool, Option<[usize; 4]>) {
     let mut r = PageResult::default();
     r.ink = shinscan_image::ink(img);
     if let Some((_, h_mm)) = opts.paper.filter(|_| opts.fed) {
@@ -919,6 +994,9 @@ fn fix_item(img: &mut Cow<Image16>, opts: PageOptions, dpi: f32, separate_item: 
         *img = Cow::Owned(shinscan_image::straighten(img, &fit));
     }
     r.fit = Some(fit);
+    if let Some(b) = before {
+        *b = Some(img.clone().into_owned());
+    }
     // A small item's edges are measured before cleaning whitens their faint shadows.
     let fitted = separate_item || outlined;
     let item = opts.paper.filter(|_| !fitted).and_then(|_| shinscan_image::find_item(img, dpi)).map(|i| i.rect);
@@ -2289,8 +2367,9 @@ mod tests {
         }
     }
 
-    /// A real scan through the pipeline: `SHINSCAN_PAGE=file.png cargo test -p shinscan -- --nocapture real_page`.
+    /// A real scan through the pipeline: `SHINSCAN_PAGE=file.png cargo test -p shinscan -- --ignored --nocapture real_page`.
     #[test]
+    #[ignore = "prints a report on a scan of your own"]
     fn real_page_report() {
         let Some(path) = std::env::var_os("SHINSCAN_PAGE") else { return };
         let bytes = std::fs::read(&path).unwrap();
@@ -2310,8 +2389,9 @@ mod tests {
     }
 
     /// Re-renders a folder of feeder originals as the app would (Document on A4, fed) and
-    /// exports one PDF: `SHINSCAN_RERENDER=dir cargo test -p shinscan -- --nocapture rerender`.
+    /// exports one PDF: `SHINSCAN_RERENDER=dir cargo test -p shinscan -- --ignored --nocapture rerender`.
     #[test]
+    #[ignore = "prints a report on scans of your own"]
     fn rerender_feeder_originals() {
         let Some(dir) = std::env::var_os("SHINSCAN_RERENDER").map(std::path::PathBuf::from) else { return };
         let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.to_string_lossy().ends_with("-original.png")).collect();

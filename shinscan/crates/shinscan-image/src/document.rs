@@ -339,6 +339,11 @@ fn box_blur(m: &mut [[f32; 3]], w: usize, h: usize, r: usize) {
 /// Moves everything printed to the middle of the page. `dpi` sizes the dust filter and the
 /// ignored border; returns the shift in pixels, or `None` when there is nothing to move.
 pub fn center_content(img: &mut Image16, dpi: f32) -> Option<(i64, i64)> {
+    center_content_with(img, dpi, None)
+}
+
+/// [`center_content`], moving `also` (the same page in another state) exactly as far.
+pub fn center_content_with(img: &mut Image16, dpi: f32, also: Option<&mut Image16>) -> Option<(i64, i64)> {
     let (fw, fh) = (img.width as usize, img.height as usize);
     let cell = ((dpi / 25.4).round() as usize).max(1);
     let [cx0, cy0, cx1, cy1] = content_bounds(img, dpi)?;
@@ -350,7 +355,9 @@ pub fn center_content(img: &mut Image16, dpi: f32) -> Option<(i64, i64)> {
     // The new page is paper everywhere, with the content rectangle copied into place.
     let fill = paper_rgb(img);
     let to = ((cx0 as i64 + dx) as usize, (cy0 as i64 + dy) as usize);
-    *img = laid_on(img, (fw, fh), fill, (cx0, cy0), to, (cx1 - cx0, cy1 - cy0));
+    for img in [Some(img), also].into_iter().flatten() {
+        *img = laid_on(img, (fw, fh), fill, (cx0, cy0), to, (cx1 - cx0, cy1 - cy0));
+    }
     Some((dx, dy))
 }
 
@@ -1000,7 +1007,7 @@ pub fn place_on_paper(img: &mut Image16, dpi: f32, paper_mm: (f32, f32), item: O
 /// window starts centred instead of at the glass corner, and still moves only as far as needed
 /// to keep every printed mark.
 pub fn place_on_paper_fed(img: &mut Image16, dpi: f32, paper_mm: (f32, f32), item: Option<[usize; 4]>, fed: bool) -> Placement {
-    place_on_paper_axes(img, (dpi, dpi), paper_mm, item, fed)
+    place_on_paper_axes(img, (dpi, dpi), paper_mm, item, fed, None)
 }
 
 /// Keep the entire detected outline, even if its ink spans most of the sheet.
@@ -1011,15 +1018,18 @@ pub fn place_fitted(img: &mut Image16, dpi: f32, paper_mm: (f32, f32)) -> Placem
     let (w, h) = paper_mm;
     let px = |mm: f32| (mm / 25.4 * dpi).round() as u32;
     let paper_mm = if img.width > px(w) && img.width <= px(h) && img.height <= px(w) { (h, w) } else { paper_mm };
-    place(img, (dpi, dpi), paper_mm, Some(full), false, true)
+    place(img, (dpi, dpi), paper_mm, Some(full), false, true, None)
 }
 
 /// Blends the whole item image onto a resolved white sheet buffer at `align`.
 pub fn place_on_sheet_aligned(img: &mut Image16, dpi: f32, sheet_mm: (f32, f32), align: crate::SheetAlign) -> Placement {
-    place_on_sheet_axes(img, (dpi, dpi), sheet_mm, align)
+    place_on_sheet_axes(img, (dpi, dpi), sheet_mm, align, None)
 }
 
-pub fn place_on_sheet_axes(img: &mut Image16, axes: (f32, f32), sheet_mm: (f32, f32), align: crate::SheetAlign) -> Placement {
+/// `also` is the same item in another state: it is laid on exactly the same spot.
+pub fn place_on_sheet_axes(
+    img: &mut Image16, axes: (f32, f32), sheet_mm: (f32, f32), align: crate::SheetAlign, also: Option<&mut Image16>,
+) -> Placement {
     let (px, py) = (axes.0 / 25.4, axes.1 / 25.4);
     let (iw, ih) = (img.width as usize, img.height as usize);
     let item_mm = (iw as f32 / px, ih as f32 / py);
@@ -1031,17 +1041,22 @@ pub fn place_on_sheet_axes(img: &mut Image16, axes: (f32, f32), sheet_mm: (f32, 
     let dx = (ox_mm * px).round().clamp(0.0, (pw - iw) as f32) as usize;
     let dy = (oy_mm * py).round().clamp(0.0, (ph - ih) as f32) as usize;
     let fill = paper_rgb(img);
-    *img = laid_on(img, (pw, ph), fill, (0, 0), (dx, dy), (iw, ih));
+    for img in [Some(img), also].into_iter().flatten() {
+        *img = laid_on(img, (pw, ph), fill, (0, 0), (dx, dy), (iw, ih));
+    }
     Placement::Placed { item_mm }
 }
 
+/// `also` is the same page in another state: it gets exactly the same place.
 pub fn place_on_paper_axes(
-    img: &mut Image16, axes: (f32, f32), paper_mm: (f32, f32), item: Option<[usize; 4]>, fed: bool,
+    img: &mut Image16, axes: (f32, f32), paper_mm: (f32, f32), item: Option<[usize; 4]>, fed: bool, also: Option<&mut Image16>,
 ) -> Placement {
-    place(img, axes, paper_mm, item, fed, false)
+    place(img, axes, paper_mm, item, fed, false, also)
 }
 
-fn place(img: &mut Image16, axes: (f32, f32), paper_mm: (f32, f32), item: Option<[usize; 4]>, fed: bool, fitted: bool) -> Placement {
+fn place(
+    img: &mut Image16, axes: (f32, f32), paper_mm: (f32, f32), item: Option<[usize; 4]>, fed: bool, fitted: bool, also: Option<&mut Image16>,
+) -> Placement {
     let (px, py) = (axes.0 / 25.4, axes.1 / 25.4);
     let dpi = (axes.0 + axes.1) / 2.0;
     let (fw, fh) = (img.width as usize, img.height as usize);
@@ -1086,7 +1101,9 @@ fn place(img: &mut Image16, axes: (f32, f32), paper_mm: (f32, f32), item: Option
         }
         ((x0, y0), ((pw - iw) / 2, (ph - ih) / 2), (iw, ih))
     };
-    *img = laid_on(img, (pw, ph), fill, src, dst, size);
+    for img in [Some(img), also].into_iter().flatten() {
+        *img = laid_on(img, (pw, ph), fill, src, dst, size);
+    }
     if page_sized {
         Placement::Framed { offset_mm: (src.0 as f32 / px, src.1 as f32 / py) }
     } else {

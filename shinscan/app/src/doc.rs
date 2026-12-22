@@ -9,7 +9,7 @@ use rune::Tx;
 use shinscan_devices::{ScanRequest, Source};
 use shinscan_image::{Image16, PageOptions, Tone, View};
 
-use crate::page_state::{CanvasTool, CompareMode, PageField, Selection};
+use crate::page_state::{CanvasTool, PageField, Selection};
 use crate::{Busy, State, jobs, tone_for};
 
 /// One page of the document (or the preview, which is shown like a page but never exported).
@@ -54,6 +54,8 @@ pub struct Page {
     /// Areas blacked out (page fractions), burned into `marked` after the marks.
     pub(crate) redactions: Vec<shinscan_image::CropRect>,
     pub(crate) tone: Tone,
+    /// The light and color settings while they are switched off; `tone` is then the scan's own.
+    pub(crate) tone_aside: Option<Tone>,
     /// The page step's result, developed live on the GPU with `tone`.
     pub(crate) rendered: Option<Arc<Image16>>,
     /// Dimensions of the last completed render (preserved even when `rendered` is evicted).
@@ -93,6 +95,12 @@ impl Page {
     pub fn rendered_dpi(&self) -> (f32, f32) {
         let (x, y) = (self.source_meta.dpi_x, self.source_meta.dpi_y);
         if (self.turns + self.auto_turns) % 2 == 1 { (y, x) } else { (x, y) }
+    }
+
+    /// The page as it was scanned: no light and color settings. Turning a negative into a picture
+    /// is not one of them.
+    pub(crate) fn plain_tone(&self) -> Tone {
+        Tone { invert: self.tone.invert, base: self.tone.base, dmax: self.tone.dmax, ..Tone::default() }
     }
 
     pub fn dpi(&self) -> f32 {
@@ -359,6 +367,7 @@ pub fn new_page_for_capture(
         pending: false,
         outline_uncertain: false,
         tone,
+        tone_aside: None,
         req,
         name,
         turns: 0,
@@ -563,7 +572,7 @@ pub fn select_id(s: &mut State, id: u64) {
     crate::page_state::set_tool(s, CanvasTool::Move);
     crate::page_state::close_page_overlays(s);
     s.selection = Selection::Page(id);
-    s.compare = CompareMode::Off;
+    s.compare = false;
     s.reveal_page = true;
     refresh_image(s, true);
 }
@@ -576,7 +585,7 @@ pub fn show_preview(s: &mut State) {
     crate::page_state::set_tool(s, CanvasTool::Move);
     crate::page_state::close_page_overlays(s);
     s.selection = Selection::Preview;
-    s.compare = CompareMode::Off;
+    s.compare = false;
     s.reveal_page = true;
     refresh_image(s, true);
 }
@@ -601,18 +610,19 @@ pub fn refresh_image(s: &mut State, refit: bool) {
     let count = s.pages.len();
     let index = selected_index(s);
     let on_preview = on_preview(s);
-    let compare = s.compare;
-    let flip_before = compare == CompareMode::Flip;
+    if s.compare {
+        crate::before::prepare(s);
+    }
+    let before = crate::before::showing(s).cloned();
     let cropping = matches!(s.tool, CanvasTool::Crop(_));
     let Some(p) = shown(s) else {
         crate::page_state::set_tool(s, CanvasTool::Move);
         crate::page_state::close_page_overlays(s);
         s.selection = Selection::None;
-        s.compare = CompareMode::Off;
+        s.compare = false;
         s.image = None;
         s.image_rev += 1;
-        s.before_image = None;
-        s.before_rev += 1;
+        s.before = None;
         s.embed_sheet = None;
         return;
     };
@@ -620,9 +630,8 @@ pub fn refresh_image(s: &mut State, refit: bool) {
     let items = crate::multi::reviewing(s);
     let hinted = on_preview && area.is_none() && s.area_hint.is_some_and(|(id, h)| id == p.id && h.is_some());
     let glass = items || hinted;
-    let need_raw = flip_before || glass || (on_preview && cropping) || area.is_some() || matches!(compare, CompareMode::Split | CompareMode::SideBySide);
+    let need_raw = glass || (on_preview && cropping) || area.is_some();
     let cap_id = p.capture_id;
-    let p_region = p.region;
     let p_overview = p.overview.clone();
     let raw_expanded = if need_raw {
         match s.captures.get(cap_id).and_then(|r| r.resident.as_ref()) {
@@ -637,17 +646,12 @@ pub fn refresh_image(s: &mut State, refit: bool) {
     };
     let p = shown(s).unwrap();
     let raw_full = raw_expanded.unwrap_or_else(|| p_overview.clone());
-    let raw_img = if let Some(reg) = p_region {
-        if raw_full.size() == p.original_size {
-            Arc::new(shinscan_image::cut_item(&raw_full, &reg))
-        } else {
-            raw_full.clone()
+    let img = if let Some(b) = &before {
+        let mut img = b.clone();
+        if !p.redactions.is_empty() {
+            shinscan_image::burn_boxes(Arc::make_mut(&mut img), &p.redactions, if p.tone.invert { u16::MAX } else { 0 });
         }
-    } else {
-        raw_full.clone()
-    };
-    let img = if flip_before {
-        Some(raw_img.clone())
+        Some(p.crop.map_or(img.clone(), |c| Arc::new(shinscan_image::crop_fraction(&img, c))))
     } else if glass || (on_preview && cropping) {
         Some(raw_full)
     } else if let Some(a) = area {
@@ -671,20 +675,14 @@ pub fn refresh_image(s: &mut State, refit: bool) {
     };
     let what = if on_preview { "Preview".to_owned() } else { format!("Page {} of {count}", index.map_or(0, |i| i + 1)) };
     let src = if p.name.is_empty() { String::new() } else { format!(" · {}", p.name) };
-    let compare_note = match compare {
-        CompareMode::Flip => " · Original",
-        CompareMode::Edited => " · Edited",
-        CompareMode::Split => " · Split",
-        CompareMode::SideBySide => " · Side by side",
-        CompareMode::Off => "",
-    };
-    // Embed-sheet live canvas layout is active whenever not flipping to raw, cropping, or reviewing items.
-    let next_embed = if !flip_before && !cropping && !glass && !on_preview {
+    let compare_note = if before.is_some() { " · Before" } else { "" };
+    // Embed-sheet live canvas layout is active whenever not cropping or reviewing items.
+    let next_embed = if !cropping && !glass && !on_preview {
         crate::page_state::embed_sheet_px(p)
     } else {
         None
     };
-    let (dx, dy) = if flip_before || glass { (p.source_meta.dpi_x, p.source_meta.dpi_y) } else { p.rendered_dpi() };
+    let (dx, dy) = if glass { (p.source_meta.dpi_x, p.source_meta.dpi_y) } else { p.rendered_dpi() };
     let (status, detail) = match &img {
         Some(i) => {
             let mm_w = i.width as f32 * 25.4 / dx;
@@ -731,16 +729,6 @@ pub fn refresh_image(s: &mut State, refit: bool) {
     s.live_size = None;
     s.image = img;
     s.image_rev += 1;
-    if matches!(compare, CompareMode::Split | CompareMode::SideBySide) {
-        let same_before = s.before_image.as_ref().is_some_and(|b| Arc::ptr_eq(b, &raw_img));
-        if !same_before {
-            s.before_image = Some(raw_img);
-            s.before_rev += 1;
-        }
-    } else if s.before_image.is_some() {
-        s.before_image = None;
-        s.before_rev += 1;
-    }
     if refit || !same_extent {
         s.view = View::default();
     }
@@ -845,6 +833,7 @@ pub fn duplicate_selected(s: &mut State) {
         marked_key: p.marked_key,
         redactions: p.redactions.clone(),
         tone: p.tone,
+        tone_aside: p.tone_aside,
         rendered: p.rendered.clone(),
         rendered_size: p.rendered_size,
         rendered_lease: p.rendered_lease.clone(),
