@@ -220,7 +220,8 @@ pub fn pages_panel(s: &State, k: &Kit, width: f32, height: f32) -> El {
         list = list.child(k.focus_ring(k.apply_interaction_motion(t), 2.0, 2.0));
     }
     if s.pages.is_empty() && s.preview.is_none() {
-        list = col().w_full().pt(px(4.0)).child(
+        // In line with the title above.
+        list = col().w_full().pt(px(4.0)).px(px(4.0)).child(
             text("Scanned pages and opened files show up here.").font(font(13.0, 400.0)).color(k.c.text_muted).wrap().w_full(),
         );
     }
