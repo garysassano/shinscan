@@ -1470,7 +1470,9 @@ impl Strengths {
 /// paper edge casts a faint shadow line under the scanner's lamp, a few levels darker than the
 /// paper on both sides. Looks within 25 mm of the printing for long thin dark lines parallel to
 /// it (torn edges may zigzag within 1 mm); when only the top and bottom (tear) lines are seen,
-/// their length gives the width. Run it on the scan as acquired: cleaning whitens the shadows.
+/// their length gives the width. A line beside the item that goes on past its ends is a streak
+/// from the scanner, not an edge. The edge facing the lamp can shine instead (see [`lit_edge`]):
+/// it is looked for opposite a shadow. Run it on the scan as acquired: cleaning whitens the shadows.
 pub fn find_item(img: &Image16, dpi: f32) -> Option<ItemEdges> {
     let ppmm = dpi / 25.4;
     let (fw, fh) = (img.width as usize, img.height as usize);
@@ -1484,21 +1486,20 @@ pub fn find_item(img: &Image16, dpi: f32) -> Option<ItemEdges> {
     let (lx0, lx1, ly0, ly1) = (cx0 - rx0, cx1 - rx0, cy0 - ry0, cy1 - ry0);
     let band = (1.0 * ppmm).ceil() as usize;
     let gap = (1.0 * ppmm) as usize;
-    // Known fault, kept because mending it moves the edges found on real scans: the marks along
-    // columns are looked up as if those that lie column by column lay row by row.
-    let column = |a: usize, c: usize| {
-        let at = a * w + c;
-        columns[at % h * w + at / h]
-    };
+    // The nearest line searched: what lies within the band around it must not touch the printing,
+    // or a printed rule or frame passes for the paper's edge.
+    let off = gap + band;
+    // The mark at row `a` of column `c`.
+    let column = |a: usize, c: usize| columns[a * w + c];
     // Only the lines searched are laid out: those beside the content.
     let mut vr = vec![0u8; w * h];
-    vr.par_chunks_mut(h).enumerate().filter(|(c, _)| *c < lx0.saturating_sub(gap) + band || c + band >= lx1 + gap).for_each(|(c, line)| {
+    vr.par_chunks_mut(h).enumerate().filter(|(c, _)| *c < lx0.saturating_sub(off) + band || c + band >= lx1 + off).for_each(|(c, line)| {
         line.iter_mut().enumerate().for_each(|(a, v)| *v = column(a, c));
     });
     // Best line across `cross` lines (rows or columns) at positions `range` (moving away from
     // the content), scored by the share of positions along [lo, hi) hit within ±band. `hits`
-    // holds one line after the other.
-    let line = |hits: &[u8], horizontal: bool, range: Vec<usize>, lo: usize, hi: usize| -> Option<(usize, usize, usize)> {
+    // holds one line after the other. Lines that `streak` knows are passed over.
+    let line = |hits: &[u8], horizontal: bool, range: Vec<usize>, lo: usize, hi: usize, streak: &(dyn Fn(usize) -> bool + Sync)| -> Option<(usize, usize, usize)> {
         let (along, limit) = if horizontal { (w, h) } else { (h, w) };
         // Following a torn edge can lead anywhere.
         let hit = |a: usize, c: usize| if horizontal { hits[c * w + a] != 0 } else { column(a, c) != 0 };
@@ -1524,6 +1525,9 @@ pub fn find_item(img: &Image16, dpi: f32) -> Option<ItemEdges> {
                 // Settle on the line itself: the row (column) with the most hits in the band.
                 let count = |cc: usize| (lo.min(along)..hi.min(along)).filter(|&a| hit(a, cc)).count();
                 let c = (c.saturating_sub(band)..=(c + band).min(limit - 1)).max_by_key(|&cc| count(cc)).unwrap_or(c);
+                if streak(c) {
+                    continue;
+                }
                 // Extent along the line: follow the run of hits outward past the content, letting
                 // it drift with a torn edge (re-centring on each hit), across gaps up to 4 mm.
                 let ext = |dir: i64| {
@@ -1547,15 +1551,33 @@ pub fn find_item(img: &Image16, dpi: f32) -> Option<ItemEdges> {
         }
         None
     };
-    let ((top, bottom), (left, right)) = rayon::join(
-        || rayon::join(
-            || line(&hr, true, (0..ly0.saturating_sub(gap)).rev().collect(), lx0, lx1),
-            || line(&hr, true, (ly1 + gap..h).collect(), lx0, lx1),
-        ),
-        || rayon::join(
-            || line(&vr, false, (0..lx0.saturating_sub(gap)).rev().collect(), ly0, ly1),
-            || line(&vr, false, (lx1 + gap..w).collect(), ly0, ly1),
-        ),
+    let (top, bottom) = rayon::join(
+        || line(&hr, true, (0..ly0.saturating_sub(off)).rev().collect(), lx0, lx1, &|_| false),
+        || line(&hr, true, (ly1 + off..h).collect(), lx0, lx1, &|_| false),
+    );
+    let (top, bottom) = match (top, bottom) {
+        (None, Some(b)) => (lit_edge(&row, (w, h), ppmm, 0..ly0.saturating_sub(off), true, (b.1, b.2)), Some(b)),
+        (Some(t), None) => (Some(t), lit_edge(&row, (w, h), ppmm, ly1 + off..h, false, (t.1, t.2))),
+        both => both,
+    };
+    // A dirty or uneven sensor draws lines down the whole scan, but an item's own edges end with
+    // it: at its top and bottom where those were seen, else somewhere before the last 5 mm of the
+    // search. `None` where too little is left to tell.
+    let (clear, last) = ((2.0 * ppmm) as usize, (5.0 * ppmm) as usize);
+    let goes_on = |c: usize, rows: std::ops::Range<usize>| {
+        let near = c.saturating_sub(band)..(c + band + 1).min(w);
+        (rows.len() > clear).then(|| rows.clone().filter(|&a| near.clone().any(|cc| column(a, cc) != 0)).count() * 100 >= rows.len() * 35)
+    };
+    let streak = |c: usize| {
+        let above = goes_on(c, 0..top.map_or(last.min(ly0), |t| t.0).saturating_sub(if top.is_some() { clear } else { 0 }));
+        let below = goes_on(c, bottom.map_or(h.saturating_sub(last).max(ly1), |b| b.0 + clear).min(h)..h);
+        (top.is_some() && above == Some(true))
+            || (bottom.is_some() && below == Some(true))
+            || (above.or(below) == Some(true) && below.or(above) == Some(true))
+    };
+    let (left, right) = rayon::join(
+        || line(&vr, false, (0..lx0.saturating_sub(off)).rev().collect(), ly0, ly1, &streak),
+        || line(&vr, false, (lx1 + off..w).collect(), ly0, ly1, &streak),
     );
     let m = (3.0 * ppmm) as usize;
     let from_lines = |f: fn(&(usize, usize, usize)) -> usize, pick: fn(usize, usize) -> usize| {
@@ -1570,6 +1592,210 @@ pub fn find_item(img: &Image16, dpi: f32) -> Option<ItemEdges> {
     let y1 = bottom.map(|l| l.0 + 1).unwrap_or((ly1 + m).min(h));
     let found = [left.is_some() || top.is_some() || bottom.is_some(), top.is_some(), right.is_some() || top.is_some() || bottom.is_some(), bottom.is_some()];
     Some(ItemEdges { rect: [rx0 + x0, ry0 + y0, rx0 + x1, ry0 + y1], found })
+}
+
+/// The top (`up`) or bottom edge of an item as a faint bright line: where the paper's edge faces
+/// the lamp it catches the light, often by less than one level of 255 and smeared over a
+/// millimetre or two, so means over 1 mm squares are compared with those 3 mm above and below.
+/// That little says nothing by itself: the line must lie over at least 60 % of `ends`, the ends of
+/// the opposite edge, and hardly go on past them. Looks through `rows`, away from the printing, and
+/// gives the line's outer side and its ends, like the lines in [`find_item`].
+fn lit_edge(row: &(impl Fn(usize, &mut [f32]) + Sync), (w, h): (usize, usize), ppmm: f32, rows: std::ops::Range<usize>, up: bool, ends: (usize, usize)) -> Option<(usize, usize, usize)> {
+    let cell = (ppmm.round() as usize).max(1);
+    let (gw, gh) = (w / cell, h / cell);
+    let (from, to) = (rows.start.div_ceil(cell), (rows.end / cell).min(gh));
+    let (a, b) = (ends.0 / cell, (ends.1 / cell + 1).min(gw));
+    if to < from + 7 || b < a + 10 {
+        return None;
+    }
+    let mut mean = vec![0f32; gw * (to - from)];
+    mean.par_chunks_mut(gw).enumerate().for_each_init(
+        || vec![0f32; w],
+        |line, (i, out)| {
+            for y in (from + i) * cell..(from + i + 1) * cell {
+                row(y, line);
+                out.iter_mut().zip(line.chunks_exact(cell)).for_each(|(o, px)| *o += px.iter().sum::<f32>());
+            }
+            out.iter_mut().for_each(|o| *o /= (cell * cell) as f32);
+        },
+    );
+    let n = to - from;
+    let rise = |y: usize, x: usize| mean[y * gw + x] - mean[(y - 3) * gw + x].max(mean[(y + 3) * gw + x]);
+    let noise: Vec<f32> = (3..n - 3).flat_map(|y| (0..gw).map(move |x| (y, x))).map(|(y, x)| rise(y, x).abs()).collect();
+    let limit = (nth(&noise, noise.len() / 2) * 5.0).max(0.25 / 255.0);
+    let lit = |y: usize, x: usize| rise(y, x) > limit;
+    // How many of the columns have the line within 1 mm of row `y`.
+    let count = |y: usize, xs: std::ops::Range<usize>| xs.filter(|&x| (y.max(4) - 1..=(y + 1).min(n - 4)).any(|y| lit(y, x))).count();
+    // The edges of a tilted item end up to a few millimetres apart.
+    let slack = 4;
+    let is_edge = |y: usize| {
+        let (l, r) = (a.saturating_sub(slack), (b + slack).min(gw));
+        count(y, a..b) * 100 >= (b - a) * 60 && (count(y, 0..l) + count(y, r..gw)) * 100 <= (l + gw - r) * 20
+    };
+    let mut out: Vec<usize> = (3..n - 3).collect();
+    if up {
+        out.reverse();
+    }
+    let run: Vec<usize> = out.into_iter().skip_while(|&y| !is_edge(y)).take_while(|&y| is_edge(y)).collect();
+    // Tilted lines cross several rows: the outermost with a fair part of it.
+    let y = *run.iter().rev().find(|&&y| (a..b).filter(|&x| lit(y, x)).count() * 10 >= b - a)?;
+    let on = |x: &usize| run.iter().any(|&y| lit(y, *x));
+    let first = (a.saturating_sub(slack)..b).find(on)?;
+    let last = (a..(b + slack).min(gw)).rev().find(on)?;
+    let y = (from + y) * cell;
+    Some((if up { y } else { y + cell - 1 }, first * cell, (last + 1) * cell - 1))
+}
+
+#[cfg(test)]
+mod item_edge_tests {
+    use super::*;
+
+    const PAPER: i32 = 62_000;
+
+    /// A scan of a white lid at 100 dpi with a little noise, and lines of "printing" at
+    /// x 260..440, y 300..600.
+    fn scan() -> Image16 {
+        let (w, h) = (700u32, 900u32);
+        let mut img = Image16 { width: w, height: h, data: vec![u16::MAX; (w * h * 4) as usize], srgb: true };
+        let mut seed = 7u32;
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let ink = (260..440).contains(&x) && (300..600).contains(&y) && (y - 300) % 20 < 8 && x % 8 < 5;
+                let v = if ink { 6_000 } else { PAPER + (seed % 512) as i32 - 256 };
+                img.data[(y * w as usize + x) * 4..][..3].fill(v as u16);
+            }
+        }
+        img
+    }
+
+    /// Darkens a line one pixel wide by 8 levels of 255.
+    fn shadow(img: &mut Image16, xs: std::ops::Range<usize>, ys: std::ops::Range<usize>) {
+        for y in ys {
+            for x in xs.clone() {
+                img.data[(y * img.width as usize + x) * 4..][..3].iter_mut().for_each(|v| *v -= 8 * 257);
+            }
+        }
+    }
+
+    fn turned(img: &Image16) -> Image16 {
+        let (w, h) = (img.width as usize, img.height as usize);
+        let data = (0..w).flat_map(|x| (0..h).flat_map(move |y| img.data[(y * w + x) * 4..][..4].iter().copied())).collect();
+        Image16 { width: img.height, height: img.width, data, srgb: img.srgb }
+    }
+
+    fn near(a: usize, b: usize) -> bool {
+        a.abs_diff(b) <= 4
+    }
+
+    #[test]
+    fn side_edges_are_found_by_their_own_shadows() {
+        let mut img = scan();
+        shadow(&mut img, 200..201, 240..680);
+        shadow(&mut img, 519..520, 240..680);
+        let e = find_item(&img, 100.0).unwrap();
+        assert_eq!(e.found, [true, false, true, false]);
+        assert!(near(e.rect[0], 200) && near(e.rect[2], 520), "{e:?}");
+    }
+
+    #[test]
+    fn an_item_lying_on_its_side_has_the_same_edges() {
+        let mut img = scan();
+        shadow(&mut img, 200..520, 240..241);
+        shadow(&mut img, 200..520, 679..680);
+        let up = find_item(&img, 100.0).unwrap();
+        let side = find_item(&turned(&img), 100.0).unwrap();
+        assert!(near(up.rect[1], 240) && near(up.rect[3], 680), "{up:?}");
+        assert!(near(side.rect[0], 240) && near(side.rect[2], 680), "{side:?}");
+    }
+
+    #[test]
+    fn streaks_down_the_whole_scan_are_not_edges() {
+        // Alone they leave the usual margin.
+        let plain = find_item(&scan(), 100.0).unwrap();
+        assert_eq!(plain.found, [false; 4]);
+        let mut img = scan();
+        shadow(&mut img, 230..231, 0..900);
+        shadow(&mut img, 470..471, 0..900);
+        assert_eq!(find_item(&img, 100.0).unwrap(), plain);
+        // The bottom edge still gives the width, and an edge behind a streak is still found.
+        shadow(&mut img, 200..520, 679..680);
+        let e = find_item(&img, 100.0).unwrap();
+        assert!(near(e.rect[0], 200) && near(e.rect[2], 520) && near(e.rect[3], 680), "{e:?}");
+        shadow(&mut img, 519..520, 240..680);
+        let e = find_item(&img, 100.0).unwrap();
+        assert!(near(e.rect[0], 200) && near(e.rect[2], 520), "{e:?}");
+    }
+
+    /// Brightens a band by `by` of 65535, sloping down 1 in 100.
+    fn shine(img: &mut Image16, xs: std::ops::Range<usize>, y: usize, by: u16) {
+        for x in xs.clone() {
+            for y in y + (x - xs.start) / 100..y + (x - xs.start) / 100 + 6 {
+                img.data[(y * img.width as usize + x) * 4..][..3].iter_mut().for_each(|v| *v += by);
+            }
+        }
+    }
+
+    #[test]
+    fn an_edge_that_shines_is_found_opposite_a_shadow() {
+        let mut img = scan();
+        shadow(&mut img, 200..520, 679..680);
+        shine(&mut img, 206..526, 240, 600);
+        let e = find_item(&img, 100.0).unwrap();
+        assert_eq!(e.found, [true; 4]);
+        assert!(e.rect[1].abs_diff(240) <= 6 && near(e.rect[0], 200) && e.rect[2].abs_diff(526) <= 6 && near(e.rect[3], 680), "{e:?}");
+        // The same with the lamp on the other side.
+        let mut img = scan();
+        shadow(&mut img, 200..520, 240..241);
+        shine(&mut img, 200..520, 650, 600);
+        let e = find_item(&img, 100.0).unwrap();
+        assert!(near(e.rect[1], 240) && e.rect[3].abs_diff(658) <= 6, "{e:?}");
+    }
+
+    #[test]
+    fn other_bright_lines_are_not_edges() {
+        let mut img = scan();
+        shadow(&mut img, 200..520, 679..680);
+        let plain = find_item(&img, 100.0).unwrap();
+        assert_eq!(plain.found, [true, false, true, true]);
+        // Across the whole glass, much shorter than the item, or beside it.
+        for xs in [0..700, 200..300, 480..700] {
+            let mut img = img.clone();
+            shine(&mut img, xs.clone(), 240, 600);
+            assert_eq!(find_item(&img, 100.0).unwrap(), plain, "{xs:?}");
+        }
+        // Without a shadow on the other side nothing says how long it should be.
+        let mut img = scan();
+        shine(&mut img, 200..520, 240, 600);
+        assert_eq!(find_item(&img, 100.0).unwrap().found, [false; 4]);
+    }
+
+    #[test]
+    fn a_printed_frame_is_not_the_paper() {
+        let mut img = scan();
+        let w = img.width as usize;
+        for (x, y) in (240..460).flat_map(|x| [(x, 280), (x, 281), (x, 620), (x, 621)]).chain((280..622).flat_map(|y| [(240, y), (241, y), (460, y), (461, y)])) {
+            img.data[(y * w + x) * 4..][..3].fill(6_000);
+        }
+        assert_eq!(find_item(&img, 100.0).unwrap().found, [false; 4]);
+        shadow(&mut img, 200..201, 240..680);
+        shadow(&mut img, 519..520, 240..680);
+        let e = find_item(&img, 100.0).unwrap();
+        assert!(near(e.rect[0], 200) && near(e.rect[2], 520), "{e:?}");
+    }
+
+    #[test]
+    fn printing_is_never_cut() {
+        let mut img = scan();
+        shadow(&mut img, 200..201, 240..680);
+        shadow(&mut img, 350..351, 0..900);
+        for e in [find_item(&img, 100.0).unwrap(), find_item(&turned(&img), 100.0).unwrap()] {
+            let [a, b] = if e.rect[2] - e.rect[0] < e.rect[3] - e.rect[1] { [[260, 440], [300, 600]] } else { [[300, 600], [260, 440]] };
+            assert!(e.rect[0] <= a[0] && e.rect[2] >= a[1] - 3 && e.rect[1] <= b[0] && e.rect[3] >= b[1] - 12, "{e:?}");
+        }
+    }
 }
 
 #[cfg(test)]
