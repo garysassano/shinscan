@@ -170,7 +170,7 @@ fn export_button(s: &State, k: &Kit, roomy: bool) -> El {
 
 fn top_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32) -> El {
     // Logo, buttons, gaps and padding take about this much beside the scanner button.
-    let scanner_w = (width - px(390.0)).clamp(px(150.0), px(300.0));
+    let scanner_w = (width - px(400.0)).clamp(px(150.0), px(300.0));
     row()
         .key("top-header")
         .w_full()
@@ -179,8 +179,8 @@ fn top_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32) -> El {
         .gap(px(8.0))
         .center_y()
         .fill(k.c.bg_base)
-        .child(logo(px(28.0)))
-        .child(col().w(px(2.0)))
+        // As tall as the buttons beside it.
+        .child(logo(px(40.0)))
         .child(crate::scan_ui::scanner_button(s, k, layer, scanner_w))
         .child(scan_button(s, k))
         .child(col().grow(1.0))
