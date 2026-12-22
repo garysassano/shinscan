@@ -268,6 +268,10 @@ pub struct ExportOptions {
     pub dpi: ExportDpi,
     pub encoding: ExportEncoding,
     pub jpeg_quality: u8,
+    /// PDF only: store color and gray images as JPEG ([`crate::PDF_JPEG_QUALITY`]) where that is
+    /// smaller. Off by default, so a PDF holds every pixel as it was.
+    #[serde(default)]
+    pub pdf_jpeg: bool,
     /// Relative luminance threshold against local paper background for `Bw1` (default 0.64).
     pub bw_threshold: f32,
 }
@@ -279,6 +283,7 @@ impl Default for ExportOptions {
             dpi: ExportDpi::Original,
             encoding: ExportEncoding::MatchPage,
             jpeg_quality: JPEG_QUALITY,
+            pdf_jpeg: false,
             bw_threshold: 0.64,
         }
     }

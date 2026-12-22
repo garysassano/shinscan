@@ -1608,6 +1608,7 @@ pub(crate) fn write_export_protected(
         let mut ahead = Ahead { scope, pages: pages.iter(), memory: policy.memory.as_ref(), coming: None };
         if opts.format == ExportFormat::Pdf {
             let mut writer = shinscan_image::PdfStreamWriter::new(&staged[0].0)?;
+            writer.set_jpeg_quality(opts.pdf_jpeg.then_some(shinscan_image::PDF_JPEG_QUALITY));
             for p in pages {
                 writer.check_cancel(cancel)?;
                 let (resolved, _memory) = ahead.next()?;
@@ -2770,5 +2771,49 @@ mod tests {
         let (w, h) = size(page(4960, 3508, 600.0));
         assert!((w * h) as f32 <= super::COPY_PIXELS && (w * h) as f32 > super::COPY_PIXELS * 0.95);
         assert!((w as f32 / h as f32 - 4960.0 / 3508.0).abs() < 0.002);
+    }
+
+    #[test]
+    fn a_smaller_pdf_looks_like_the_lossless_one_and_black_and_white_stays_as_it_is() {
+        use shinscan_image::{ExportEncoding, ExportOptions};
+        let (w, h) = (400u32, 300u32);
+        let mut seed = 7u32;
+        let data = (0..w * h).flat_map(|i| {
+            let (x, y) = (i % w, i / w);
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let v = if y % 40 < 6 && x % 23 < 9 { 40 } else { 225 } + (seed >> 16) as u16 % 9;
+            [v * 257, (v - 10) * 257, (v - 30) * 257, 65_535]
+        }).collect();
+        let img = std::sync::Arc::new(shinscan_image::Image16 { width: w, height: h, data, srgb: true });
+        let covered = [0.25, 0.25, 0.5, 0.5];
+        let pdf = |encoding, pdf_jpeg| {
+            let page = super::ExportPage {
+                source: super::ExportSource::Ready(img.clone()), crop: None,
+                tone: shinscan_image::Tone { invert: false, srgb_input: true, ..Default::default() }, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None,
+                redactions: vec![covered], parts: Vec::new(), source_path: None,
+            };
+            let path = std::env::temp_dir().join(format!("shinscan-smaller-{}-{pdf_jpeg}.pdf", std::process::id()));
+            super::write_export_with_options(&[page], &path, ExportOptions { encoding, pdf_jpeg, ..Default::default() }, &[], &std::sync::atomic::AtomicBool::new(false)).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            bytes
+        };
+        let look = |bytes| {
+            let mut look = None;
+            crate::pdf::render_pages(bytes, |_| {}, |_, _, r| look = Some(r.unwrap().0)).unwrap();
+            look.unwrap()
+        };
+        for encoding in [ExportEncoding::MatchPage, ExportEncoding::Gray8] {
+            let (plain, small) = (pdf(encoding, false), pdf(encoding, true));
+            assert!(small.len() * 2 < plain.len(), "{encoding:?}: {} and {}", small.len(), plain.len());
+            let (a, b) = (look(plain), look(small));
+            assert_eq!(a.size(), b.size());
+            let off: u64 = a.data.iter().zip(&b.data).map(|(a, b)| a.abs_diff(*b) as u64 / 257).sum();
+            assert!(off < a.data.len() as u64 * 3, "{encoding:?}: mean error {}", off as f32 / a.data.len() as f32);
+            // The covered part stays covered, also when compressed.
+            let at = |x: u32, y: u32| b.data[((y * b.height / h * b.width + x * b.width / w) * 4) as usize] / 257;
+            assert!(at(150, 110) < 8 && at(120, 90) < 8);
+        }
+        assert!(pdf(ExportEncoding::Bw1, true) == pdf(ExportEncoding::Bw1, false));
     }
 }

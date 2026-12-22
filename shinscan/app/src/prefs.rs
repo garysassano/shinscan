@@ -280,6 +280,8 @@ pub struct Saved {
     pub export_dpi: String,
     /// Export color/bit-depth preference ("match", "rgb8", "rgb16", "gray8", "gray16", "bw1").
     pub export_encoding: String,
+    /// PDF images as JPEG for a smaller file; off by default.
+    pub export_pdf_jpeg: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -442,6 +444,7 @@ pub fn snapshot(s: &State) -> Saved {
         export_format: s.export_opts.format.key().into(),
         export_dpi: s.export_opts.dpi.key(),
         export_encoding: s.export_opts.encoding.key().into(),
+        export_pdf_jpeg: s.export_opts.pdf_jpeg,
         failed_routes: match crate::jobs::registry_if_ready() {
             Some(r) => r.failures().iter().map(FailedRoute::from).collect(),
             None => s.saved.as_ref().map_or(Vec::new(), |p| p.failed_routes.clone()),
@@ -487,6 +490,7 @@ pub fn apply_start(s: &mut State, saved: &Saved) {
         format: export_format,
         dpi: export_dpi,
         encoding: export_encoding,
+        pdf_jpeg: saved.export_pdf_jpeg,
         ..Default::default()
     };
     s.scan_rate = saved.scan_rate.iter().map(|(k, v)| (k.clone(), *v)).collect();
@@ -665,6 +669,7 @@ mod tests {
         assert_eq!(s.export_opts.format, shinscan_image::ExportFormat::Pdf);
         assert_eq!(s.export_opts.dpi, shinscan_image::ExportDpi::Original);
         assert_eq!(s.export_opts.encoding, shinscan_image::ExportEncoding::MatchPage);
+        assert!(!s.export_opts.pdf_jpeg, "a PDF is lossless unless asked otherwise");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -681,6 +686,7 @@ mod tests {
         s.export_opts.format = shinscan_image::ExportFormat::Png;
         s.export_opts.dpi = shinscan_image::ExportDpi::Max(300);
         s.export_opts.encoding = shinscan_image::ExportEncoding::Gray16;
+        s.export_opts.pdf_jpeg = true;
         let snap = snapshot(&s);
         assert_eq!(snap.export_format, "png");
         assert_eq!(snap.export_dpi, "300");
@@ -691,6 +697,7 @@ mod tests {
         assert_eq!(s2.export_opts.format, shinscan_image::ExportFormat::Png);
         assert_eq!(s2.export_opts.dpi, shinscan_image::ExportDpi::Max(300));
         assert_eq!(s2.export_opts.encoding, shinscan_image::ExportEncoding::Gray16);
+        assert!(s2.export_opts.pdf_jpeg);
 
         // Incompatible saved pair (e.g. JPEG + B&W 1) falls back cleanly to MatchPage.
         let bad = Saved { export_format: "jpeg".into(), export_dpi: "300".into(), export_encoding: "bw1".into(), ..Default::default() };
