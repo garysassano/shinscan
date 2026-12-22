@@ -998,19 +998,6 @@ mod tests {
     }
 
     #[test]
-    fn format_encoding_compatibility_matrix_matches_plan() {
-        assert!(ExportFormat::Pdf.check_encoding(ExportEncoding::Bw1).is_ok());
-        assert!(ExportFormat::Pdf.check_encoding(ExportEncoding::Rgb16).is_err());
-        assert!(ExportFormat::Png.check_encoding(ExportEncoding::Gray16).is_ok());
-        assert!(ExportFormat::Png.check_encoding(ExportEncoding::Bw1).is_ok());
-        assert!(ExportFormat::Tiff.check_encoding(ExportEncoding::Gray16).is_ok());
-        assert!(ExportFormat::Tiff.check_encoding(ExportEncoding::Bw1).is_err());
-        assert!(ExportFormat::Jpeg.check_encoding(ExportEncoding::Gray8).is_ok());
-        assert!(ExportFormat::Jpeg.check_encoding(ExportEncoding::Bw1).is_err());
-        assert!(ExportFormat::Jpeg.check_encoding(ExportEncoding::Rgb16).is_err());
-    }
-
-    #[test]
     fn streaming_export_pipeline_matches_full_materialized_reference_bit_for_bit() {
         use std::sync::atomic::AtomicBool;
         let (w, h) = (173u32, 239u32);

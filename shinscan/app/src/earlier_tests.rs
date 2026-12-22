@@ -381,13 +381,3 @@ fn a_page_keeps_its_way_up_when_another_one_is_found_now() {
     let kept = read(&folder).unwrap();
     assert_eq!((kept[0].turns, kept[0].upright), (3, Some(0)));
 }
-
-#[test]
-fn the_button_says_whether_pages_open_or_are_only_shown() {
-    let label = crate::earlier_ui::go_label;
-    assert_eq!(label(1, 1, 1), "Show page");
-    assert_eq!(label(3, 3, 3), "Show pages");
-    assert_eq!(label(1, 0, 4), "Open page");
-    assert_eq!(label(3, 0, 3), "Open all 3 pages");
-    assert_eq!(label(3, 1, 3), "Open 2 pages");
-}

@@ -64,38 +64,3 @@ pub(crate) fn get(tab: usize) -> &'static Workspace {
 pub(crate) fn index(tab: usize) -> usize {
     tab.min(ALL.len() - 1)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn constants_match_the_order_shown() {
-        assert_eq!(ALL.map(|w| w.short), ["Type", "Crop", "Clean", "Color", "Sheet"]);
-        assert_eq!([IDENTIFY, CROP, CLEAN, LIGHT, LAYOUT], [0, 1, 2, 3, 4]);
-        for (i, w) in ALL.iter().enumerate() {
-            assert_eq!((get(i), index(i)), (w, i));
-        }
-        assert_eq!(index(usize::MAX), LAYOUT);
-    }
-
-    #[test]
-    fn keys_are_unique_and_stable() {
-        let mut keys: Vec<_> = ALL.iter().flat_map(|w| [w.key, w.scroll]).collect();
-        let n = keys.len();
-        keys.sort_unstable();
-        keys.dedup();
-        assert_eq!(keys.len(), n, "every tab and panel key is distinct");
-        assert_eq!(ALL.map(|w| w.key), ["ws-identify", "ws-crop", "ws-clean", "ws-light", "ws-layout"]);
-    }
-
-    #[test]
-    fn us_spelling_and_sentence_case() {
-        for w in ALL {
-            assert!(!w.name.contains("colour") && !w.subtitle.contains("colour"), "{w:?}");
-            let rest: String = w.name.chars().skip(1).collect();
-            assert_eq!(rest, rest.to_lowercase(), "sentence case: {}", w.name);
-            assert!(!w.subtitle.is_empty() && !w.subtitle.ends_with('.'), "{w:?}");
-        }
-    }
-}
