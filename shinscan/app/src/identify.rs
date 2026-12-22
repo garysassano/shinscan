@@ -6,7 +6,7 @@ use crate::{
     State, doc, multi, sides, panels,
     ui::{hint, label, sz},
 };
-use rune::{El, ScrollSpec, TextEdit, col, row, text};
+use rune::{El, ScrollSpec, TextEdit, col, el, row, text};
 use rune_kit::{Button, Dialog, Kit, TextInput};
 use shinscan_image::{ItemProfile, PageOptions, Strength};
 
@@ -758,10 +758,10 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
         kind = kind.child(hint(k, "Outline uncertain. Check the automatic crop."));
     }
     body = body.child(kind);
-    let pair = sides::pair(s);
-    // The page beside it may be another card, so this is offered even then.
+    let partners = sides::partners(s);
+    // Another page of its size may be another card, so this is offered even then.
     let two_sided = two_sided(p.kind);
-    if two_sided || pair.is_some() {
+    if two_sided || !partners.is_empty() {
         body = body.child(label(k, "Front and back"));
     }
     if two_sided {
@@ -772,16 +772,55 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
                 "scan-other-side",
             ));
     }
-    if let Some((a, b)) = pair {
-        body = body
-            .child(wide(
-                Button::new(format!("Put pages {} and {} on one sheet", a + 1, b + 1))
-                    .help("Both at real size, one above the other in the middle of the sheet")
-                    .on_press(sides::combine),
-                "combine-sides",
-            ));
+    match (partners.as_slice(), doc::selected_index(s)) {
+        (&[j], Some(i)) => body.child(wide(
+            Button::new(format!("Put pages {} and {} on one sheet", i.min(j) + 1, i.max(j) + 1))
+                .help("Both at real size, one above the other in the middle of the sheet")
+                .on_press(move |s: &mut State| sides::combine(s, j)),
+            "combine-sides",
+        )),
+        ([_, ..], _) => body
+            .child(hint(k, if two_sided { "Or pick the page to put on one sheet with it." } else { "Pick the page to put on one sheet with it." }))
+            .child(col().w_full().gap(8.).children(partners.chunks(3).map(|line| {
+                // Empty places keep the last line's pictures as wide as the others.
+                let empty = (line.len()..3).map(|_| col().w(0.).grow(1.));
+                row().w_full().gap(8.).children(line.iter().map(|&j| partner(s, k, j)).chain(empty))
+            }))),
+        _ => body,
     }
-    body
+}
+
+/// A page to put on one sheet with the shown one.
+fn partner(s: &State, k: &Kit, j: usize) -> El {
+    let p = &s.pages[j];
+    let l = crate::chrome::look(k);
+    let h = px(64.);
+    let picture = match &p.thumb {
+        Some((_, t)) => {
+            let (w, th) = t.size();
+            let f = (px(84.) / w as f32).min((h - px(12.)) / th as f32);
+            el().pixels(t).w(w as f32 * f).h(th as f32 * f)
+        }
+        None => symbol(k, p.kind, false),
+    };
+    let name = format!("Page {}", j + 1);
+    let item = col()
+        .key(format!("combine-with-{}", j + 1))
+        .w(0.)
+        .grow(1.)
+        .gap(px(4.))
+        .pb(px(6.))
+        .radius(px(8.))
+        .border(1., l.edge)
+        .hover_fill(l.raised)
+        .focusable(true)
+        .role("button")
+        .label(format!("Put on one sheet with page {}", j + 1))
+        .help("Both at real size, one above the other in the middle of the sheet")
+        .on_press(move |s: &mut State| sides::combine(s, j))
+        .child(col().w_full().h(h).center().child(picture))
+        .child(row().w_full().justify_center().child(text(name).font(k.ty.text_small).color(k.c.text_base)).a11y_hidden());
+    k.focus_ring(k.apply_interaction_motion(item), 2.0, 2.0)
 }
 
 /// Kinds that are scanned front and back.

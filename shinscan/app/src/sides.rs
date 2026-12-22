@@ -35,17 +35,11 @@ fn gap(a: (f32, f32), b: (f32, f32), sheet: (f32, f32)) -> Option<f32> {
     (a.0.max(b.0) <= sheet.0 - 2.0 * MARGIN_MM && free >= LEAST_GAP_MM).then(|| free.min(GAP_MM))
 }
 
-/// The shown page and its neighbour, the next one first, when they are the same size and fit
-/// on one sheet. The upper one comes first.
-pub(crate) fn pair(s: &State) -> Option<(usize, usize)> {
-    if doc::on_preview(s) {
-        return None;
-    }
-    let i = doc::selected_index(s)?;
-    [Some((i, i + 1)), i.checked_sub(1).map(|h| (h, i))]
-        .into_iter()
-        .flatten()
-        .find(|&(a, b)| s.pages.get(a).zip(s.pages.get(b)).is_some_and(|(p, q)| belong(p, q)))
+/// The pages that can share a sheet with the shown one, wherever they are in the document: the
+/// same size, and both fit.
+pub(crate) fn partners(s: &State) -> Vec<usize> {
+    let Some(i) = doc::selected_index(s).filter(|_| !doc::on_preview(s)) else { return Vec::new() };
+    (0..s.pages.len()).filter(|&j| j != i && belong(&s.pages[i.min(j)], &s.pages[i.max(j)])).collect()
 }
 
 /// Same size, and both fit on the upper one's sheet.
@@ -184,12 +178,19 @@ pub(crate) fn stack(a: &Image16, b: &Image16, gap: u32, paper: u16) -> Image16 {
     Image16 { width: w, height: h, data, srgb: a.srgb }
 }
 
-/// Puts the pair on one sheet, in place of its two pages.
-pub(crate) fn combine(s: &mut State) {
-    let Some((i, j)) = pair(s) else { return };
-    if join(s, i) {
-        doc::select(s, i);
-        s.status = format!("Pages {} and {} are on one page now.", i + 1, j + 1);
+/// Puts the shown page and page `j` on one sheet, in the place of the first of them, which goes
+/// on top.
+pub(crate) fn combine(s: &mut State, j: usize) {
+    let Some(i) = doc::selected_index(s).filter(|_| partners(s).contains(&j)) else { return };
+    let (a, b) = (i.min(j), i.max(j));
+    let lower = s.pages.remove(b);
+    s.pages.insert(a + 1, lower);
+    if join(s, a) {
+        doc::select(s, a);
+        s.status = format!("Pages {} and {} are on one page now.", a + 1, b + 1);
+    } else {
+        let lower = s.pages.remove(a + 1);
+        s.pages.insert(b, lower);
     }
 }
 
@@ -346,8 +347,8 @@ mod tests {
         s.pages[1].kind = Kind::Business;
         let before = s.pages[0].image().unwrap();
         doc::select(&mut s, 1);
-        assert_eq!(pair(&s), Some((0, 1)));
-        combine(&mut s);
+        assert_eq!(partners(&s), [0]);
+        combine(&mut s, 0);
         assert_eq!((s.pages.len(), doc::selected_index(&s)), (1, Some(0)));
         let id = s.pages[0].id;
         doc::render_now(&mut s, id);
@@ -362,7 +363,7 @@ mod tests {
         let sheet = crate::page_state::pdf_sheet_for(p).unwrap();
         assert_eq!(sheet.size_mm, A4);
         assert!((sheet.offset_mm.0 - (210.0 - 85.6) / 2.0).abs() < 0.1 && (sheet.offset_mm.1 - (297.0 - 127.96) / 2.0).abs() < 0.2);
-        assert!(p.exportable(&s) && pair(&s).is_none());
+        assert!(p.exportable(&s) && partners(&s).is_empty());
         let path = std::env::temp_dir().join(format!("shinscan-sides-{}.pdf", std::process::id()));
         crate::jobs::write_export(&[doc::build_export_page(&s, p).unwrap()], &path, 0, &[]).unwrap();
         let pdf = std::fs::read(&path).unwrap();
@@ -389,7 +390,7 @@ mod tests {
         let mut s = crate::initial_state();
         let ids = [page(&mut s, CARD, 100, 50_000), page(&mut s, CARD, 100, 30_000)];
         doc::select(&mut s, 0);
-        combine(&mut s);
+        combine(&mut s, 1);
         let id = s.pages[0].id;
         doc::render_now(&mut s, id);
         s.pages[0].pending = false;
@@ -430,7 +431,7 @@ mod tests {
         page(&mut s, (190.0, 120.0), 50, 50_000);
         page(&mut s, (190.0, 120.0), 50, 30_000);
         doc::select(&mut s, 0);
-        combine(&mut s);
+        combine(&mut s, 1);
         s.pages[0].pending = false;
         assert!(allows(&s.pages[0], Change::Swap) && !allows(&s.pages[0], Change::Turn(0)));
     }
@@ -472,33 +473,51 @@ mod tests {
     }
 
     #[test]
-    fn only_neighbours_of_one_size_that_fit_are_offered() {
+    fn pages_far_apart_share_a_sheet_and_the_others_keep_their_order() {
+        for (shown, other) in [(1, 3), (3, 1)] {
+            let mut s = crate::initial_state();
+            let ids: Vec<u64> = [(125.0, 176.0), CARD, CARD, CARD, (105.0, 148.0)].into_iter().map(|mm| page(&mut s, mm, 100, 50_000)).collect();
+            doc::select(&mut s, shown);
+            assert_eq!(partners(&s), [1, 2, 3].into_iter().filter(|&n| n != shown).collect::<Vec<_>>());
+            combine(&mut s, other);
+            assert_eq!(s.pages[1].sides.iter().map(|p| p.id).collect::<Vec<_>>(), [ids[1], ids[3]], "the first one on top");
+            assert_eq!([s.pages[0].id, s.pages[2].id, s.pages[3].id], [ids[0], ids[2], ids[4]]);
+            assert_eq!(doc::selected_index(&s), Some(1));
+            // A page of another size is refused.
+            doc::select(&mut s, 2);
+            combine(&mut s, 0);
+            assert_eq!(s.pages.len(), 4);
+        }
+    }
+
+    #[test]
+    fn any_page_of_one_size_that_fits_is_offered() {
         let offered = |a, b| {
             let mut s = crate::initial_state();
             page(&mut s, a, 100, 50_000);
             page(&mut s, b, 100, 50_000);
             doc::select(&mut s, 0);
-            pair(&s)
+            partners(&s)
         };
-        assert_eq!(offered(CARD, CARD), Some((0, 1)));
-        assert_eq!(offered(CARD, (53.98, 85.6)), Some((0, 1)), "a back printed the other way");
-        assert_eq!(offered((125.0, 88.0), (125.0, 88.0)), Some((0, 1)));
-        assert_eq!(offered(CARD, (105.0, 148.0)), None);
-        assert_eq!(offered((210.0, 297.0), (210.0, 297.0)), None);
+        assert_eq!(offered(CARD, CARD), [1]);
+        assert_eq!(offered(CARD, (53.98, 85.6)), [1], "a back printed the other way");
+        assert_eq!(offered((125.0, 88.0), (125.0, 88.0)), [1]);
+        assert!(offered(CARD, (105.0, 148.0)).is_empty());
+        assert!(offered((210.0, 297.0), (210.0, 297.0)).is_empty());
 
-        // The next page goes first; a page on its own, or one still rendering, offers nothing.
+        // Wherever they are; a page on its own, or one still rendering, offers nothing.
         let mut s = crate::initial_state();
         for _ in 0..3 {
             page(&mut s, CARD, 100, 50_000);
         }
         doc::select(&mut s, 1);
-        assert_eq!(pair(&s), Some((1, 2)));
+        assert_eq!(partners(&s), [0, 2]);
         s.pages[2].pending = true;
-        assert_eq!(pair(&s), Some((0, 1)));
+        assert_eq!(partners(&s), [0]);
         s.pages.truncate(1);
         doc::select(&mut s, 0);
-        assert_eq!(pair(&s), None);
-        combine(&mut s);
+        assert!(partners(&s).is_empty());
+        combine(&mut s, 1);
         assert_eq!(s.pages.len(), 1);
     }
 
@@ -508,7 +527,7 @@ mod tests {
         page(&mut s, a, 100, shades[0]);
         page(&mut s, b, 100, shades[1]);
         doc::select(&mut s, 0);
-        combine(&mut s);
+        combine(&mut s, 1);
         done(&mut s);
         s
     }
