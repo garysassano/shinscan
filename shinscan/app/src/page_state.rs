@@ -435,8 +435,13 @@ pub(crate) fn edit_page(s: &mut State, edit: PageEdit) -> bool {
     let film = page.film();
     let changed = match edit {
         PageEdit::ApplyKind(kind) => {
+            let before = page.opts;
+            // Without a type a scan is as it came: the type's sheet goes with it.
+            if kind == identify::Kind::Raw && page.region.is_none() && !page.manual.contains(&PageField::Paper) {
+                page.opts = page.opts.map(|o| PageOptions { paper: None, ..o });
+            }
             let next = kind.recipe_in(page, binder_paper);
-            let diff = page.kind != kind || page.opts != next;
+            let diff = page.kind != kind || before != next;
             page.kind = kind;
             page.auto_detected = false;
             page.opts = next;
@@ -505,6 +510,10 @@ pub(crate) fn edit_page(s: &mut State, edit: PageEdit) -> bool {
                 }
                 PageEdit::ToggleCrop => {
                     o.crop = !o.crop;
+                    // Without a type, what was recognized tells which edges to cut at.
+                    if page.kind == identify::Kind::Raw {
+                        o.profile = page.suggested_kind.filter(|_| o.crop).map_or(ItemProfile::Automatic, identify::Kind::profile);
+                    }
                     Some(PageField::Crop)
                 }
                 PageEdit::ToggleStraighten => {

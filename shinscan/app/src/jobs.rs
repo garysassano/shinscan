@@ -1034,11 +1034,17 @@ fn fix_item(
     if let Some((_, h_mm)) = opts.paper.filter(|_| opts.fed) {
         trim_padding(img, (h_mm / 25.4 * dpi).round() as u32);
     }
-    let card = (opts.profile == shinscan_image::ItemProfile::Card && opts.crop && opts.straighten && !separate_item)
+    let card = (opts.profile == shinscan_image::ItemProfile::Card && opts.crop && !separate_item)
         .then(|| shinscan_image::find_cards(img, dpi))
         .and_then(|cards| if let [card] = cards[..] { Some(card) } else { None });
     let (fit, outlined) = match card {
-        Some(card) => (card.fit(img.size()), true),
+        Some(card) if opts.straighten => (card.fit(img.size()), true),
+        // As it lies: the box around it.
+        Some(card) => {
+            let (w, h) = (img.width as f32, img.height as f32);
+            let [l, t, r, b] = item_rect(&card.item, img.size()).unwrap_or([0.0, 0.0, 1.0, 1.0]);
+            (shinscan_image::PageFit { angle_deg: 0.0, crop: [l * w, t * h, r * w, b * h], ..card.fit(img.size()) }, true)
+        }
         None => shinscan_image::fit_scan(img, dpi, opts),
     };
     // A photo has no size of its own to miss.
@@ -1048,7 +1054,7 @@ fn fix_item(
         _ => true,
     };
     r.matched_profile = guided.then_some(outlined);
-    if let Some(card) = card {
+    if let Some(card) = card.filter(|_| opts.straighten) {
         *img = Cow::Owned(shinscan_image::cut_card(img, dpi, &card));
     } else if !fit.is_noop(img) {
         *img = Cow::Owned(shinscan_image::straighten(img, &fit));

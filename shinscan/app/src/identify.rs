@@ -594,6 +594,38 @@ fn joined(p: &doc::Page, k: &Kit) -> El {
     body
 }
 
+/// What choosing a type does to the page, in words.
+fn steps(kind: Kind, o: Option<&PageOptions>) -> String {
+    let Some(o) = o else { return "Keeps the scan as it is.".into() };
+    let mut does = Vec::new();
+    if o.crop {
+        // A page fills most of the glass.
+        let page = matches!(kind, Document | Text | Faded | Notes | Magazine);
+        does.push(if page { "trims the edges" } else { "cuts it out" }.to_owned());
+    }
+    if o.straighten {
+        does.push("straightens it".into());
+    }
+    if o.upright {
+        does.push("turns it upright".into());
+    }
+    if o.clean {
+        does.push("cleans the paper".into());
+    }
+    if o.filters.descreen {
+        does.push("removes printing dots".into());
+    }
+    if let Some(paper) = o.paper {
+        let name = crate::options::PAPERS[crate::options::paper_index(Some(paper))];
+        does.push(format!("puts it on {}", if name == "Custom" { "your sheet" } else { name }));
+    } else if kind == Photo {
+        does.push("keeps its own size".into());
+    }
+    let last = does.pop().unwrap_or_else(|| "keeps the scan as it is".into());
+    let text = if does.is_empty() { last } else { format!("{} and {last}", does.join(", ")) };
+    format!("{}{}.", text[..1].to_uppercase(), &text[1..])
+}
+
 pub(crate) fn panel(s: &State, k: &Kit) -> El {
     let Some(p) = doc::shown(s) else {
         return hint(k, "Scan a page or open a file to identify its contents.");
@@ -612,27 +644,7 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
     }
     let mut body = col().w_full().gap(14.);
     if multi::available(p) {
-        let several = multi::reviewing(s);
-        let control = shinscan_settings::segments(
-            k,
-            "Items on the page",
-            &["One item", "Several"],
-            Some(usize::from(several)),
-            &[],
-            |s: &mut State, i| {
-                if (i == 1) == multi::reviewing(s) {
-                    return;
-                }
-                if i == 1 {
-                    multi::find(s);
-                } else {
-                    multi::keep_whole(s);
-                }
-            },
-        )
-        .key("item-count");
-        body = body.child(control);
-        if several {
+        if multi::reviewing(s) {
             let n = s.multi_items.as_ref().map_or(0, |(_, it)| it.len());
             body = if n < 2 {
                 body.child(hint(k, "Several items need some space between them to be found. Add what is missing by hand."))
@@ -671,14 +683,15 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
                     .w_full()
                     .key("add-item"),
             );
+            let whole = row().child(button(k, Button::new("Keep as one page").help("The scan stays whole. You can look for its items again later.").on_press(multi::keep_whole), Style::Quiet, 34., 10.).key("keep-whole"));
             if n < 2 {
-                return body;
+                return body.child(whole);
             }
             return body.child(
                 button(k, Button::new(format!("Split into {n} pages")).on_press(multi::split), Style::Primary, 36., 14.)
                     .w_full()
                     .key("split-items"),
-            );
+            ).child(whole);
         }
     }
     let (key, title, _, _) = p.kind.info();
@@ -721,17 +734,22 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
                 )
                 .child(rune::icon(&rune_kit::glyphs::CHEVRON_RIGHT, px(14.)).color(k.c.text_muted)),
         );
+    let suggested = p.suggested_kind.filter(|_| key == "raw");
+    if let Some(kind) = suggested {
+        let does = steps(kind, kind.recipe_in(p, doc::binder_paper(s, p.id)).as_ref());
+        body = body.child(
+            col().w_full().gap(px(10.))
+                .child(label(k, &format!("Looks like: {}", kind.title())))
+                .child(button(k, Button::new(format!("Set up as {}", kind.title())).on_press(move |s: &mut State| apply(s, kind)), Style::Primary, 36., 14.)
+                    .w_full().key("apply-suggested-type"))
+                .child(hint(k, format!("{does} You can undo it with Clear type.")).key("suggested-steps"))
+                .child(label(k, "Or something else")),
+        );
+    }
     if key == "raw" {
-        if let Some(suggested) = p.suggested_kind {
-            kind = kind.child(wide(
-                Button::new(format!("Use {}", suggested.title()))
-                    .help("What ShinScan recognized. You can change or clear it at any time.")
-                    .on_press(move |s: &mut State| apply(s, suggested)),
-                "apply-suggested-type",
-            ));
+        if suggested.is_none() {
+            kind = kind.child(hint(k, "A type sets the crop, clean-up and sheet that suit it. What you changed by hand stays."));
         }
-        let seen = p.suggested_kind.map_or(String::new(), |t| format!("This looks like: {}. ", t.title()));
-        kind = kind.child(hint(k, format!("{seen}A type sets the crop, clean-up and sheet that suit it. What you changed by hand stays.")));
     } else {
         if p.kind.profile().receipt() && p.opts.is_some_and(|o| o.color != shinscan_image::OutputColor::Color && o.clean) {
             kind = kind.child(hint(
@@ -740,6 +758,9 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
             ));
         }
         kind = kind.child(quiet(Button::new("Clear type").on_press(|s: &mut State| apply(s, Raw)), "reset-type"));
+    }
+    if multi::available(p) {
+        kind = kind.child(quiet(Button::new("Split into several pages").help("Finds each card, receipt or photo on the glass, to give each its own page").on_press(multi::find), "find-items"));
     }
     if multi::can_join(s) {
         kind = kind.child(quiet(Button::new("Undo split").help("Put the items of this scan back on one page").on_press(multi::join), "join-items"));
@@ -1129,6 +1150,54 @@ mod tests {
         s.modal = ActiveModal::None;
         assert_eq!(s.pages[0].kind, Raw);
         assert!(s.pages[0].opts.is_none());
+    }
+
+    /// An opened scan of a card: setting it up says what it will do and does it, clearing the type
+    /// brings the scan back, and Crop alone cuts out the same card and changes nothing else.
+    #[test]
+    fn a_card_on_an_opened_scan_is_set_up_cleared_and_cropped() {
+        let mut s = crate::initial_state();
+        let req = ScanRequest { source: Source::Flatbed, resolution: 200, color_mode: ColorMode::Color, bit_depth: 8, area_mm: None };
+        let page = doc::new_page(&mut s, shinscan_image::synthetic_cards(1700, 2338, 200.0, false), req, String::new());
+        s.pages.push(page);
+        doc::select(&mut s, 0);
+        let render = |s: &mut State| {
+            let id = s.pages[0].id;
+            doc::render_now(s, id);
+            s.pages[0].pending = false;
+            let img = s.pages[0].rendered.clone().unwrap();
+            [img.width, img.height].map(|v| (v as f32 / 200.0 * 25.4).round() as u32)
+        };
+        let whole = render(&mut s);
+        assert_eq!((whole, s.pages[0].kind, s.pages[0].suggested_kind), ([216, 297], Raw, Some(Id)));
+        assert_eq!(steps(Id, Id.recipe(&s.pages[0]).as_ref()), "Cuts it out, straightens it, turns it upright and puts it on A4.");
+
+        apply(&mut s, Id);
+        assert_eq!(render(&mut s), [86, 54]);
+        assert_eq!(s.pages[0].opts.unwrap().paper, Some((210.0, 297.0)));
+        apply(&mut s, Raw);
+        assert!(s.pages[0].opts.is_none());
+        assert_eq!(render(&mut s), whole);
+
+        // As it lies: on its side.
+        edit_page(&mut s, PageEdit::ToggleCrop);
+        let [w, h] = render(&mut s);
+        assert!((54..=60).contains(&w) && (86..=91).contains(&h) && s.pages[0].opts.unwrap().paper.is_none(), "{w} x {h}");
+        edit_page(&mut s, PageEdit::ToggleCrop);
+        assert!(s.pages[0].opts.is_none());
+        assert_eq!(render(&mut s), whole);
+
+        // By hand it starts around the card.
+        crate::crop::begin(&mut s);
+        let crate::page_state::CanvasTool::Crop(e) = &s.tool else { panic!("no box") };
+        assert!(e.rect[2] - e.rect[0] < 0.5 && e.rect[3] - e.rect[1] < 0.5);
+        crate::crop::finish(&mut s, false);
+
+        // A sheet chosen by hand stays.
+        edit_page(&mut s, PageEdit::SetPaper(Some((148.0, 210.0))));
+        apply(&mut s, Id);
+        apply(&mut s, Raw);
+        assert_eq!(s.pages[0].opts.unwrap().paper, Some((148.0, 210.0)));
     }
 
     #[test]

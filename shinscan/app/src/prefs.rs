@@ -262,8 +262,6 @@ pub struct Saved {
     pub inspector_style: String,
     /// Show red PDF image-bounds outline across all pages (`None` defaults to `true`).
     pub show_bounds: Option<bool>,
-    /// Show detected document boundary on uncropped flatbed scans (`None` defaults to `true`).
-    pub show_detected: Option<bool>,
     /// Collapsible capture drawer open state (`None` defaults to `true`).
     pub capture_open: Option<bool>,
     /// Clean up Advanced disclosure expanded state.
@@ -413,7 +411,6 @@ pub fn snapshot(s: &State) -> Saved {
         text_size: (s.text_size != 1.0).then_some(s.text_size),
         inspector_style: s.inspector_style.key().into(),
         show_bounds: Some(s.show_bounds),
-        show_detected: Some(s.show_detected),
         capture_open: Some(s.capture_open),
         clean_advanced: s.clean_advanced,
         default_recipe: s.default_recipe.clone(),
@@ -449,9 +446,6 @@ pub fn apply_start(s: &mut State, saved: &Saved) {
     }
     if let Some(b) = saved.show_bounds {
         s.show_bounds = b;
-    }
-    if let Some(b) = saved.show_detected {
-        s.show_detected = b;
     }
     if let Some(b) = saved.capture_open {
         s.capture_open = b;
@@ -714,7 +708,6 @@ mod tests {
         let saved = Saved {
             inspector_style: "tabs".into(),
             show_bounds: Some(false),
-            show_detected: Some(true),
             capture_open: Some(false),
             clean_advanced: true,
             default_recipe: Some(def.clone()),

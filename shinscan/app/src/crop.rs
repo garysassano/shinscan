@@ -83,7 +83,9 @@ pub fn adjust_on_full_glass(s: &mut State) {
 /// Opens the tool on the shown page.
 pub fn begin(s: &mut State) {
     let Some(p) = doc::shown(s) else { return };
-    let rect = p.crop.unwrap_or(WHOLE);
+    // On an uncut scan, around what was found on it.
+    let found = p.detected_rect.filter(|_| p.region.is_none() && !p.effective_opts().crop && p.effective_opts().paper.is_none());
+    let rect = p.crop.or(found).unwrap_or(WHOLE);
     begin_with(s, rect);
 }
 

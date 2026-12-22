@@ -650,11 +650,6 @@ fn crop_group(s: &State, k: &Kit, dpi: f32) -> El {
         .child(page_switch(k, PageField::Upright, "Turn pages upright", "Reads the text to find which way is up", o.upright, PageEdit::ToggleUpright))
         .child(page_switch(k, PageField::Straighten, "Straighten", &tilt, o.straighten, PageEdit::ToggleStraighten))
         .child(page_switch(k, PageField::Crop, "Crop to page edges", "Cuts away the scanner background", o.crop, PageEdit::ToggleCrop));
-    if page.req.source == Source::Flatbed && page.region.is_none() && !o.crop {
-        body = body.child(switch_row(k, "Show detected edges", "Outlines the page on the full glass", s.show_detected, |s: &mut State| {
-            s.show_detected = !s.show_detected;
-        }).key("show-detected"));
-    }
     if size.is_none() {
         // Placing on a sheet controls alignment in Page layout.
         body = body.child(page_switch(k, PageField::Center, "Center the content", "Even margins on all sides", o.center, PageEdit::ToggleCenter));

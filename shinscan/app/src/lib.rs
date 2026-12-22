@@ -202,8 +202,6 @@ pub struct State {
     pub(crate) before: Option<before::Before>,
     /// Show red outline of the embedded raster image bounds inside the PDF/sheet.
     pub(crate) show_bounds: bool,
-    /// Show the detected document boundary rectangle on uncropped flatbed scans.
-    pub(crate) show_detected: bool,
     /// When switching from auto-crop to "Adjust boundary on full glass", open the Crop tool
     /// with this rectangle as soon as the uncropped render arrives.
     pub(crate) pending_crop_edit: Option<(u64, shinscan_image::CropRect)>,
@@ -346,7 +344,6 @@ fn initial_state() -> State {
         compare: false,
         before: None,
         show_bounds: true,
-        show_detected: true,
         pending_crop_edit: None,
         inspector_style: layouts::InspectorStyle::from_env(),
         accordion: [true, false, false, false, false],

@@ -307,112 +307,18 @@ fn embed_backdrop(s: &State) -> Option<El> {
     )
 }
 
-/// Dashed blue outline showing the detected document boundary on an uncropped flatbed scan,
-/// with quick 1-click "Adjust" (opens Crop on the full glass) and "Crop" actions.
-fn detected_bounds_overlay(s: &State, k: &Kit) -> Option<El> {
-    if !s.show_detected
-        || !matches!(s.panel_tab, workspace::IDENTIFY | workspace::CROP)
-        || s.compare
-        || crate::multi::reviewing(s)
-        || !matches!(s.tool, CanvasTool::Move)
-        || s.live_size.is_some()
-        || s.embed_sheet.is_some()
-    {
-        return None;
-    }
-    let page = doc::shown(s)?;
-    if page.req.source != shinscan_devices::Source::Flatbed
-        || page.region.is_some()
-        || page.effective_opts().crop
-        || page.crop.is_some()
-    {
-        return None;
-    }
-    let r = page.detected_rect?;
-    let img = s.image.as_ref()?;
-    let (iw, ih) = (img.width as f32, img.height as f32);
-    let [x, y, w, h] = canvas_rect(s, [r[0] * iw, r[1] * ih, r[2] * iw, r[3] * ih])?;
-    if w < 12.0 || h < 12.0 {
-        return None;
-    }
-    let dpi = page.dpi().max(1.0);
-    let mw = (r[2] - r[0]) * iw * 25.4 / dpi;
-    let mh = (r[3] - r[1]) * ih * 25.4 / dpi;
-    let red = rune::color::hex("#ef4444").unwrap();
-    let tag_title = match page.suggested_kind {
-        Some(kind) => format!("{} · {mw:.0} × {mh:.0} mm", kind.title()),
-        None => format!("Detected · {mw:.0} × {mh:.0} mm"),
-    };
-    let (a, b) = ([x, y], [x + w, y + h]);
-    let paint = rune::canvas_with(move |_, _| {
-        let mut sh = rune::Shape::new();
-        let side = |mut sh: rune::Shape, p: [f32; 2], q: [f32; 2]| {
-            let len = (q[0] - p[0]).hypot(q[1] - p[1]);
-            let n = (len / 9.0).floor().max(1.0) as usize;
-            for i in (0..n).step_by(2) {
-                let (t0, t1) = (i as f32 / n as f32, ((i + 1) as f32 / n as f32).min(1.0));
-                let at = |t: f32| [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t];
-                sh = sh.line(at(t0), at(t1), 2.0, rune::LineCap::Butt, red);
-            }
-            sh
-        };
-        sh = side(sh, a, [b[0], a[1]]);
-        sh = side(sh, [b[0], a[1]], b);
-        sh = side(sh, b, [a[0], b[1]]);
-        sh = side(sh, [a[0], b[1]], a);
-        sh
-    })
-    .absolute(0.0, 0.0)
-    .w_full()
-    .h_full()
-    .inert()
-    .a11y_hidden();
-    // In a narrow canvas the buttons say enough; the outline shows what they are about.
-    let room = s.rect_px.0 / s.scale - 12.0;
-    let named = px(150.0 + 7.2 * tag_title.chars().count() as f32) <= room;
-    let act = |b: Button, style: Style| button(k, b, style, 28.0, 10.0);
-    let chip = row()
-        .key("detected-bounds-chip")
-        .gap(4.0)
-        .padding(4.0)
-        .center_y()
-        .radius(8.0)
-        .fill(k.c.bg_base.alpha(0.94))
-        .border(1.0, red.alpha(0.85))
-        .children(named.then(|| text(tag_title).font(crate::chrome::font(12.0, 500.0)).color(k.c.text_base).px(6.0)))
-        .child(
-            act(Button::new("Adjust")
-                .help("Open Crop on the full flatbed glass with handles on this detected boundary")
-                .on_press(crate::crop::adjust_on_full_glass), Style::Quiet)
-                .key("detected-adjust"),
-        )
-        .child(
-            act(Button::new("Crop")
-                .help("Turn on Crop to page edges")
-                .on_press(|s: &mut State| { crate::page_state::edit_page(s, crate::page_state::PageEdit::ToggleCrop); }), Style::Primary)
-                .key("detected-crop"),
-        );
-    // Above the page when there is room, and never under the image outline's own label.
-    let outlined = s.show_bounds;
-    let top = if y >= 40.0 && !outlined { y - 36.0 } else { y + if outlined { 32.0 } else { 8.0 } };
-    let left = (x + if outlined { 6.0 } else { 0.0 }).min(room - px(260.0)).max(6.0);
-    Some(
-        rune::el()
-            .key("detected-bounds-overlay")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .clip_x()
-            .clip_y()
-            .instant_changes()
-            .child(paint)
-            .child(chip.absolute(left, top)),
-    )
+/// Whether the images in the PDF are anything else than the whole page.
+fn has_bounds(s: &State) -> bool {
+    s.embed_sheet.is_some() || doc::shown(s).is_some_and(|p| !sides::parts(p).is_empty())
 }
 
 /// Red outline showing the exact raster image bounds stored in the exported PDF.
 /// Shown on all pages and workspaces while `Show image bounds` is enabled, and hidden
 /// everywhere when disabled (or while an interactive canvas tool / compare mode is active).
+/// A page that is one image from edge to edge has nothing to outline.
 fn bounds_overlay(s: &State, k: &Kit) -> Option<El> {
     if !s.show_bounds
+        || !has_bounds(s)
         || s.compare
         || !matches!(s.tool, CanvasTool::Move)
         || s.live_size.is_some()
@@ -634,9 +540,11 @@ pub(crate) fn tool_bar(s: &State, k: &Kit, room: f32) -> Option<El> {
         .role("toolbar")
         .label("View")
         .child(before)
-        .child(chrome::icon_button(k, &icons::BOUNDS, "Show image bounds", side, side).help("Outline exactly what is stored as an image in the PDF")
-            .pressed(s.show_bounds).on_press(|s: &mut State| s.show_bounds = !s.show_bounds).build(k)
-            .fill(if s.show_bounds { l.selected } else { rune::Color::TRANSPARENT }).radius(px(8.0)).key("tool-bounds"))
+        .child(chrome::icon_button(k, &icons::BOUNDS, "Show image bounds", side, side)
+            .help(if has_bounds(s) { "Outline exactly what is stored as an image in the PDF" } else { "The whole page is one image" })
+            .disabled(!has_bounds(s))
+            .pressed(s.show_bounds && has_bounds(s)).on_press(|s: &mut State| s.show_bounds = !s.show_bounds).build(k)
+            .fill(if s.show_bounds && has_bounds(s) { l.selected } else { rune::Color::TRANSPARENT }).radius(px(8.0)).key("tool-bounds"))
         .child(rule())
         .child(zoom(&glyphs::MINUS, "Zoom out", "Ctrl+-", 0.8, "zoom-out"));
     if !tiny {
@@ -729,9 +637,6 @@ pub(crate) fn canvas_stage(s: &State, k: &Kit, layer: &mut Vec<El>, dark: bool, 
         }
         attach_canvas_input(stage_box, s)
     };
-    if let Some(o) = detected_bounds_overlay(s, k) {
-        area = area.child(o);
-    }
     if let Some(o) = bounds_overlay(s, k) {
         area = area.child(o);
     }
