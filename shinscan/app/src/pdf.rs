@@ -15,6 +15,7 @@
 
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
+use hayro::hayro_syntax::content::ops::TypedInstruction;
 use hayro::hayro_syntax::object::{Array, Dict, Name, Number};
 use hayro::hayro_syntax::page::Page;
 use hayro::kurbo::Affine;
@@ -27,6 +28,27 @@ use shinscan_image::{DepthProvenance, DpiProvenance, Image16, SourceColorModel, 
 pub const DEFAULT_DPI: f32 = 300.0;
 const MIN_DPI: f32 = 72.0;
 const MAX_DPI: f32 = 600.0;
+
+/// The length of the longer side, in points, at which the page itself draws the picture `name`.
+fn drawn_long(page: &Page<'_>, name: &[u8]) -> Option<f64> {
+    let (mut now, mut kept) = (Affine::IDENTITY, Vec::new());
+    let mut long: Option<f64> = None;
+    let mut ops = page.typed_operations();
+    while let Some(op) = ops.next() {
+        match op {
+            TypedInstruction::SaveState(_) => kept.push(now),
+            TypedInstruction::RestoreState(_) => now = kept.pop().unwrap_or(now),
+            TypedInstruction::Transform(t) => now *= Affine::new([t.0, t.1, t.2, t.3, t.4, t.5].map(|v| v.as_f64())),
+            TypedInstruction::XObject(x) if x.0.as_ref() == name => {
+                let [a, b, c, d, ..] = now.as_coeffs();
+                let side = a.hypot(b).max(c.hypot(d));
+                long = Some(long.map_or(side, |l| l.max(side)));
+            }
+            _ => {}
+        }
+    }
+    long
+}
 
 /// The resolution of a page that is one picture: the largest image whose shape matches the
 /// page's (either way round, within 3%), its pixels over the page's size in inches.
@@ -52,6 +74,10 @@ fn picture_dpi(page: &Page<'_>) -> Option<f32> {
         let (long_i, short_i) = (iw.max(ih), iw.min(ih));
         let (long_p, short_p) = (pw.max(ph), pw.min(ph));
         if ((long_i / short_i) / (long_p / short_p) - 1.0).abs() > 0.03 {
+            continue;
+        }
+        // An item on a larger sheet can have the sheet's shape too.
+        if drawn_long(page, name.as_ref()).is_some_and(|l| l < long_p as f64 * 0.9) {
             continue;
         }
         let dpi = long_i / (long_p / 72.0);
@@ -352,6 +378,23 @@ mod tests {
         assert_eq!(h.info, vec![("Title", "Città – 2024".to_string())]);
         assert!(h.other_info.is_empty(), "no app name or dates: {:?}", h.other_info);
         assert_eq!(h.found(), ["title"]);
+    }
+
+    #[test]
+    fn an_item_shaped_like_its_sheet_is_not_taken_for_the_whole_page() {
+        let open = |width: u32, height: u32, sheet: Option<shinscan_image::PdfSheet>| {
+            let rgb16 = vec![20_000u16; (width * height * 3) as usize];
+            let path = std::env::temp_dir().join(format!("shinscan-pdf-item-{}-{width}-{}.pdf", std::process::id(), sheet.is_some()));
+            shinscan_image::save_pdf_pages(&path, &[shinscan_image::PdfPage { width, height, rgb16: &rgb16, dpi: 100.0, sheet }]).unwrap();
+            let mut got = None;
+            render_pages(std::fs::read(&path).unwrap(), |_| {}, |_, _, r| got = Some(r.unwrap().1)).unwrap();
+            std::fs::remove_file(&path).ok();
+            got.unwrap()
+        };
+        // An A6 card at 100 dpi in the middle of an A4 sheet, then as a page of its own.
+        let sheet = shinscan_image::PdfSheet { size_mm: (210.0, 297.0), offset_mm: (52.5, 74.5) };
+        assert_eq!((open(413, 583, Some(sheet)).dpi(), open(413, 583, Some(sheet)).dpi_provenance), (DEFAULT_DPI, DpiProvenance::Assumed));
+        assert_eq!((open(413, 583, None).dpi(), open(413, 583, None).dpi_provenance), (100.0, DpiProvenance::Confirmed));
     }
 
     #[test]

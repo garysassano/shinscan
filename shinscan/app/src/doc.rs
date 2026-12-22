@@ -991,6 +991,7 @@ mod tests {
                 blended_sheet_mm: crate::page_state::blended_sheet_mm_for(p),
                 sheet: None,
                 redactions: p.redactions.clone(),
+                parts: Vec::new(),
                 source_path: p.original_file.clone(),
             })
             .collect();
@@ -1241,6 +1242,7 @@ pub(crate) fn build_export_page(s: &State, p: &Page) -> Option<jobs::ExportPage>
         blended_sheet_mm: crate::page_state::blended_sheet_mm_for(p),
         sheet: crate::page_state::pdf_sheet_for(p),
         redactions: p.redactions.clone(),
+        parts: crate::sides::parts(p),
         source_path: p.original_file.clone(),
     })
 }

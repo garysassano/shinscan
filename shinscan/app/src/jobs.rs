@@ -1230,6 +1230,9 @@ pub struct ExportPage {
     pub sheet: Option<shinscan_image::PdfSheet>,
     /// Redaction rectangles in rendered-page fractions, re-applied with outward rounding after resampling.
     pub redactions: Vec<shinscan_image::CropRect>,
+    /// Items that go into a PDF as images of their own, in rendered-page fractions; empty when the
+    /// page is one picture.
+    pub parts: Vec<shinscan_image::CropRect>,
     /// Path to this page's saved original or opened source file, protected from accidental overwrite.
     pub source_path: Option<PathBuf>,
 }
@@ -1412,6 +1415,110 @@ impl<'scope, 'a: 'scope> Ahead<'scope, '_, 'a> {
     }
 }
 
+/// The pixels of a page's items, when each can be an image of its own: only if all the rest of
+/// the page is white, so that leaving it out changes nothing. Items that are all white are left out.
+fn separate_parts(base: &Image16, p: &ExportPage) -> Option<Vec<[u32; 4]>> {
+    if p.parts.len() < 2 || p.crop.is_some() || p.blended_sheet_mm.is_some() {
+        return None;
+    }
+    let parts: Vec<[u32; 4]> = p.parts.iter().map(|&f| shinscan_image::crop_pixels(f, base.width, base.height)).collect();
+    let white = |r: [u32; 4]| shinscan_image::analyze_developed_crop_8bit(base, r, &p.tone, &p.redactions, false).non_white_bounds.is_none();
+    // The edges of the items cut the page into cells that lie in an item or beside all of them.
+    let cuts = |axis: usize, end: u32| {
+        let mut at: Vec<u32> = parts.iter().flat_map(|r| [r[axis], r[axis + 2]]).chain([0, end]).collect();
+        at.sort_unstable();
+        at.dedup();
+        at
+    };
+    let (xs, ys) = (cuts(0, base.width), cuts(1, base.height));
+    for y in ys.windows(2) {
+        for x in xs.windows(2) {
+            let owners = parts.iter().filter(|r| r[0] <= x[0] && x[1] <= r[2] && r[1] <= y[0] && y[1] <= r[3]).count();
+            if owners > 1 || owners == 0 && !white([x[0], y[0], x[1], y[1]]) {
+                return None;
+            }
+        }
+    }
+    let shown: Vec<[u32; 4]> = parts.into_iter().filter(|&r| !white(r)).collect();
+    (!shown.is_empty()).then_some(shown)
+}
+
+/// Writes a page whose items are images of their own, each where the whole picture has it.
+fn write_pdf_parts(
+    writer: &mut shinscan_image::PdfStreamWriter,
+    base: &Image16,
+    p: &ExportPage,
+    parts: &[[u32; 4]],
+    opts: shinscan_image::ExportOptions,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    use shinscan_image::ExportEncoding;
+    let mm = |x: u32, y: u32| (x as f32 * 25.4 / p.dpi_x.max(1.0), y as f32 * 25.4 / p.dpi_y.max(1.0));
+    let (page_mm, at) = p.sheet.map_or((mm(base.width, base.height), (0.0, 0.0)), |s| (s.size_mm, s.offset_mm));
+    let (fw, fh) = (base.width as f32, base.height as f32);
+    let crop = |r: [u32; 4]| Some([r[0] as f32 / fw, r[1] as f32 / fh, r[2] as f32 / fw, r[3] as f32 / fh]);
+    let picture = |r: [u32; 4]| {
+        let ((width, height), size_mm, _) = opts.dpi.target_geometry(r[2] - r[0], r[3] - r[1], p.dpi_x, p.dpi_y, None);
+        let (dx, dy) = mm(r[0], r[1]);
+        shinscan_image::PdfPicture { width, height, size_mm, offset_mm: (at.0 + dx, at.1 + dy) }
+    };
+    match opts.encoding {
+        ExportEncoding::MatchPage | ExportEncoding::Rgb8 | ExportEncoding::Gray8 => {
+            let force_gray = opts.encoding == ExportEncoding::Gray8;
+            let gray = |r: [u32; 4]| match opts.encoding {
+                ExportEncoding::MatchPage => shinscan_image::is_developed_crop_gray8(base, r, &p.tone),
+                _ => force_gray,
+            };
+            let pictures: Vec<_> = parts.iter().map(|&r| (picture(r), gray(r))).collect();
+            writer.write_page_pictures(page_mm, &pictures, |n, sink| {
+                shinscan_image::stream_export_rgb16_bands(
+                    base,
+                    crop(parts[n]),
+                    &p.tone,
+                    pictures[n].0.width,
+                    pictures[n].0.height,
+                    shinscan_image::ResampleMethod::Lanczos3AntiRing,
+                    &p.redactions,
+                    force_gray,
+                    cancel,
+                    sink,
+                )
+            })
+        }
+        ExportEncoding::Bw1 => {
+            // Ink is told from paper by what lies around it, so the items are cut from the whole
+            // page once it is black and white.
+            let (w, h, rgb16, whole_mm, out_dpi) = prepare_export_page_materialized(base, p, opts, cancel)?;
+            let rows = shinscan_image::threshold_to_bw1_packed(&rgb16, w, h, out_dpi.0.min(out_dpi.1), opts.bw_threshold);
+            drop(rgb16);
+            let stride = (w as usize).div_ceil(8);
+            let to = |v: u32, from: u32, to: u32| (v as f32 * to as f32 / from as f32).round() as u32;
+            let mm = |x: u32, y: u32| (x as f32 * whole_mm.0 / w as f32, y as f32 * whole_mm.1 / h as f32);
+            let pictures: Vec<_> = parts
+                .iter()
+                .map(|&[x0, y0, x1, y1]| {
+                    let (x0, x1) = (to(x0, base.width, w), to(x1, base.width, w));
+                    let (y0, y1) = (to(y0, base.height, h), to(y1, base.height, h));
+                    let (width, height) = (x1 - x0, y1 - y0);
+                    let row_bytes = (width as usize).div_ceil(8);
+                    let mut cut = vec![0u8; row_bytes * height as usize];
+                    for (y, out) in cut.chunks_exact_mut(row_bytes.max(1)).enumerate() {
+                        let row = &rows[(y0 as usize + y) * stride..][..stride];
+                        for x in 0..width as usize {
+                            let from = x0 as usize + x;
+                            out[x / 8] |= (row[from / 8] >> (7 - from % 8) & 1) << (7 - x % 8);
+                        }
+                    }
+                    let (dx, dy) = mm(x0, y0);
+                    (shinscan_image::PdfPicture { width, height, size_mm: mm(width, height), offset_mm: (at.0 + dx, at.1 + dy) }, cut)
+                })
+                .collect();
+            writer.write_page_bw1_pictures(page_mm, &pictures)
+        }
+        ExportEncoding::Rgb16 | ExportEncoding::Gray16 => Err("16-bit PDF image streams are not enabled in this release".into()),
+    }
+}
+
 fn prepare_export_page_materialized(
     base: &Image16,
     p: &ExportPage,
@@ -1505,6 +1612,10 @@ pub(crate) fn write_export_protected(
                 writer.check_cancel(cancel)?;
                 let (resolved, _memory) = ahead.next()?;
                 let base = resolved.as_ref();
+                if let Some(parts) = separate_parts(base, p) {
+                    write_pdf_parts(&mut writer, base, p, &parts, opts, cancel)?;
+                    continue;
+                }
                 let crop_px = p.crop.map_or([0, 0, base.width, base.height], |c| shinscan_image::crop_pixels(c, base.width, base.height));
                 let (cw, ch) = (crop_px[2] - crop_px[0], crop_px[3] - crop_px[1]);
                 let ((dst_w, dst_h), phys_mm, out_dpi) =
@@ -1789,7 +1900,7 @@ mod tests {
         let image = Arc::new(Image16 { width: 3, height: 2, data: vec![12336; 24], srgb: true });
         let page = || ExportPage {
             source: super::ExportSource::Ready(image.clone()), crop: None, tone: Default::default(), dpi_x: 300., dpi_y: 300.,
-            blended_sheet_mm: None, sheet: None, redactions: Vec::new(), source_path: None,
+            blended_sheet_mm: None, sheet: None, redactions: Vec::new(), parts: Vec::new(), source_path: None,
         };
         let opts = shinscan_image::ExportOptions { format: shinscan_image::ExportFormat::Png, ..Default::default() };
         let pages = [page(), page()];
@@ -1873,6 +1984,7 @@ mod tests {
             blended_sheet_mm: None,
             sheet: None,
             redactions: Vec::new(),
+            parts: Vec::new(),
             source_path: None,
         };
         let files = super::write_export(&[page], &dir.join("cut.png"), 2, &[]).unwrap();
@@ -1919,8 +2031,8 @@ mod tests {
         let mut copy = original.clone();
         shinscan_image::clean_document(&mut copy);
         let pages = || vec![
-            super::ExportPage { source: super::ExportSource::Ready(Arc::new(copy.clone())), crop: None, tone, dpi_x: 150.0, dpi_y: 150.0, blended_sheet_mm: None, sheet: None, redactions: Vec::new(), source_path: Some(path.clone()) },
-            super::ExportPage { source: super::ExportSource::Ready(Arc::new(original.clone())), crop: None, tone, dpi_x: 150.0, dpi_y: 150.0, blended_sheet_mm: None, sheet: None, redactions: Vec::new(), source_path: Some(path.clone()) },
+            super::ExportPage { source: super::ExportSource::Ready(Arc::new(copy.clone())), crop: None, tone, dpi_x: 150.0, dpi_y: 150.0, blended_sheet_mm: None, sheet: None, redactions: Vec::new(), parts: Vec::new(), source_path: Some(path.clone()) },
+            super::ExportPage { source: super::ExportSource::Ready(Arc::new(original.clone())), crop: None, tone, dpi_x: 150.0, dpi_y: 150.0, blended_sheet_mm: None, sheet: None, redactions: Vec::new(), parts: Vec::new(), source_path: Some(path.clone()) },
         ];
         let stem = super::next_stem(&dir, "doc##");
         let pdf = super::write_export(&pages(), &dir.join(format!("{stem}.pdf")), 0, &[]).unwrap();
@@ -1943,7 +2055,7 @@ mod tests {
         std::fs::write(&pdf_path, b"PREVIOUS-VALID-PDF").unwrap();
 
         let img = Arc::new(Image16 { width: 16, height: 16, data: vec![50_000; 16 * 16 * 4], srgb: true });
-        let page = super::ExportPage { source: super::ExportSource::Ready(img), crop: None, tone: shinscan_image::Tone { invert: false, ..Default::default() }, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: Vec::new(), source_path: None };
+        let page = super::ExportPage { source: super::ExportSource::Ready(img), crop: None, tone: shinscan_image::Tone { invert: false, ..Default::default() }, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: Vec::new(), parts: Vec::new(), source_path: None };
         let cancel = std::sync::atomic::AtomicBool::new(true);
         let err = super::write_export_with_options(&[page], &pdf_path, shinscan_image::ExportOptions::default(), &[], &cancel).unwrap_err();
         assert!(err.contains("cancelled"));
@@ -2066,7 +2178,7 @@ mod tests {
                 let want: Vec<Option<u8>> = (1..4u8).map(|q| Some((b.turns + 4 - q) % 4)).collect();
                 eprintln!("    turned 1..3: got {got:?} want {want:?} {}", if got == want { "OK" } else { "MISMATCH" });
             }
-            pages.push(super::ExportPage { source: super::ExportSource::Ready(std::sync::Arc::new(img.pop().unwrap())), crop: None, tone: shinscan_image::Tone { invert: false, ..Default::default() }, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: Vec::new(), source_path: None });
+            pages.push(super::ExportPage { source: super::ExportSource::Ready(std::sync::Arc::new(img.pop().unwrap())), crop: None, tone: shinscan_image::Tone { invert: false, ..Default::default() }, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: Vec::new(), parts: Vec::new(), source_path: None });
         }
         let out = super::write_export(&pages, &dir.join("rerender.pdf"), 0, &[]).unwrap();
         eprintln!("wrote {out:?}");
@@ -2132,6 +2244,7 @@ mod tests {
                     blended_sheet_mm: None,
                     sheet: None,
                     redactions: Vec::new(),
+                    parts: Vec::new(),
                     source_path: Some(path),
                 }
             })
@@ -2281,6 +2394,7 @@ mod tests {
             blended_sheet_mm: None,
             sheet: None,
             redactions: Vec::new(),
+            parts: Vec::new(),
             source_path: None,
         };
         let cancel = std::sync::atomic::AtomicBool::new(false);
@@ -2356,6 +2470,7 @@ mod tests {
             blended_sheet_mm: None,
             sheet: None,
             redactions: Vec::new(),
+            parts: Vec::new(),
             source_path: None,
         };
         // 150 dpi (150×150 = 1×1 in), 300 dpi (300×300 = 1×1 in), 600 dpi (600×600 = 1×1 in).
@@ -2395,6 +2510,7 @@ mod tests {
             blended_sheet_mm: None,
             sheet: Some(shinscan_image::PdfSheet { size_mm: sheet_mm, offset_mm }),
             redactions: Vec::new(),
+            parts: Vec::new(),
             source_path: None,
         };
         let pdf_path = dir.join("receipt-embed-300.pdf");
@@ -2443,6 +2559,7 @@ mod tests {
             blended_sheet_mm: None,
             sheet: None,
             redactions: vec![redaction],
+            parts: Vec::new(),
             source_path: Some(orig_file.clone()),
         };
 
@@ -2508,7 +2625,7 @@ mod tests {
         // Gray 16 PNG & TIFF preserve 16-bit depth and low bytes.
         let g16_png = dir.join("g16.png");
         super::write_export_with_options(
-            &[super::ExportPage { source: super::ExportSource::Ready(ramp_img.clone()), crop: None, tone, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: vec![], source_path: None }],
+            &[super::ExportPage { source: super::ExportSource::Ready(ramp_img.clone()), crop: None, tone, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: vec![], parts: Vec::new(), source_path: None }],
             &g16_png,
             ExportOptions { format: ExportFormat::Png, dpi: ExportDpi::Original, encoding: ExportEncoding::Gray16, ..Default::default() },
             &[],
@@ -2522,7 +2639,7 @@ mod tests {
 
         let g16_tif = dir.join("g16.tif");
         super::write_export_with_options(
-            &[super::ExportPage { source: super::ExportSource::Ready(ramp_img.clone()), crop: None, tone, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: vec![], source_path: None }],
+            &[super::ExportPage { source: super::ExportSource::Ready(ramp_img.clone()), crop: None, tone, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: vec![], parts: Vec::new(), source_path: None }],
             &g16_tif,
             ExportOptions { format: ExportFormat::Tiff, dpi: ExportDpi::Original, encoding: ExportEncoding::Gray16, ..Default::default() },
             &[],
@@ -2537,7 +2654,7 @@ mod tests {
         // Gray 8 JPEG writes single-channel Luma.
         let g8_jpg = dir.join("g8.jpg");
         super::write_export_with_options(
-            &[super::ExportPage { source: super::ExportSource::Ready(ramp_img.clone()), crop: None, tone, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: vec![], source_path: None }],
+            &[super::ExportPage { source: super::ExportSource::Ready(ramp_img.clone()), crop: None, tone, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: vec![], parts: Vec::new(), source_path: None }],
             &g8_jpg,
             ExportOptions { format: ExportFormat::Jpeg, dpi: ExportDpi::Original, encoding: ExportEncoding::Gray8, ..Default::default() },
             &[],
@@ -2557,7 +2674,7 @@ mod tests {
             let p_img = Arc::new(Image16 { width: w, height: h, data: d, srgb: true });
             let png_bw = dir.join(format!("bw-{w}.png"));
             super::write_export_with_options(
-                &[super::ExportPage { source: super::ExportSource::Ready(p_img.clone()), crop: None, tone, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: vec![], source_path: None }],
+                &[super::ExportPage { source: super::ExportSource::Ready(p_img.clone()), crop: None, tone, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: vec![], parts: Vec::new(), source_path: None }],
                 &png_bw,
                 ExportOptions { format: ExportFormat::Png, dpi: ExportDpi::Original, encoding: ExportEncoding::Bw1, ..Default::default() },
                 &[],
@@ -2574,7 +2691,7 @@ mod tests {
 
             let pdf_bw = dir.join(format!("bw-{w}.pdf"));
             super::write_export_with_options(
-                &[super::ExportPage { source: super::ExportSource::Ready(p_img), crop: None, tone, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: vec![], source_path: None }],
+                &[super::ExportPage { source: super::ExportSource::Ready(p_img), crop: None, tone, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: vec![], parts: Vec::new(), source_path: None }],
                 &pdf_bw,
                 ExportOptions { format: ExportFormat::Pdf, dpi: ExportDpi::Original, encoding: ExportEncoding::Bw1, ..Default::default() },
                 &[],
@@ -2594,7 +2711,7 @@ mod tests {
             (ExportFormat::Jpeg, ExportEncoding::Rgb16),
         ] {
             let err = super::write_export_with_options(
-                &[super::ExportPage { source: super::ExportSource::Ready(ramp_img.clone()), crop: None, tone, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: vec![], source_path: None }],
+                &[super::ExportPage { source: super::ExportSource::Ready(ramp_img.clone()), crop: None, tone, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: vec![], parts: Vec::new(), source_path: None }],
                 &dir.join("bad.out"),
                 ExportOptions { format: fmt, dpi: ExportDpi::Original, encoding: enc, ..Default::default() },
                 &[],
@@ -2623,7 +2740,7 @@ mod tests {
                 source: super::ExportSource::Ready(std::sync::Arc::new(img.clone())),
                 crop: Some([0.1, 0.1, 0.9, 0.9]),
                 tone: Default::default(), dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None,
-                redactions: vec![redaction], source_path: None,
+                redactions: vec![redaction], parts: Vec::new(), source_path: None,
             };
             let copy = super::page_png(&page()).unwrap();
             let file = super::write_export(&[page()], &dir.join(format!("page-{colored}.png")), 2, &[]).unwrap();
@@ -2646,7 +2763,7 @@ mod tests {
                 width: w, height: h, data: vec![50_000; (w * h * 4) as usize], srgb: true,
             })),
             crop: None, tone: Default::default(), dpi_x: dpi, dpi_y: dpi, blended_sheet_mm: None, sheet: None,
-            redactions: vec![], source_path: None,
+            redactions: vec![], parts: Vec::new(), source_path: None,
         };
         let size = |p| rune::ClipboardImage::from_png(super::page_png(&p).unwrap()).unwrap().size();
         assert_eq!(size(page(2480, 3508, 300.0)), (2480, 3508)); // A4 at 300 dpi is untouched

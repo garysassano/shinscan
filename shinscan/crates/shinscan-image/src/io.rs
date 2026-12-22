@@ -1210,6 +1210,29 @@ pub enum PdfColorSpace {
     DeviceGray1,
 }
 
+/// One of the pictures on a PDF page: its pixels, its real size, and its place from the top left.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PdfPicture {
+    pub width: u32,
+    pub height: u32,
+    pub size_mm: (f32, f32),
+    pub offset_mm: (f32, f32),
+}
+
+impl PdfPicture {
+    /// A page's only picture, and the size of the page.
+    fn alone(width: u32, height: u32, size_mm: (f32, f32), sheet: Option<PdfSheet>) -> (Self, (f32, f32)) {
+        let sheet = sheet.unwrap_or(PdfSheet { size_mm, offset_mm: (0.0, 0.0) });
+        (Self { width, height, size_mm, offset_mm: sheet.offset_mm }, sheet.size_mm)
+    }
+}
+
+/// Packed 1-bit rows as they go into the file.
+struct Bw1Stream {
+    group4: bool,
+    data: Vec<u8>,
+}
+
 /// Position-tracking buffered writer for streaming PDF generation.
 struct CountingWriter<W: Write> {
     inner: W,
@@ -1341,11 +1364,27 @@ impl PdfStreamWriter {
         gray: bool,
         mut produce: impl FnMut(&mut dyn FnMut(usize, usize, &[u16]) -> Result<(), String>) -> Result<(), String>,
     ) -> Result<(), String> {
-        let row = width as usize * 3;
-        let cs = if gray { PdfColorSpace::DeviceGray8 } else { PdfColorSpace::DeviceRgb8 };
-        self.write_page_flate(width, height, cs, phys_mm, sheet, |z| {
-            produce(&mut |_y0, _y1, band| {
-                z.rows_with(band.len() / row, |i, out| export_row(&band[i * row..][..row], gray, false, u16::to_ne_bytes, out)).map_err(|e| e.to_string())
+        let (picture, page_mm) = PdfPicture::alone(width, height, phys_mm, sheet);
+        self.write_page_pictures(page_mm, &[(picture, gray)], |_, sink| produce(sink))
+    }
+
+    /// Streams several pictures onto one page, each an image of its own: `produce` hands over the
+    /// bands of the picture with the given number. With each picture: whether it is stored as gray.
+    pub fn write_page_pictures(
+        &mut self,
+        page_mm: (f32, f32),
+        pictures: &[(PdfPicture, bool)],
+        mut produce: impl FnMut(usize, &mut dyn FnMut(usize, usize, &[u16]) -> Result<(), String>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let places: Vec<PdfPicture> = pictures.iter().map(|p| p.0).collect();
+        self.write_page(page_mm, &places, |writer, n, img_id| {
+            let (picture, gray) = pictures[n];
+            let row = picture.width as usize * 3;
+            let cs = if gray { PdfColorSpace::DeviceGray8 } else { PdfColorSpace::DeviceRgb8 };
+            writer.write_flate_image(img_id, picture.width, picture.height, cs, |z| {
+                produce(n, &mut |_y0, _y1, band| {
+                    z.rows_with(band.len() / row, |i, out| export_row(&band[i * row..][..row], gray, false, u16::to_ne_bytes, out)).map_err(|e| e.to_string())
+                })
             })
         })
     }
@@ -1362,8 +1401,31 @@ impl PdfStreamWriter {
         phys_mm: (f32, f32),
         sheet: Option<PdfSheet>,
     ) -> Result<(), String> {
+        let (picture, page_mm) = PdfPicture::alone(width, height, phys_mm, sheet);
+        self.write_page_bw1_pictures(page_mm, &[(picture, packed_rows)])
+    }
+
+    /// [`Self::write_page_bw1`] with several pictures, each an image of its own. All-white ones
+    /// are left out.
+    pub fn write_page_bw1_pictures<T: AsRef<[u8]>>(&mut self, page_mm: (f32, f32), pictures: &[(PdfPicture, T)]) -> Result<(), String> {
+        let mut places = Vec::new();
+        let mut streams = Vec::new();
+        for (p, rows) in pictures {
+            if let Some(stream) = Self::pack_bw1(p.width, p.height, rows.as_ref())? {
+                places.push(*p);
+                streams.push(stream);
+            }
+        }
+        if places.is_empty() {
+            return self.write_page_blank(page_mm, None);
+        }
+        self.write_page(page_mm, &places, |writer, n, img_id| writer.write_bw1_image(img_id, places[n].width, places[n].height, &streams[n]))
+    }
+
+    /// The smaller of the two packed forms, or nothing when every pixel is white.
+    fn pack_bw1(width: u32, height: u32, packed_rows: &[u8]) -> Result<Option<Bw1Stream>, String> {
         if width == 0 || height == 0 {
-            return self.write_page_blank(phys_mm, sheet);
+            return Ok(None);
         }
         let stride = (width as usize).div_ceil(8);
         let tail_bits = (width as usize) & 7;
@@ -1373,7 +1435,7 @@ impl PdfStreamWriter {
             row[..full].iter().all(|&b| b == 0xFF) && (tail_bits == 0 || (row[full] & tail_mask) == tail_mask)
         });
         if all_white {
-            return self.write_page_blank(phys_mm, sheet);
+            return Ok(None);
         }
 
         // Encode packed Flate candidate (always valid fallback).
@@ -1416,53 +1478,65 @@ impl PdfStreamWriter {
             None
         };
 
-        let page_id = self.alloc_obj();
-        let img_id = self.alloc_obj();
-        let content_id = self.alloc_obj();
-        self.page_ids.push(page_id);
+        Ok(Some(match g4_candidate {
+            Some(data) => Bw1Stream { group4: true, data },
+            None => Bw1Stream { group4: false, data: flate_buf },
+        }))
+    }
 
-        let (iw, ih) = (phys_mm.0 / 25.4 * 72.0, phys_mm.1 / 25.4 * 72.0);
-        let (mw, mh, dx, dy) = match sheet {
-            Some(s) => {
-                let mw = s.size_mm.0 / 25.4 * 72.0;
-                let mh = s.size_mm.1 / 25.4 * 72.0;
-                let dx = s.offset_mm.0 / 25.4 * 72.0;
-                let dy = mh - (s.offset_mm.1 / 25.4 * 72.0) - ih;
-                (mw, mh, dx, dy)
-            }
-            None => (iw, ih, 0.0, 0.0),
+    fn write_bw1_image(&mut self, img_id: usize, width: u32, height: u32, stream: &Bw1Stream) -> Result<(), String> {
+        let filter = if stream.group4 {
+            format!("/CCITTFaxDecode /DecodeParms << /K -1 /Columns {width} /Rows {height} /BlackIs1 false >>")
+        } else {
+            "/FlateDecode".to_owned()
         };
-        let content = format!("q {iw:.3} 0 0 {ih:.3} {dx:.3} {dy:.3} cm /Im0 Do Q\n");
-        self.write_obj(
-            page_id,
+        let out = self.out.as_mut().ok_or("PDF writer already closed")?;
+        self.offsets[img_id - 1] = out.pos;
+        out.write_bytes(
             format!(
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {mw:.3} {mh:.3}] /Resources << /XObject << /Im0 {img_id} 0 R >> >> /Contents {content_id} 0 R >>"
+                "{img_id} 0 obj\n<< /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter {filter} /Length {} >>\nstream\n",
+                stream.data.len()
             )
             .as_bytes(),
         )?;
+        out.write_bytes(&stream.data)?;
+        out.write_bytes(b"\nendstream\nendobj\n")
+    }
 
-        let out = self.out.as_mut().ok_or("PDF writer already closed")?;
-        self.offsets[img_id - 1] = out.pos;
-        if let Some(g4) = g4_candidate {
-            out.write_bytes(
-                format!(
-                    "{img_id} 0 obj\n<< /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns {width} /Rows {height} /BlackIs1 false >> /Length {} >>\nstream\n",
-                    g4.len()
-                )
-                .as_bytes(),
-            )?;
-            out.write_bytes(&g4)?;
-        } else {
-            out.write_bytes(
-                format!(
-                    "{img_id} 0 obj\n<< /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /FlateDecode /Length {} >>\nstream\n",
-                    flate_buf.len()
-                )
-                .as_bytes(),
-            )?;
-            out.write_bytes(&flate_buf)?;
+    /// Writes a page that shows `pictures` as `/Im0`, `/Im1`…; `image` writes the image object of
+    /// the picture with the given number under the given object number.
+    fn write_page(
+        &mut self,
+        page_mm: (f32, f32),
+        pictures: &[PdfPicture],
+        mut image: impl FnMut(&mut Self, usize, usize) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let page_id = self.alloc_obj();
+        let img_ids: Vec<usize> = pictures.iter().map(|_| self.alloc_obj()).collect();
+        let content_id = self.alloc_obj();
+        self.page_ids.push(page_id);
+
+        let pt = |mm: f32| mm / 25.4 * 72.0;
+        let (mw, mh) = (pt(page_mm.0), pt(page_mm.1));
+        let mut content = String::new();
+        for (n, p) in pictures.iter().enumerate() {
+            let (iw, ih) = (pt(p.size_mm.0), pt(p.size_mm.1));
+            // PDF coordinates start at bottom-left.
+            let (dx, dy) = (pt(p.offset_mm.0), mh - pt(p.offset_mm.1) - ih);
+            content += &format!("q {iw:.3} 0 0 {ih:.3} {dx:.3} {dy:.3} cm /Im{n} Do Q\n");
         }
-        out.write_bytes(b"\nendstream\nendobj\n")?;
+        let names: Vec<String> = img_ids.iter().enumerate().map(|(n, id)| format!("/Im{n} {id} 0 R")).collect();
+        self.write_obj(
+            page_id,
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {mw:.3} {mh:.3}] /Resources << /XObject << {} >> >> /Contents {content_id} 0 R >>",
+                names.join(" ")
+            )
+            .as_bytes(),
+        )?;
+        for (n, &img_id) in img_ids.iter().enumerate() {
+            image(self, n, img_id)?;
+        }
         self.write_obj(
             content_id,
             format!("<< /Length {} >>\nstream\n{content}endstream", content.len()).as_bytes(),
@@ -1479,52 +1553,28 @@ impl PdfStreamWriter {
         phys_mm: (f32, f32),
         sheet: Option<PdfSheet>,
     ) -> Result<(), String> {
-        self.write_page_flate(width, height, cs, phys_mm, sheet, |z| z.rows(raw_samples).map_err(|e| e.to_string()))
+        let (picture, page_mm) = PdfPicture::alone(width, height, phys_mm, sheet);
+        self.write_page(page_mm, &[picture], |writer, _, img_id| {
+            writer.write_flate_image(img_id, width, height, cs, |z| z.rows(raw_samples).map_err(|e| e.to_string()))
+        })
     }
 
     /// The indirect length object lets us compress directly to the file, with
     /// no page-sized compressed buffer or seeking back to patch the dictionary.
-    fn write_page_flate(
+    fn write_flate_image(
         &mut self,
+        img_id: usize,
         width: u32,
         height: u32,
         cs: PdfColorSpace,
-        phys_mm: (f32, f32),
-        sheet: Option<PdfSheet>,
         samples: impl FnOnce(&mut Packer<&mut CountingWriter<BufWriter<File>>>) -> Result<(), String>,
     ) -> Result<(), String> {
-        let page_id = self.alloc_obj();
-        let img_id = self.alloc_obj();
-        let content_id = self.alloc_obj();
-        self.page_ids.push(page_id);
-
         let (space, bpc, colors) = match cs {
             PdfColorSpace::DeviceRgb8 => ("DeviceRGB", 8, 3usize),
             PdfColorSpace::DeviceGray8 => ("DeviceGray", 8, 1usize),
             PdfColorSpace::DeviceGray1 => ("DeviceGray", 1, 1usize),
         };
         let shape = Shape { filter: bpc == 8, ..Shape::new(width, colors, bpc) };
-        let (iw, ih) = (phys_mm.0 / 25.4 * 72.0, phys_mm.1 / 25.4 * 72.0);
-        let (mw, mh, dx, dy) = match sheet {
-            Some(s) => {
-                let mw = s.size_mm.0 / 25.4 * 72.0;
-                let mh = s.size_mm.1 / 25.4 * 72.0;
-                let dx = s.offset_mm.0 / 25.4 * 72.0;
-                // PDF coordinates start at bottom-left.
-                let dy = mh - (s.offset_mm.1 / 25.4 * 72.0) - ih;
-                (mw, mh, dx, dy)
-            }
-            None => (iw, ih, 0.0, 0.0),
-        };
-        let content = format!("q {iw:.3} 0 0 {ih:.3} {dx:.3} {dy:.3} cm /Im0 Do Q\n");
-        self.write_obj(
-            page_id,
-            format!(
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {mw:.3} {mh:.3}] /Resources << /XObject << /Im0 {img_id} 0 R >> >> /Contents {content_id} 0 R >>"
-            )
-            .as_bytes(),
-        )?;
-
         let length_id = self.alloc_obj();
         let out = self.out.as_mut().ok_or("PDF writer already closed")?;
         self.offsets[img_id - 1] = out.pos;
@@ -1545,11 +1595,7 @@ impl PdfStreamWriter {
         z.finish().map_err(|e| e.to_string())?;
         let length = out.pos - start;
         out.write_bytes(b"\nendstream\nendobj\n")?;
-        self.write_obj(length_id, length.to_string().as_bytes())?;
-        self.write_obj(
-            content_id,
-            format!("<< /Length {} >>\nstream\n{content}endstream", content.len()).as_bytes(),
-        )
+        self.write_obj(length_id, length.to_string().as_bytes())
     }
 
     /// Finalizes the PDF, writes Catalog, Pages, optional Info, xref and trailer, syncs to disk,

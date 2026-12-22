@@ -17,7 +17,7 @@ use shinscan_image::View;
 use shinscan_settings as settings;
 
 use crate::page_state::{ActiveModal, CanvasTool, CompareMode, OpenMenu, set_compare, set_tool, toggle_compare};
-use crate::{Busy, LENS, State, device, doc, gpu, icons, jobs, options, select_device, start_scan, workspace};
+use crate::{Busy, LENS, State, device, doc, gpu, icons, jobs, options, select_device, sides, start_scan, workspace};
 
 /// ShinScan's text is this much larger than the kit's defaults (which suit dense tools), before
 /// the system's own text size (Windows Settings > Accessibility > Text size) multiplies it.
@@ -850,14 +850,21 @@ fn bounds_overlay(s: &State, k: &Kit) -> Option<El> {
         };
         ([0.0, 0.0, w, h], tag, None)
     };
-    let [x, y, w, h] = canvas_rect(s, rect_px)?;
+    // Two items on one sheet are two images.
+    let parts = sides::parts(page);
+    let boxes: Vec<([f32; 4], String)> = if parts.is_empty() {
+        vec![(rect_px, tag)]
+    } else {
+        let [l, t, r, b] = rect_px;
+        let at = |f: shinscan_image::CropRect| [l + f[0] * (r - l), t + f[1] * (b - t), l + f[2] * (r - l), t + f[3] * (b - t)];
+        parts
+            .into_iter()
+            .map(at)
+            .enumerate()
+            .map(|(n, q)| (q, format!("PDF image {} · {:.0} × {:.0} mm", n + 1, mm(q[2] - q[0]), mm(q[3] - q[1]))))
+            .collect()
+    };
     let (sw, sh_pt) = (s.rect_px.0 / s.scale, s.rect_px.1 / s.scale);
-    let (x0, y0) = (x.clamp(0.0, sw), y.clamp(0.0, sh_pt));
-    let (x1, y1) = ((x + w).clamp(0.0, sw), (y + h).clamp(0.0, sh_pt));
-    let (cw, ch) = (x1 - x0, y1 - y0);
-    if cw <= 0.5 || ch <= 0.5 {
-        return None;
-    }
     let mut layer = rune::el()
         .key("pdf-bounds-overlay")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -880,21 +887,32 @@ fn bounds_overlay(s: &State, k: &Kit) -> Option<El> {
                 .child(text(label_text).font(k.ty.text_xsmall_medium).color(k.c.text_muted)),
         );
     }
-    let tag_y = (if y0 >= 24.0 { y0 - 22.0 } else { y0 + 6.0 }).clamp(4.0, (sh_pt - 24.0).max(4.0));
-    let tag_x = (if y0 >= 24.0 { x0 } else { x0 + 6.0 }).clamp(6.0, (sw - 120.0).max(6.0));
-    layer = layer
-        .child(rune::el().key("pdf-bounds-stroke").absolute(x0, y0).w(cw).h(ch).border(2.0, red))
-        .child(
-            row()
-                .key("pdf-bounds-tag")
-                .absolute(tag_x, tag_y)
-                .px(6.0)
-                .py(2.0)
-                .radius(4.0)
-                .fill(red.alpha(0.92))
-                .child(text(tag).font(k.ty.text_xsmall_medium).color(rune::Color::WHITE)),
-        );
-    Some(layer)
+    let mut seen = false;
+    for (n, (rect, tag)) in boxes.into_iter().enumerate() {
+        let [x, y, w, h] = canvas_rect(s, rect)?;
+        let (x0, y0) = (x.clamp(0.0, sw), y.clamp(0.0, sh_pt));
+        let (x1, y1) = ((x + w).clamp(0.0, sw), (y + h).clamp(0.0, sh_pt));
+        let (cw, ch) = (x1 - x0, y1 - y0);
+        if cw <= 0.5 || ch <= 0.5 {
+            continue;
+        }
+        seen = true;
+        let tag_y = (if y0 >= 24.0 { y0 - 22.0 } else { y0 + 6.0 }).clamp(4.0, (sh_pt - 24.0).max(4.0));
+        let tag_x = (if y0 >= 24.0 { x0 } else { x0 + 6.0 }).clamp(6.0, (sw - 120.0).max(6.0));
+        layer = layer
+            .child(rune::el().key(format!("pdf-bounds-stroke-{n}")).absolute(x0, y0).w(cw).h(ch).border(2.0, red))
+            .child(
+                row()
+                    .key(format!("pdf-bounds-tag-{n}"))
+                    .absolute(tag_x, tag_y)
+                    .px(6.0)
+                    .py(2.0)
+                    .radius(4.0)
+                    .fill(red.alpha(0.92))
+                    .child(text(tag).font(k.ty.text_xsmall_medium).color(rune::Color::WHITE)),
+            );
+    }
+    seen.then_some(layer)
 }
 
 fn canvas_badge(k: &Kit, label: &str, left: Option<f32>, right: Option<f32>) -> El {

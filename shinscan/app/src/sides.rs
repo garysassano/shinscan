@@ -106,6 +106,45 @@ pub(crate) fn settle(s: &mut State) -> bool {
     true
 }
 
+/// The size of a finished page's picture at `dpi`.
+fn pixels_at(p: &doc::Page, dpi: f32) -> Option<(u32, u32)> {
+    let ((w, h), (dx, dy)) = (p.output_pixels()?, p.rendered_dpi());
+    Some(((w as f32 * dpi / dx).round().max(1.0) as u32, (h as f32 * dpi / dy).round().max(1.0) as u32))
+}
+
+/// Where the two items lie on a joined page, in fractions of its picture, when a PDF can hold
+/// them as images of their own. Otherwise nothing: a crop, marks or redactions by hand, a tone
+/// that tints the white between them, and a picture merged with its sheet need one image.
+pub(crate) fn parts(p: &doc::Page) -> Vec<shinscan_image::CropRect> {
+    let find = || {
+        let [a, b] = &p.sides[..] else { return None };
+        if !can_separate(p) || crate::page_state::blended_sheet_mm_for(p).is_some() {
+            return None;
+        }
+        // As `join` laid it, whatever the tone is now.
+        let white = if a.tone.invert { 0 } else { u16::MAX };
+        let speck = Image16 { width: 1, height: 1, data: vec![white, white, white, u16::MAX], srgb: p.original_srgb };
+        if shinscan_image::analyze_developed_crop_8bit(&speck, [0, 0, 1, 1], &p.tone, &[], false).non_white_bounds.is_some() {
+            return None;
+        }
+        let dpi = p.source_meta.dpi_x;
+        let ((aw, ah), (bw, bh)) = (pixels_at(a, dpi)?, pixels_at(b, dpi)?);
+        let quarters = (p.turns + p.auto_turns) % 4;
+        let (w, h) = p.output_pixels().map(|(w, h)| if quarters % 2 == 1 { (h, w) } else { (w, h) })?;
+        if w != aw.max(bw) || h <= ah + bh {
+            return None;
+        }
+        // As `stack` lays them.
+        let part = |(iw, ih): (u32, u32), top: u32| {
+            let left = (w - iw) / 2;
+            let (fw, fh) = (w as f32, h as f32);
+            shinscan_image::turn_crop([left as f32 / fw, top as f32 / fh, (left + iw) as f32 / fw, (top + ih) as f32 / fh], quarters as i32)
+        };
+        Some(vec![part((aw, ah), 0), part((bw, bh), h - bh)])
+    };
+    find().unwrap_or_default()
+}
+
 /// The finished page with its hand crop and marks, at `dpi`.
 fn picture(p: &doc::Page, dpi: f32) -> Option<Image16> {
     let img = p.image()?;
@@ -116,8 +155,7 @@ fn picture(p: &doc::Page, dpi: f32) -> Option<Image16> {
     for y in t..b {
         data.extend_from_slice(&img.data[((y * w + l) * 4) as usize..((y * w + r) * 4) as usize]);
     }
-    let (dx, dy) = p.rendered_dpi();
-    let to = ((cw as f32 * dpi / dx).round().max(1.0) as u32, (ch as f32 * dpi / dy).round().max(1.0) as u32);
+    let to = pixels_at(p, dpi)?;
     if to != (cw, ch) {
         let rgb: Vec<u16> = data.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
         let rgb = shinscan_image::resample_rgb16(cw, ch, &rgb, to.0, to.1, shinscan_image::ResampleMethod::Lanczos3AntiRing);
@@ -326,7 +364,7 @@ mod tests {
         let pdf = std::fs::read(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         let count = |what: &str| pdf.windows(what.len()).filter(|w| *w == what.as_bytes()).count();
-        assert_eq!((count("/MediaBox [0 0 595.276 841.890]"), count("/Width 674 /Height 1007")), (1, 1));
+        assert_eq!((count("/MediaBox [0 0 595.276 841.890]"), count("/Width 674 /Height 425"), count("/Subtype /Image")), (1, 2, 2));
 
         // The scans stay while they are needed, and hand edits hold the page together.
         s.prune_unreferenced_captures();
@@ -458,5 +496,121 @@ mod tests {
         assert_eq!(pair(&s), None);
         combine(&mut s);
         assert_eq!(s.pages.len(), 1);
+    }
+
+    /// Two cards joined on A4 at 100 dpi, ready for export.
+    fn joined(a: (f32, f32), b: (f32, f32), shades: [u16; 2]) -> State {
+        let mut s = crate::initial_state();
+        page(&mut s, a, 100, shades[0]);
+        page(&mut s, b, 100, shades[1]);
+        doc::select(&mut s, 0);
+        combine(&mut s);
+        done(&mut s);
+        s
+    }
+
+    fn done(s: &mut State) {
+        let id = s.pages[0].id;
+        doc::render_now(s, id);
+        s.pages[0].pending = false;
+    }
+
+    /// The PDF of the first page, with its items apart or as one picture: how many images it
+    /// holds, and how it looks.
+    fn exported(s: &State, apart: bool, opts: shinscan_image::ExportOptions) -> (usize, Image16) {
+        static NUMBER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("shinscan-parts-{}-{n}.pdf", std::process::id()));
+        let mut p = doc::build_export_page(s, &s.pages[0]).unwrap();
+        if !apart {
+            p.parts.clear();
+        }
+        crate::jobs::write_export_with_options(&[p], &path, opts, &[], &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let images = bytes.windows(15).filter(|w| w == b"/Subtype /Image").count();
+        let mut look = None;
+        crate::pdf::render_pages(bytes, |_| {}, |_, _, r| look = Some(r.unwrap().0)).unwrap();
+        (images, look.unwrap())
+    }
+
+    /// Pixels of 8-bit levels that differ by more than rounding.
+    fn differing(a: &Image16, b: &Image16) -> usize {
+        assert_eq!(a.size(), b.size());
+        a.data.chunks_exact(4).zip(b.data.chunks_exact(4)).filter(|(p, q)| p.iter().zip(*q).any(|(&x, &y)| x.abs_diff(y) > 3 * 257)).count()
+    }
+
+    #[test]
+    fn a_pdf_holds_the_two_items_as_images_of_their_own_and_looks_the_same() {
+        use shinscan_image::{ExportDpi, ExportEncoding, ExportOptions};
+        for (back, turns) in [(CARD, 0), (CARD, 1), (CARD, 2), ((53.98, 85.6), 0), ((53.98, 85.6), 3)] {
+            let mut s = joined(CARD, back, [50_000, 30_000]);
+            for _ in 0..turns {
+                doc::turn(&mut s.pages[0], 1);
+            }
+            done(&mut s);
+            for encoding in [ExportEncoding::MatchPage, ExportEncoding::Gray8, ExportEncoding::Bw1] {
+                let opts = ExportOptions { encoding, ..Default::default() };
+                let ((two, apart), (one, whole)) = (exported(&s, true, opts), exported(&s, false, opts));
+                assert_eq!((two, one), (2, 1), "{back:?} turned {turns}, {encoding:?}");
+                // The edges of the pictures may round to the next pixel of the 300 dpi view.
+                let (off, all) = (differing(&apart, &whole), apart.data.len() / 4);
+                assert!(off * 1000 < all, "{back:?} turned {turns}, {encoding:?}: {off} of {all}");
+            }
+            // Reduced: the items stay in place and keep their size.
+            let opts = ExportOptions { dpi: ExportDpi::Max(72), ..Default::default() };
+            let ((two, apart), (_, whole)) = (exported(&s, true, opts), exported(&s, false, opts));
+            let (off, all) = (differing(&apart, &whole), apart.data.len() / 4);
+            assert!(two == 2 && off * 100 < all, "{back:?} turned {turns}, reduced: {off} of {all}");
+        }
+        // A blank back needs no image.
+        let s = joined(CARD, CARD, [50_000, u16::MAX]);
+        let mut s = s;
+        let img = Arc::make_mut(s.pages[0].rendered.as_mut().unwrap());
+        let half = img.data.len() / 2;
+        img.data[half..].fill(u16::MAX);
+        assert_eq!(exported(&s, true, Default::default()).0, 1);
+    }
+
+    #[test]
+    fn a_joined_page_changed_as_a_whole_stays_one_image() {
+        let same = |s: &State, what: &str| {
+            assert!(parts(&s.pages[0]).is_empty(), "{what}");
+            let ((one, a), (_, b)) = (exported(s, true, Default::default()), exported(s, false, Default::default()));
+            assert!(one == 1 && a.data == b.data, "{what}");
+        };
+        let fresh = || joined(CARD, CARD, [50_000, 30_000]);
+        assert_eq!(parts(&fresh().pages[0]).len(), 2);
+
+        let mut s = fresh();
+        s.pages[0].crop = Some([0.1, 0.1, 0.9, 0.9]);
+        same(&s, "cropped");
+        let mut s = fresh();
+        s.pages[0].redactions.push([0.2, 0.3, 0.6, 0.6]);
+        same(&s, "a box across the gap");
+        let mut s = fresh();
+        s.pages[0].marks.push(shinscan_image::Mark::Stroke { points: vec![[0.5, 0.1], [0.5, 0.9]], radius: 0.02, erase: false });
+        same(&s, "a stroke across the gap");
+        let mut s = fresh();
+        s.pages[0].opts.as_mut().unwrap().sheet_mode = SheetMode::Blend;
+        done(&mut s);
+        same(&s, "merged with the sheet");
+        let mut s = fresh();
+        s.pages[0].tone.invert = !s.pages[0].tone.invert;
+        same(&s, "the white between them turned black");
+
+        // Nothing between the items is ever lost, whatever put it there.
+        let mut s = fresh();
+        let img = Arc::make_mut(s.pages[0].rendered.as_mut().unwrap());
+        let at = (img.height / 2 * img.width + img.width / 2) as usize * 4;
+        img.data[at..at + 3].fill(0);
+        let ((one, a), (_, b)) = (exported(&s, true, Default::default()), exported(&s, false, Default::default()));
+        assert!(one == 1 && a.data == b.data, "a dot between the items");
+
+        // A page of its own is one picture as before.
+        let mut s = crate::initial_state();
+        page(&mut s, CARD, 100, 50_000);
+        s.pages[0].pending = false;
+        assert!(parts(&s.pages[0]).is_empty() && exported(&s, true, Default::default()).0 == 1);
     }
 }

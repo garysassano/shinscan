@@ -1902,6 +1902,7 @@ pub mod bench_api {
                 blended_sheet_mm: None,
                 sheet: None,
                 redactions: Vec::new(),
+                parts: Vec::new(),
                 source_path: None,
             })
             .collect();
@@ -1947,6 +1948,7 @@ pub mod bench_api {
                 blended_sheet_mm: None,
                 sheet: None,
                 redactions: Vec::new(),
+                parts: Vec::new(),
                 source_path: None,
             })
             .collect();
@@ -2696,6 +2698,7 @@ mod tests {
             blended_sheet_mm: None,
             sheet: None,
             redactions,
+            parts: Vec::new(),
             source_path: None,
         };
 
@@ -2887,6 +2890,7 @@ mod tests {
             blended_sheet_mm: None,
             sheet: None,
             redactions: Vec::new(),
+            parts: Vec::new(),
             source_path: None,
         };
         let existing = dir.join("keep_me.pdf");
