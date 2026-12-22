@@ -27,25 +27,27 @@ pub(crate) struct Flow {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Quality {
     Original,
-    Share,
+    Small,
     Smallest,
 }
 
 impl Quality {
-    const ALL: [Quality; 3] = [Self::Original, Self::Share, Self::Smallest];
+    const ALL: [Quality; 3] = [Self::Original, Self::Small, Self::Smallest];
 
-    fn name(self) -> &'static str {
+    /// Only a PDF is sure to get smaller at 300 dpi, because its images become JPEG too.
+    fn name(self, format: ExportFormat) -> &'static str {
         match self {
-            Self::Original => "Original",
-            Self::Share => "Share",
-            Self::Smallest => "Smallest",
+            Self::Original => "Full quality",
+            Self::Small if format == ExportFormat::Pdf => "Small file",
+            Self::Small => "Up to 300 dpi",
+            Self::Smallest => "Smallest file",
         }
     }
 
     fn key(self) -> &'static str {
         match self {
             Self::Original => "export-quality-original",
-            Self::Share => "export-quality-share",
+            Self::Small => "export-quality-small",
             Self::Smallest => "export-quality-smallest",
         }
     }
@@ -53,7 +55,8 @@ impl Quality {
     fn note(self, format: ExportFormat) -> &'static str {
         match self {
             Self::Original => "Full scan resolution",
-            Self::Share => "300 dpi, color as edited",
+            Self::Small if format == ExportFormat::Pdf => "Good for email, up to 300 dpi",
+            Self::Small => "Shrinks scans above 300 dpi",
             Self::Smallest if format.check_encoding(ExportEncoding::Bw1).is_ok() => "200 dpi, black and white",
             Self::Smallest => "200 dpi, gray",
         }
@@ -62,7 +65,7 @@ impl Quality {
     fn apply(self, o: ExportOptions) -> ExportOptions {
         let (dpi, encoding, pdf_jpeg) = match self {
             Self::Original => (ExportDpi::Original, ExportEncoding::MatchPage, false),
-            Self::Share => (ExportDpi::Max(300), ExportEncoding::MatchPage, true),
+            Self::Small => (ExportDpi::Max(300), ExportEncoding::MatchPage, true),
             Self::Smallest if o.format.check_encoding(ExportEncoding::Bw1).is_ok() => (ExportDpi::Max(200), ExportEncoding::Bw1, true),
             Self::Smallest => (ExportDpi::Max(200), ExportEncoding::Gray8, true),
         };
@@ -245,13 +248,13 @@ fn quality_card(k: &Kit, q: Quality, format: ExportFormat, on: bool) -> El {
         .focusable(true)
         .role("radio")
         .checked(on)
-        .label(format!("{}: {}", q.name(), q.note(format)))
+        .label(format!("{}: {}", q.name(format), q.note(format)))
         .on_press(move |s: &mut State| {
             s.export_opts = q.apply(s.export_opts);
             s.export_flow.exact = false;
             refresh_picture(s);
         })
-        .child(text(q.name()).font(font(14.0, 600.0)).color(k.c.text_base).a11y_hidden())
+        .child(text(q.name(format)).font(font(14.0, 600.0)).color(k.c.text_base).a11y_hidden())
         .child(text(q.note(format)).font(font(13.0, 400.0)).color(k.c.text_muted).wrap().w_full().a11y_hidden());
     k.focus_ring(k.apply_interaction_motion(card), 2.0, 2.0)
 }
@@ -260,7 +263,7 @@ fn quality_card(k: &Kit, q: Quality, format: ExportFormat, on: bool) -> El {
 fn exact(k: &Kit, opts: ExportOptions) -> El {
     let ids: Vec<String> = ExportDpi::PRESETS.iter().map(|d| format!("export-dpi-{}", d.key())).collect();
     let names: Vec<String> = ExportDpi::PRESETS.iter().map(|d| match d {
-        ExportDpi::Original => "Original".to_owned(),
+        ExportDpi::Original => "Full".to_owned(),
         ExportDpi::Max(d) => d.to_string(),
     }).collect();
     let dpi = settings::segments_with_ids(k, "Highest resolution in dpi", &ids, &names, ExportDpi::PRESETS.iter().position(|d| *d == opts.dpi), &[], |s: &mut State, i| {

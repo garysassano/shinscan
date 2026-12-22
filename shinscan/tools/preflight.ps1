@@ -350,7 +350,7 @@ if ($code -ne 0) {
   $sum0 = & $SumText $e0
   Check ($null -ne $continue0 -and $null -ne $scopeAll -and $null -ne $scopePage) '[export-dialog] opened with multi-page scope controls'
   Check ($sum0 -like '*.pdf | 2 pages*') "[export-dialog] default summary shows one PDF with 2 pages ($sum0)"
-  $cards = @('original', 'share', 'smallest' | ForEach-Object { (Find-Key $e0 "export-quality-$_") | Select-Object -First 1 })
+  $cards = @('original', 'small', 'smallest' | ForEach-Object { (Find-Key $e0 "export-quality-$_") | Select-Object -First 1 })
   Check ($cards.Count -eq 3 -and !(Find-Key $e0 'export-exact')) '[export-dialog] three quality choices, exact settings closed'
 
   $sum1 = & $SumText $e1
