@@ -192,14 +192,10 @@ fn zoom_to(s: &mut State, z: f32) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Top bar: the logo, and one bar holding Scan, the three adjust workspaces and Export
+// The window's icon and the sections
 // ---------------------------------------------------------------------------------------------
 
-/// The icon redrawn for small sizes: the master's rim is under half a pixel wide there.
-const LOGO_SVG: &[u8] = include_bytes!("../assets/shinscan-small.svg");
-
-/// The logo `size` points wide, drawn from its SVG at exactly the display's pixels: scaling a
-/// larger picture down breaks the thin rim into dashes.
+/// The logo `size` points wide, drawn from its SVG at exactly the display's pixels.
 pub(crate) fn logo(size: f32) -> El {
     thread_local! {
         static LOGO: std::cell::RefCell<Option<(u32, rune::Pixels)>> = const { std::cell::RefCell::new(None) };
@@ -209,7 +205,8 @@ pub(crate) fn logo(size: f32) -> El {
     let pixels = LOGO.with(|l| {
         let mut l = l.borrow_mut();
         if l.as_ref().is_none_or(|(at, _)| *at != px) {
-            let (w, h, rgba) = rune::svg_rgba_with_options(LOGO_SVG, &rune::SvgRasterOptions::new(px)).expect("ShinScan logo SVG");
+            let svg = include_bytes!("../assets/shinscan.svg");
+            let (w, h, rgba) = rune::svg_rgba_with_options(svg, &rune::SvgRasterOptions::new(px)).expect("ShinScan logo SVG");
             *l = Some((px, rune::Pixels::from_rgba(w, h, rgba)));
         }
         l.as_ref().unwrap().1.clone()

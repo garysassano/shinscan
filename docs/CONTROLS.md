@@ -33,6 +33,7 @@ Rule: **Every setting or action has ONE canonical UI home and ONE state mutation
 | Export folder, File name | `State.panel` (`output.*`) | **Settings** → Saving | — |
 | Keep originals, Originals folder / Reveal / Retry / Save elsewhere | `State.panel` (`output.*`), `State.original_saves` | **Settings** → Originals | Verified into a dedicated archive; failed saves stay pinned and also show in the bottom bar |
 | Default recipe for new pages | `prefs.rs` | **Settings** → New pages | — |
+| Version, author, project page | `Cargo.toml` (`version`, `authors`, `repository`) | **Settings** → About | The only place in the window with the logo |
 | Restore a skipped blank page | `State.skipped_blanks` | **Pages panel**, under the list | Shown only when there is one |
 | Earlier scans: folders of originals, their pages, Open, Show in folder | `State.earlier`, `earlier.rs` | **Pages panel** (clock) → `ActiveModal::Earlier` | `Ctrl+Shift+O`, `Enter` (open, in the dialog); also in the first-scan block |
 | Width of the page list | `State.pages_w` (saved; `None` is the default, 216 pt) | **Edge of the Pages panel** (`pages-grip`) | Drag, double-click for the default; 132 to 400 pt, less in a small window |

@@ -132,6 +132,7 @@ pub(crate) enum SettingsPage {
     Originals,
     NewPages,
     Shortcuts,
+    About,
 }
 
 impl Default for ActiveModal {

@@ -8,7 +8,7 @@ use rune_kit::{Button, Kit, glyphs};
 use crate::chrome::{Style, button, changed_dot, chevron, font, hline, look, px, vline};
 use crate::page_state::{reset_section, section_changed, use_on_all_pages};
 use crate::panels::{pages_panel, panel_body};
-use crate::ui::{canvas_stage, grip, logo, select_workspace, status_bar, tool_bar};
+use crate::ui::{canvas_stage, grip, select_workspace, status_bar, tool_bar};
 use crate::{Busy, State, doc, icons, options, start_scan, workspace as ws};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,8 +175,8 @@ fn export_button(s: &State, k: &Kit, roomy: bool) -> El {
 }
 
 fn top_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32) -> El {
-    // Logo, buttons, gaps and padding take about this much beside the scanner button.
-    let scanner_w = (width - px(404.0)).clamp(px(150.0), px(300.0));
+    // Buttons, gaps and padding take about this much beside the scanner button.
+    let scanner_w = (width - px(352.0)).clamp(px(150.0), px(300.0));
     row()
         .key("top-header")
         .w_full()
@@ -185,8 +185,6 @@ fn top_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32) -> El {
         .gap(px(8.0))
         .center_y()
         .fill(k.c.bg_base)
-        // Smaller than the buttons and further away, so it doesn't pass for one of them.
-        .child(col().pr(px(10.0)).child(logo(px(34.0))))
         .child(crate::scan_ui::scanner_button(s, k, layer, scanner_w))
         .child(scan_button(s, k))
         .child(col().grow(1.0))

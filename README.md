@@ -61,7 +61,7 @@ To remove ShinScan, delete the folder. Your settings are in `%APPDATA%\ShinScan`
 | `\` | Compare with the original |
 | `Ctrl+0` | Fit the page in the window |
 
-**Settings**, at the bottom left, has the light and dark theme, the text size, the export folder and three styles for the panel on the right.
+**Settings**, at the bottom left, has the light and dark theme, the text size, the export folder and three styles for the panel on the right. **About** shows which version you have.
 
 ## Build it yourself
 

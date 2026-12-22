@@ -45,7 +45,7 @@ $results = 'rail', 'tabs', 'accordion' | ForEach-Object -ThrottleLimit 3 -Parall
     @{ Key = 'ws-layout'; Name = 'Page layout'; Own = 'size-shortcuts' }
   )
   $sizes = 'A4', 'A5', 'No frame'
-  $settings = 'saving', 'originals', 'new-pages', 'shortcuts', 'appearance'
+  $settings = 'saving', 'originals', 'new-pages', 'shortcuts', 'about', 'appearance'
 
   # Every step presses something; most take a picture of the elements afterwards.
   $events = [Collections.Generic.List[object]]::new()

@@ -11,12 +11,13 @@ use crate::page_state::{ActiveModal, SettingsPage, open_modal};
 use crate::ui::{TEXT_SIZES, hint};
 use crate::{LENS, State, doc, icons, jobs, options};
 
-const PAGES: [(SettingsPage, &str, &str, &str); 5] = [
+const PAGES: [(SettingsPage, &str, &str, &str); 6] = [
     (SettingsPage::Appearance, "Appearance", "How ShinScan looks on this computer.", "settings-appearance"),
     (SettingsPage::Saving, "Saving", "Where exported files go and what they are called.", "settings-saving"),
     (SettingsPage::Originals, "Originals", "An untouched, lossless copy of every scan.", "settings-originals"),
     (SettingsPage::NewPages, "New pages", "What a page starts with when it is scanned or opened.", "settings-new-pages"),
     (SettingsPage::Shortcuts, "Shortcuts", "Everything you can do from the keyboard.", "settings-shortcuts"),
+    (SettingsPage::About, "About", "This version of ShinScan and where it comes from.", "settings-about"),
 ];
 
 const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
@@ -92,6 +93,7 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
         SettingsPage::Originals => originals(s, k, narrow, &mut own),
         SettingsPage::NewPages => new_pages(s, k),
         SettingsPage::Shortcuts => shortcuts(k),
+        SettingsPage::About => about_page(k),
     };
     let head = col().w_full().px(px(28.0)).pt(px(22.0)).pb(px(14.0)).gap(px(2.0))
         .child(text(name).font(font(20.0, 600.0)).color(k.c.text_base).role("heading"))
@@ -408,8 +410,36 @@ fn shortcuts(k: &Kit) -> El {
     body
 }
 
+/// The version, the author and the project page.
+fn about_page(k: &Kit) -> El {
+    let l = look(k);
+    let line = |name: &'static str, value: El| {
+        row().w_full().min_h(px(52.0)).gap(px(12.0)).center_y().border_sides([0.0, 0.0, 1.0, 0.0], l.line)
+            .child(text(name).font(font(14.0, 500.0)).color(k.c.text_base).w(0.0).grow(1.0))
+            .child(value)
+    };
+    let value = |t: &'static str| text(t).font(font(14.0, 400.0)).color(k.c.text_muted);
+    let project = Button::new("Open on GitHub")
+        .help(env!("CARGO_PKG_REPOSITORY"))
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            if let Err(e) = tx.open_url(env!("CARGO_PKG_REPOSITORY")) {
+                s.status = format!("Couldn't open the project page: {e}");
+            }
+        });
+    col().w_full().gap(px(18.0))
+        .child(row().w_full().gap(px(16.0)).center_y()
+            .child(crate::ui::logo(px(72.0)).a11y_hidden())
+            .child(col().w(0.0).grow(1.0).gap(px(2.0))
+                .child(text("ShinScan").font(font(20.0, 600.0)).color(k.c.text_base))
+                .child(text("Scan, clean up and export paper, cards and photos.").font(font(14.0, 400.0)).color(k.c.text_muted).wrap().w_full())))
+        .child(col().w_full()
+            .child(line("Version", value(env!("CARGO_PKG_VERSION")).key("about-version")))
+            .child(line("Author", value(env!("CARGO_PKG_AUTHORS"))))
+            .child(line("Project", button(k, project, Style::Bordered, 34.0, 14.0).key("about-project"))))
+}
+
 /// The Settings button in the bottom bar.
 pub(crate) fn trigger(k: &Kit) -> El {
-    button(k, Button::new("Settings").leading_with(|c| rune::icon(&icons::SLIDERS, px(15.0)).color(c)).help("Appearance, saving, originals and shortcuts").on_press(open), Style::Quiet, 28.0, 8.0)
+    button(k, Button::new("Settings").leading_with(|c| rune::icon(&icons::SLIDERS, px(15.0)).color(c)).help("Appearance, saving, originals, shortcuts and version").on_press(open), Style::Quiet, 28.0, 8.0)
         .key("settings-trigger")
 }
