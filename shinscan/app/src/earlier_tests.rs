@@ -86,7 +86,7 @@ fn open_entries(s: &mut State, root: &Path, at: usize, chosen: Option<&[usize]>)
     let folder = s.earlier.list.take().unwrap().swap_remove(at);
     let mut files: Vec<PathBuf> = Vec::new();
     // As `open`, with the loader's files handed over here.
-    open(s, folder, &picks);
+    open(s, folder, &picks, HashMap::new());
     if let Some(o) = &s.earlier.opening {
         for f in o.entries.iter().flat_map(|e| &e.files) {
             if !files.contains(f) {
@@ -526,4 +526,58 @@ fn a_kept_copy_still_knows_the_file_it_came_from() {
     assert!(s.opened_from.is_empty());
     assert_eq!(note_kept(&mut s, from.clone(), Some(kept.clone())), kept);
     assert_eq!(s.opened_from.get(&kept), Some(&from));
+}
+
+/// The list has its final cards from the first moment: nothing comes twice, goes away or moves,
+/// and the first page is the one shown.
+#[test]
+fn the_page_list_stands_still_while_pages_open() {
+    let dir = Dir::new("steady");
+    let folder = dir.0.join("2026-12-22 08.00.00");
+    let mut s = state(&dir.0);
+    let files: Vec<PathBuf> = (1..=3).map(|n| write_scan(&folder, &format!("scan000{n}-original.tif"), &image(200 + n, 260, n))).collect();
+    let ids: Vec<u64> = files.iter().map(|f| scan(&mut s, f)).collect();
+    page(&mut s, ids[2]).turns = 1;
+    assert!(sides::join(&mut s, 0));
+    close_app(&mut s);
+
+    let mut s = state(&dir.0);
+    let f = list(&dir.0, NOW).remove(0);
+    // The three raw scans, the sheet with two of them, and the turned page.
+    let all: Vec<usize> = (0..f.entries.len()).collect();
+    assert_eq!(all.len(), 5);
+    let same = |s: &State, when: &str| {
+        assert_eq!(cards(s).len(), 5, "{when}");
+        for (n, card) in cards(s).iter().enumerate() {
+            match card {
+                Card::Slot(i) => assert_eq!(*i, n, "{when}"),
+                Card::Page(i) => assert!(s.earlier.slots.get(n).is_none_or(|l| l.page == Some(s.pages[*i].id)), "{when}"),
+            }
+        }
+        assert!(matches!(selected_card(s), Some(c) if c == cards(s)[0]), "{when}");
+    };
+    open(&mut s, f, &all, HashMap::new());
+    same(&s, "at once");
+    // The second file is the quickest.
+    for file in [&files[1], &files[0], &files[2]] {
+        loaded(&mut s, file.clone(), jobs::load_image(file));
+        same(&s, "while they come in");
+    }
+    for id in s.pages.iter().map(|p| p.id).collect::<Vec<_>>() {
+        doc::render_now(&mut s, id);
+        page(&mut s, id).pending = false;
+    }
+    let first = s.selection;
+    while settle(&mut s) {
+        same(&s, "while they are put together");
+    }
+    assert_eq!((s.pages.len(), s.selection, place(&s)), (5, first, (1, 5)));
+    assert!(s.pages[3].sides.len() == 2 && s.earlier.slots.is_empty());
+
+    // Another page picked meanwhile stays the one shown.
+    let picked = s.pages[2].id;
+    s.earlier.show_first = Some(s.selection);
+    doc::select_id(&mut s, picked);
+    show_first(&mut s);
+    assert_eq!(s.selection, Selection::Page(picked));
 }

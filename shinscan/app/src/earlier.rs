@@ -21,7 +21,7 @@ use shinscan_image::{CropRect, Image16, Item, Mark, PageOptions, SourceColorMode
 
 use crate::identify::Kind;
 use crate::jobs::{self, Event};
-use crate::page_state::{ActiveModal, PageField};
+use crate::page_state::{ActiveModal, PageField, Selection};
 use crate::{State, doc, options, sides};
 
 const FILE: &str = "edits.json";
@@ -195,6 +195,10 @@ pub(crate) struct Earlier {
     /// Pictures of the shown folder's pages; `None` where one couldn't be made.
     pub pictures: HashMap<usize, Option<rune::Pixels>>,
     opening: Option<Opening>,
+    /// The pages being opened, in order. Empty again when all are there.
+    slots: Vec<Slot>,
+    /// What was shown when opening began: the first page takes its place, unless another was picked.
+    show_first: Option<Selection>,
     /// Pages to put on one sheet again once both are ready.
     rejoin: Vec<([u64; 2], SavedPage)>,
 }
@@ -646,6 +650,86 @@ struct Opening {
     unreadable: bool,
 }
 
+/// The place in the page list of a page being opened. It is there from the start, so the list
+/// doesn't move while the pages come in.
+pub(crate) struct Slot {
+    /// Its picture from the dialog, and its width over height.
+    pub picture: Option<rune::Pixels>,
+    pub aspect: f32,
+    pub kind: Kind,
+    /// The page, once it is there; with two on one sheet, once they are together.
+    page: Option<u64>,
+    /// The two pages until they are together. The list leaves them out.
+    sides: Vec<u64>,
+}
+
+/// A card in the page list.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Card {
+    /// A page, by its place in `State.pages`.
+    Page(usize),
+    /// A page still being opened, by its place in the slots.
+    Slot(usize),
+}
+
+/// The page list: the pages, with the places of those still being opened.
+pub(crate) fn cards(s: &State) -> Vec<Card> {
+    let slots = &s.earlier.slots;
+    let (mut out, mut next) = (Vec::new(), 0);
+    for (i, p) in s.pages.iter().enumerate() {
+        if slots.iter().any(|l| l.sides.contains(&p.id)) {
+            continue;
+        }
+        if let Some(n) = slots.iter().position(|l| l.page == Some(p.id)) {
+            out.extend((next..n).filter(|&m| slots[m].page.is_none()).map(Card::Slot));
+            next = next.max(n + 1);
+        }
+        out.push(Card::Page(i));
+    }
+    out.extend((next..slots.len()).filter(|&m| slots[m].page.is_none()).map(Card::Slot));
+    out
+}
+
+pub(crate) fn slot(s: &State, n: usize) -> &Slot {
+    &s.earlier.slots[n]
+}
+
+/// The card shown as selected: the first page being opened, before it is there.
+pub(crate) fn selected_card(s: &State) -> Option<Card> {
+    match s.earlier.show_first {
+        Some(was) if was == s.selection => (!s.earlier.slots.is_empty()).then_some(Card::Slot(0)),
+        _ => doc::selected_index(s).map(Card::Page),
+    }
+}
+
+/// The number of the shown page, and how many there are.
+pub(crate) fn place(s: &State) -> (usize, usize) {
+    let cards = cards(s);
+    let at = doc::selected_index(s).and_then(|i| cards.iter().position(|c| *c == Card::Page(i)));
+    (at.map_or(0, |i| i + 1), cards.len())
+}
+
+/// Shows the first opened page when it is there.
+fn show_first(s: &mut State) {
+    let Some(was) = s.earlier.show_first else { return };
+    if was != s.selection {
+        s.earlier.show_first = None;
+    } else if let Some(id) = s.earlier.slots.first().and_then(|l| l.page) {
+        s.earlier.show_first = None;
+        doc::select_id(s, id);
+    }
+}
+
+/// Puts page `id` in place `n`, with the picture shown there until it has its own.
+fn fill(s: &mut State, n: usize, id: u64) {
+    let slot = &mut s.earlier.slots[n];
+    (slot.page, slot.sides) = (Some(id), Vec::new());
+    let picture = slot.picture.take();
+    if let Some(p) = doc::find_mut(s, id).filter(|p| p.thumb.is_none()) {
+        p.thumb = picture.map(|px| (None, px));
+    }
+}
+
 /// What to call them.
 pub(crate) fn noun<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> &'static str {
     let mut kinds: Vec<bool> = entries.into_iter().map(|e| e.raw).collect();
@@ -690,11 +774,12 @@ pub(crate) fn go(s: &mut State) {
         return;
     }
     let folder = s.earlier.list.take().unwrap().swap_remove(s.earlier.at);
+    let pictures = std::mem::take(&mut s.earlier.pictures);
     close(s);
-    open(s, folder, &chosen);
+    open(s, folder, &chosen, pictures);
 }
 
-fn open(s: &mut State, folder: Folder, chosen: &[usize]) {
+fn open(s: &mut State, folder: Folder, chosen: &[usize], mut pictures: HashMap<usize, Option<rune::Pixels>>) {
     known(s, &folder.path);
     let here: Vec<Option<u64>> = folder.entries.iter().map(|e| open_page(s, &folder.path, e)).collect();
     let is_chosen = |i: &usize| chosen.contains(i) && here[*i].is_none();
@@ -729,6 +814,14 @@ fn open(s: &mut State, folder: Folder, chosen: &[usize]) {
         1 => format!("Opening the {}…", noun(&entries)),
         n => format!("Opening {n} {}s…", noun(&entries)),
     };
+    s.earlier.slots = (0..folder.entries.len()).filter(is_chosen).map(|i| {
+        let (e, picture) = (&folder.entries[i], pictures.remove(&i).flatten());
+        // Two pages on one sheet stand upright on it.
+        let size = e.saved.as_ref().filter(|p| p.sides.is_empty()).map(|p| if p.turns % 2 == 1 { (p.size.1, p.size.0) } else { p.size });
+        let (w, h) = picture.as_ref().map(|p| p.size()).or(size).filter(|s| s.0 > 0 && s.1 > 0).unwrap_or((210, 297));
+        Slot { picture, aspect: w as f32 / h as f32, kind: e.saved.as_ref().map_or(Kind::Raw, |p| p.kind), page: None, sides: Vec::new() }
+    }).collect();
+    s.earlier.show_first = Some(s.selection);
     s.earlier.opening = Some(Opening { entries, left: paths.len(), made: Vec::new(), failed: Vec::new(), unreadable: folder.unreadable });
     let start = TAKEN.load(Ordering::SeqCst);
     std::thread::spawn(move || {
@@ -758,7 +851,17 @@ pub(crate) fn loaded(s: &mut State, path: PathBuf, result: Result<(Image16, Sour
             }
             let (places, saved): (Vec<_>, Vec<_>) = wanted.into_iter().unzip();
             let (ids, changed) = add(s, img, meta, &path, saved);
-            o.made.extend(places.into_iter().zip(ids).map(|((i, side), id)| (i, side, id)));
+            for ((i, side), id) in places.into_iter().zip(ids) {
+                o.made.push((i, side, id));
+                if o.entries[i].files.len() > 1 {
+                    s.earlier.slots[i].sides.push(id);
+                } else {
+                    fill(s, i, id);
+                }
+            }
+            o.made.sort_unstable();
+            order(&mut s.pages, &o.made.iter().map(|m| m.2).collect::<Vec<_>>());
+            show_first(s);
             if changed {
                 o.failed.push(format!("{} was changed since, so it opened without its edits.", file_name(&path)));
             }
@@ -834,17 +937,22 @@ fn file_name(path: &Path) -> String {
 
 /// Every file is there: puts the pages in their order.
 fn done(s: &mut State, mut o: Opening) {
-    o.made.sort_unstable();
-    let ids: Vec<u64> = o.made.iter().map(|m| m.2).collect();
-    order(&mut s.pages, &ids);
     for (i, e) in o.entries.iter().enumerate() {
         let sides: Vec<u64> = o.made.iter().filter(|m| m.0 == i).map(|m| m.2).collect();
         if let (Some(p), [a, b]) = (e.saved.as_ref().filter(|p| !p.sides.is_empty()), &sides[..]) {
             s.earlier.rejoin.push(([*a, *b], p.clone()));
         }
     }
-    if let Some(&id) = ids.first() {
-        doc::select_id(s, id);
+    // Places stay only for pages still to be put together.
+    let rejoin: BTreeSet<u64> = s.earlier.rejoin.iter().flat_map(|r| r.0).collect();
+    s.earlier.slots.retain_mut(|l| {
+        l.sides.retain(|id| rejoin.contains(id));
+        l.page.is_some() || !l.sides.is_empty()
+    });
+    if rejoin.is_empty() {
+        settled(s);
+    } else {
+        show_first(s);
     }
     let opened = o.entries.iter().enumerate().filter(|(i, _)| o.made.iter().any(|m| m.0 == *i)).count();
     s.status = match opened {
@@ -870,6 +978,16 @@ fn done(s: &mut State, mut o: Opening) {
     }
 }
 
+/// Everything opened is there: the list shows the pages alone.
+fn settled(s: &mut State) {
+    show_first(s);
+    // The first couldn't be opened: another is shown, unless one is already.
+    if s.earlier.show_first.take() == Some(Selection::None) && s.selection == Selection::None && !s.pages.is_empty() {
+        doc::select(s, 0);
+    }
+    s.earlier.slots.clear();
+}
+
 /// Puts the pages `ids` in this order, in the places they have between the others.
 fn order(pages: &mut Vec<doc::Page>, ids: &[u64]) {
     let places: Vec<usize> = (0..pages.len()).filter(|&i| ids.contains(&pages[i].id)).collect();
@@ -885,7 +1003,7 @@ pub(crate) fn settle(s: &mut State) -> bool {
     if s.earlier.opening.is_some() {
         return false;
     }
-    let Some((ids, _)) = s.earlier.rejoin.first() else { return false };
+    let Some(&(ids, _)) = s.earlier.rejoin.first() else { return false };
     let at = ids.map(|id| s.pages.iter().position(|p| p.id == id));
     if let [Some(i), Some(j)] = at {
         if [i, j].iter().any(|&k| s.pages[k].pending) {
@@ -893,19 +1011,42 @@ pub(crate) fn settle(s: &mut State) -> bool {
         }
     }
     let (_, saved) = s.earlier.rejoin.remove(0);
-    let [Some(i), Some(j)] = at else { return true };
-    let back = s.pages.remove(j);
-    let i = if j < i { i - 1 } else { i };
-    s.pages.insert(i + 1, back);
-    if !sides::join(s, i) {
-        s.status = "Couldn't put the two pages on one sheet again, so they opened separately.".into();
-        return true;
+    let slot = s.earlier.slots.iter().position(|l| l.sides.contains(&ids[0]) || l.sides.contains(&ids[1]));
+    match at {
+        [Some(i), Some(j)] => {
+            let back = s.pages.remove(j);
+            let i = if j < i { i - 1 } else { i };
+            s.pages.insert(i + 1, back);
+            if sides::join(s, i) {
+                let p = &mut s.pages[i];
+                saved.restore(p);
+                let id = p.id;
+                if let Some(n) = slot {
+                    fill(s, n, id);
+                }
+                doc::render(s, id);
+                if ids.iter().any(|id| s.selection == Selection::Page(*id)) {
+                    doc::select_id(s, id);
+                }
+            } else {
+                s.status = "Couldn't put the two pages on one sheet again, so they opened separately.".into();
+                if let Some(n) = slot {
+                    fill(s, n, ids[0]);
+                }
+            }
+        }
+        // One was removed meanwhile: the other stays on its own.
+        _ => {
+            if let Some(n) = slot {
+                s.earlier.slots.remove(n);
+            }
+        }
     }
-    let p = &mut s.pages[i];
-    saved.restore(p);
-    let id = p.id;
-    doc::render(s, id);
-    doc::select_id(s, id);
+    if s.earlier.rejoin.is_empty() {
+        settled(s);
+    } else {
+        show_first(s);
+    }
     true
 }
 

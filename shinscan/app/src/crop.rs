@@ -100,7 +100,7 @@ pub fn finish(s: &mut State, keep: bool) {
             let crop = (!whole).then_some(e.rect);
             if p.crop != crop {
                 p.crop = crop;
-                p.thumb = None;
+                p.stale_thumb();
             }
         }
     }

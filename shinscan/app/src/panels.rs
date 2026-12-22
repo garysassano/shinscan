@@ -10,6 +10,7 @@ use shinscan_settings as settings;
 
 use crate::page_state::{ActiveModal, CanvasTool, PageEdit, PageField, ToneEdit, edit_page, edit_tone, open_modal, toggle_sampler};
 use crate::chrome::{Style, button, caption, digits, disclosure, font, icon_button, look, px, switch_row};
+use crate::earlier::{self, Card};
 use crate::ui::{hint, label, step_page, sz};
 use crate::{Sampler, State, current_source, doc, gpu, icons, options};
 use shinscan_gpu as gw;
@@ -75,6 +76,10 @@ fn card(k: &Kit, c: Cards, thumb: Option<&rune::Pixels>, aspect: f32, selected: 
 
 /// Width over height of a page as it will show (turned pages swap until rendered).
 pub(crate) fn aspect(p: &doc::Page) -> f32 {
+    // As long as an earlier look is shown, in its shape.
+    if let Some((w, h)) = p.thumb.as_ref().filter(|(tone, _)| tone.is_none()).map(|(_, px)| px.size()) {
+        return w as f32 / h.max(1) as f32;
+    }
     match p.rendered.as_ref().map(|r| r.size()).or(p.rendered_size) {
         Some((rw, rh)) => {
             let [x0, y0, x1, y1] = p.crop.map_or([0, 0, rw, rh], |c| shinscan_image::crop_pixels(c, rw, rh));
@@ -171,20 +176,40 @@ pub fn pages_panel(s: &State, k: &Kit, width: f32, height: f32) -> El {
         actions: px(38.0),
     };
     let mut list = col().w_full().gap(cards.gap);
-    let sel_index = doc::selected_index(s);
-    for (i, p) in s.pages.iter().enumerate() {
-        let selected = sel_index == Some(i);
+    let shown = earlier::cards(s);
+    let selected_card = earlier::selected_card(s);
+    let opening = shown.iter().any(|c| matches!(c, Card::Slot(_)));
+    for (n, &at) in shown.iter().enumerate() {
+        let selected = selected_card == Some(at);
+        let i = match at {
+            Card::Page(i) => i,
+            Card::Slot(slot) => {
+                let l = earlier::slot(s, slot);
+                let kind = if l.kind == crate::identify::Kind::Raw { "" } else { l.kind.title() };
+                let mut t = card(k, cards, l.picture.as_ref(), l.aspect, selected, (n + 1).to_string(), kind, format!("Page {}, opening", n + 1)).key(format!("opening-{slot}"));
+                if selected {
+                    // Room for the buttons it will have.
+                    t = t.child(el().h(px(30.0)));
+                }
+                list = list.child(t);
+                continue;
+            }
+        };
+        let p = &s.pages[i];
         // A page without a type says nothing rather than "Unspecified".
         let kind = if p.kind == crate::identify::Kind::Raw { "" } else { p.kind.title() };
-        let name = if kind.is_empty() { format!("Page {}", i + 1) } else { format!("Page {}, {kind}", i + 1) };
-        let mut t = card(k, cards, p.thumb.as_ref().map(|t| &t.1), aspect(p), selected, format!("{}", i + 1), kind, name)
+        let name = if kind.is_empty() { format!("Page {}", n + 1) } else { format!("Page {}, {kind}", n + 1) };
+        let mut t = card(k, cards, p.thumb.as_ref().map(|t| &t.1), aspect(p), selected, (n + 1).to_string(), kind, name)
             .key(format!("page-{}", p.id))
             .on_press(move |s: &mut State| doc::select(s, i))
             .on_secondary_press({
                 let id = p.id;
                 move |s: &mut State, at, tx: &mut Tx| crate::desktop::open_page_menu(s, id, at, tx)
-            })
-            .on_drag(move |s: &mut State, d: &mut rune::Drag, _: &mut Tx| drag_page(s, i, cards, d));
+            });
+        // Pages can be moved once all have their place.
+        if !opening {
+            t = t.on_drag(move |s: &mut State, d: &mut rune::Drag, _: &mut Tx| drag_page(s, i, cards, d));
+        }
         if selected {
             t = t.child(card_actions(k, cards, true));
         }
@@ -214,7 +239,7 @@ pub fn pages_panel(s: &State, k: &Kit, width: f32, height: f32) -> El {
         }
         list = list.child(k.focus_ring(k.apply_interaction_motion(t), 2.0, 2.0));
     }
-    if s.pages.is_empty() {
+    if shown.is_empty() {
         // In line with the title above.
         list = col().w_full().pt(px(4.0)).px(px(4.0)).child(
             text("Scanned pages and opened files show up here.").font(font(13.0, 400.0)).color(k.c.text_muted).wrap().w_full(),
@@ -235,8 +260,8 @@ pub fn pages_panel(s: &State, k: &Kit, width: f32, height: f32) -> El {
     let side = if slim { 28.0 } else { 36.0 };
     let mut title = row().w_full().h(px(48.0)).pl(pad + px(4.0)).pr(px(6.0)).gap(px(if slim { 2.0 } else { 7.0 })).center_y()
         .child(text("Pages").font(font(14.0, 600.0)).color(k.c.text_base).truncate().shrink().role("heading"));
-    if !s.pages.is_empty() && !slim {
-        title = title.child(text(s.pages.len().to_string()).key("page-count").font(digits(13.0, 400.0)).color(k.c.text_muted));
+    if !shown.is_empty() && !slim {
+        title = title.child(text(shown.len().to_string()).key("page-count").font(digits(13.0, 400.0)).color(k.c.text_muted));
     }
     let title = title.child(col().grow(1.0)).child(
         icon_button(k, &glyphs::PLUS, "Open", side, side)

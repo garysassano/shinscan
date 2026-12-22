@@ -63,7 +63,8 @@ pub struct Page {
     pub(crate) rendered_lease: Option<Arc<crate::capture::ResidentImage>>,
     /// A reduced copy of `rendered` and the thumbnail made from it with the tone it shows.
     pub(crate) small: Option<Arc<Image16>>,
-    pub(crate) thumb: Option<(Tone, rune::Pixels)>,
+    /// Without a tone it is of an earlier look, shown until the new one is made.
+    pub(crate) thumb: Option<(Option<Tone>, rune::Pixels)>,
     /// What the page step did, for the status line.
     pub(crate) note: String,
     /// Quarter turns the last render added to make the text upright (0 when none).
@@ -95,6 +96,13 @@ pub struct Page {
 }
 
 impl Page {
+    /// The small picture needs making again. Until then the old one stays, so nothing flashes.
+    pub(crate) fn stale_thumb(&mut self) {
+        if let Some((tone, _)) = &mut self.thumb {
+            *tone = None;
+        }
+    }
+
     pub fn rendered_dpi(&self) -> (f32, f32) {
         let (x, y) = (self.source_meta.dpi_x, self.source_meta.dpi_y);
         if (self.turns + self.auto_turns) % 2 == 1 { (y, x) } else { (x, y) }
@@ -189,7 +197,7 @@ fn finish(p: &Page, img: &mut Image16) {
 /// (copy-on-write). Any undo, redaction edit, or render revision change rebuilds cleanly from
 /// `rendered` so stale unredacted pixels are never reused.
 pub fn remark_in(p: &mut Page, cpu: &Arc<crate::memory::CpuBudget>) {
-    p.thumb = None;
+    p.stale_thumb();
     if p.marks.is_empty() && p.redactions.is_empty() {
         p.marked = None;
         p.marked_lease = None;
@@ -241,7 +249,7 @@ pub fn remark_in(p: &mut Page, cpu: &Arc<crate::memory::CpuBudget>) {
 }
 
 pub fn remark(p: &mut Page) {
-    p.thumb = None;
+    p.stale_thumb();
     p.marked_lease = None;
     p.marked = match (&p.rendered, p.marks.is_empty() && p.redactions.is_empty()) {
         (Some(r), false) => {
@@ -589,8 +597,7 @@ pub fn refresh_image(s: &mut State, refit: bool) {
             render(s, pid);
         }
     }
-    let count = s.pages.len();
-    let index = selected_index(s);
+    let (number, count) = crate::earlier::place(s);
     if s.compare {
         crate::before::prepare(s);
     }
@@ -647,7 +654,7 @@ pub fn refresh_image(s: &mut State, refit: bool) {
         },
         None => String::new(),
     };
-    let what = format!("Page {} of {count}", index.map_or(0, |i| i + 1));
+    let what = format!("Page {number} of {count}");
     let src = if p.name.is_empty() { String::new() } else { format!(" · {}", p.name) };
     let compare_note = if before.is_some() { " · Before" } else { "" };
     // Embed-sheet live canvas layout is active whenever not cropping or reviewing items.
@@ -1062,7 +1069,7 @@ pub fn update_thumbs(s: &mut State) -> bool {
             break;
         }
         let Some(small) = &p.small else { continue };
-        if p.thumb.as_ref().is_some_and(|(t, _)| *t == p.tone) {
+        if p.thumb.as_ref().is_some_and(|(t, _)| *t == Some(p.tone)) {
             continue;
         }
         let healed;
@@ -1084,11 +1091,11 @@ pub fn update_thumbs(s: &mut State) -> bool {
         };
         let rgba = developed_rgba(small, &p.tone);
         if let Some((tone, px)) = &mut p.thumb {
-            *tone = p.tone;
+            *tone = Some(p.tone);
             px.set(small.width, small.height, rgba);
         } else {
             // Not the GPU-only kind: Rune can ask for those again and again, and the list flickers.
-            p.thumb = Some((p.tone, rune::Pixels::from_rgba(small.width, small.height, rgba)));
+            p.thumb = Some((Some(p.tone), rune::Pixels::from_rgba(small.width, small.height, rgba)));
         }
         built += 1;
     }
@@ -1393,6 +1400,7 @@ pub fn open_files(s: &mut State, paths: &[std::path::PathBuf]) {
     } else {
         format!("Opening {n} files…")
     };
+    s.show_opened = true;
     let keep = s.panel.get::<bool>(crate::options::KEEP).unwrap_or(false);
     jobs::open_files_ordered(paths.to_vec(), keep.then(|| crate::options::resolved_originals_folder(&s.panel)));
 }
@@ -1430,6 +1438,9 @@ pub fn add_opened_with_meta(s: &mut State, original: Image16, meta: shinscan_ima
     } else {
         render(s, id);
     }
-    select(s, s.pages.len() - 1);
-    s.panel_tab = crate::workspace::IDENTIFY;
+    // Of several files the first is shown, as with several scans. The list would jump otherwise.
+    if now || std::mem::take(&mut s.show_opened) {
+        select(s, s.pages.len() - 1);
+        s.panel_tab = crate::workspace::IDENTIFY;
+    }
 }

@@ -467,7 +467,7 @@ pub(crate) fn edit_page(s: &mut State, edit: PageEdit) -> bool {
             }
             let hand_crop = section == workspace::CROP && page.crop.take().is_some();
             if hand_crop {
-                page.thumb = None;
+                page.stale_thumb();
             }
             page.opts = normalize_opts(next, page.kind, film);
             page.opts != before || hand_crop

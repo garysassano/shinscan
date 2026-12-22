@@ -272,6 +272,8 @@ pub struct State {
     pub(crate) menu: OpenMenu,
     /// Width of the right inspector panel, in points.
     pub(crate) reveal_page: bool,
+    /// The next opened file is the first of its batch: it is shown when it arrives.
+    pub(crate) show_opened: bool,
     pub(crate) recipe_w: f32,
     /// Width of the page list as dragged; `None` is the default.
     pub(crate) pages_w: Option<f32>,
@@ -381,6 +383,7 @@ fn initial_state() -> State {
         modal: ActiveModal::None,
         menu: OpenMenu::None,
         reveal_page: false,
+        show_opened: false,
         recipe_w: RECIPE_W,
         pages_w: None,
         drag_w: 0.0,
@@ -738,7 +741,7 @@ pub(crate) fn sample_at(s: &mut State, p: [f32; 2]) {
             "Film base set — click another spot to refine, or press Esc when done.".into()
         }
     };
-    page.thumb = None;
+    page.stale_thumb();
     s.status = msg;
     // Stay in Sampler tool across multiple clicks (like Photoshop Levels/Curves eyedroppers)
     // until the user presses Esc, clicks Done, or toggles the sampler button off.
