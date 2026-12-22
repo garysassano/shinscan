@@ -108,6 +108,14 @@ pub(crate) fn label(k: &Kit, t: &str) -> El {
 /// App-wide shortcuts (see DESIGN §7b). Returns true when the key was used. Only Ctrl
 /// combinations and keys text fields don't use, so typing in a field is never taken.
 pub fn keys(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
+    // Enter does what the dialog is for, unless a control in it has used the key.
+    if matches!(e.key, Key::Enter) && !(e.mods.ctrl || e.mods.alt) {
+        match s.modal {
+            ActiveModal::ExportDialog => { crate::export_ui::proceed(s); return true; }
+            ActiveModal::ExportHidden(_) => { crate::hidden::go(s); return true; }
+            _ => {}
+        }
+    }
     if !matches!(s.modal, ActiveModal::None) { return false; }
     let ctrl = e.mods.ctrl || e.mods.cmd;
     match (&e.key, ctrl) {
@@ -977,7 +985,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Before an export, whichever tab is showing.
     crate::panels::size_gallery(s, &k, &mut layer, width, height);
     crate::identify::gallery(s, &k, &mut layer, width, height);
-    crate::export_ui::dialog(s, &k, &mut layer);
+    crate::export_ui::dialog(s, &k, &mut layer, width, height);
     crate::hidden::dialog(s, &k, &mut layer);
     crate::purposes::dialog(s, &k, &mut layer);
     crate::settings_ui::dialog(s, &k, &mut layer, width, height);

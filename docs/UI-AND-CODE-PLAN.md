@@ -16,14 +16,16 @@ Findings marked *(read)* come from reading the code and have not been measured o
   - The taskbar button shows progress, and flashes when work ends while another window is in front.
   - Right-click menu on a page, with a new "Copy image" (also Ctrl+C in the pages panel).
   - When Windows runs low on memory, pages that can be reloaded are dropped from memory.
-- **The redesign** (2.1 to 2.5, 2.7, plus 1.3, 3.3 and the first half of 1.4): Settings as a dialog, recovery where the problem happens, one canvas tool bar, scan settings under the scanner button, five named sections with Reset and Use on all pages, and the first-scan screen. Left for later: the Export dialog (2.6), Undo (3.1 and 1.2) and precise crop (2.8).
+- **The redesign** (2.1 to 2.5, 2.7, plus 1.3, 3.3 and the first half of 1.4): Settings as a dialog, recovery where the problem happens, one canvas tool bar, scan settings under the scanner button, five named sections with Reset and Use on all pages, and the first-scan screen. Left for later: Undo (3.1 and 1.2) and precise crop (2.8).
+- **Export dialog** (2.6): pages, file type, three quality choices and the folder beside a picture of the first page; exact resolution and color one press away.
+- **Files left by a crash** (1.1) are removed on Windows too, once their process is surely gone. A cache with scans in it stays for a week.
+- **A photo alone on the glass** is straightened and cut at its edges.
 - **Small icon.** The rim was under half a pixel wide and broke into dashes. Sizes below 64 px now have their own drawing (`shinscan-small.svg`), and the top bar draws it at the exact pixel size.
 
 ## 1. Fix first: bugs and data safety
 
 | # | Problem | Where | Fix |
 |---|---|---|---|
-| 1.1 | **Leftover temporary files are never cleaned up on Windows.** `pid_is_alive` returns true for every process except 0, so files left by a crash stay in the Originals folder and session cache. Its unit test fails on Windows, which also stops the full preflight. | `capture.rs:606`, used at `:558` and `:582` | Ask Windows whether the process exists. Compare start times too, since process IDs get reused. Keep the file whenever the answer is uncertain. |
 | 1.2 | **Removing a page can't be undone.** Neither can Reset all, Copy to all, Apply size to all, or any crop, clean-up or tone change. Ctrl+Z only covers brush marks and redactions. | `doc.rs:731`, `page_state.rs:493`, `ui.rs:131` | One undo history for the document (see 3.1). |
 | 1.3 | **Presets can't be created.** The save dialog exists, but only a test opens it. The preset list shows only if a preset already exists. | `purposes.rs`, `ui.rs:464` | Add "Save as preset…" to the capture settings. |
 | 1.4 | **The Settings contents are built on every redraw, even when closed.** That includes listing the whole export folder to work out the next file name, on the UI thread. A large or network folder could make zooming stutter. *(read)* | `ui.rs:532` via `status_bar`; `jobs.rs:1644` | Build the contents only when open. Work out the name on a worker when the folder or pattern changes. |
@@ -39,7 +41,6 @@ Findings marked *(read)* come from reading the code and have not been measured o
 | 2.3 Canvas tools | Icons only, in the top bar. They shift sideways between layouts, and move to the canvas in Icon bar mode. | One labelled tool bar at the bottom of the canvas in every layout, with zoom beside the tools. |
 | 2.4 Next scan | Settings share the right panel with page edits, so the panel changes meaning after the first scan. | The scanner button shows source and resolution, and opens the scan settings below it. The right panel is only for the page. |
 | 2.5 Adjustments | Tabs read "Cap", "ID", "Clean". "Apply to all" exists for some sections, with different wording and positions. | Five named sections with a dot where you changed something. "Reset" and "Use on all pages" stay at the bottom of each. |
-| 2.6 Export | With several pages you choose the scope in a menu, then again in the dialog. Six encodings are always visible. | One dialog: pages, file type, three quality choices, folder. Exact resolution and color sit behind one button. |
 | 2.7 First scan | An empty canvas with one line of text. | Source, resolution, Scan and Open files in the middle of the canvas. |
 | 2.8 Crop | On/off switches and a hand crop. | Add an exact angle (0.05° steps) and edge trims in mm, as asked for in `DESIGN.md`. |
 
@@ -70,7 +71,7 @@ Measure 1.4, 3.4 and 3.5 with a large folder and 50 pages before and after. Drop
 
 ## Order
 
-1. **Fixes:** 1.1, 1.3, 1.4, 1.5, 1.6 and 3.6. Small and independent.
+1. **Fixes:** 1.3, 1.4, 1.5, 1.6 and 3.6. Small and independent.
 2. **Frame:** 2.1, 2.2, 2.3 and 3.3, once the mockup is agreed.
 3. **Undo:** 3.1, then 1.2.
 4. **Flows:** 2.4 to 2.7.

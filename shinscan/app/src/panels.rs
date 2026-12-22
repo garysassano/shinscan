@@ -74,7 +74,7 @@ fn card(k: &Kit, c: Cards, thumb: Option<&rune::Pixels>, aspect: f32, selected: 
 }
 
 /// Width over height of a page as it will show (turned pages swap until rendered).
-fn aspect(p: &doc::Page) -> f32 {
+pub(crate) fn aspect(p: &doc::Page) -> f32 {
     match p.rendered.as_ref().map(|r| r.size()).or(p.rendered_size) {
         Some((rw, rh)) => {
             let [x0, y0, x1, y1] = p.crop.map_or([0, 0, rw, rh], |c| shinscan_image::crop_pixels(c, rw, rh));

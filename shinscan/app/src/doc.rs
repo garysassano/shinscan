@@ -1110,8 +1110,7 @@ pub fn update_thumbs(s: &mut State) -> bool {
             }
             None => small,
         };
-        let rgb = shinscan_image::develop_rgb16(small, &p.tone);
-        let rgba: Vec<u8> = rgb.chunks_exact(3).flat_map(|c| [(c[0] >> 8) as u8, (c[1] >> 8) as u8, (c[2] >> 8) as u8, 255]).collect();
+        let rgba = developed_rgba(small, &p.tone);
         if let Some((tone, px)) = &mut p.thumb {
             *tone = p.tone;
             px.set_gpu_only(small.width, small.height, rgba);
@@ -1123,6 +1122,27 @@ pub fn update_thumbs(s: &mut State) -> bool {
         built += 1;
     }
     built > 0
+}
+
+fn developed_rgba(img: &Image16, tone: &Tone) -> Vec<u8> {
+    let rgb = shinscan_image::develop_rgb16(img, tone);
+    rgb.chunks_exact(3).flat_map(|c| [(c[0] >> 8) as u8, (c[1] >> 8) as u8, (c[2] >> 8) as u8, 255]).collect()
+}
+
+/// A page as it exports, its longer side at most `max` pixels. None while its pixels are on disk.
+pub(crate) fn picture(p: &Page, max: u32, gray: bool) -> Option<rune::Pixels> {
+    let mut small = shinscan_image::reduce(p.image()?.as_ref(), max);
+    if let Some(c) = p.crop {
+        small = shinscan_image::crop_fraction(&small, c);
+    }
+    let mut rgba = developed_rgba(&small, &p.tone);
+    if gray {
+        for c in rgba.as_chunks_mut::<4>().0 {
+            let y = ((c[0] as u32 * 54 + c[1] as u32 * 183 + c[2] as u32 * 19) >> 8) as u8;
+            *c = [y, y, y, 255];
+        }
+    }
+    Some(rune::Pixels::from_rgba(small.width, small.height, rgba))
 }
 
 /// Pages targeted by the active export flow (`Some(id)` = that single page, `None` = entire binder).
@@ -1169,44 +1189,86 @@ fn start_export(s: &mut State) {
         return;
     }
     s.export_keep.clear();
+    crate::export_ui::begin(s);
     crate::page_state::open_modal(s, crate::page_state::ActiveModal::ExportDialog);
 }
 
-/// The export's save dialog (after the Export dialog and optional hidden-data dialog).
-pub fn ask_where(s: &mut State, tx: &mut Tx) {
-    let plan = crate::save_plan(s);
-    let stem = jobs::next_stem(&plan.folder, &plan.pattern);
+/// Forgets everything that was for one export only.
+pub(crate) fn end_export(s: &mut State) {
+    s.export_page_id = None;
+    s.export_keep.clear();
+    s.export_flow = Default::default();
+}
+
+/// `path` with the format's extension. A dot in the name that starts no known one belongs to the name.
+fn named_for(path: &Path, format: shinscan_image::ExportFormat) -> std::path::PathBuf {
+    let known = path.extension().and_then(|e| e.to_str()).and_then(|e| shinscan_image::ExportFormat::from_key(&e.to_ascii_lowercase()));
+    if known == Some(format) {
+        return path.to_owned();
+    }
+    if known.is_some() {
+        return path.with_extension(format.ext());
+    }
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(".");
+    name.push(format.ext());
+    path.with_file_name(name)
+}
+
+/// Where the open export goes: the file picked with Change…, else the next free name in the
+/// folder for scans.
+pub(crate) fn export_dest(s: &State) -> std::path::PathBuf {
+    let format = s.export_opts.format;
+    if let Some((path, _)) = &s.export_flow.picked {
+        return named_for(path, format);
+    }
+    let stem = &s.export_flow.stem;
+    let page = s.export_page_id.filter(|_| s.pages.len() > 1).and_then(|id| s.pages.iter().position(|p| p.id == id));
+    let name = match page {
+        Some(i) => format!("{stem}-p{}.{}", i + 1, format.ext()),
+        None => format!("{stem}.{}", format.ext()),
+    };
+    crate::save_plan(s).folder.join(name)
+}
+
+/// The system's save dialog, for another name or folder than the usual one.
+pub(crate) fn pick_export_dest(s: &mut State, tx: &mut Tx) {
+    let dest = export_dest(s);
+    let format = s.export_opts.format;
+    let o = rune::FileDialogOptions {
+        title: "Export to".into(),
+        directory: dest.parent().filter(|d| d.is_dir()).map(Path::to_owned),
+        file_name: dest.file_name().map(|n| n.to_string_lossy().into_owned()),
+        ..Default::default()
+    }
+    .filter(format.filter_label(), &[format.ext()]);
+    tx.save_file_with_filter(o, |s: &mut State, r, _: &mut Tx| match r {
+        Ok(Some(choice)) => {
+            // The system has asked before it hands out the name of a file that exists.
+            let replace = choice.path.is_file();
+            s.export_flow.picked = Some((choice.path, replace));
+        }
+        Ok(None) => {}
+        Err(e) => s.status = format!("Couldn't open the save dialog: {e}"),
+    });
+}
+
+/// Starts the export the dialog describes.
+pub(crate) fn export_now(s: &mut State) {
     let opts = s.export_opts;
     #[cfg(any(debug_assertions, feature = "dev-tools"))]
     if let Some(dest) = std::env::var_os("SHINSCAN_EXPORT_DEST").filter(|v| !v.is_empty()).map(std::path::PathBuf::from) {
+        s.export_flow = Default::default();
         export_to(s, dest, opts);
         return;
     }
-    let ext = opts.format.ext();
-    let (title, file_name) = match s.export_page_id.filter(|_| s.pages.len() > 1) {
-        Some(id) => {
-            let num = s.pages.iter().position(|p| p.id == id).map_or(1, |i| i + 1);
-            (format!("Export page {num}"), format!("{stem}-p{num}.{ext}"))
-        }
-        None => ("Export".into(), format!("{stem}.{ext}")),
-    };
-    let o = rune::FileDialogOptions { title, directory: Some(plan.folder.clone()), file_name: Some(file_name), ..Default::default() }
-        .filter(opts.format.filter_label(), &[ext]);
-    tx.save_file_with_filter(o, move |s: &mut State, r, _: &mut Tx| match r {
-        Ok(Some(choice)) => {
-            let confirmed = choice.path.is_file().then(|| choice.path.clone());
-            export_with_consent(s, choice.path, opts, confirmed);
-        }
-        Ok(None) => {
-            s.export_page_id = None;
-            s.export_keep.clear();
-        }
-        Err(e) => {
-            s.export_page_id = None;
-            s.export_keep.clear();
-            s.status = format!("Couldn't open the save dialog: {e}");
-        }
-    });
+    // Something else may have taken the name since the dialog opened.
+    let plan = crate::save_plan(s);
+    s.export_flow.stem = jobs::next_stem(&plan.folder, &plan.pattern);
+    let dest = export_dest(s);
+    let confirmed = s.export_flow.picked.take().filter(|(path, replace)| *replace && *path == dest).map(|(path, _)| path);
+    s.export_flow = Default::default();
+    export_with_consent(s, dest, opts, confirmed);
 }
 
 /// Exports targeted pages (all pages, or the single selected page when `s.export_page_id` is set)

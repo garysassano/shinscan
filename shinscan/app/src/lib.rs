@@ -247,6 +247,8 @@ pub struct State {
     pub(crate) export_opts: shinscan_image::ExportOptions,
     /// When `Some(id)`, the active Export flow saves only that single page instead of all pages.
     pub(crate) export_page_id: Option<u64>,
+    /// What the Export dialog shows besides the options.
+    pub(crate) export_flow: export_ui::Flow,
     auto_started: bool,
     /// Index of the active workspace.
     pub(crate) panel_tab: usize,
@@ -368,6 +370,7 @@ fn initial_state() -> State {
         export_keep: Vec::new(),
         export_opts: shinscan_image::ExportOptions::default(),
         export_page_id: None,
+        export_flow: export_ui::Flow::default(),
         auto_started: false,
         panel_tab: 0,
         blanks_left_out: 0,

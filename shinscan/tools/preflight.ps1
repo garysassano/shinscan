@@ -291,14 +291,15 @@ $exportEvents = @(
   @{ t = 0.30; type = 'click'; key = 'duplicate-page'; wait_s = 3 },
   @{ t = 0.65; type = 'click'; key = 'export'; wait_s = 3 },
 
-  # t=1.20 -> snapshot 0: default PDF, All 2 pages, 16-bit PDF disabled
+  # t=1.20 -> snapshot 0: default PDF, All 2 pages, three qualities
   @{ t = 1.40; type = 'click'; key = 'export-scope-page'; wait_s = 3 },
   @{ t = 1.65; type = 'click'; key = 'export-fmt-jpeg'; wait_s = 3 },
-  # t=1.95 -> snapshot 1: single page, JPEG, B&W1 / Gray16 / RGB16 disabled
-  @{ t = 2.15; type = 'click'; key = 'export-fmt-png'; wait_s = 3 },
-  @{ t = 2.40; type = 'click'; key = 'export-dpi-300'; wait_s = 3 },
+  # t=1.95 -> snapshot 1: single page, JPEG, still in the best quality
+  @{ t = 2.10; type = 'click'; key = 'export-fmt-png'; wait_s = 3 },
+  @{ t = 2.25; type = 'click'; key = 'export-exact-open'; wait_s = 3 },
+  @{ t = 2.45; type = 'click'; key = 'export-dpi-300'; wait_s = 3 },
   @{ t = 2.65; type = 'click'; key = 'export-enc-gray8'; wait_s = 3 },
-  # t=2.95 -> snapshot 2: PNG, 300 dpi, Gray 8, B&W1 enabled + dark dialog screenshot
+  # t=2.95 -> snapshot 2: PNG, 300 dpi, Gray, exact choices open + dark dialog screenshot
   @{ t = 3.20; type = 'key'; name = 'Escape' },
   # t=3.50 -> snapshot 3: dialog closed cleanly via Escape
   @{ t = 3.75; type = 'click'; key = 'export'; wait_s = 3 },
@@ -338,23 +339,23 @@ if ($code -ne 0) {
   $continue0 = (Find-Key $e0 'export-continue') | Select-Object -First 1
   $scopeAll = (Find-Key $e0 'export-scope-all') | Select-Object -First 1
   $scopePage = (Find-Key $e0 'export-scope-page') | Select-Object -First 1
-  $pdfRgb16 = (Find-Key $e0 'export-enc-rgb16') | Select-Object -First 1
-  $pdfGray16 = (Find-Key $e0 'export-enc-gray16') | Select-Object -First 1
-  $sum0 = @($e0.elements | Where-Object { $_.path -like '*/export-summary/*' -and $_.text }) | Select-Object -First 1
+  $SumText = { param($t) (@($t.elements | Where-Object { $_.path -like '*/export-summary/*' -and $_.text }) | ForEach-Object { $_.text }) -join ' | ' }
+  $sum0 = & $SumText $e0
   Check ($null -ne $continue0 -and $null -ne $scopeAll -and $null -ne $scopePage) '[export-dialog] opened with multi-page scope controls'
-  Check ($null -ne $sum0 -and $sum0.text -like 'PDF *2 pages*') "[export-dialog] default summary shows PDF 2 pages ($($sum0.text))"
-  Check ($null -ne $pdfRgb16 -and $pdfRgb16.disabled -eq $true -and $null -ne $pdfGray16 -and $pdfGray16.disabled -eq $true) '[export-dialog] PDF disables unsupported 16-bit encodings'
+  Check ($sum0 -like '*.pdf | 2 pages*') "[export-dialog] default summary shows one PDF with 2 pages ($sum0)"
+  $cards = @('original', 'share', 'smallest' | ForEach-Object { (Find-Key $e0 "export-quality-$_") | Select-Object -First 1 })
+  Check ($cards.Count -eq 3 -and !(Find-Key $e0 'export-exact')) '[export-dialog] three quality choices, exact settings closed'
 
-  $jpgBw1 = (Find-Key $e1 'export-enc-bw1') | Select-Object -First 1
-  $jpgRgb16 = (Find-Key $e1 'export-enc-rgb16') | Select-Object -First 1
-  $sum1 = @($e1.elements | Where-Object { $_.path -like '*/export-summary/*' -and $_.text }) | Select-Object -First 1
-  Check ($null -ne $sum1 -and $sum1.text -like 'JPEG *' -and $sum1.text -notlike '*2 pages*') "[export-dialog] single-page JPEG scope updates summary ($($sum1.text))"
-  Check ($null -ne $jpgBw1 -and $jpgBw1.disabled -eq $true -and $null -ne $jpgRgb16 -and $jpgRgb16.disabled -eq $true) '[export-dialog] JPEG disables B&W 1 and 16-bit encodings'
+  $sum1 = & $SumText $e1
+  Check ($sum1 -like '*-p*.jpg | 1 page*') "[export-dialog] single-page JPEG scope updates summary ($sum1)"
 
-  $pngBw1 = (Find-Key $e2 'export-enc-bw1') | Select-Object -First 1
-  $sum2 = @($e2.elements | Where-Object { $_.path -like '*/export-summary/*' -and $_.text }) | Select-Object -First 1
-  Check ($null -ne $sum2 -and $sum2.text -like 'PNG *Gray 8*') "[export-dialog] PNG + Gray 8 updates summary ($($sum2.text))"
-  Check ($null -ne $pngBw1 -and $pngBw1.disabled -ne $true) '[export-dialog] PNG re-enables B&W 1 encoding'
+  $sum2 = & $SumText $e2
+  Check ($sum2 -like '*.png | 1 page*, gray') "[export-dialog] PNG + Gray updates summary ($sum2)"
+  $offered = @($e2.elements | Where-Object { $_.path -match '/export-enc-[a-z0-9]+$' }).Count
+  Check ($offered -eq 6) "[export-dialog] PNG offers all six ways to store color ($offered)"
+  $dlg = (Find-Key $e2 'export-body') | Select-Object -First 1
+  $save = (Find-Key $e2 'export-change') | Select-Object -First 1
+  Check ($null -ne $dlg -and $null -ne $save -and (Rect-Inside $save.rect $dlg.rect 0.5)) '[export-dialog] the folder stays in view with the exact settings open'
 
   Check (((Find-Key $e3 'export-continue').Count) -eq 0) '[export-dialog] Escape closes dialog cleanly'
   Check (((Find-Key $e4 'export-continue').Count) -eq 0) '[export-dialog] Continue closes dialog cleanly'

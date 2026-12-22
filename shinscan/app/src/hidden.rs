@@ -7,7 +7,7 @@ use crate::chrome::{Dress as _, Style};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use rune::{Tx, col, row};
+use rune::{col, row};
 use rune_kit::{Button, Checkbox, Dialog, Kit};
 
 use crate::page_state::{ActiveModal, open_modal};
@@ -55,10 +55,10 @@ pub(crate) fn chosen(c: &Check) -> Vec<(String, String)> {
     c.keep.iter().filter(|(_, _, on)| *on).map(|(k, v, _)| (k.to_string(), v.clone())).collect()
 }
 
-fn go(s: &mut State, tx: &mut Tx) {
+pub(crate) fn go(s: &mut State) {
     if let ActiveModal::ExportHidden(c) = std::mem::take(&mut s.modal) {
         s.export_keep = chosen(&c);
-        crate::doc::ask_where(s, tx);
+        crate::doc::export_now(s);
     }
 }
 
@@ -68,8 +68,7 @@ fn short(v: &str) -> String {
 
 fn cancel(s: &mut State) {
     s.modal = ActiveModal::None;
-    s.export_page_id = None;
-    s.export_keep.clear();
+    crate::doc::end_export(s);
 }
 
 pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<rune::El>) {
@@ -99,7 +98,7 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<rune::El>) {
         .gap(8.0)
         .justify_end()
         .child(Button::new("Cancel").shortcut("Esc").on_press(|s: &mut State| cancel(s)).dress(k, Style::Quiet))
-        .child(Button::new("Choose where…").shortcut("Enter").on_press(|s: &mut State, tx: &mut Tx| go(s, tx)).dress(k, Style::Primary));
+        .child(Button::new("Export PDF").shortcut("Enter").on_press(go).dress(k, Style::Primary));
     Dialog::new("export-hidden", "Hidden data left out")
         .open(true)
         .fit()

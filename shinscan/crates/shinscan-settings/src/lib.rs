@@ -586,6 +586,15 @@ pub fn segments<S: 'static>(
     k: &Kit, title: &str, names: &[impl AsRef<str>], selected: Option<usize>,
     help: &[Option<&str>], pick: impl Fn(&mut S, usize) + 'static,
 ) -> El {
+    let ids: Vec<String> = (0..names.len()).map(|i| format!("segment{i}")).collect();
+    segments_with_ids(k, title, &ids, names, selected, help, pick)
+}
+
+/// [`segments`] whose choices have element keys of their own, for scripts.
+pub fn segments_with_ids<S: 'static>(
+    k: &Kit, title: &str, ids: &[String], names: &[impl AsRef<str>], selected: Option<usize>,
+    help: &[Option<&str>], pick: impl Fn(&mut S, usize) + 'static,
+) -> El {
     use rune_kit::headless::{Segmented, SegmentedItem};
     let (h, inset) = (k.text_size(29.0), k.text_size(3.0));
     let mut track = row().w_full().h(h + 2.0 * inset).padding(inset).equal_columns(names.len().max(1))
@@ -597,7 +606,7 @@ pub fn segments<S: 'static>(
     let items = names.iter().enumerate().map(|(i, name)| {
         let active = selected == Some(i);
         let name = name.as_ref();
-        let id = format!("segment{i}");
+        let id = ids[i].clone();
         let mut cell = row().key(id.clone()).grid_cell(i).min_w(0.0).h(h).px(3.0).center().radius(k.text_size(6.5)).hover_group_pointer()
             .child(text(name).key("label").font(k.ty.ui).truncate()
                 .color(if active { k.c.text_base } else { k.c.text_muted })
