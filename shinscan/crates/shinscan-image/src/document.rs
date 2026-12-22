@@ -1472,7 +1472,8 @@ impl Strengths {
 /// it (torn edges may zigzag within 1 mm); when only the top and bottom (tear) lines are seen,
 /// their length gives the width. A line beside the item that goes on past its ends is a streak
 /// from the scanner, not an edge. The edge facing the lamp can shine instead (see [`lit_edge`]):
-/// it is looked for opposite a shadow. Run it on the scan as acquired: cleaning whitens the shadows.
+/// it is looked for opposite a shadow. Torn or tilted edges are cut just inside, by 2 mm at most
+/// and never within 1 mm of the printing, so no part of the line stays on the page. Run it on the scan as acquired: cleaning whitens the shadows.
 pub fn find_item(img: &Image16, dpi: f32) -> Option<ItemEdges> {
     let ppmm = dpi / 25.4;
     let (fw, fh) = (img.width as usize, img.height as usize);
@@ -1499,7 +1500,7 @@ pub fn find_item(img: &Image16, dpi: f32) -> Option<ItemEdges> {
     // Best line across `cross` lines (rows or columns) at positions `range` (moving away from
     // the content), scored by the share of positions along [lo, hi) hit within ±band. `hits`
     // holds one line after the other. Lines that `streak` knows are passed over.
-    let line = |hits: &[u8], horizontal: bool, range: Vec<usize>, lo: usize, hi: usize, streak: &(dyn Fn(usize) -> bool + Sync)| -> Option<(usize, usize, usize)> {
+    let line = |hits: &[u8], horizontal: bool, range: Vec<usize>, lo: usize, hi: usize, streak: &(dyn Fn(usize) -> bool + Sync)| -> Option<Line> {
         let (along, limit) = if horizontal { (w, h) } else { (h, w) };
         // Following a torn edge can lead anywhere.
         let hit = |a: usize, c: usize| if horizontal { hits[c * w + a] != 0 } else { column(a, c) != 0 };
@@ -1546,7 +1547,23 @@ pub fn find_item(img: &Image16, dpi: f32) -> Option<ItemEdges> {
                     }
                     (a - dir * miss as i64) as usize
                 };
-                return Some((c, ext(-1), ext(1)));
+                let (from, to) = (ext(-1), ext(1));
+                // How far the line itself strays to either side between its ends.
+                let start = cols.iter().copied().filter(|&a| hit(a, c)).min_by_key(|a| a.abs_diff((lo + hi) / 2)).unwrap_or(cols[0]);
+                let mut strays = [c, c];
+                let mut follow = |along: &mut dyn Iterator<Item = usize>| {
+                    let mut cur = c;
+                    for a in along {
+                        let near = cur.saturating_sub(band)..=(cur + band).min(limit - 1);
+                        if let Some(cc) = near.filter(|&cc| hit(a, cc)).min_by_key(|&cc| cc.abs_diff(cur)) {
+                            cur = cc;
+                            strays = [strays[0].min(cc), strays[1].max(cc)];
+                        }
+                    }
+                };
+                follow(&mut (start..=to.max(start)).filter(|&a| a < along));
+                follow(&mut (from.min(start)..start).rev());
+                return Some(Line { at: c, from, to, strays });
             }
         }
         None
@@ -1556,8 +1573,8 @@ pub fn find_item(img: &Image16, dpi: f32) -> Option<ItemEdges> {
         || line(&hr, true, (ly1 + off..h).collect(), lx0, lx1, &|_| false),
     );
     let (top, bottom) = match (top, bottom) {
-        (None, Some(b)) => (lit_edge(&row, (w, h), ppmm, 0..ly0.saturating_sub(off), true, (b.1, b.2)), Some(b)),
-        (Some(t), None) => (Some(t), lit_edge(&row, (w, h), ppmm, ly1 + off..h, false, (t.1, t.2))),
+        (None, Some(b)) => (lit_edge(&row, (w, h), ppmm, 0..ly0.saturating_sub(off), true, (b.from, b.to)), Some(b)),
+        (Some(t), None) => (Some(t), lit_edge(&row, (w, h), ppmm, ly1 + off..h, false, (t.from, t.to))),
         both => both,
     };
     // A dirty or uneven sensor draws lines down the whole scan, but an item's own edges end with
@@ -1569,8 +1586,8 @@ pub fn find_item(img: &Image16, dpi: f32) -> Option<ItemEdges> {
         (rows.len() > clear).then(|| rows.clone().filter(|&a| near.clone().any(|cc| column(a, cc) != 0)).count() * 100 >= rows.len() * 35)
     };
     let streak = |c: usize| {
-        let above = goes_on(c, 0..top.map_or(last.min(ly0), |t| t.0).saturating_sub(if top.is_some() { clear } else { 0 }));
-        let below = goes_on(c, bottom.map_or(h.saturating_sub(last).max(ly1), |b| b.0 + clear).min(h)..h);
+        let above = goes_on(c, 0..top.map_or(last.min(ly0), |t| t.at).saturating_sub(if top.is_some() { clear } else { 0 }));
+        let below = goes_on(c, bottom.map_or(h.saturating_sub(last).max(ly1), |b| b.at + clear).min(h)..h);
         (top.is_some() && above == Some(true))
             || (bottom.is_some() && below == Some(true))
             || (above.or(below) == Some(true) && below.or(above) == Some(true))
@@ -1580,18 +1597,32 @@ pub fn find_item(img: &Image16, dpi: f32) -> Option<ItemEdges> {
         || line(&vr, false, (lx1 + off..w).collect(), ly0, ly1, &streak),
     );
     let m = (3.0 * ppmm) as usize;
-    let from_lines = |f: fn(&(usize, usize, usize)) -> usize, pick: fn(usize, usize) -> usize| {
+    let from_lines = |f: fn(&Line) -> usize, pick: fn(usize, usize) -> usize| {
         match (top.as_ref().map(f), bottom.as_ref().map(f)) {
             (Some(a), Some(b)) => Some(pick(a, b)),
             (a, b) => a.or(b),
         }
     };
-    let x0 = left.map(|l| l.0).or_else(|| from_lines(|l| l.1, usize::min)).filter(|&x| x <= lx0).unwrap_or(lx0.saturating_sub(m));
-    let x1 = right.map(|l| l.0 + 1).or_else(|| from_lines(|l| l.2 + 1, usize::max)).filter(|&x| x >= lx1).unwrap_or((lx1 + m).min(w));
-    let y0 = top.map(|l| l.0).unwrap_or(ly0.saturating_sub(m));
-    let y1 = bottom.map(|l| l.0 + 1).unwrap_or((ly1 + m).min(h));
+    // Just inside the line, past the soft side of its shadow.
+    let (soft, most) = ((0.3 * ppmm).ceil() as usize, (2.0 * ppmm) as usize);
+    let after = |l: Line, printing: usize| (l.strays[1] + 1 + soft).min(l.at + most).min(printing.saturating_sub(gap)).max(l.at);
+    let before = |l: Line, printing: usize| l.strays[0].saturating_sub(soft).max(l.at.saturating_sub(most)).max(printing + gap).min(l.at + 1);
+    let x0 = left.map(|l| after(l, lx0)).or_else(|| from_lines(|l| l.from, usize::min)).filter(|&x| x <= lx0).unwrap_or(lx0.saturating_sub(m));
+    let x1 = right.map(|l| before(l, lx1)).or_else(|| from_lines(|l| l.to + 1, usize::max)).filter(|&x| x >= lx1).unwrap_or((lx1 + m).min(w));
+    let y0 = top.map(|l| after(l, ly0)).unwrap_or(ly0.saturating_sub(m));
+    let y1 = bottom.map(|l| before(l, ly1)).unwrap_or((ly1 + m).min(h));
     let found = [left.is_some() || top.is_some() || bottom.is_some(), top.is_some(), right.is_some() || top.is_some() || bottom.is_some(), bottom.is_some()];
     Some(ItemEdges { rect: [rx0 + x0, ry0 + y0, rx0 + x1, ry0 + y1], found })
+}
+
+/// An edge of an item: where it lies, its ends along the other axis, and how far it strays to
+/// either side of `at` between them.
+#[derive(Clone, Copy)]
+struct Line {
+    at: usize,
+    from: usize,
+    to: usize,
+    strays: [usize; 2],
 }
 
 /// The top (`up`) or bottom edge of an item as a faint bright line: where the paper's edge faces
@@ -1599,8 +1630,8 @@ pub fn find_item(img: &Image16, dpi: f32) -> Option<ItemEdges> {
 /// millimetre or two, so means over 1 mm squares are compared with those 3 mm above and below.
 /// That little says nothing by itself: the line must lie over at least 60 % of `ends`, the ends of
 /// the opposite edge, and hardly go on past them. Looks through `rows`, away from the printing, and
-/// gives the line's outer side and its ends, like the lines in [`find_item`].
-fn lit_edge(row: &(impl Fn(usize, &mut [f32]) + Sync), (w, h): (usize, usize), ppmm: f32, rows: std::ops::Range<usize>, up: bool, ends: (usize, usize)) -> Option<(usize, usize, usize)> {
+/// gives the line's middle, its ends and both sides, like the lines in [`find_item`].
+fn lit_edge(row: &(impl Fn(usize, &mut [f32]) + Sync), (w, h): (usize, usize), ppmm: f32, rows: std::ops::Range<usize>, up: bool, ends: (usize, usize)) -> Option<Line> {
     let cell = (ppmm.round() as usize).max(1);
     let (gw, gh) = (w / cell, h / cell);
     let (from, to) = (rows.start.div_ceil(cell), (rows.end / cell).min(gh));
@@ -1637,13 +1668,14 @@ fn lit_edge(row: &(impl Fn(usize, &mut [f32]) + Sync), (w, h): (usize, usize), p
         out.reverse();
     }
     let run: Vec<usize> = out.into_iter().skip_while(|&y| !is_edge(y)).take_while(|&y| is_edge(y)).collect();
-    // Tilted lines cross several rows: the outermost with a fair part of it.
-    let y = *run.iter().rev().find(|&&y| (a..b).filter(|&x| lit(y, x)).count() * 10 >= b - a)?;
+    // Tilted lines cross several rows: those with a fair part of it.
+    let fair: Vec<usize> = run.iter().copied().filter(|&y| (a..b).filter(|&x| lit(y, x)).count() * 10 >= b - a).collect();
+    let (y0, y1) = (*fair.iter().min()?, *fair.iter().max()?);
     let on = |x: &usize| run.iter().any(|&y| lit(y, *x));
     let first = (a.saturating_sub(slack)..b).find(on)?;
     let last = (a..(b + slack).min(gw)).rev().find(on)?;
-    let y = (from + y) * cell;
-    Some((if up { y } else { y + cell - 1 }, first * cell, (last + 1) * cell - 1))
+    let strays = [(from + y0) * cell, (from + y1 + 1) * cell - 1];
+    Some(Line { at: (strays[0] + strays[1]) / 2, from: first * cell, to: (last + 1) * cell - 1, strays })
 }
 
 #[cfg(test)]
@@ -1745,13 +1777,13 @@ mod item_edge_tests {
         shine(&mut img, 206..526, 240, 600);
         let e = find_item(&img, 100.0).unwrap();
         assert_eq!(e.found, [true; 4]);
-        assert!(e.rect[1].abs_diff(240) <= 6 && near(e.rect[0], 200) && e.rect[2].abs_diff(526) <= 6 && near(e.rect[3], 680), "{e:?}");
+        assert!((240..=254).contains(&e.rect[1]) && near(e.rect[0], 200) && e.rect[2].abs_diff(526) <= 6 && near(e.rect[3], 680), "{e:?}");
         // The same with the lamp on the other side.
         let mut img = scan();
         shadow(&mut img, 200..520, 240..241);
         shine(&mut img, 200..520, 650, 600);
         let e = find_item(&img, 100.0).unwrap();
-        assert!(near(e.rect[1], 240) && e.rect[3].abs_diff(658) <= 6, "{e:?}");
+        assert!(near(e.rect[1], 240) && (640..=659).contains(&e.rect[3]), "{e:?}");
     }
 
     #[test]
@@ -1784,6 +1816,33 @@ mod item_edge_tests {
         shadow(&mut img, 519..520, 240..680);
         let e = find_item(&img, 100.0).unwrap();
         assert!(near(e.rect[0], 200) && near(e.rect[2], 520), "{e:?}");
+    }
+
+    #[test]
+    fn nothing_of_a_torn_edge_stays_on_the_page() {
+        // A zigzag of 1.5 mm, sloping by another half.
+        let mut img = scan();
+        let tear = |x: usize| 660 + (x % 12).abs_diff(6usize) + (x - 200) / 160;
+        for x in 200..520 {
+            shadow(&mut img, x..x + 1, tear(x)..tear(x) + 1);
+        }
+        for (img, side) in [(img.clone(), 3), (turned(&img), 2)] {
+            let e = find_item(&img, 100.0).unwrap();
+            assert!(e.found[side] && (650..=660).contains(&e.rect[side]), "{e:?}");
+        }
+    }
+
+    #[test]
+    fn trimming_keeps_away_from_the_printing() {
+        // Torn 1.5 mm below the printing, but at one corner right up to it.
+        let mut img = scan();
+        for x in 200..520 {
+            let y = 589 + ((x - 200) / 10).min(4);
+            shadow(&mut img, x..x + 1, y..y + 1);
+        }
+        let printing = content_bounds(&img, 100.0).unwrap()[3];
+        let e = find_item(&img, 100.0).unwrap();
+        assert!(e.found[3] && e.rect[3] >= printing + 3, "{printing} {e:?}");
     }
 
     #[test]
