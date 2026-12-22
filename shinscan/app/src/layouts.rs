@@ -79,15 +79,17 @@ pub(crate) struct Columns {
 }
 
 /// Shares the window's width: the page list and icon bar get narrower in a small window, then
-/// the panel, before the canvas does. `unit` is a design point; `wanted` the panel's width as
-/// the user left it. The canvas is the same in every style.
-pub(crate) fn columns(width: f32, unit: f32, wanted: f32) -> Columns {
+/// the panel, before the canvas does. `unit` is a design point; `list` and `wanted` are the
+/// widths of the page list and the panel as the user left them. The canvas is the same in
+/// every style.
+pub(crate) fn columns(width: f32, unit: f32, list: Option<f32>, wanted: f32) -> Columns {
     let small = width < 1080.0 * unit;
     // Large text in a small window: neither may take more than its share.
-    let pages = (if small { 132.0 } else { 176.0 } * unit).min(width * 0.21);
+    let most = (132.0 * unit).min(width * 0.21) + (width - 720.0).max(0.0) * 0.25;
+    let pages = list.unwrap_or(crate::PAGES_W * unit).min(most);
     let rail = (if small { 62.0 } else { RAIL_W } * unit).min(width * 0.1);
-    // Lines beside the list and the icon bar, and the grip.
-    let lines = 7.0;
+    // The two grips, and the line beside the icon bar.
+    let lines = 11.0;
     let canvas = (width * 0.36).clamp(268.0, 520.0);
     let room = width - pages - rail - lines;
     let panel = wanted.max(300.0 * unit).min((room - canvas).max(244.0));
@@ -96,7 +98,7 @@ pub(crate) fn columns(width: f32, unit: f32, wanted: f32) -> Columns {
 
 /// Builds the desktop shell for `s.inspector_style`.
 pub(crate) fn build(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height: f32, dark: bool, short: bool) -> El {
-    let c = columns(width, px(1.0), s.recipe_w);
+    let c = columns(width, px(1.0), s.pages_w, s.recipe_w);
     let rail = s.inspector_style == InspectorStyle::Rail;
     let panel_w = if rail { c.panel } else { c.panel + c.rail + 1.0 };
     let body_h = height - px(HEADER_H) - px(STATUS_H) - 2.0;
@@ -115,9 +117,13 @@ pub(crate) fn build(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height:
         .grow(1.0)
         .min_h(0.0)
         .child(pages_panel(s, k, c.pages, body_h))
-        .child(vline(k))
+        .child(grip(k, "pages-grip", "Resize the page list", c.pages, false, |s, w| {
+            s.pages_w = w.map(|w| w.clamp(crate::PAGES_W_RANGE.0, crate::PAGES_W_RANGE.1));
+        }))
         .child(center)
-        .child(grip(k, "recipe-grip", "Resize the settings panel", c.panel))
+        .child(grip(k, "recipe-grip", "Resize the settings panel", c.panel, true, |s, w| {
+            s.recipe_w = w.map_or(crate::RECIPE_W, |w| w.clamp(crate::RECIPE_W_RANGE.0, crate::RECIPE_W_RANGE.1));
+        }))
         .child(right);
     if rail {
         content = content.child(vline(k)).child(icon_bar(s, k, c.rail));
@@ -170,7 +176,7 @@ fn export_button(s: &State, k: &Kit, roomy: bool) -> El {
 
 fn top_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32) -> El {
     // Logo, buttons, gaps and padding take about this much beside the scanner button.
-    let scanner_w = (width - px(400.0)).clamp(px(150.0), px(300.0));
+    let scanner_w = (width - px(404.0)).clamp(px(150.0), px(300.0));
     row()
         .key("top-header")
         .w_full()
@@ -179,8 +185,8 @@ fn top_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32) -> El {
         .gap(px(8.0))
         .center_y()
         .fill(k.c.bg_base)
-        // As tall as the buttons beside it.
-        .child(logo(px(40.0)))
+        // Smaller than the buttons and further away, so it doesn't pass for one of them.
+        .child(col().pr(px(10.0)).child(logo(px(34.0))))
         .child(crate::scan_ui::scanner_button(s, k, layer, scanner_w))
         .child(scan_button(s, k))
         .child(col().grow(1.0))
@@ -191,7 +197,7 @@ fn top_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32) -> El {
 // The right panel
 // ---------------------------------------------------------------------------------------------
 
-fn section_icon(i: usize) -> &'static rune::Icon {
+pub(crate) fn section_icon(i: usize) -> &'static rune::Icon {
     match i {
         ws::IDENTIFY => &icons::DOCUMENT,
         ws::CROP => &icons::CROP,
@@ -442,18 +448,19 @@ mod tests {
 
     #[test]
     fn the_canvas_stays_usable_at_every_window_size() {
-        for unit in [0.9, 1.0, 1.15, 1.22] {
+        for (unit, list) in [0.9, 1.0, 1.15, 1.22].into_iter().flat_map(|u| [None, Some(crate::PAGES_W_RANGE.0), Some(crate::PAGES_W_RANGE.1)].map(|l| (u, l))) {
             for width in [720.0, 800.0, 900.0, 1100.0, 1366.0, 1920.0, 3840.0] {
                 for wanted in [crate::RECIPE_W_RANGE.0, crate::RECIPE_W, crate::RECIPE_W_RANGE.1] {
-                    let c = columns(width, unit, wanted);
-                    let used = c.pages + c.canvas + c.panel + c.rail + 7.0;
+                    let c = columns(width, unit, list, wanted);
+                    let used = c.pages + c.canvas + c.panel + c.rail + 11.0;
                     assert!((used - width).abs() < 0.01, "{width} x{unit}: {c:?}");
-                    assert!(c.panel >= 244.0 && c.canvas >= 236.0, "{width} x{unit}: {c:?}");
+                    assert!(c.panel >= 244.0 && c.canvas >= 236.0 && c.pages >= 118.0, "{width} x{unit}: {c:?}");
                 }
             }
         }
-        // The design's own sizes in a normal window.
-        let c = columns(1440.0, 1.0, crate::RECIPE_W);
-        assert_eq!((c.pages, c.panel, c.rail), (176.0, 328.0, 76.0));
+        // A normal window has the default sizes, or the ones chosen.
+        let c = columns(1440.0, 1.0, None, crate::RECIPE_W);
+        assert_eq!((c.pages, c.panel, c.rail), (216.0, 328.0, 76.0));
+        assert_eq!(columns(1440.0, 1.0, Some(180.0), crate::RECIPE_W).pages, 180.0);
     }
 }

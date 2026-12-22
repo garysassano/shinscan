@@ -156,12 +156,12 @@ fn appearance(s: &State, k: &Kit, narrow: bool) -> El {
     let size = TEXT_SIZES.iter().position(|(_, f)| (*f - s.text_size).abs() < 0.01);
     let size = settings::segments(k, "Text size", &names, size, &[], |s: &mut State, i| s.text_size = TEXT_SIZES[i].1).key("text-size-picker");
     let mut pictures = row().w_full().gap(px(12.0)).role("radiogroup").label("Adjustments panel").key("inspector-style-picker");
-    for (style, name, key) in [
-        (InspectorStyle::Rail, "Icon bar", "panel-style-rail"),
-        (InspectorStyle::Tabs, "Tabs", "panel-style-tabs"),
-        (InspectorStyle::Accordion, "List", "panel-style-list"),
+    for (style, name, note, key) in [
+        (InspectorStyle::Rail, "Icon bar", "Icons along the edge", "panel-style-rail"),
+        (InspectorStyle::Tabs, "Tabs", "Names along the top", "panel-style-tabs"),
+        (InspectorStyle::Accordion, "List", "Everything in one list", "panel-style-list"),
     ] {
-        pictures = pictures.child(panel_picture(k, style, name, s.inspector_style == style).key(key));
+        pictures = pictures.child(panel_picture(k, style, name, note, s.inspector_style == style, narrow).key(key));
     }
     col().w_full().gap(px(22.0))
         .child(setting(k, narrow, "Theme", "", theme))
@@ -169,41 +169,58 @@ fn appearance(s: &State, k: &Kit, narrow: bool) -> El {
         .child(block(k, "Adjustments panel", "The page and everything around it stay in place, whichever you choose.", pictures))
 }
 
-/// A small drawing of the window with the panel in this style.
-fn panel_picture(k: &Kit, style: InspectorStyle, name: &'static str, on: bool) -> El {
+/// A drawing of the panel alone in this style, large enough to read, with its real names.
+fn panel_picture(k: &Kit, style: InspectorStyle, name: &'static str, note: &'static str, on: bool, narrow: bool) -> El {
+    use crate::workspace as ws;
     let l = look(k);
-    let bar = |w: f32, h: f32, c: rune::Color| el().w(px(w)).h(px(h)).radius(px(1.5)).fill(c);
-    let ink = l.edge_strong;
-    let strong = k.c.text_muted;
-    let right = match style {
+    let word = |t: &str, size: f32, c: rune::Color| text(t.to_owned()).font(font(size, 500.0)).color(c);
+    // A setting: its name as a line, and its switch.
+    let line = |w: f32, on: bool| {
+        let knob = el().w(px(8.0)).h(px(8.0)).radius(px(4.0)).fill(if on { k.c.bg_base } else { l.soft });
+        row().w_full().center_y()
+            .child(el().w(px(if narrow { w * 0.6 } else { w })).h(px(4.0)).radius(px(2.0)).fill(l.edge_strong))
+            .child(col().grow(1.0))
+            .child(row().w(px(20.0)).h(px(12.0)).px(px(2.0)).center_y().radius(px(6.0)).fill(if on { l.soft } else { l.edge_strong })
+                .child(if on { knob.ml(px(8.0)) } else { knob }))
+    };
+    let section = || col().w_full().gap(px(13.0))
+        .child(word("Crop", 13.0, k.c.text_base))
+        .child(line(66.0, true)).child(line(48.0, true)).child(line(58.0, false));
+    let picture = match style {
         InspectorStyle::Rail => {
-            let mut icons = col().w(px(12.0)).h_full().gap(px(5.0)).py(px(6.0)).items_center().fill(l.raised);
-            for i in 0..5 {
-                icons = icons.child(bar(6.0, 6.0, if i == 2 { strong } else { ink }));
+            let mut icons = col().w(px(36.0)).h_full().padding(px(4.0)).gap(px(1.0)).items_center();
+            for i in 0..ws::ALL.len() {
+                let on = i == ws::CROP;
+                icons = icons.child(col().w(px(28.0)).h(px(27.0)).center().radius(px(6.0)).fill(if on { l.selected } else { rune::Color::TRANSPARENT })
+                    .child(rune::icon(crate::layouts::section_icon(i), px(15.0)).color(if on { k.c.text_base } else { k.c.text_muted })));
             }
-            row().h_full().child(col().w(px(30.0)).h_full().padding(px(5.0)).gap(px(4.0)).child(bar(16.0, 3.0, strong)).child(bar(20.0, 3.0, ink)).child(bar(20.0, 3.0, ink))).child(icons)
+            row().w_full().h_full().child(col().w(0.0).grow(1.0).padding(px(12.0)).child(section())).child(vline(k)).child(icons)
         }
         InspectorStyle::Tabs => {
-            let mut tabs = row().gap(px(2.0));
-            for i in 0..5 {
-                tabs = tabs.child(bar(5.0, 5.0, if i == 2 { strong } else { ink }));
+            let mut tabs = row().w_full().h(px(36.0)).px(px(5.0)).center_y();
+            for (i, w) in ws::ALL.iter().enumerate().take(if narrow { 3 } else { 4 }) {
+                let on = i == ws::CROP;
+                tabs = tabs.child(row().w(0.0).grow(1.0).h(px(26.0)).center().radius(px(6.0)).fill(if on { l.selected } else { rune::Color::TRANSPARENT })
+                    .child(word(w.short, 12.0, if on { k.c.text_base } else { k.c.text_muted })));
             }
-            col().w(px(42.0)).h_full().padding(px(5.0)).gap(px(5.0)).child(tabs).child(bar(20.0, 3.0, strong)).child(bar(28.0, 3.0, ink)).child(bar(28.0, 3.0, ink))
+            col().w_full().h_full().child(tabs).child(hline(k)).child(col().w_full().padding(px(12.0)).child(section()))
         }
         InspectorStyle::Accordion => {
-            let mut list = col().w(px(42.0)).h_full().padding(px(5.0)).gap(px(3.0));
-            for i in 0..5 {
-                list = list.child(bar(32.0, 7.0, if i == 2 { strong } else { ink }));
+            let mut list = col().w_full().h_full().padding(px(6.0)).gap(px(4.0));
+            for (i, w) in ws::ALL.iter().enumerate().take(4) {
+                let open = i == ws::CROP;
+                list = list.child(row().w_full().h(px(26.0)).px(px(7.0)).gap(px(6.0)).center_y().radius(px(6.0)).border(1.0, l.edge)
+                    .fill(if open { l.selected } else { rune::Color::TRANSPARENT })
+                    .child(crate::chrome::chevron(k, open))
+                    .child(word(w.short, 12.0, if open { k.c.text_base } else { k.c.text_muted })));
+                if open {
+                    list = list.child(col().w_full().px(px(8.0)).py(px(4.0)).child(line(66.0, true)));
+                }
             }
             list
         }
     };
-    let window = col().w_full().h(px(92.0)).radius(px(7.0)).clip_corners([px(7.0); 4]).fill(k.c.bg_base).border(1.0, l.edge)
-        .child(row().w_full().h(px(11.0)).px(px(5.0)).gap(px(4.0)).center_y().child(bar(26.0, 4.0, ink)).child(bar(9.0, 4.0, strong)))
-        .child(row().w_full().grow(1.0).min_h(0.0)
-            .child(col().w(px(16.0)).h_full().padding(px(4.0)).gap(px(3.0)).child(bar(8.0, 11.0, ink)).child(bar(8.0, 11.0, ink)))
-            .child(col().w(0.0).grow(1.0).h_full().center().fill(crate::ui::canvas_grey(k.dark)).child(el().w(px(34.0)).h(px(48.0)).fill(rune::Color::WHITE)))
-            .child(right));
+    let window = col().w_full().h(px(155.0)).radius(px(7.0)).clip_corners([px(7.0); 4]).fill(k.c.bg_base).border(1.0, l.edge).child(picture);
     let card = col().w(0.0).grow(1.0).padding(px(8.0)).gap(px(8.0)).radius(px(11.0))
         .border(1.5, if on { k.c.text_base } else { l.edge })
         .fill(if on { l.selected } else { rune::Color::TRANSPARENT })
@@ -211,10 +228,12 @@ fn panel_picture(k: &Kit, style: InspectorStyle, name: &'static str, on: bool) -
         .focusable(true)
         .role("radio")
         .checked(on)
-        .label(name)
+        .label(format!("{name}. {note}"))
         .on_press(move |s: &mut State| s.inspector_style = style)
         .child(window.a11y_hidden())
-        .child(text(name).font(font(13.0, 500.0)).color(k.c.text_base).px(px(2.0)).a11y_hidden());
+        .child(col().w_full().px(px(2.0)).gap(px(1.0)).a11y_hidden()
+            .child(text(name).font(font(14.0, 500.0)).color(k.c.text_base))
+            .child(text(note).font(font(13.0, 400.0)).color(k.c.text_muted).wrap().w_full()));
     k.focus_ring(k.apply_interaction_motion(card), 2.0, 2.0)
 }
 

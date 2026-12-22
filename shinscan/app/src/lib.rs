@@ -288,6 +288,8 @@ pub struct State {
     /// Width of the right inspector panel, in points.
     pub(crate) reveal_page: bool,
     pub(crate) recipe_w: f32,
+    /// Width of the page list as dragged; `None` is the default.
+    pub(crate) pages_w: Option<f32>,
     pub(crate) drag_w: f32,
     devices: Vec<Device>,
     device: Option<usize>,
@@ -396,6 +398,7 @@ fn initial_state() -> State {
         menu: OpenMenu::None,
         reveal_page: false,
         recipe_w: RECIPE_W,
+        pages_w: None,
         drag_w: 0.0,
         devices: Vec::new(),
         device: None,
@@ -719,6 +722,9 @@ pub(crate) const SCAN_SETUP_SECS: f32 = 1.5;
 /// Default and allowed width of the inspector panel, in points.
 pub(crate) const RECIPE_W: f32 = 328.0;
 pub(crate) const RECIPE_W_RANGE: (f32, f32) = (270.0, 560.0);
+/// The same for the page list. The default grows with the text.
+pub(crate) const PAGES_W: f32 = 216.0;
+pub(crate) const PAGES_W_RANGE: (f32, f32) = (132.0, 400.0);
 
 /// About how long a scan of `mp` megapixels takes on the current scanner, from its own
 /// measured speed (the first scan measures it; previews do not). `None` until measured: speeds differ

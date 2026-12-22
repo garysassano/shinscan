@@ -156,11 +156,14 @@ fn card_actions(k: &Kit, c: Cards, in_document: bool) -> El {
 pub fn pages_panel(s: &State, k: &Kit, width: f32, height: f32) -> El {
     let l = look(k);
     let pad = if width < px(150.0) { px(8.0) } else { px(12.0) };
+    let inner = width - 2.0 * pad - px(20.0) - 3.0;
+    // Pictures grow with the list.
+    let thumb = (inner * 0.68).max(px(84.0)).min(inner);
     let cards = Cards {
-        inner: width - 2.0 * pad - px(20.0) - 3.0,
-        thumb: px(84.0),
+        inner,
+        thumb,
         // The heading, the caption and the buttons stay in view with the picture.
-        tallest: (height - px(48.0 + 30.0 + 38.0 + 30.0)).clamp(px(60.0), px(150.0)),
+        tallest: (height - px(48.0 + 30.0 + 38.0 + 30.0)).clamp(px(60.0), (thumb * 1.5).max(px(150.0))),
         gap: px(10.0),
         actions: px(38.0),
     };

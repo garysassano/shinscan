@@ -643,7 +643,7 @@ pub(crate) fn tool_bar(s: &State, k: &Kit, room: f32) -> Option<El> {
         return None;
     }
     let l = chrome::look(k);
-    let (named, tiny) = (room >= px(660.0), room < px(440.0));
+    let (named, tiny) = (room >= px(690.0), room < px(440.0));
     // Eight buttons, the rule and the padding always fit.
     let side = if tiny { ((room / px(1.0) - 16.0) / 8.0).clamp(20.0, 28.0) } else { 36.0 };
     let tool = |icon: &'static rune::Icon, name: &'static str, help: &'static str, keys: &'static str, on: bool, key: &'static str, f: fn(&mut State)| {
@@ -894,9 +894,9 @@ pub(crate) fn canvas_stage(s: &State, k: &Kit, layer: &mut Vec<El>, dark: bool, 
         .child(col().key("canvas-slot").grow(1.0).h_full().min_w(0.0).padding(16.0).pb(px(below)).instant_changes().child(area))
 }
 
-/// Inspector resize grip (double-click resets to the default width).
-pub(crate) fn grip(k: &Kit, key: &'static str, label: &'static str, shown_width: f32) -> El {
-    use crate::{RECIPE_W, RECIPE_W_RANGE};
+/// The edge of a side panel: dragged it sets the width, double-clicked it goes back to the
+/// default. `set` gets the new width before its limits, or `None` for the default.
+pub(crate) fn grip(k: &Kit, key: &'static str, label: &'static str, shown_width: f32, right: bool, set: fn(&mut State, Option<f32>)) -> El {
     rune::el::el()
         .key(key)
         .w(5.0)
@@ -906,9 +906,9 @@ pub(crate) fn grip(k: &Kit, key: &'static str, label: &'static str, shown_width:
         .label(label)
         .help(format!("{label}: drag, or double-click for the default width"))
         .on_drag(move |s: &mut State, d: &mut Drag, _: &mut Tx| match d.phase {
-            Phase::Down if d.clicks == 2 => s.recipe_w = RECIPE_W,
+            Phase::Down if d.clicks == 2 => set(s, None),
             Phase::Down => s.drag_w = shown_width,
-            Phase::Move => s.recipe_w = (s.drag_w - d.dx).clamp(RECIPE_W_RANGE.0, RECIPE_W_RANGE.1).round(),
+            Phase::Move => set(s, Some((s.drag_w + if right { -d.dx } else { d.dx }).round())),
             _ => {}
         })
 }

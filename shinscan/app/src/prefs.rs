@@ -246,6 +246,8 @@ pub struct Saved {
     pub appearance: String,
     pub purpose: String,
     pub recipe_w: Option<f32>,
+    /// Width of the page list, if it was changed.
+    pub pages_w: Option<f32>,
     /// The scanner last used (its identity).
     pub device: Option<String>,
     /// Option id → value (all but the capture options).
@@ -428,6 +430,7 @@ pub fn snapshot(s: &State) -> Saved {
         appearance: scheme_name(s.appearance).into(),
         purpose: crate::purposes::current_name(s),
         recipe_w: Some(s.recipe_w),
+        pages_w: s.pages_w,
         device: s.last_device.clone(),
         settings,
         capture,
@@ -466,6 +469,7 @@ pub fn apply_start(s: &mut State, saved: &Saved) {
     if let Some(w) = saved.recipe_w {
         s.recipe_w = w.clamp(crate::RECIPE_W_RANGE.0, crate::RECIPE_W_RANGE.1);
     }
+    s.pages_w = saved.pages_w.map(|w| w.clamp(crate::PAGES_W_RANGE.0, crate::PAGES_W_RANGE.1));
     if crate::layouts::InspectorStyle::from_env_override().is_none() && !saved.inspector_style.is_empty() {
         s.inspector_style = crate::layouts::InspectorStyle::from_name(&saved.inspector_style);
     }
@@ -627,7 +631,7 @@ mod tests {
         let mut p = SettingsPanel::new(options::schema());
         p.set(options::SKIP_BLANK, Value::Bool(true));
         p.set(options::NAME, Value::Text("receipt####".into()));
-        let mut saved = Saved { appearance: "dark".into(), recipe_w: Some(360.0), ..Saved::default() };
+        let mut saved = Saved { appearance: "dark".into(), recipe_w: Some(360.0), pages_w: Some(250.0), ..Saved::default() };
         for id in [options::SKIP_BLANK, options::NAME] {
             let v = match p.value(id).unwrap() {
                 Value::Bool(b) => Saved1::Bool(*b),
