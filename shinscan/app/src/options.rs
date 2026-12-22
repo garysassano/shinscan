@@ -21,7 +21,7 @@ pub const CUSTOM: usize = PAPER_SIZES.len();
 /// Page sizes a scan can be placed on, portrait, in mm (landscape items get the turned sheet).
 /// First entry: no sheet, keep the cropped dimensions. ISO 216 / JIS, ANSI, photo and card sizes.
 pub const PAPER_SIZES: [(&str, f32, f32); 27] = [
-    ("No frame", 0.0, 0.0),
+    ("Item size", 0.0, 0.0),
     ("A4", 210.0, 297.0),
     ("Letter", 215.9, 279.4),
     ("Legal", 215.9, 355.6),
@@ -208,7 +208,7 @@ pub fn request(p: &SettingsPanel, caps: &Capabilities) -> Option<ScanRequest> {
     })
 }
 
-/// The size list's entry for a sheet in mm (either way round), 0 ("No frame") for none.
+/// The size list's entry for a sheet in mm (either way round), 0 ("Item size") for none.
 pub fn paper_index(paper: Option<(f32, f32)>) -> usize {
     let Some((w, h)) = paper else { return 0 };
     let (a, b) = (w.min(h), w.max(h));

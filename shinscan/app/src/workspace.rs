@@ -44,7 +44,7 @@ pub(crate) const ALL: [Workspace; 5] = [
         short: "Color",
         key: "ws-light",
         scroll: "recipe-scroll",
-        subtitle: "Levels, tone and curve",
+        subtitle: "Brightness and tints",
     },
     Workspace {
         name: "Page layout",

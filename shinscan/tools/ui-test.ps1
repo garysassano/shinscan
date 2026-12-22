@@ -8,7 +8,7 @@
     - the five sections open with their own controls, and only their own;
     - nothing above, beside or below the panel moves when a section opens;
     - the scanner's controls are under the scanner button and nowhere in the panel;
-    - A4, A5 and No frame are highlighted exactly where their words are;
+    - A4, A5 and Item size are highlighted exactly where their words are;
     - the type and size galleries, and every page of Settings, open and close;
     - Earlier scans lists a kept original, lets it be picked, and closes.
   Build first: cargo build --release -j 6 (in shinscan/; dxcompiler.dll beside the exe).
@@ -41,10 +41,10 @@ $results = 'rail', 'tabs', 'accordion' | ForEach-Object -ThrottleLimit 3 -Parall
     @{ Key = 'ws-identify'; Name = 'Document type'; Own = 'all-types' },
     @{ Key = 'ws-crop'; Name = 'Crop and rotate'; Own = 'page.straighten' },
     @{ Key = 'ws-clean'; Name = 'Clean up'; Own = 'clean-advanced-toggle' },
-    @{ Key = 'ws-light'; Name = 'Light and color'; Own = 'hist' },
+    @{ Key = 'ws-light'; Name = 'Light and color'; Own = 'light-advanced-toggle' },
     @{ Key = 'ws-layout'; Name = 'Page layout'; Own = 'size-shortcuts' }
   )
-  $sizes = 'A4', 'A5', 'No frame'
+  $sizes = 'A4', 'A5', 'Item size'
   $settings = 'saving', 'originals', 'new-pages', 'shortcuts', 'about', 'appearance'
 
   # Every step presses something; most take a picture of the elements afterwards.
@@ -75,6 +75,10 @@ $results = 'rail', 'tabs', 'accordion' | ForEach-Object -ThrottleLimit 3 -Parall
       Press 'all-types' 'types'
       Press 'type-group-1' 'paper'
       Escape 'closed'
+    }
+    if ($s.Key -eq 'ws-light') {
+      Press 'light-advanced-toggle' 'light-more'
+      Press 'light-advanced-toggle'
     }
     if ($list) { Press $s.Key }
   }
@@ -140,6 +144,8 @@ $results = 'rail', 'tabs', 'accordion' | ForEach-Object -ThrottleLimit 3 -Parall
     Check ($scanner.Count -eq 0) "$($s.Name) has no scanner controls"
   }
   Check ((Has 'scan' 'device-trigger') -and (Has 'scan' 'refresh-scanners') -and (Has 'scan' 'scan-menu-done')) 'the scanner button opens the scan settings'
+
+  Check (!(Has 'ws-light' 'hist') -and (Has 'light-more' 'hist') -and (Has 'light-more' 'curve-plot')) 'the histogram and curve are under Advanced in Light and color'
 
   for ($n = 0; $n -lt 3; $n++) {
     $row = @($trees["size$n"] | Where-Object { $_.path -like '*/size-shortcuts/*' })

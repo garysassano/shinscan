@@ -14,7 +14,7 @@ use rune_kit::{Button, ButtonVariant, Callout, Kit, PaletteFocus, PaletteSeed, P
 use shinscan_gpu as gw;
 use shinscan_image::View;
 
-use crate::chrome::{self, Style, button, px};
+use crate::chrome::{self, px};
 use crate::page_state::{ActiveModal, CanvasTool, set_tool};
 use crate::{Busy, State, doc, gpu, icons, options, sides, start_scan, workspace};
 
@@ -345,7 +345,7 @@ fn bounds_overlay(s: &State, k: &Kit) -> Option<El> {
     } else {
         let (w, h) = (img.width as f32, img.height as f32);
         let tag = if page.effective_opts().paper.is_some() {
-            format!("Merged PDF image · {:.0} × {:.0} mm", mm(w), mm(h))
+            format!("PDF image · {:.0} × {:.0} mm", mm(w), mm(h))
         } else {
             format!("PDF image · {:.0} × {:.0} mm", mm(w), mm(h))
         };

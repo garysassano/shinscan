@@ -213,6 +213,8 @@ pub struct State {
     pub(crate) capture_open: bool,
     /// Clean up tab: whether the collapsible Advanced filters & switches section is expanded.
     pub(crate) clean_advanced: bool,
+    /// The same in Light and color.
+    pub(crate) light_advanced: bool,
     /// User's saved whole-app default scan recipe (applied to newly scanned or opened pages).
     pub(crate) default_recipe: Option<prefs::DefaultRecipe>,
     /// Technical tooltip detail for the status line (kept out of the main bar for calm readability).
@@ -349,6 +351,7 @@ fn initial_state() -> State {
         accordion: [true, false, false, false, false],
         capture_open: true,
         clean_advanced: false,
+        light_advanced: false,
         default_recipe: None,
         status_detail: String::new(),
         embed_sheet: None,

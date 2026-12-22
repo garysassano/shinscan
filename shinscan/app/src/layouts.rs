@@ -377,9 +377,9 @@ fn summary(p: &doc::Page, i: usize) -> String {
         _ => match o.paper {
             Some(mm) => {
                 let name = options::PAPERS[options::paper_index(Some(mm))];
-                format!("{name}, {}", if o.sheet_mode == SheetMode::Embed { "embedded" } else { "blended" })
+                if o.sheet_mode == SheetMode::Embed { name.into() } else { format!("{name}, one image") }
             }
-            None => "No frame".into(),
+            None => "Item size".into(),
         },
     }
 }

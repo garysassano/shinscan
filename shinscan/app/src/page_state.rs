@@ -211,7 +211,6 @@ pub(crate) enum PageEdit {
     ToggleUpright,
     ToggleCrop,
     ToggleStraighten,
-    ToggleCenter,
     ToggleClean,
     ToggleStains,
     ToggleDespeckle,
@@ -221,7 +220,6 @@ pub(crate) enum PageEdit {
     SetGrain(u8),
     SetSharpen(u8),
     ApplyKind(identify::Kind),
-    RestoreTypeDefaults,
 }
 
 /// Synchronous edits to a page's live GPU tone parameters.
@@ -477,14 +475,6 @@ pub(crate) fn edit_page(s: &mut State, edit: PageEdit) -> bool {
             page.opts = normalize_opts(next, page.kind, film);
             page.opts != before || hand_crop
         }
-        PageEdit::RestoreTypeDefaults => {
-            page.manual.retain(|&f| f == PageField::Paper);
-            let kind = page.kind;
-            let next = kind.recipe_in(page, None);
-            let diff = page.opts != next;
-            page.opts = next;
-            diff
-        }
         other => {
             let mut o = page.effective_opts();
             let manual = match other {
@@ -520,10 +510,6 @@ pub(crate) fn edit_page(s: &mut State, edit: PageEdit) -> bool {
                     o.straighten = !o.straighten;
                     Some(PageField::Straighten)
                 }
-                PageEdit::ToggleCenter => {
-                    o.center = !o.center;
-                    Some(PageField::Center)
-                }
                 PageEdit::ToggleClean => {
                     o.clean = !o.clean;
                     Some(PageField::Clean)
@@ -556,7 +542,7 @@ pub(crate) fn edit_page(s: &mut State, edit: PageEdit) -> bool {
                     o.filters.sharpen = v.min(3);
                     Some(PageField::Sharpen)
                 }
-                PageEdit::ApplyKind(_) | PageEdit::RestoreTypeDefaults | PageEdit::ResetSection(_) | PageEdit::CopySection(_) => unreachable!(),
+                PageEdit::ApplyKind(_) | PageEdit::ResetSection(_) | PageEdit::CopySection(_) => unreachable!(),
             };
             if let Some(field) = manual {
                 page.manual.insert(field);
@@ -841,12 +827,12 @@ mod state_machine_tests {
                 }
                 // Apply random PageEdit to selected page only.
                 4 | 5 | 6 => {
-                    let edit = match rng.range(16) {
+                    let edit = match rng.range(14) {
                         0 => PageEdit::SetPaper(papers[rng.range(papers.len())]),
                         1 => PageEdit::ToggleUpright,
                         2 => PageEdit::ToggleCrop,
                         3 => PageEdit::ToggleStraighten,
-                        4 => PageEdit::ToggleCenter,
+                        4 => PageEdit::ToggleDescreen,
                         5 => PageEdit::ToggleClean,
                         6 => PageEdit::ToggleStains,
                         7 => PageEdit::ToggleDespeckle,
@@ -856,12 +842,10 @@ mod state_machine_tests {
                             shinscan_image::OutputColor::Gray,
                             shinscan_image::OutputColor::BlackAndWhite,
                         ][rng.range(3)]),
-                        10 => PageEdit::ToggleDescreen,
+                        10 => PageEdit::ApplyKind(kinds[rng.range(kinds.len())]),
                         11 => PageEdit::SetGrain(rng.range(4) as u8),
                         12 => PageEdit::SetSharpen(rng.range(4) as u8),
-                        13 => PageEdit::ApplyKind(kinds[rng.range(kinds.len())]),
-                        14 => PageEdit::ResetSection(rng.range(workspace::ALL.len())),
-                        _ => PageEdit::RestoreTypeDefaults,
+                        _ => PageEdit::ResetSection(rng.range(workspace::ALL.len())),
                     };
                     s.compare = rng.range(2) == 0;
                     let changed = edit_page(&mut s, edit);

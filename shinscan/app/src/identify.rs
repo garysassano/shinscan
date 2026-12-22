@@ -765,13 +765,6 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
     if multi::can_join(s) {
         kind = kind.child(quiet(Button::new("Undo split").help("Put the items of this scan back on one page").on_press(multi::join), "join-items"));
     }
-    if p.manual.iter().any(|&f| f != crate::page_state::PageField::Paper) {
-        kind = kind.child(wide(Button::new("Restore type defaults")
-            .help("Undoes your changes in Crop and rotate and Clean up. Keeps the sheet and what you drew.")
-            .on_press(|s: &mut State| {
-                edit_page(s, PageEdit::RestoreTypeDefaults);
-            }), "restore-defaults"));
-    }
     if p.outline_uncertain && !p.pending {
         kind = kind.child(hint(k, "Outline uncertain. Check the automatic crop."));
     }
@@ -1597,10 +1590,10 @@ mod tests {
         assert_eq!(o2.paper, Some((210.0, 297.0)), "Document after receipt should also be A4");
         assert_eq!(o2.sheet_mode, SheetMode::Blend, "Document should default to Blend mode");
 
-        // Manual override protection: explicitly choosing No frame on Page 2 survives a type change.
+        // Manual override protection: explicitly choosing Item size on Page 2 survives a type change.
         edit_page(&mut s, PageEdit::SetPaper(None));
         edit_page(&mut s, PageEdit::ApplyKind(Text));
-        assert_eq!(s.pages[1].effective_opts().paper, None, "manual No frame choice must survive type change");
+        assert_eq!(s.pages[1].effective_opts().paper, None, "manual Item size choice must survive type change");
         assert_eq!(s.pages[1].effective_opts().sheet_mode, SheetMode::Blend);
 
         // Using the page layout everywhere updates every page's sheet size while preserving each

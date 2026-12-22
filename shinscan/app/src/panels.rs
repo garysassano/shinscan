@@ -570,8 +570,8 @@ pub fn size_gallery(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height:
     }
     let scroll = col().key(format!("formats-grid-{size_group}")).w_full()
         .grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(grid);
-    let unframed = Button::new("No frame")
-        .help("Use the cropped image dimensions without adding a paper frame")
+    let unframed = Button::new("Item size")
+        .help("The page is exactly as big as what was scanned, with no paper around it")
         .on_press(|s: &mut State| choose_size(s, 0)).dress(k, Style::Bordered).key("no-frame");
     Dialog::new("size-gallery", "Output size")
         .open(true).width(width).height((height - 48.0).min(sz(710.0)))
@@ -617,7 +617,7 @@ mod gallery_tests {
         let mut indices: Vec<_> = GROUPS.iter().flat_map(|(_, ids)| ids.iter().copied()).collect();
         indices.sort_unstable();
         assert_eq!(indices, (1..options::PAPER_SIZES.len()).collect::<Vec<_>>());
-        assert_eq!(QUICK.map(|i| options::PAPERS[i]), ["A4", "A5", "No frame"]);
+        assert_eq!(QUICK.map(|i| options::PAPERS[i]), ["A4", "A5", "Item size"]);
     }
 }
 
@@ -632,8 +632,8 @@ fn content_estimate(placement: Option<shinscan_image::Placement>) -> Option<Stri
     }
 }
 
-/// The Crop and rotate workspace's page settings: turning upright, cropping,
-/// straightening, and unframed centring. Output sheet size & placement live in Page layout.
+/// The Crop and rotate workspace's page settings: turning upright, cropping and
+/// straightening. Output sheet size & placement live in Page layout.
 fn crop_group(s: &State, k: &Kit, dpi: f32) -> El {
     let Some(page) = doc::shown(s) else { return col() };
     let o = page.effective_opts();
@@ -650,10 +650,6 @@ fn crop_group(s: &State, k: &Kit, dpi: f32) -> El {
         .child(page_switch(k, PageField::Upright, "Turn pages upright", "Reads the text to find which way is up", o.upright, PageEdit::ToggleUpright))
         .child(page_switch(k, PageField::Straighten, "Straighten", &tilt, o.straighten, PageEdit::ToggleStraighten))
         .child(page_switch(k, PageField::Crop, "Crop to page edges", "Cuts away the scanner background", o.crop, PageEdit::ToggleCrop));
-    if size.is_none() {
-        // Placing on a sheet controls alignment in Page layout.
-        body = body.child(page_switch(k, PageField::Center, "Center the content", "Even margins on all sides", o.center, PageEdit::ToggleCenter));
-    }
     body = body.children(hand_crop(s, k));
     if page.req.source == Source::Flatbed && page.region.is_none() && o.crop && page.detected_rect.is_some() && page.crop.is_none() {
         body = body.child(row().w_full().pt(px(12.0)).child(button(k, Button::new("Adjust edges on the full glass").icon(&icons::CROP)
@@ -675,7 +671,7 @@ fn crop_group(s: &State, k: &Kit, dpi: f32) -> El {
         .help("Dimensions and source metadata of the complete input image, including any background."));
     let estimate = if size.is_none() {
         match page.output_pixels().filter(|_| page.placement.is_none()) {
-            Some((w, h)) => format!("Unframed · {:.1} × {:.1} mm", mm(w), mm(h)),
+            Some((w, h)) => format!("Page size · {:.1} × {:.1} mm", mm(w), mm(h)),
             None => "Measuring content…".into(),
         }
     } else {
@@ -712,20 +708,20 @@ pub(crate) fn layout_tab(s: &State, k: &Kit) -> El {
             Some(Placement::TooLarge { .. }) => "Too large to fit on sheet. Kept the image size.".to_string(),
             Some(Placement::Empty) => "No separate item detected. Kept the scan size.".to_string(),
             _ if o.sheet_mode == SheetMode::Embed => match output {
-                Some((pw, ph)) => format!("Embedded image · {:.1} × {:.1} mm ({pw} × {ph} px)", mm(pw), mm(ph)),
+                Some((pw, ph)) => format!("Image on the sheet · {:.1} × {:.1} mm ({pw} × {ph} px)", mm(pw), mm(ph)),
                 None => format!("Sheet · {} × {} px at {dpi:.0} dpi", px(sw), px(sh)),
             },
             _ => match output {
                 Some((pw, ph)) if page.crop.is_some() => format!("Hand crop · {pw} × {ph} px"),
-                Some((pw, ph)) => format!("Merged sheet · {pw} × {ph} px at {dpi:.0} dpi"),
+                Some((pw, ph)) => format!("Whole sheet · {pw} × {ph} px at {dpi:.0} dpi"),
                 None => format!("{} × {} px at {dpi:.0} dpi", px(sw), px(sh)),
             },
         };
         format!("{name}  ·  {sw} × {sh} mm\n{detail}")
     } else {
         match output {
-            Some((pw, ph)) => format!("Keep the image at its own size ({:.1} × {:.1} mm · {pw} × {ph} px).\nNo sheet or extra margins.", mm(pw), mm(ph)),
-            None => "Keep the image at its own size.\nNo paper or extra margins.".into(),
+            Some((pw, ph)) => format!("The page is as big as the item: {:.1} × {:.1} mm · {pw} × {ph} px.", mm(pw), mm(ph)),
+            None => "The page is as big as the item.".into(),
         }
     };
     let mut sheet_body = col().w_full().gap(12.0)
@@ -738,20 +734,20 @@ pub(crate) fn layout_tab(s: &State, k: &Kit) -> El {
         };
         let mode_ctl = settings::segments(
             k,
-            "Sheet mode",
-            &["Embed on sheet", "Blend onto white"],
+            "The image covers",
+            &["Just the item", "The whole sheet"],
             Some(mode_idx),
             &[
-                Some("Keep the cropped item at its original pixel bounds inside the PDF sheet (editable in Photoshop/Illustrator)"),
-                Some("Merge the image into a white sheet raster so every format fills the full page"),
+                Some("The item stays its own image, placed on the sheet"),
+                Some("Item and white sheet become one image"),
             ],
             |s: &mut State, x| {
                 edit_page(s, PageEdit::SetSheetMode(if x == 1 { SheetMode::Blend } else { SheetMode::Embed }));
             },
         ).key("sheet-mode");
         let mode_hint = match o.sheet_mode {
-            SheetMode::Embed => "PDF shows the full sheet while storing only the cropped image at its exact size. PNG, TIFF and JPEG keep the image size.",
-            SheetMode::Blend => "Merges the image seamlessly onto a white sheet canvas so PDF, PNG, TIFF and JPEG all fill the full page.",
+            SheetMode::Embed => "A PDF shows the full sheet with the item on it. PNG, TIFF and JPEG hold only the item.",
+            SheetMode::Blend => "The white sheet is part of the image, so PNG, TIFF and JPEG are full pages too.",
         };
         let orient_idx = match o.sheet_orientation {
             SheetOrientation::Auto => 0,
@@ -795,7 +791,7 @@ pub(crate) fn layout_tab(s: &State, k: &Kit) -> El {
         ).key("sheet-align");
         sheet_body = sheet_body
             .child(crate::ui::reveal_form(col().w_full().gap(6.0)
-                .child(caption(k, "On the sheet"))
+                .child(caption(k, "The image covers"))
                 .child(mode_ctl)
                 .child(hint(k, mode_hint))))
             .child(crate::ui::reveal_form(col().w_full().gap(6.0)
@@ -883,11 +879,36 @@ fn clean_group(s: &State, k: &Kit) -> El {
     col().w_full().gap(px(18.0)).child(color_block).child(body)
 }
 
+/// What most pages need: one press, and one slider.
+fn light_group(s: &State, k: &Kit) -> El {
+    let t = s.shown_tone();
+    let levels = &t.levels;
+    let ev = |v: f32| format!("{}{v:.1} EV", if v > 0.0 { "+" } else { "" });
+    col()
+        .w_full()
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    button(k, Button::new("Auto")
+                        .help("Finds the paper and the darkest text on this page")
+                        .on_press(|s: &mut State| crate::auto_levels(s)), Style::Bordered, 36.0, 14.0)
+                        .grow(1.0),
+                )
+                .child(button(k, Button::new("Clear").disabled(levels.is_identity()).help("Takes Auto and the colors you picked back").on_press(|s: &mut State| { edit_tone(s, ToneEdit::ResetLevels); }), Style::Quiet, 36.0, 12.0)),
+        )
+        .child(hint(k, "Auto makes the paper white and the text black, and takes any tint away."))
+        .child(col().w_full().pt(px(8.0)).child(slider(k, "exposure", "Brightness", "Brighten or darken everything (in camera stops)", t.exposure, -2.0..=2.0, ev(t.exposure), |s, v| { edit_tone(s, ToneEdit::Exposure(v)); })))
+}
+
 fn colour_group(s: &State, k: &Kit) -> El {
     let tone = s.shown_tone();
     let levels = &tone.levels;
     let levels_note = if levels.is_identity() {
-        "No samples taken. Auto, or pick paper (white) and text (black).".to_owned()
+        "Click one, then the spot on the page that should be that color.".to_owned()
     } else {
         let f = |v: [f32; 3]| format!("{:.0} {:.0} {:.0}", v[0] * 255.0, v[1] * 255.0, v[2] * 255.0);
         format!("White {} · Black {}", f(levels.white), f(levels.black))
@@ -902,19 +923,6 @@ fn colour_group(s: &State, k: &Kit) -> El {
     let mut colour = col()
         .w_full()
         .gap(8.0)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    button(k, Button::new("Auto")
-                        .help("Paper becomes white and the darkest text black, removing any tint (like the white and black samplers)")
-                        .on_press(|s: &mut State| crate::auto_levels(s)), Style::Bordered, 36.0, 14.0)
-                        .grow(1.0),
-                )
-                .child(button(k, Button::new("Clear").disabled(levels.is_identity()).help("Forget the samples").on_press(|s: &mut State| { edit_tone(s, ToneEdit::ResetLevels); }), Style::Quiet, 36.0, 12.0)),
-        )
         .child(
             row()
                 .w_full()
@@ -937,20 +945,18 @@ fn colour_group(s: &State, k: &Kit) -> El {
                 .build(k),
         );
     }
-    group(k, "Color", colour)
+    group(k, "Pick from the page", colour)
 }
 
 fn tone_group(s: &State, k: &Kit) -> El {
     let t = s.shown_tone();
-    let ev = |v: f32| format!("{}{v:.1} EV", if v > 0.0 { "+" } else { "" });
     let tone = col()
         .w_full()
         .gap(10.0)
-        .child(slider(k, "exposure", "Brightness", "Brighten or darken everything (in camera stops)", t.exposure, -2.0..=2.0, ev(t.exposure), |s, v| { edit_tone(s, ToneEdit::Exposure(v)); }))
         .child(slider(k, "black", "Black point", "Everything this dark or darker becomes black", t.black, 0.0..=0.5, format!("{:.0}", t.black * 255.0), |s, v| { edit_tone(s, ToneEdit::Black(v)); }))
         .child(slider(k, "white", "White point", "Everything this light or lighter becomes white", t.white, 0.5..=1.0, format!("{:.0}", t.white * 255.0), |s, v| { edit_tone(s, ToneEdit::White(v)); }))
         .child(slider(k, "gamma", "Midtones", "Lighten (higher) or darken (lower) the middle tones", t.gamma, 0.3..=3.0, format!("{:.2}", t.gamma), |s, v| { edit_tone(s, ToneEdit::Gamma(v)); }));
-    group(k, "Tone", tone)
+    group(k, "Black, white and midtones", tone)
 }
 
 /// A section's controls. `width` is the room for them.
@@ -1066,16 +1072,12 @@ pub(crate) fn adjust_tab(s: &State, k: &Kit, width: f32) -> El {
     });
     // With nothing to switch off it would do nothing when pressed.
     let switch = if changed { switch } else { switch.disabled(true).opacity(0.5) }.key("tone-switch");
-    let mut c = col().w_full().gap(px(18.0)).child(switch).child(hist);
+    let mut c = col().w_full().gap(px(18.0)).child(switch);
     if off {
         return c;
     }
     let film = page.map_or(current_source(s) == Some(Source::Film), |p| p.film());
-    c = c.child(colour_group(s, k)).child(tone_group(s, k));
-    if has {
-        // Square, filling the panel's width inside its padding.
-        c = c.child(group(k, "Curve", crate::curves::group(s, k, width)));
-    }
+    c = c.child(light_group(s, k));
     if film || t.invert {
         let f = col()
             .w_full()
@@ -1085,5 +1087,24 @@ pub(crate) fn adjust_tab(s: &State, k: &Kit, width: f32) -> El {
             .child(slider(k, "dmax", "Density range", "How many stops the negative spans", t.dmax, 1.0..=8.0, format!("{:.1}", t.dmax), |s, v| { edit_tone(s, ToneEdit::Dmax(v)); }));
         c = c.child(group(k, "Film", f));
     }
-    c
+    // By hand: everything the two above do, point by point.
+    let plain = page.map_or_else(|| crate::tone_for(current_source(s)), |p| p.plain_tone());
+    let by_hand = t.levels != plain.levels || (t.black, t.white, t.gamma) != (plain.black, plain.white, plain.gamma)
+        || t.curve != plain.curve || t.channel_curves != plain.channel_curves;
+    let mut more = col().w_full().gap(px(10.0)).child(disclosure(k, "light-advanced-toggle", "Advanced", if by_hand { "Changed" } else { "Default" }.to_owned(), s.light_advanced, |s| {
+        s.light_advanced = !s.light_advanced;
+        // Its pickers go out of sight.
+        if matches!(s.tool, CanvasTool::Sample(Sampler::White | Sampler::Grey | Sampler::Black)) {
+            crate::page_state::set_tool(s, CanvasTool::Move);
+        }
+    }));
+    if s.light_advanced {
+        let mut body = col().w_full().gap(px(18.0)).child(hist).child(tone_group(s, k)).child(colour_group(s, k));
+        if has {
+            // Square, filling the panel's width inside its padding.
+            body = body.child(group(k, "Curve", crate::curves::group(s, k, width)));
+        }
+        more = more.child(crate::ui::reveal_form(body));
+    }
+    c.child(more)
 }

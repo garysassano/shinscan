@@ -70,7 +70,7 @@ pub struct DefaultRecipe {
     pub white: f32,
     pub gamma: f32,
     // Page layout
-    /// Output sheet size in mm (`None`: No frame).
+    /// Output sheet size in mm (`None`: Item size).
     pub paper: Option<[f32; 2]>,
     /// "embed" or "blend".
     pub sheet_mode: String,
@@ -137,7 +137,8 @@ impl DefaultRecipe {
             upright: self.upright,
             crop: self.crop,
             straighten: self.straighten,
-            center: self.center,
+            // It has no switch any more; saved pages that use it keep it.
+            center: false,
             clean: self.clean,
             despeckle: self.despeckle,
             stains: self.stains,
@@ -266,6 +267,7 @@ pub struct Saved {
     pub capture_open: Option<bool>,
     /// Clean up Advanced disclosure expanded state.
     pub clean_advanced: bool,
+    pub light_advanced: bool,
     /// Saved whole-app default scan recipe applied to newly scanned or opened pages.
     pub default_recipe: Option<DefaultRecipe>,
     /// Export format preference ("pdf", "tiff", "png", "jpeg"); empty defaults to "pdf".
@@ -413,6 +415,7 @@ pub fn snapshot(s: &State) -> Saved {
         show_bounds: Some(s.show_bounds),
         capture_open: Some(s.capture_open),
         clean_advanced: s.clean_advanced,
+        light_advanced: s.light_advanced,
         default_recipe: s.default_recipe.clone(),
         export_format: s.export_opts.format.key().into(),
         export_dpi: s.export_opts.dpi.key(),
@@ -451,6 +454,7 @@ pub fn apply_start(s: &mut State, saved: &Saved) {
         s.capture_open = b;
     }
     s.clean_advanced = saved.clean_advanced;
+    s.light_advanced = saved.light_advanced;
     s.default_recipe = saved.default_recipe.clone();
     let export_format = shinscan_image::ExportFormat::from_key(&saved.export_format).unwrap_or(shinscan_image::ExportFormat::Pdf);
     use shinscan_image::ExportOptions;
@@ -710,6 +714,7 @@ mod tests {
             show_bounds: Some(false),
             capture_open: Some(false),
             clean_advanced: true,
+            light_advanced: true,
             default_recipe: Some(def.clone()),
             ..Default::default()
         };
