@@ -24,8 +24,10 @@ pub(crate) enum Kind {
     Receipt,
     Id,
     Business,
+    Passport,
+    // Postcard was a type of its own that took one size only.
+    #[serde(alias = "Postcard")]
     Photo,
-    Postcard,
     Magazine,
 }
 
@@ -38,14 +40,25 @@ const TYPES: &[Kind] = &[
     Receipt,
     Id,
     Business,
+    Passport,
     Photo,
-    Postcard,
     Magazine,
     Text,
     Faded,
     Notes,
 ];
-const GROUPS: &[&str] = &["All", "Paper", "Cards", "Photos"];
+const GROUPS: &[&str] = &["All", "Paper", "IDs and cards", "Photos"];
+/// Sizes invoice and receipt books are sold in, in mm. Any other can be typed in.
+const INVOICES: [(&str, f32, f32); 8] = [
+    ("10 × 17 cm", 100., 170.),
+    ("14 × 21 cm", 140., 210.),
+    ("A5", 148., 210.),
+    ("14.8 × 21.5 cm", 148., 215.),
+    ("Half letter", 139.7, 215.9),
+    ("15 × 23 cm", 150., 230.),
+    ("A4", 210., 297.),
+    ("Letter", 215.9, 279.4),
+];
 
 impl Kind {
     // Stable key, gallery heading, example and processing summary.
@@ -59,16 +72,16 @@ impl Kind {
             Notes => ("notes", "Handwriting", "Pencil and colored notes", "Gentle cleanup"),
             Receipt => ("receipt", "Receipt", "Cash register, card terminal", "57–58 or 80 mm roll"),
             Id => ("id", "ID or bank card", "Licenses and credit cards", "85.6 × 53.98 mm"),
-            Business => ("business", "Business card", "Printed contact cards", "85 × 55 mm"),
-            Photo => ("photo", "Photo print", "Camera and family prints", "Color · reduce grain"),
-            Postcard => ("postcard", "Postcard", "10 × 15 cm prints", "100 × 150 mm"),
+            Business => ("business", "Business card", "Printed contact cards", "85 × 55 or 89 × 51 mm"),
+            Passport => ("passport", "Passport", "Photo page or open booklet", "Color · 125 × 88 mm"),
+            Photo => ("photo", "Photo print", "Any size, also postcards", "Color · reduce grain"),
             Magazine => ("magazine", "Magazine", "Halftone prints and ads", "Remove printing dots"),
         }
     }
     fn group(self) -> usize {
         match self {
-            Id | Business => 2,
-            Photo | Postcard | Magazine => 3,
+            Id | Business | Passport => 2,
+            Photo | Magazine => 3,
             _ => 1,
         }
     }
@@ -79,8 +92,8 @@ impl Kind {
         match self {
             Receipt => ItemProfile::Receipt,
             Id => ItemProfile::Card,
-            Business => ItemProfile::Fixed(850, 550),
-            Postcard => ItemProfile::Fixed(1000, 1500),
+            Business => ItemProfile::BusinessCard,
+            Passport => ItemProfile::Passport,
             Invoice(x, y) => ItemProfile::Fixed(x, y),
             Photo => ItemProfile::Photo,
             _ => ItemProfile::Automatic,
@@ -91,7 +104,7 @@ impl Kind {
         // been overridden in a different workspace.
         match self {
             Invoice(w, h) => format!("{} × {} mm", w as f32 / 10., h as f32 / 10.),
-            Receipt | Id | Business | Postcard => self.info().3.into(),
+            Receipt | Id | Business => self.info().3.into(),
             _ => self.info().2.into(),
         }
     }
@@ -102,7 +115,7 @@ impl Kind {
     pub(crate) fn default_sheet_mode(self) -> shinscan_image::SheetMode {
         match self {
             Document | Invoice(..) | Text | Faded | Notes | Magazine => shinscan_image::SheetMode::Blend,
-            Raw | Receipt | Id | Business | Photo | Postcard => shinscan_image::SheetMode::Embed,
+            Raw | Receipt | Id | Business | Passport | Photo => shinscan_image::SheetMode::Embed,
         }
     }
 
@@ -120,7 +133,7 @@ impl Kind {
             binder_paper
         } else if matches!(self, Document | Invoice(..) | Text | Faded | Notes | Magazine) {
             Some(infer_standard_paper(p).unwrap_or((210.0, 297.0)))
-        } else if matches!(self, Receipt | Id | Business) {
+        } else if matches!(self, Receipt | Id | Business | Passport) {
             Some((210.0, 297.0))
         } else {
             None
@@ -154,7 +167,7 @@ impl Kind {
         } else {
             shinscan_image::OutputColor::Color
         };
-        o.upright = (o.clean && self != Notes) || self == Id;
+        o.upright = (o.clean && self != Notes) || matches!(self, Id | Passport);
         o.strength = match self {
             Faded => Strength::Strong,
             Notes => Strength::Gentle,
@@ -338,6 +351,12 @@ pub(crate) fn classify(
     let ink_frac = dark_ink as f32 / total as f32;
     let has_color = has_meaningful_color(img, detected_rect);
 
+    // A roll is 57–58 mm wide at least, so a white card of either size is not a short receipt.
+    let business = (54.0..=56.0).contains(&short_mm) && (83.5..=87.0).contains(&long_mm)
+        || (49.8..=52.0).contains(&short_mm) && (87.4..=90.4).contains(&long_mm);
+    if business && paper_frac >= 0.40 && color_frac < 0.25 {
+        return Some(Business);
+    }
     let roll = (51.0..=63.0).contains(&short_mm) && long_mm >= 65.0 || (74.0..=86.0).contains(&short_mm) && long_mm >= 85.0;
     if roll && paper_frac >= 0.40 && color_frac < 0.25 {
         return Some(Receipt);
@@ -346,7 +365,7 @@ pub(crate) fn classify(
         return Some(Id);
     }
     if (94.0..=108.0).contains(&short_mm) && (142.0..=158.0).contains(&long_mm) && color_frac >= 0.18 {
-        return Some(Postcard);
+        return Some(Photo);
     }
     if detected_rect.is_some() && paper_frac < 0.30 && color_frac >= 0.25 {
         return Some(Photo);
@@ -472,18 +491,15 @@ fn invoice_dialog(fields: &[TextEdit; 2], k: &Kit, layer: &mut Vec<El>, width: f
         fields_row = fields_row.child(col().w(0.).grow(1.).gap(5.).child(label(k, title)).child(field));
     }
     let mut body = col().w_full().gap(10.).padding(18.);
-    for pair in [
-        [("14 × 21 cm", 140., 210.), ("A5", 148., 210.)],
-        [("A4", 210., 297.), ("Letter", 215.9, 279.4)],
-    ] {
+    for pair in INVOICES.chunks(2) {
         let mut line = row().w_full().gap(8.);
-        for (title, w, h) in pair {
-            let chosen = valid == Some(Invoice((w * 10.) as u16, (h * 10.) as u16));
+        for &(title, w, h) in pair {
+            let chosen = valid == Some(Invoice((w * 10.).round() as u16, (h * 10.).round() as u16));
             line = line.child(
                 Button::new(title)
                     .on_press(move |s: &mut State| set_dims(s, w, h))
                     .dress(k, if chosen { Style::Primary } else { Style::Bordered })
-                    .key(format!("invoice-{}", w as u32))
+                    .key(format!("invoice-{}x{}", w as u32, h as u32))
                     .w(0.)
                     .grow(1.),
             );
@@ -521,7 +537,7 @@ fn invoice_dialog(fields: &[TextEdit; 2], k: &Kit, layer: &mut Vec<El>, width: f
         );
     Dialog::new("invoice-dimensions", "Invoice size")
         .width((width - 48.).min(sz(435.)))
-        .height((height - 48.).min(sz(342.)))
+        .height((height - 48.).min(sz(434.)))
         .open(true)
         .child(col().w_full().grow(1.).min_h(0.).scroll(ScrollSpec::default()).child(body))
         .footer(footer)
@@ -772,7 +788,20 @@ fn symbol(k: &Kit, kind: Kind, active: bool) -> El {
                         .line_to(point(y - 4., 28.)),
                 )
             }
-            Id | Business | Photo | Postcard => {
+            Passport => (
+                path(&[(1., 5.), (41., 5.), (41., 35.), (1., 35.)]).close(),
+                path(&[(6., 10.), (15., 10.), (15., 22.), (6., 22.)])
+                    .close()
+                    .move_to(point(21., 12.))
+                    .line_to(point(35., 12.))
+                    .move_to(point(21., 18.))
+                    .line_to(point(30., 18.))
+                    .move_to(point(6., 27.))
+                    .line_to(point(36., 27.))
+                    .move_to(point(6., 31.))
+                    .line_to(point(36., 31.)),
+            ),
+            Id | Business | Photo => {
                 let draw = match kind {
                     Id => path(&[(6., 16.), (15., 16.), (15., 25.), (6., 25.)])
                         .close()
@@ -785,12 +814,6 @@ fn symbol(k: &Kit, kind: Kind, active: bool) -> El {
                         .line_to(point(34., 21.))
                         .move_to(point(7., 25.))
                         .line_to(point(27., 25.)),
-                    Postcard => path(&[(23., 11.), (23., 29.)])
-                        .move_to(point(28., 12.))
-                        .line_to(point(35., 12.))
-                        .line_to(point(35., 18.))
-                        .line_to(point(28., 18.))
-                        .close(),
                     _ => path(&[(5., 28.), (14., 19.), (19., 24.), (28., 14.), (37., 26.)]),
                 };
                 (path(&[(2., 8.), (40., 8.), (40., 32.), (2., 32.)]).close(), draw)
@@ -1299,6 +1322,43 @@ mod tests {
         let img = shinscan_image::Image16 { width: w as u32, height: h as u32, data, srgb: true };
         assert!(!has_meaningful_color(&img, None), "warm cream paper with black ink must NOT trigger false color");
         assert_eq!(classify(&img, dpi, None, shinscan_image::ink(&img)), Some(Text));
+    }
+
+    /// White paper with a few lines of print, exactly as large as the picture, at 300 dpi.
+    fn printed(w_mm: f32, h_mm: f32, paper: [u16; 3]) -> Option<Kind> {
+        let px = |mm: f32| (mm * 300.0 / 25.4).round() as u32;
+        let (w, h) = (px(w_mm), px(h_mm));
+        let data = (0..w * h).flat_map(|i| {
+            let (x, y) = (i % w, i / w);
+            let ink = (60..w - 200).contains(&x) && (80..h - 120).contains(&y) && y % 60 < 8;
+            let [r, g, b] = if ink { [6000; 3] } else { paper };
+            [r, g, b, 65535]
+        }).collect();
+        let img = Image16 { width: w, height: h, data, srgb: true };
+        classify(&img, 300.0, None, shinscan_image::ink(&img))
+    }
+
+    #[test]
+    fn a_white_business_card_is_not_a_receipt_and_a_short_receipt_is_no_card() {
+        let white = [63000; 3];
+        for (w, h) in [(85.0, 55.0), (55.0, 85.0), (88.9, 50.8)] {
+            assert_eq!(printed(w, h, white), Some(Business), "{w} × {h}");
+        }
+        for (w, h) in [(57.5, 85.0), (57.0, 70.0), (58.0, 140.0), (79.5, 90.0)] {
+            assert_eq!(printed(w, h, white), Some(Receipt), "{w} × {h}");
+        }
+        assert_eq!(printed(85.6, 54.0, [20000, 34000, 60000]), Some(Id), "a colored card stays an ID or bank card");
+    }
+
+    #[test]
+    fn a_passport_keeps_its_tint_and_a_postcard_is_a_photo() {
+        let s = two_items();
+        let o = Passport.recipe(&s.pages[0]).unwrap();
+        assert!(!o.clean && !o.despeckle && o.color == shinscan_image::OutputColor::Color && o.crop);
+        for (w, h) in [(105.0, 148.0), (100.0, 150.0)] {
+            assert_eq!(printed(w, h, [20000, 34000, 60000]), Some(Photo), "{w} × {h}");
+        }
+        assert_eq!(serde_json::from_str::<Kind>("\"Postcard\"").unwrap(), Photo);
     }
 
     #[test]
