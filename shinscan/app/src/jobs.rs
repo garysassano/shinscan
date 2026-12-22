@@ -1631,7 +1631,7 @@ pub(crate) fn write_export_protected(
         Some(ext) if ext.to_str().and_then(|e| ExportFormat::from_key(&e.to_ascii_lowercase())) == Some(opts.format) => path.to_owned(),
         _ => return Err(format!("Choose a .{} filename for this export.", opts.format.ext())),
     };
-    let planned_files: Vec<PathBuf> = if opts.format == ExportFormat::Pdf || pages.len() == 1 {
+    let planned_files: Vec<PathBuf> = if opts.files(pages.len()) == 1 {
         vec![path.clone()]
     } else {
         let stem = path.file_stem().unwrap_or_default().to_string_lossy();
@@ -1654,119 +1654,121 @@ pub(crate) fn write_export_protected(
     std::thread::scope(|scope| {
         let mut ahead = Ahead { scope, pages: pages.iter(), memory: policy.memory.as_ref(), coming: None };
         if opts.format == ExportFormat::Pdf {
-            let mut writer = shinscan_image::PdfStreamWriter::new(&staged[0].0)?;
-            writer.set_jpeg_quality(opts.pdf_jpeg.then_some(shinscan_image::PDF_JPEG_QUALITY));
-            for p in pages {
-                writer.check_cancel(cancel)?;
-                let (resolved, _memory) = ahead.next()?;
-                let base = resolved.as_ref();
-                if let Some(parts) = separate_parts(base, p) {
-                    write_pdf_parts(&mut writer, base, p, &parts, opts, cancel)?;
-                    continue;
-                }
-                let crop_px = p.crop.map_or([0, 0, base.width, base.height], |c| shinscan_image::crop_pixels(c, base.width, base.height));
-                let (cw, ch) = (crop_px[2] - crop_px[0], crop_px[3] - crop_px[1]);
-                let ((dst_w, dst_h), phys_mm, out_dpi) =
-                    opts.dpi.target_geometry(cw, ch, p.dpi_x, p.dpi_y, p.blended_sheet_mm);
-                match opts.encoding {
-                    ExportEncoding::MatchPage | ExportEncoding::Rgb8 | ExportEncoding::Gray8 => {
-                        let force_gray = opts.encoding == ExportEncoding::Gray8;
-                        let analysis = shinscan_image::analyze_developed_crop_8bit(
-                            base,
-                            crop_px,
-                            &p.tone,
-                            &p.redactions,
-                            force_gray,
-                        );
-                        let gray = match opts.encoding {
-                            ExportEncoding::Gray8 => true,
-                            ExportEncoding::Rgb8 => false,
-                            ExportEncoding::MatchPage => analysis.is_gray8,
-                            _ => unreachable!(),
-                        };
-                        if analysis.non_white_bounds.is_none() {
-                            // Exact all-white page: omit image XObject while preserving exact MediaBox.
-                            writer.write_page_blank(phys_mm, p.sheet)?;
-                        } else if let Some([tx0, ty0, tx1, ty1]) = analysis.non_white_bounds.filter(|&[x0, y0, x1, y1]| {
-                            // Sparse Blend / white-margin omission at 1:1 (exact pixel identity,
-                            // preserves MediaBox and physical offsets via PDF `cm` matrix).
-                            dst_w == cw
-                                && dst_h == ch
-                                && (x1 - x0) as u64 * (y1 - y0) as u64 * 10 < cw as u64 * ch as u64 * 9
-                        }) {
-                            let sub_px = [crop_px[0] + tx0, crop_px[1] + ty0, crop_px[0] + tx1, crop_px[1] + ty1];
-                            let sub_w = tx1 - tx0;
-                            let sub_h = ty1 - ty0;
-                            let item_mm = (
-                                phys_mm.0 * (sub_w as f32 / cw as f32),
-                                phys_mm.1 * (sub_h as f32 / ch as f32),
+            for (pages, stage) in pages.chunks(pages.len().div_ceil(staged.len())).zip(&staged) {
+                let mut writer = shinscan_image::PdfStreamWriter::new(&stage.0)?;
+                writer.set_jpeg_quality(opts.pdf_jpeg.then_some(shinscan_image::PDF_JPEG_QUALITY));
+                for p in pages {
+                    writer.check_cancel(cancel)?;
+                    let (resolved, _memory) = ahead.next()?;
+                    let base = resolved.as_ref();
+                    if let Some(parts) = separate_parts(base, p) {
+                        write_pdf_parts(&mut writer, base, p, &parts, opts, cancel)?;
+                        continue;
+                    }
+                    let crop_px = p.crop.map_or([0, 0, base.width, base.height], |c| shinscan_image::crop_pixels(c, base.width, base.height));
+                    let (cw, ch) = (crop_px[2] - crop_px[0], crop_px[3] - crop_px[1]);
+                    let ((dst_w, dst_h), phys_mm, out_dpi) =
+                        opts.dpi.target_geometry(cw, ch, p.dpi_x, p.dpi_y, p.blended_sheet_mm);
+                    match opts.encoding {
+                        ExportEncoding::MatchPage | ExportEncoding::Rgb8 | ExportEncoding::Gray8 => {
+                            let force_gray = opts.encoding == ExportEncoding::Gray8;
+                            let analysis = shinscan_image::analyze_developed_crop_8bit(
+                                base,
+                                crop_px,
+                                &p.tone,
+                                &p.redactions,
+                                force_gray,
                             );
-                            let dx_mm = phys_mm.0 * (tx0 as f32 / cw as f32);
-                            let dy_mm = phys_mm.1 * (ty0 as f32 / ch as f32);
-                            let sheet = match p.sheet {
-                                Some(sh) => shinscan_image::PdfSheet {
-                                    size_mm: sh.size_mm,
-                                    offset_mm: (sh.offset_mm.0 + dx_mm, sh.offset_mm.1 + dy_mm),
-                                },
-                                None => shinscan_image::PdfSheet { size_mm: phys_mm, offset_mm: (dx_mm, dy_mm) },
+                            let gray = match opts.encoding {
+                                ExportEncoding::Gray8 => true,
+                                ExportEncoding::Rgb8 => false,
+                                ExportEncoding::MatchPage => analysis.is_gray8,
+                                _ => unreachable!(),
                             };
-                            writer.write_page_rgb16_streamed(
-                                sub_w,
-                                sub_h,
-                                item_mm,
-                                Some(sheet),
-                                gray,
-                                |sink| {
-                                    shinscan_image::stream_export_rgb16_bands_exact_px(
-                                        base,
-                                        sub_px,
-                                        &p.tone,
-                                        &p.redactions,
-                                        force_gray,
-                                        cancel,
-                                        sink,
-                                    )
-                                },
-                            )?;
-                        } else {
-                            writer.write_page_rgb16_streamed(
-                                dst_w,
-                                dst_h,
-                                phys_mm,
-                                p.sheet,
-                                gray,
-                                |sink| {
-                                    shinscan_image::stream_export_rgb16_bands(
-                                        base,
-                                        p.crop,
-                                        &p.tone,
-                                        dst_w,
-                                        dst_h,
-                                        shinscan_image::ResampleMethod::Lanczos3AntiRing,
-                                        &p.redactions,
-                                        force_gray,
-                                        cancel,
-                                        sink,
-                                    )
-                                },
-                            )?;
+                            if analysis.non_white_bounds.is_none() {
+                                // Exact all-white page: omit image XObject while preserving exact MediaBox.
+                                writer.write_page_blank(phys_mm, p.sheet)?;
+                            } else if let Some([tx0, ty0, tx1, ty1]) = analysis.non_white_bounds.filter(|&[x0, y0, x1, y1]| {
+                                // Sparse Blend / white-margin omission at 1:1 (exact pixel identity,
+                                // preserves MediaBox and physical offsets via PDF `cm` matrix).
+                                dst_w == cw
+                                    && dst_h == ch
+                                    && (x1 - x0) as u64 * (y1 - y0) as u64 * 10 < cw as u64 * ch as u64 * 9
+                            }) {
+                                let sub_px = [crop_px[0] + tx0, crop_px[1] + ty0, crop_px[0] + tx1, crop_px[1] + ty1];
+                                let sub_w = tx1 - tx0;
+                                let sub_h = ty1 - ty0;
+                                let item_mm = (
+                                    phys_mm.0 * (sub_w as f32 / cw as f32),
+                                    phys_mm.1 * (sub_h as f32 / ch as f32),
+                                );
+                                let dx_mm = phys_mm.0 * (tx0 as f32 / cw as f32);
+                                let dy_mm = phys_mm.1 * (ty0 as f32 / ch as f32);
+                                let sheet = match p.sheet {
+                                    Some(sh) => shinscan_image::PdfSheet {
+                                        size_mm: sh.size_mm,
+                                        offset_mm: (sh.offset_mm.0 + dx_mm, sh.offset_mm.1 + dy_mm),
+                                    },
+                                    None => shinscan_image::PdfSheet { size_mm: phys_mm, offset_mm: (dx_mm, dy_mm) },
+                                };
+                                writer.write_page_rgb16_streamed(
+                                    sub_w,
+                                    sub_h,
+                                    item_mm,
+                                    Some(sheet),
+                                    gray,
+                                    |sink| {
+                                        shinscan_image::stream_export_rgb16_bands_exact_px(
+                                            base,
+                                            sub_px,
+                                            &p.tone,
+                                            &p.redactions,
+                                            force_gray,
+                                            cancel,
+                                            sink,
+                                        )
+                                    },
+                                )?;
+                            } else {
+                                writer.write_page_rgb16_streamed(
+                                    dst_w,
+                                    dst_h,
+                                    phys_mm,
+                                    p.sheet,
+                                    gray,
+                                    |sink| {
+                                        shinscan_image::stream_export_rgb16_bands(
+                                            base,
+                                            p.crop,
+                                            &p.tone,
+                                            dst_w,
+                                            dst_h,
+                                            shinscan_image::ResampleMethod::Lanczos3AntiRing,
+                                            &p.redactions,
+                                            force_gray,
+                                            cancel,
+                                            sink,
+                                        )
+                                    },
+                                )?;
+                            }
+                        }
+                        ExportEncoding::Bw1 => {
+                            let (dw, dh, rgb16, phys, _) = prepare_export_page_materialized(base, p, opts, cancel)?;
+                            let eff_dpi = out_dpi.0.min(out_dpi.1);
+                            let packed = shinscan_image::threshold_to_bw1_packed(&rgb16, dw, dh, eff_dpi, opts.bw_threshold);
+                            drop(rgb16);
+                            writer.write_page_bw1(dw, dh, &packed, phys, p.sheet)?;
+                        }
+                        ExportEncoding::Rgb16 | ExportEncoding::Gray16 => {
+                            return Err("16-bit PDF image streams are not enabled in this release".into());
                         }
                     }
-                    ExportEncoding::Bw1 => {
-                        let (dw, dh, rgb16, phys, _) = prepare_export_page_materialized(base, p, opts, cancel)?;
-                        let eff_dpi = out_dpi.0.min(out_dpi.1);
-                        let packed = shinscan_image::threshold_to_bw1_packed(&rgb16, dw, dh, eff_dpi, opts.bw_threshold);
-                        drop(rgb16);
-                        writer.write_page_bw1(dw, dh, &packed, phys, p.sheet)?;
-                    }
-                    ExportEncoding::Rgb16 | ExportEncoding::Gray16 => {
-                        return Err("16-bit PDF image streams are not enabled in this release".into());
-                    }
                 }
+                writer.check_cancel(cancel)?;
+                let info_refs: Vec<(&str, &str)> = info.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                writer.finish(&info_refs)?;
             }
-            writer.check_cancel(cancel)?;
-            let info_refs: Vec<(&str, &str)> = info.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-            writer.finish(&info_refs)?;
         } else {
             for (p, stage) in pages.iter().zip(&staged) {
                 let file = &stage.0;
@@ -1986,6 +1988,40 @@ mod tests {
         assert_eq!(run(1, "batch-2.png", vec![]).unwrap(), [second.clone()]);
         assert!(fs::read(&second).unwrap().starts_with(b"\x89PNG"));
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_pdf_holds_all_pages_or_each_page_gets_its_own() {
+        use super::{ExportPage, ExportPolicy, write_export_protected};
+        use std::{fs, sync::atomic::AtomicBool};
+        let dir = std::env::temp_dir().join(format!("shinscan-separate-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // Three pages of different widths, so that each can be told by its size.
+        let pages: Vec<ExportPage> = [30u32, 60, 90].iter().map(|&w| ExportPage {
+            source: super::ExportSource::Ready(Arc::new(Image16 { width: w, height: 20, data: vec![12336; w as usize * 80], srgb: true })),
+            crop: None, tone: Default::default(), dpi_x: 72., dpi_y: 72.,
+            blended_sheet_mm: None, sheet: None, redactions: Vec::new(), parts: Vec::new(), source_path: None,
+        }).collect();
+        let export = |pages: &[ExportPage], name: &str, separate: bool| {
+            let opts = shinscan_image::ExportOptions { separate, ..Default::default() };
+            write_export_protected(pages, &dir.join(name), opts, &[], &AtomicBool::new(false), &ExportPolicy::default())
+        };
+        let widths = |path: &std::path::Path| -> Vec<u32> {
+            let text = String::from_utf8_lossy(&fs::read(path).unwrap()).into_owned();
+            text.split("/MediaBox").skip(1).map(|t| t.trim_start_matches([' ', '[']).split_whitespace().nth(2).unwrap().trim_end_matches(']').parse::<f32>().unwrap().round() as u32).collect()
+        };
+        let one = export(&pages, "all.pdf", false).unwrap();
+        assert_eq!((one.len(), widths(&one[0])), (1, vec![30, 60, 90]));
+        let each = export(&pages, "each.pdf", true).unwrap();
+        assert_eq!(each, ["each-1.pdf", "each-2.pdf", "each-3.pdf"].map(|n| dir.join(n)));
+        assert_eq!(each.iter().map(|p| widths(p)).collect::<Vec<_>>(), [[30], [60], [90]]);
+        // A single page needs no number.
+        assert_eq!(export(&pages[..1], "single.pdf", true).unwrap(), [dir.join("single.pdf")]);
+        // One name that is taken stops them all.
+        fs::write(dir.join("again-2.pdf"), b"mine").unwrap();
+        assert!(export(&pages, "again.pdf", true).is_err());
+        assert!(!dir.join("again-1.pdf").exists() && fs::read(dir.join("again-2.pdf")).unwrap() == b"mine");
         fs::remove_dir_all(dir).unwrap();
     }
 

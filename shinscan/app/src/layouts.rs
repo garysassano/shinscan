@@ -162,10 +162,10 @@ fn scan_button(s: &State, k: &Kit) -> El {
     button(k, b, if scanning || waiting { Style::Danger } else { Style::Primary }, 40.0, 18.0).w(px(98.0)).key("primary-scan")
 }
 
-fn export_button(s: &State, k: &Kit, roomy: bool) -> El {
+/// Exports every page; each card in the list has a button for its page alone.
+fn export_button(s: &State, k: &Kit) -> El {
     let n = s.pages.len();
-    let title = if roomy && n > 1 { format!("Export {n} pages") } else { "Export".into() };
-    let b = Button::new(title)
+    let b = Button::new(if n > 1 { "Export all" } else { "Export" })
         .icon(&icons::EXPORT)
         .shortcut("Ctrl+E")
         .help("Save as PDF, PNG, JPEG or TIFF")
@@ -188,7 +188,7 @@ fn top_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32) -> El {
         .child(crate::scan_ui::scanner_button(s, k, layer, scanner_w))
         .child(scan_button(s, k))
         .child(col().grow(1.0))
-        .child(export_button(s, k, width >= px(760.0)))
+        .child(export_button(s, k))
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -54,8 +54,9 @@ impl Quality {
 
     fn note(self, format: ExportFormat) -> &'static str {
         match self {
-            Self::Original => "Full scan resolution",
-            Self::Small if format == ExportFormat::Pdf => "Good for email, up to 300 dpi",
+            Self::Original if format == ExportFormat::Jpeg => "Full scan resolution",
+            Self::Original => "Lossless, full scan resolution",
+            Self::Small if format == ExportFormat::Pdf => "JPEG at up to 300 dpi, good for email",
             Self::Small => "Shrinks scans above 300 dpi",
             Self::Smallest if format.check_encoding(ExportEncoding::Bw1).is_ok() => "200 dpi, black and white",
             Self::Smallest => "200 dpi, gray",
@@ -78,6 +79,24 @@ impl Quality {
             let want = q.apply(o);
             want.dpi == o.dpi && want.encoding == o.encoding && (!has_pdf_images(o) || want.pdf_jpeg == o.pdf_jpeg)
         })
+    }
+}
+
+/// Which pages go out, and whether together.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Together,
+    Separate,
+    Page,
+}
+
+impl Scope {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Together => "export-scope-all",
+            Self::Separate => "export-scope-separate",
+            Self::Page => "export-scope-page",
+        }
     }
 }
 
@@ -304,7 +323,7 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
 
     // The file, or the files when every page gets its own.
     let dest = doc::export_dest(s);
-    let files = if opts.format == ExportFormat::Pdf { 1 } else { targets.len() };
+    let files = opts.files(targets.len());
     let name = dest.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let name = match (files, name.rsplit_once('.')) {
         (2.., Some((stem, ext))) => format!("{stem}-1.{ext} to {stem}-{files}.{ext}"),
@@ -332,10 +351,27 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
             _ => s.export_page_id,
         }.or(s.pages.first().map(|p| p.id));
         let number = s.pages.iter().position(|p| Some(p.id) == one).map_or(1, |i| i + 1);
-        let ids = ["export-scope-all".to_owned(), "export-scope-page".to_owned()];
-        let names = [format!("All {} pages", s.pages.len()), format!("Page {number} only")];
-        body = body.child(group(k, "Pages", settings::segments_with_ids(k, "Pages", &ids, &names, Some(usize::from(s.export_page_id.is_some())), &[], move |s: &mut State, i| {
-            s.export_page_id = if i == 1 { one } else { None };
+        let n = s.pages.len();
+        // Only a PDF can hold several pages; the other types make a file for each anyway.
+        let scopes = if opts.format == ExportFormat::Pdf {
+            vec![(Scope::Together, "All in one PDF".to_owned()), (Scope::Separate, format!("{n} separate PDFs")), (Scope::Page, format!("Page {number} only"))]
+        } else {
+            vec![(Scope::Together, format!("All {n} pages")), (Scope::Page, format!("Page {number} only"))]
+        };
+        let now = match s.export_page_id {
+            Some(_) => Scope::Page,
+            None if opts.format == ExportFormat::Pdf && opts.separate => Scope::Separate,
+            None => Scope::Together,
+        };
+        let ids: Vec<String> = scopes.iter().map(|(c, _)| c.key().to_owned()).collect();
+        let names: Vec<String> = scopes.iter().map(|(_, name)| name.clone()).collect();
+        let at = scopes.iter().position(|(c, _)| *c == now);
+        body = body.child(group(k, "Pages", settings::segments_with_ids(k, "Pages", &ids, &names, at, &[], move |s: &mut State, i| {
+            let scope = scopes[i].0;
+            s.export_page_id = if scope == Scope::Page { one } else { None };
+            if s.export_opts.format == ExportFormat::Pdf && scope != Scope::Page {
+                s.export_opts.separate = scope == Scope::Separate;
+            }
             refresh_picture(s);
         })));
     }
@@ -374,7 +410,7 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
         body = body.child(summary(false));
     }
 
-    let go = if files > 1 { format!("Export {files} files") } else { format!("Export {}", opts.format.label()) };
+    let go = if files > 1 { format!("Export {files} {}", if opts.format == ExportFormat::Pdf { "PDFs" } else { "files" }) } else { format!("Export {}", opts.format.label()) };
     let footer = row().w_full().h(px(64.0)).px(px(28.0)).gap(px(8.0)).center_y().justify_end()
         .child(button(k, Button::new("Cancel").on_press(cancel), Style::Quiet, 40.0, 16.0).key("export-cancel"))
         .child(button(k, Button::new(go).disabled(targets.is_empty() || opts.validate().is_err()).on_press(proceed), Style::Primary, 40.0, 20.0).key("export-continue"));

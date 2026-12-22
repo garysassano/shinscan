@@ -140,17 +140,20 @@ fn drag_page(s: &mut State, i: usize, c: Cards, d: &mut rune::Drag) {
     }
 }
 
-/// Turn, duplicate and remove, on the selected card.
+/// Turn, duplicate, export and remove, on the selected card.
 fn card_actions(k: &Kit, c: Cards, in_document: bool) -> El {
-    let w = ((c.inner - px(4.0)) / 3.0 / px(1.0)).min(32.0);
-    let act = |icon: &'static rune::Icon, name: &str, keys: &str, key: &'static str, f: fn(&mut State)| {
-        icon_button(k, icon, name, w, 30.0).shortcut(keys.to_owned()).on_press(move |s: &mut State| f(s)).build(k).radius(px(7.0)).key(key)
+    let n = if in_document { 4.0 } else { 2.0 };
+    let w = ((c.inner - px(2.0 * (n - 1.0))) / n / px(1.0)).min(32.0);
+    let act = |icon: &'static rune::Icon, name: &str, keys: &str, key: &'static str, f: fn(&mut State, &mut Tx)| {
+        icon_button(k, icon, name, w, 30.0).shortcut(keys.to_owned()).on_press(move |s: &mut State, tx: &mut Tx| f(s, tx)).build(k).radius(px(7.0)).key(key)
     };
-    let mut r = row().gap(px(2.0)).center().child(act(&icons::ROTATE_RIGHT, "Turn right", "Ctrl+R", "turn-page", |s| doc::rotate(s, 1)));
+    let mut r = row().gap(px(2.0)).center().child(act(&icons::ROTATE_RIGHT, "Turn right", "Ctrl+R", "turn-page", |s, _| doc::rotate(s, 1)));
     if in_document {
-        r = r.child(act(&glyphs::COPY, "Duplicate page", "Ctrl+D", "duplicate-page", doc::duplicate_selected));
+        r = r
+            .child(act(&glyphs::COPY, "Duplicate page", "Ctrl+D", "duplicate-page", |s, _| doc::duplicate_selected(s)))
+            .child(act(&icons::EXPORT, "Export this page", "Ctrl+Shift+E", "export-page", doc::export_selected));
     }
-    r.child(act(&icons::TRASH, "Remove page", "Delete", "remove-page", doc::delete_selected))
+    r.child(act(&icons::TRASH, "Remove page", "Delete", "remove-page", |s, _| doc::delete_selected(s)))
 }
 
 pub fn pages_panel(s: &State, k: &Kit, width: f32, height: f32) -> El {

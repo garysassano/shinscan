@@ -272,6 +272,9 @@ pub struct ExportOptions {
     /// smaller. Off by default, so a PDF holds every pixel as it was.
     #[serde(default)]
     pub pdf_jpeg: bool,
+    /// PDF only: a file for each page instead of one for all. The other formats always do that.
+    #[serde(default)]
+    pub separate: bool,
     /// Relative luminance threshold against local paper background for `Bw1` (default 0.64).
     pub bw_threshold: f32,
 }
@@ -284,12 +287,18 @@ impl Default for ExportOptions {
             encoding: ExportEncoding::MatchPage,
             jpeg_quality: JPEG_QUALITY,
             pdf_jpeg: false,
+            separate: false,
             bw_threshold: 0.64,
         }
     }
 }
 
 impl ExportOptions {
+    /// How many files `pages` pages become.
+    pub fn files(&self, pages: usize) -> usize {
+        if self.format == ExportFormat::Pdf && !self.separate { pages.min(1) } else { pages }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         self.format
             .check_encoding(self.encoding)

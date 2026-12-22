@@ -22,7 +22,7 @@
 - **Puts front and back on one sheet.** Scan a card, turn it over, scan again. Both sides go on one A4 page at real size.
 - **Never touches the original.** Every change can be adjusted or reset later. ShinScan can also keep the untouched scans in a folder of their own.
 - **Opens earlier scans again.** Kept scans remember your edits. Open one next month, change something and export it again, without scanning it twice.
-- **Exports what you need.** PDF, TIFF, PNG or JPEG, one page or all of them, at the resolution you choose.
+- **Exports what you need.** PDF, TIFF, PNG or JPEG, at the resolution you choose. One page, all of them in one PDF, or a separate PDF for each.
 - **Stays on your computer.** No account, no cloud, no upload.
 
 | Compare with the original | Choose how to scan |
@@ -46,7 +46,7 @@ To remove ShinScan, delete the folder. Your settings are in `%APPDATA%\ShinScan`
 1. **Scan.** Place the page and press **Scan**. The button beside it shows your scanner. Click it to choose the feeder, the resolution or a saved preset. You can also open images and PDFs, or drop them on the window. The clock beside **Pages** opens an earlier scan as you left it.
 2. **Adjust.** Pages are listed on the left, their settings are on the right. A dot marks a section you changed. **Reset** takes the changes back, **Use on all pages** copies them to every page.
 3. **Fix by hand if needed.** Below the page are the tools to crop, heal marks, black out private text and compare with the original.
-4. **Export.** Choose the pages, the file type and the quality. The file goes to your scans folder, or anywhere else with **Change…**.
+4. **Export.** The button at the top right exports every page, the one below a page only that page. Choose the file type and the quality. The file goes to your scans folder, or anywhere else with **Change…**.
 
 | Shortcut | |
 |---|---|

@@ -284,6 +284,8 @@ pub struct Saved {
     pub export_encoding: String,
     /// PDF images as JPEG for a smaller file; off by default.
     pub export_pdf_jpeg: bool,
+    /// A PDF for each page instead of one for all.
+    pub export_separate: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -448,6 +450,7 @@ pub fn snapshot(s: &State) -> Saved {
         export_dpi: s.export_opts.dpi.key(),
         export_encoding: s.export_opts.encoding.key().into(),
         export_pdf_jpeg: s.export_opts.pdf_jpeg,
+        export_separate: s.export_opts.separate,
         failed_routes: match crate::jobs::registry_if_ready() {
             Some(r) => r.failures().iter().map(FailedRoute::from).collect(),
             None => s.saved.as_ref().map_or(Vec::new(), |p| p.failed_routes.clone()),
@@ -495,6 +498,7 @@ pub fn apply_start(s: &mut State, saved: &Saved) {
         dpi: export_dpi,
         encoding: export_encoding,
         pdf_jpeg: saved.export_pdf_jpeg,
+        separate: saved.export_separate,
         ..Default::default()
     };
     s.scan_rate = saved.scan_rate.iter().map(|(k, v)| (k.clone(), *v)).collect();
@@ -691,6 +695,7 @@ mod tests {
         s.export_opts.dpi = shinscan_image::ExportDpi::Max(300);
         s.export_opts.encoding = shinscan_image::ExportEncoding::Gray16;
         s.export_opts.pdf_jpeg = true;
+        s.export_opts.separate = true;
         let snap = snapshot(&s);
         assert_eq!(snap.export_format, "png");
         assert_eq!(snap.export_dpi, "300");
@@ -701,7 +706,7 @@ mod tests {
         assert_eq!(s2.export_opts.format, shinscan_image::ExportFormat::Png);
         assert_eq!(s2.export_opts.dpi, shinscan_image::ExportDpi::Max(300));
         assert_eq!(s2.export_opts.encoding, shinscan_image::ExportEncoding::Gray16);
-        assert!(s2.export_opts.pdf_jpeg);
+        assert!(s2.export_opts.pdf_jpeg && s2.export_opts.separate);
 
         // Incompatible saved pair (e.g. JPEG + B&W 1) falls back cleanly to MatchPage.
         let bad = Saved { export_format: "jpeg".into(), export_dpi: "300".into(), export_encoding: "bw1".into(), ..Default::default() };
