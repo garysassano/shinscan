@@ -15,7 +15,7 @@ const LEAST_GAP_MM: f32 = 10.0;
 const MARGIN_MM: f32 = 5.0;
 
 /// A finished page's size on paper, when its picture is the item alone and not a whole sheet.
-fn item_mm(p: &doc::Page) -> Option<(f32, f32)> {
+pub(crate) fn item_mm(p: &doc::Page) -> Option<(f32, f32)> {
     let whole_sheet = p.opts.is_some_and(|o| o.paper.is_some() && o.sheet_mode == SheetMode::Blend);
     if p.pending || p.film() || whole_sheet || !p.sides.is_empty() {
         return None;

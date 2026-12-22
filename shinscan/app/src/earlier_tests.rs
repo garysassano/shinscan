@@ -67,8 +67,17 @@ fn close_app(s: &mut State) {
     finish(s);
 }
 
-/// Opens `chosen` of folder `at` on this thread.
+/// Opens the pages made from the scans of folder `at` on this thread, or the `chosen` of them.
 fn reopen(s: &mut State, root: &Path, at: usize, chosen: Option<&[usize]>) {
+    let l = list(root, NOW);
+    let (raws, all) = (l[at].entries.iter().filter(|e| e.raw).count(), l[at].entries.len());
+    let left = |i: &usize| !l[at].entries[*i].removed || l[at].entries[raws..].iter().all(|e| e.removed);
+    let picks: Vec<usize> = chosen.map_or_else(|| (raws..all).filter(left).collect(), |c| c.iter().map(|i| raws + i).collect());
+    open_entries(s, root, at, (raws < all).then_some(&picks));
+}
+
+/// Opens these entries of folder `at` on this thread, or what the main button opens.
+fn open_entries(s: &mut State, root: &Path, at: usize, chosen: Option<&[usize]>) {
     save(s);
     flush();
     s.earlier.list = Some(list(root, NOW));
@@ -193,16 +202,16 @@ fn two_sides_on_one_sheet_come_back_together() {
     assert_eq!(s.pages[0].redactions, [[0.2, 0.1, 0.4, 0.2]]);
     assert_eq!(s.pages[0].sides[1].tone.black, 0.02);
     assert_eq!(looks(&s), before);
-    // Only one half opened as a file: the other keeps its own settings.
+    // One half opened as a file comes as it was scanned, and the sheet stays as it was.
     close_app(&mut s);
     let mut s = state(&dir.0);
     let file = folder.join("scan0001-original.tif");
-    let (img, meta) = jobs::load_image(&file).unwrap();
-    assert!(opened_file(&mut s, &file, img, meta).is_none());
-    assert_eq!((s.pages.len(), s.pages[0].kind), (1, Kind::Id));
+    opened_file(&mut s, &file);
+    scan(&mut s, &file);
+    assert_eq!((s.pages.len(), s.pages[0].kind), (1, Kind::Raw));
     close_app(&mut s);
     let kept = read(&folder).unwrap();
-    assert_eq!(kept.iter().map(|p| (p.file.as_str(), p.tone.black)).collect::<Vec<_>>(), [("scan0001-original.tif", 0.0), ("scan0002-original.tif", 0.02)]);
+    assert!(kept.iter().any(|p| p.sides.len() == 2 && p.sides[1].tone.black == 0.02 && p.redactions.len() == 1 && !p.removed));
 }
 
 #[test]
@@ -211,9 +220,14 @@ fn removed_pages_stay_closed_until_asked_for() {
     let folder = dir.0.join("2026-12-19 08.00.00");
     let mut s = state(&dir.0);
     let ids: Vec<u64> = (1..=3).map(|n| write_scan(&folder, &format!("scan000{n}-original.tif"), &image(200 + n, 260, n))).map(|f| scan(&mut s, &f)).collect();
+    for &id in &ids {
+        page(&mut s, id).turns = 2;
+    }
     page(&mut s, ids[1]).tone.exposure = 0.5;
     doc::remove_page(&mut s, ids[1]);
     close_app(&mut s);
+    let raws: Vec<bool> = list(&dir.0, NOW)[0].entries.iter().filter(|e| e.raw).map(|e| e.removed).collect();
+    assert_eq!(raws, [false, true, false], "a blank back stays out of what opens");
 
     let mut s = state(&dir.0);
     reopen(&mut s, &dir.0, 0, None);
@@ -221,8 +235,9 @@ fn removed_pages_stay_closed_until_asked_for() {
     close_app(&mut s);
     // Asked for, it comes back with its edits, and the open pages are not opened twice.
     let l = list(&dir.0, NOW);
-    let removed = l[0].entries.iter().position(Entry::removed).unwrap();
-    assert_eq!(l[0].entries.iter().filter(|e| open_page(&s, &folder, e).is_some()).count(), 2);
+    let made: Vec<&Entry> = l[0].entries.iter().filter(|e| !e.raw).collect();
+    let removed = made.iter().position(|e| e.removed).unwrap();
+    assert_eq!(made.iter().filter(|e| open_page(&s, &folder, e).is_some()).count(), 2);
     reopen(&mut s, &dir.0, 0, Some(&[0, removed]));
     assert_eq!(s.pages.iter().map(|p| (p.original_size.0, p.tone.exposure)).collect::<Vec<_>>(), [(201, 0.0), (203, 0.0), (202, 0.5)]);
 
@@ -244,6 +259,7 @@ fn opening_some_pages_keeps_the_edits_of_the_others() {
     let file = write_scan(&folder, "scan0001-original.tif", &image(300, 260, 1));
     let other = write_scan(&folder, "scan0002-original.tif", &image(280, 260, 2));
     let id = scan(&mut s, &file);
+    page(&mut s, id).turns = 1;
     let (capture, req) = (page(&mut s, id).capture_id, page(&mut s, id).req.clone());
     let mut second = doc::new_page_for_capture(&mut s, capture, req, String::new(), None);
     second.original_file = Some(file.clone());
@@ -344,12 +360,12 @@ fn pictures_show_the_edits_and_never_what_was_blacked_out() {
     let file = write_scan(&dir.0, "scan0001-original.tif", &image(600, 800, 1));
     let mut s = state(&dir.0);
     let id = scan(&mut s, &file);
-    let plain = picture(&Entry { files: vec![file.clone()], saved: None }).unwrap();
+    let plain = picture(&Entry { files: vec![file.clone()], saved: None, raw: true, removed: false }, &mut None).unwrap();
     assert!(plain.0 < plain.1 && plain.1 <= 280);
     let p = page(&mut s, id);
     (p.turns, p.redactions) = (1, vec![[0.0, 0.0, 1.0, 1.0]]);
     let saved = snapshot(&s, page_ref(&s, id), &dir.0);
-    let (w, h, rgba) = picture(&Entry { files: vec![file], saved }).unwrap();
+    let (w, h, rgba) = picture(&Entry { files: vec![file], saved, raw: false, removed: false }, &mut None).unwrap();
     assert!(w > h, "turned");
     assert!(rgba.chunks_exact(4).all(|p| p[..3] == [0, 0, 0]), "blacked out");
 }
@@ -411,4 +427,75 @@ fn a_receipt_saved_with_one_of_the_old_types_keeps_its_edits() {
         assert_eq!(p.redactions, [[0.3, 0.3, 0.5, 0.4]]);
         close_app(&mut s);
     }
+}
+
+#[test]
+fn the_raw_scan_stays_and_opens_first_whatever_was_made_from_it() {
+    let dir = Dir::new("raw");
+    let folder = dir.0.join("2026-12-22 13.01.00");
+    let file = write_scan(&folder, "scan0001-original.tif", &image(620, 860, 1));
+    let parts = [[150.0, 200.0], [450.0, 600.0]].map(|center| (Item { center, size: [220.0, 300.0], angle_deg: 1.0 }, Kind::Raw));
+    let split = |s: &mut State| {
+        let n = s.pages.iter().position(|p| p.region.is_none()).unwrap();
+        s.pages[n].offer = Some(crate::multi::Offer::new(&parts));
+        doc::select(s, n);
+        crate::multi::split(s);
+        for id in s.pages.iter().map(|p| p.id).collect::<Vec<_>>() {
+            doc::render_now(s, id);
+        }
+    };
+    let mut s = state(&dir.0);
+    scan(&mut s, &file);
+    split(&mut s);
+    assert_eq!(s.pages.len(), 2);
+    s.pages[0].redactions = vec![[0.1, 0.1, 0.4, 0.3]];
+    close_app(&mut s);
+
+    // The main button opens the scan, and the two pages stay as they were left.
+    let kinds = |dir: &Dir| list(&dir.0, NOW)[0].entries.iter().map(|e| (e.raw, e.removed)).collect::<Vec<_>>();
+    assert_eq!(kinds(&dir), [(true, false), (false, false), (false, false)]);
+    let mut s = state(&dir.0);
+    open_entries(&mut s, &dir.0, 0, None);
+    assert!(s.pages.len() == 1 && s.pages[0].region.is_none() && s.pages[0].opts.is_none() && s.pages[0].redactions.is_empty());
+    close_app(&mut s);
+    assert_eq!(kinds(&dir), [(true, false), (false, false), (false, false)]);
+    let kept = read(&folder).unwrap();
+    assert_eq!(kept.iter().filter(|p| p.redactions.len() == 1).count(), 1);
+
+    // Split the same way again: only what differs is kept beside what was.
+    split(&mut s);
+    close_app(&mut s);
+    assert_eq!(kinds(&dir).len(), 4);
+    // Everything closed: the scan is still there, and still what opens.
+    for id in s.pages.iter().map(|p| p.id).collect::<Vec<_>>() {
+        doc::remove_page(&mut s, id);
+    }
+    close_app(&mut s);
+    let mut s = state(&dir.0);
+    open_entries(&mut s, &dir.0, 0, None);
+    assert!(s.pages.len() == 1 && s.pages[0].region.is_none());
+}
+
+#[test]
+fn imported_scans_are_copied_with_the_pages_made_from_them() {
+    let (dir, other) = (Dir::new("import"), Dir::new("import-from"));
+    // From ShinScan on another computer, where a page was turned.
+    let from = other.0.join("2026-11-02 10.00.00");
+    let file = write_scan(&from, "scan0001-original.tif", &image(300, 200, 1));
+    let mut s = state(&other.0);
+    let id = scan(&mut s, &file);
+    page(&mut s, id).turns = 1;
+    close_app(&mut s);
+    let to = dir.0.join("2026-12-22 Imported 14.10");
+    assert_eq!(copy_in(&[file.clone()], &to), (1, Vec::new()));
+    let l = list(&dir.0, NOW);
+    assert_eq!((l[0].title.as_str(), l[0].day.as_deref(), l[0].entries.len()), ("Imported 14.10", Some("Today"), 2));
+
+    // Two files of one name from different folders, and one that isn't there.
+    let twin = write_scan(&other.0.join("b"), "scan0001-original.tif", &image(100, 120, 2));
+    let to = dir.0.join("2026-12-22 Imported 14.11");
+    let (count, failed) = copy_in(&[file.clone(), twin.clone(), other.0.join("missing.png")], &to);
+    assert_eq!((count, failed.len()), (2, 1));
+    assert_eq!(list(&dir.0, NOW)[0].entries.len(), 2);
+    assert!(file.is_file() && twin.is_file(), "nothing is taken away");
 }

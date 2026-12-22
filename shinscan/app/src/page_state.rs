@@ -412,7 +412,7 @@ pub(crate) fn open_modal(s: &mut State, modal: ActiveModal) {
 
 /// Closes page-scoped transient UI when changing selection.
 pub(crate) fn close_page_overlays(s: &mut State) {
-    s.multi_items = None;
+    crate::multi::put_away(s);
     if matches!(
         s.modal,
         ActiveModal::TypePicker(_) | ActiveModal::SizeGallery { .. } | ActiveModal::CustomSize(_)

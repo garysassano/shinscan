@@ -230,10 +230,11 @@ pub(crate) fn set_icon() {
 pub(crate) fn select_workspace(s: &mut State, index: usize) {
     if index != workspace::CLEAN { crate::brush::end(s); }
     if crate::multi::reviewing(s) && index != workspace::IDENTIFY {
-        s.multi_items = None;
+        crate::multi::put_away(s);
         doc::refresh_image(s, true);
     }
     s.panel_tab = index;
+    crate::multi::offer(s);
 }
 
 /// Fade in a replacement once. Two forms crossfading in the same space

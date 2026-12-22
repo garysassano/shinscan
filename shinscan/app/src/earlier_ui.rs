@@ -1,4 +1,5 @@
-//! The Earlier scans dialog: the folders of originals on the left, the pages of one on the right.
+//! The Earlier scans dialog: the folders of originals on the left; on the right the raw scans of
+//! one, and below them the pages made from them.
 
 use rune::{El, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{Button, Dialog, Kit, Loader, glyphs};
@@ -24,21 +25,26 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
         folders = folders.child(folder(k, f, i, i == s.earlier.at));
     }
     let nav = col().w(nav_w).h_full().min_h(0.0).fill(k.c.bg_base).child(heading)
-        .child(col().key("earlier-folders").w_full().grow(1.0).min_h(0.0).role("tablist").label("Earlier scans").scroll(ScrollSpec::default()).child(folders));
+        .child(col().key("earlier-folders").w_full().grow(1.0).min_h(0.0).role("tablist").label("Earlier scans").scroll(ScrollSpec::default()).child(folders))
+        .child(hline(k))
+        .child(col().w_full().h(px(64.0)).px(px(12.0)).justify_center().child(
+            button(k, Button::new("Import scans").icon(&glyphs::PLUS).help("Copies images and PDFs from anywhere, also from another computer, to your earlier scans").on_press(earlier::import), Style::Bordered, 40.0, 12.0).w_full().key("earlier-import"),
+        ));
 
     let shown = s.earlier.list.as_ref().and_then(|l| l.get(s.earlier.at));
     let (body, folder_path) = match (&s.earlier.list, shown) {
         (_, Some(f)) => (pages(s, k, f, main_w), f.path.clone()),
         (None, _) => (note(k, "Looking for earlier scans", "", true), options::resolved_originals_folder(&s.panel)),
         (Some(_), None) => (
-            note(k, "No earlier scans yet", "Every scan you make is kept and shows up here with your edits, as long as \u{201c}Keep originals\u{201d} is on in Settings.", false),
+            note(k, "No earlier scans yet", "Every scan you make is kept and stays here as it was scanned, as long as \u{201c}Keep originals\u{201d} is on in Settings.", false),
             options::resolved_originals_folder(&s.panel),
         ),
     };
     let chosen = earlier::chosen(s);
     let total = shown.map_or(0, |f| f.entries.len());
+    let raws = shown.map_or(0, |f| f.entries.iter().filter(|e| e.raw).count());
     let here = shown.map_or(0, |f| chosen.iter().filter(|&&i| earlier::open_page(s, &f.path, &f.entries[i]).is_some()).count());
-    let go = go_label(chosen.len(), here, total);
+    let go = go_label(chosen.len(), here, raws, shown.map_or("scan", |f| earlier::noun(chosen.iter().map(|&i| &f.entries[i]))));
     let exists = folder_path.exists();
     let mut footer = row().w_full().h(px(64.0)).pl(px(12.0)).pr(px(20.0)).gap(px(8.0)).center_y()
         .child(button(k, Button::new("Show in folder").help("Pictures you put in the Originals folder show up here too").disabled(!exists).on_press(move |_: &mut State, tx: &mut Tx| {
@@ -62,26 +68,28 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
         .build(k, layer);
 }
 
-/// The main button: pages that are open already are shown, not opened again.
-pub(crate) fn go_label(chosen: usize, here: usize, total: usize) -> String {
+/// The main button: what is open already is shown, not opened again.
+pub(crate) fn go_label(chosen: usize, here: usize, raws: usize, noun: &str) -> String {
     match chosen - here {
-        0 if here == 1 => "Show page".into(),
-        0 if here > 1 => "Show pages".into(),
-        0 | 1 => "Open page".into(),
-        n if n == total => format!("Open all {n} pages"),
-        n => format!("Open {n} pages"),
+        0 if here == 1 => format!("Show {noun}"),
+        0 if here > 1 => format!("Show {noun}s"),
+        0 | 1 => format!("Open {noun}"),
+        n if n == raws && noun == "scan" => format!("Open all {n} scans"),
+        n => format!("Open {n} {noun}s"),
     }
 }
 
-fn count(n: usize) -> String {
-    if n == 1 { "1 page".into() } else { format!("{n} pages") }
+fn count(f: &Folder) -> String {
+    let raws = f.entries.iter().filter(|e| e.raw).count();
+    let (n, noun) = if raws > 0 { (raws, "scan") } else { (f.entries.len(), "page") };
+    if n == 1 { format!("1 {noun}") } else { format!("{n} {noun}s") }
 }
 
 fn folder(k: &Kit, f: &Folder, i: usize, on: bool) -> El {
     let l = look(k);
     let about = match &f.day {
-        Some(day) => format!("{day} · {}", count(f.entries.len())),
-        None => count(f.entries.len()),
+        Some(day) => format!("{day} · {}", count(f)),
+        None => count(f),
     };
     let item = col()
         .key(format!("earlier-folder-{i}"))
@@ -116,45 +124,59 @@ fn note(k: &Kit, title: &str, about: &str, busy: bool) -> El {
 
 fn pages(s: &State, k: &Kit, f: &Folder, width: f32) -> El {
     let (pad, gap) = (px(24.0), px(12.0));
+    let raws = f.entries.iter().filter(|e| e.raw).count();
+    let one = raws == 1;
     let about = if f.unreadable {
         "The edits of these scans can't be read. They will open as they were scanned."
-    } else if f.entries.iter().all(|e| earlier::open_page(s, &f.path, e).is_some()) {
-        if f.entries.len() == 1 { "This page is already open." } else { "These pages are already open." }
-    } else if f.entries.len() == 1 {
-        "It opens as you left it."
+    } else if raws == 0 {
+        "Made from scans in another folder. They open as you left them."
+    } else if f.entries[..raws].iter().all(|e| earlier::open_page(s, &f.path, e).is_some()) {
+        if one { "This scan is already open." } else { "These scans are already open." }
+    } else if one {
+        "The raw scan, as it came from the scanner."
     } else {
-        "They open as you left them. Pick pages to open only those."
+        "The raw scans, as they came from the scanner. Pick some to open only those."
     };
     let head = col().w_full().px(pad).pt(px(20.0)).pb(px(14.0)).gap(px(2.0))
         .child(text(f.title.clone()).font(font(20.0, 600.0)).color(k.c.text_base).truncate().w_full().role("heading"))
         .child(text(about).font(font(13.0, 400.0)).color(k.c.text_muted).wrap().w_full());
 
     let inner = width - pad * 2.0;
-    let cols = (((inner + gap) / px(150.0)).floor() as usize).clamp(2, 6);
-    let cell = (inner - gap * (cols - 1) as f32) / cols as f32;
-    let mut grid = col().w_full().gap(gap).px(pad).pt(px(4.0)).pb(px(20.0));
-    for (r, entries) in f.entries.chunks(cols).enumerate() {
-        let mut line = row().w_full().gap(gap);
-        for (c, e) in entries.iter().enumerate() {
-            line = line.child(page(s, k, f, e, r * cols + c, cell));
+    let grid = |entries: std::ops::Range<usize>, least: f32, tall: f32| {
+        let cols = (((inner + gap) / px(least)).floor() as usize).clamp(2, 8);
+        let cell = (inner - gap * (cols - 1) as f32) / cols as f32;
+        let mut grid = col().w_full().gap(gap);
+        let from = entries.start;
+        for line in entries.collect::<Vec<_>>().chunks(cols) {
+            grid = grid.child(row().w_full().gap(gap).children(line.iter().map(|&i| {
+                let name = if i >= raws { format!("Page {}", i - from + 1) } else if one { "Raw scan".into() } else { format!("Scan {}", i + 1) };
+                page(s, k, f, &f.entries[i], i, name, (cell, px(tall)))
+            })));
         }
-        grid = grid.child(line);
+        grid
+    };
+    let mut body = col().w_full().px(pad).pt(px(4.0)).pb(px(20.0)).child(grid(0..raws, 150.0, 158.0));
+    if raws < f.entries.len() {
+        let words = if one { "Pages made from it" } else { "Pages made from them" };
+        body = body
+            .child(text(words).font(font(14.0, 600.0)).color(k.c.text_base).pt(px(if raws > 0 { 24.0 } else { 0.0 })).role("heading"))
+            .child(text("Pick one to open it with your edits instead.").font(font(13.0, 400.0)).color(k.c.text_muted).wrap().w_full().pt(px(2.0)).pb(px(10.0)))
+            .child(grid(raws..f.entries.len(), 118.0, 112.0));
     }
     col().w_full().grow(1.0).min_h(0.0).child(head)
-        .child(col().key(format!("earlier-pages-{}", s.earlier.at)).w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(grid))
+        .child(col().key(format!("earlier-pages-{}", s.earlier.at)).w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body))
 }
 
-fn page(s: &State, k: &Kit, f: &Folder, e: &Entry, i: usize, w: f32) -> El {
+fn page(s: &State, k: &Kit, f: &Folder, e: &Entry, i: usize, name: String, (w, h): (f32, f32)) -> El {
     let l = look(k);
     let on = s.earlier.picked.contains(&i);
-    let state = if e.removed() {
+    let state = if e.removed {
         Some("Removed")
     } else if earlier::open_page(s, &f.path, e).is_some() {
         Some("Already open")
     } else {
         None
     };
-    let h = px(158.0);
     let picture = match s.earlier.pictures.get(&i) {
         Some(Some(p)) => {
             let (pw, ph) = p.size();
@@ -166,7 +188,7 @@ fn page(s: &State, k: &Kit, f: &Folder, e: &Entry, i: usize, w: f32) -> El {
     };
     let mut sheet = el().w(w).h(h).radius(px(10.0)).fill(crate::ui::canvas_grey(k.dark))
         .border(if on { 2.0 } else { 1.0 }, if on { k.c.border_focus } else { l.edge })
-        .child(col().w(w).h(h).center().child(picture.opacity(if e.removed() { 0.5 } else { 1.0 })).absolute(0.0, 0.0));
+        .child(col().w(w).h(h).center().child(picture.opacity(if e.removed { 0.5 } else { 1.0 })).absolute(0.0, 0.0));
     if on {
         sheet = sheet.child(
             col().w(px(22.0)).h(px(22.0)).center().radius(px(11.0)).fill(k.c.border_focus)
@@ -174,7 +196,6 @@ fn page(s: &State, k: &Kit, f: &Folder, e: &Entry, i: usize, w: f32) -> El {
                 .absolute(w - px(29.0), px(7.0)),
         );
     }
-    let name = format!("Page {}", i + 1);
     let mut words = row().w_full().gap(px(6.0)).center_y().child(text(name.clone()).font(font(13.0, 500.0)).color(k.c.text_base));
     if let Some(state) = state {
         words = words.child(text(state).font(font(12.0, 400.0)).color(k.c.text_muted).truncate());

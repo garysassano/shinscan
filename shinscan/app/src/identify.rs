@@ -442,6 +442,7 @@ fn apply(s: &mut State, kind: Kind) {
     }
     s.modal = ActiveModal::None;
     edit_page(s, PageEdit::ApplyKind(kind));
+    multi::refit(s);
 }
 
 fn pick(s: &mut State, kind: Kind) {
@@ -628,8 +629,7 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
                 if i == 1 {
                     multi::find(s);
                 } else {
-                    s.multi_items = None;
-                    doc::refresh_image(s, true);
+                    multi::keep_whole(s);
                 }
             },
         )
@@ -758,25 +758,35 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
         kind = kind.child(hint(k, "Outline uncertain. Check the automatic crop."));
     }
     body = body.child(kind);
-    if let Some((a, b)) = sides::pair(s) {
+    let pair = sides::pair(s);
+    // The page beside it may be another card, so this is offered even then.
+    let two_sided = two_sided(p.kind);
+    if two_sided || pair.is_some() {
+        body = body.child(label(k, "Front and back"));
+    }
+    if two_sided {
         body = body
-            .child(label(k, "Front and back"))
-            .child(wide(
-                Button::new(format!("Put pages {} and {} on one sheet", a + 1, b + 1))
-                    .help("Both at real size, one above the other in the middle of the sheet")
-                    .on_press(sides::combine),
-                "combine-sides",
-            ));
-    } else if p.kind == Id {
-        body = body
-            .child(label(k, "Front and back"))
             .child(hint(k, "Turn the card over on the glass, then scan. Both sides go on one sheet."))
             .child(wide(
                 Button::new("Scan other side").disabled(!sides::can_scan(s)).on_press(sides::scan_other),
                 "scan-other-side",
             ));
     }
+    if let Some((a, b)) = pair {
+        body = body
+            .child(wide(
+                Button::new(format!("Put pages {} and {} on one sheet", a + 1, b + 1))
+                    .help("Both at real size, one above the other in the middle of the sheet")
+                    .on_press(sides::combine),
+                "combine-sides",
+            ));
+    }
     body
+}
+
+/// Kinds that are scanned front and back.
+fn two_sided(kind: Kind) -> bool {
+    matches!(kind, Id | Business)
 }
 
 // Native strokes share one small coordinate system, including the roll's torn edge.
@@ -1083,7 +1093,7 @@ mod tests {
     }
 
     #[test]
-    fn several_cards_become_pages_and_can_go_back_together() {
+    fn a_new_scan_of_several_things_shows_them_and_splits_only_when_asked() {
         let card = |y: f32| shinscan_image::Item { center: [400., y], size: [337., 212.5], angle_deg: 0. };
         // `fresh`: the first render of a new scan; anything else must leave the page alone.
         let render = |s: &mut State, fresh: bool, cards: Vec<shinscan_image::Item>| {
@@ -1092,25 +1102,43 @@ mod tests {
             let p = &mut s.pages[0];
             p.auto_identify = fresh;
             p.rendered_size = None;
-            let result = crate::jobs::PageResult { apart, ..Default::default() };
+            let result = crate::jobs::PageResult { apart, suggested_kind: Some(Document), ..Default::default() };
             let ev = crate::jobs::Event::Processed { id: p.id, rev: p.rev, small: img.clone(), image: img, result };
             crate::handle(s, ev);
         };
         for (fresh, cards) in [(false, vec![card(150.), card(450.)]), (true, vec![card(150.)]), (true, vec![])] {
             let mut s = two_items();
             render(&mut s, fresh, cards);
-            assert_eq!(s.pages.len(), 1);
-            assert!(!multi::can_join(&s));
+            assert!(s.pages.len() == 1 && !multi::reviewing(&s) && !multi::can_join(&s));
+            assert_eq!(s.pages[0].kind, if fresh { Document } else { Raw });
         }
+
+        let mut s = two_items();
+        s.panel_tab = crate::workspace::CLEAN;
+        render(&mut s, true, vec![card(150.), card(450.)]);
+        assert!(s.pages.len() == 1 && s.pages[0].kind == Raw && multi::reviewing(&s));
+        // One item after all: now it gets the type it looks like.
+        multi::keep_whole(&mut s);
+        assert!(s.pages[0].kind == Document && s.pages[0].offer.is_none() && !multi::reviewing(&s));
 
         let mut s = two_items();
         let (id, cap_id) = (s.pages[0].id, s.pages[0].capture_id);
         render(&mut s, true, vec![card(150.), card(450.)]);
+        multi::split(&mut s);
         assert_eq!(s.pages.len(), 2);
-        assert!(s.pages.iter().all(|p| p.kind == Id && p.auto_detected && p.region.is_some() && p.capture_id == cap_id));
+        assert!(s.pages.iter().all(|p| p.kind == Id && p.region.is_some() && p.capture_id == cap_id));
         assert!(s.pages.iter().all(|p| p.opts.is_some_and(|o| o.upright && !o.clean)));
         assert_eq!(doc::selected_index(&s), Some(0));
 
+        // Either card can get its own back, though the other one lies beside it.
+        for i in 0..2 {
+            doc::select(&mut s, i);
+            let id = s.pages[i].id;
+            doc::render_now(&mut s, id);
+            s.pages[i].pending = false;
+            assert!(two_sided(s.pages[i].kind) && crate::sides::item_mm(&s.pages[i]).is_some());
+        }
+        doc::select(&mut s, 0);
         // Hand edits would be lost, so they keep the pages apart.
         s.pages[1].crop = Some(shinscan_image::CropRect::default());
         assert!(!multi::can_join(&s));
@@ -1119,6 +1147,7 @@ mod tests {
         assert_eq!(s.pages.len(), 1);
         let p = &s.pages[0];
         assert!(p.id == id && p.region.is_none() && p.opts.is_none() && p.kind == Raw && !p.auto_identify);
+        assert!(multi::reviewing(&s) && s.multi_items.as_ref().unwrap().1.iter().all(|c| c.kind == Id));
         assert_eq!(doc::selected_index(&s), Some(0));
     }
 
@@ -1128,7 +1157,7 @@ mod tests {
         multi::find(&mut s);
         let found: Vec<_> = s.multi_items.take().unwrap().1.iter().map(|c| (c.region, Id)).collect();
         s.panel_tab = crate::workspace::CLEAN;
-        s.pages[0].offer = Some(found.clone());
+        s.pages[0].offer = Some(multi::Offer::new(&found));
         doc::select(&mut s, 0);
         let items = |s: &State| s.multi_items.as_ref().map(|(_, v)| v.iter().map(|c| (c.region, c.kind)).collect::<Vec<_>>());
         assert!(multi::reviewing(&s) && items(&s) == Some(found.clone()) && s.pages.len() == 1);
@@ -1149,7 +1178,14 @@ mod tests {
         assert!((0..2).all(|k| (back.center[k] - it.center[k]).abs() < 10.0 && (back.size[k] - it.size[k]).abs() < 17.0), "{back:?} {it:?}");
         assert!(s.pages[0].crop.is_none());
 
-        // Shown once: coming back to the page doesn't bring them up again.
+        // Another panel hides them. Coming back shows them as they were left, until it is one item.
+        let left = items(&s);
+        crate::ui::select_workspace(&mut s, crate::workspace::CLEAN);
+        doc::select(&mut s, 0);
+        assert!(s.multi_items.is_none() && s.panel_tab == crate::workspace::CLEAN);
+        crate::ui::select_workspace(&mut s, crate::workspace::IDENTIFY);
+        assert_eq!(items(&s), left);
+        multi::keep_whole(&mut s);
         doc::select(&mut s, 0);
         assert!(s.multi_items.is_none());
     }

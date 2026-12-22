@@ -75,6 +75,8 @@ pub enum Event {
     FileOpened { path: PathBuf, name: String, result: Result<(Image16, shinscan_image::SourceFacts), String> },
     /// The folders with originals, for the Earlier scans dialog.
     EarlierFound { turn: u64, folders: Vec<crate::earlier::Folder> },
+    /// Scans from elsewhere were copied to `folder`; the folders as they are now.
+    EarlierImported { turn: u64, folders: Vec<crate::earlier::Folder>, folder: PathBuf, count: usize, failed: Vec<String> },
     /// A small picture of one page in that dialog.
     EarlierPicture { turn: u64, index: usize, picture: Option<(u32, u32, Vec<u8>)> },
     /// An original opened again.
@@ -781,13 +783,12 @@ fn recognize(img: &Image16, dpi: f32, ink: shinscan_image::Ink) -> (Option<[f32;
     let mut apart: Vec<_> = cards.iter().filter(|_| alone).map(|c| (c.item, Kind::Id)).collect();
     if apart.is_empty() {
         let things = shinscan_image::things(img, dpi, &cards);
-        let known: Vec<_> = things.iter().filter_map(|t| thing_kind(img, dpi, t).map(|kind| (t.item, kind))).collect();
-        if let ([(it, Kind::Passport)], [_]) = (&known[..], &things[..]) {
-            return (item_rect(it, img.size()), Some(Kind::Passport), Vec::new());
+        if let [t] = &things[..] && thing_kind(img, dpi, t) == Some(Kind::Passport) {
+            return (item_rect(&t.item, img.size()), Some(Kind::Passport), Vec::new());
         }
-        // One unknown thing may be a page that the others are printed on.
-        if known.len() >= 2 && known.len() == things.len() {
-            apart = known;
+        // Something without edges of its own may be a page that the others are printed on.
+        if things.len() >= 2 && things.iter().all(|t| t.sure) {
+            apart = things.iter().map(|t| (t.item, thing_kind(img, dpi, t).unwrap_or(Kind::Raw))).collect();
         }
     }
     // A plain cover has no grain to be found by.
@@ -2467,15 +2468,21 @@ mod tests {
         let own = shinscan_image::thing_in(&all, DPI, [l, t, r, b]);
         assert!(own.sure && (own.item.size[1] / mm - 117.0).abs() < 0.8, "{own:?}");
 
-        // The same things printed on a page, or beside something unknown, are left as they are.
+        // The same things printed on a page are left as they are.
         let words: Thing = ([105.0, 150.0], [170.0, 230.0], 0.0, 0.0, text);
         for (what, things, page) in [
             ("a copy of them on one sheet", &[four[0], four[1], ([105.0, 270.0], [150.0, 30.0], 0.0, 0.0, text)][..], true),
             ("a letter with two pictures", &[([60.0, 60.0], [80.0, 60.0], 0.0, 0.0, photo), ([150.0, 200.0], [60.0, 90.0], 0.0, 0.0, photo), words], true),
-            ("two cards and a plain folder", &[([110.0, 90.0], [150.0, 110.0], 0.0, 0.0, |_, _| Some([60, 66, 90])), four[2], four[3]], false),
-            ("a passport and a photo", &[four[0], ([170.0, 100.0], [70.0, 100.0], 0.0, 0.0, photo)], false),
         ] {
             assert!(first(&glass(things, page)).apart.is_empty(), "{what}");
+        }
+        // Something unknown beside them is shown too, without a type, and never left out.
+        for (things, kinds) in [
+            (&[([110.0, 90.0], [150.0, 110.0], 0.0, 0.0, (|_, _| Some([60, 66, 90])) as Paint), four[2], four[3]][..], &[Kind::Raw, Kind::Id, Kind::Id][..]),
+            (&[four[0], ([170.0, 100.0], [70.0, 100.0], 0.0, 0.0, photo)], &[Kind::Passport, Kind::Raw]),
+        ] {
+            let seen = first(&glass(things, false)).apart;
+            assert_eq!(seen.iter().map(|t| t.1).collect::<Vec<_>>(), kinds, "{seen:?}");
         }
         // As large as an open passport, but no fold, or no light pages.
         for paint in [photo, |u, v| Some([(215.0 + 12.0 * (u * 1.9).sin()) as u16, (205.0 + 12.0 * (v * 2.1).sin()) as u16, 200])] {

@@ -76,6 +76,30 @@ impl SavedPage {
         if self.sides.is_empty() { vec![&self.file] } else { self.sides.iter().flat_map(|p| p.files()).collect() }
     }
 
+    /// Its scan as it came from the scanner: no type, nothing cut, turned or drawn.
+    fn plain(&self) -> SavedPage {
+        SavedPage {
+            removed: false,
+            kind: Kind::Raw,
+            auto_detected: false,
+            manual: BTreeSet::new(),
+            region: None,
+            opts: None,
+            turns: 0,
+            upright: None,
+            crop: None,
+            marks: Vec::new(),
+            redactions: Vec::new(),
+            tone: crate::tone_for(Some(self.source())),
+            tone_aside: None,
+            ..self.clone()
+        }
+    }
+
+    fn is_plain(&self) -> bool {
+        self.sides.is_empty() && *self == SavedPage { removed: self.removed, upright: self.upright, ..self.plain() }
+    }
+
     fn source(&self) -> Source {
         SOURCES.iter().find(|(_, key)| *key == self.source).map_or(Source::Flatbed, |(s, _)| *s)
     }
@@ -227,7 +251,17 @@ pub(crate) fn put_aside(s: &mut State, p: &doc::Page) {
 
 /// The new content of a folder's edits: its pages in the document, then those put aside, in the
 /// place the same scans had; everything about its other scans stays.
-fn merge(disk: &[SavedPage], live: Vec<SavedPage>, aside: Vec<SavedPage>) -> Vec<SavedPage> {
+fn merge(disk: &[SavedPage], live: Vec<SavedPage>, mut aside: Vec<SavedPage>) -> Vec<SavedPage> {
+    // A raw scan opened again and split the same way makes the pages that were kept.
+    let same = |a: &SavedPage, b: &SavedPage| *a == SavedPage { removed: a.removed, ..b.clone() };
+    let mut n = 0;
+    while n < aside.len() {
+        if live.iter().chain(&aside[..n]).any(|p| same(p, &aside[n])) {
+            aside.remove(n);
+        } else {
+            n += 1;
+        }
+    }
     let touched: BTreeSet<String> = live.iter().chain(&aside).flat_map(|p| p.files()).map(str::to_owned).collect();
     let is = |p: &SavedPage| p.files().iter().any(|f| touched.contains(*f));
     let mut new = Some(live.into_iter().chain(aside));
@@ -369,22 +403,21 @@ pub(crate) struct Folder {
     /// The day, when the title doesn't say it.
     pub day: Option<String>,
     sort: String,
+    /// The raw scans, then the pages made from them.
     pub entries: Vec<Entry>,
     /// Its edits are there but can't be read.
     pub unreadable: bool,
 }
 
-/// One page to open: as it was left, or an original nothing was kept about.
+/// One thing to open: a raw scan, or a page made from it as it was left.
 #[derive(Clone)]
 pub(crate) struct Entry {
     files: Vec<PathBuf>,
+    /// For a raw scan only what is known of the scan itself.
     saved: Option<SavedPage>,
-}
-
-impl Entry {
-    pub fn removed(&self) -> bool {
-        self.saved.as_ref().is_some_and(|p| p.removed)
-    }
+    pub raw: bool,
+    /// Taken out of the document; a raw scan when all that was made from it is.
+    pub removed: bool,
 }
 
 type Time = (i64, u32, u32, u32, u32, u32);
@@ -412,16 +445,28 @@ fn list(root: &Path, now: Time) -> Vec<Folder> {
             Ok(p) => (p, false),
             Err(_) => (Vec::new(), true),
         };
-        let mut entries: Vec<Entry> = pages
+        let made: Vec<Entry> = pages
             .into_iter()
             .filter_map(|p| {
                 let files = p.files().iter().map(|f| resolve(root, dir, f).filter(|f| f.is_file())).collect::<Option<Vec<_>>>()?;
-                Some(Entry { files, saved: Some(p) })
+                Some(Entry { files, removed: p.removed, saved: Some(p), raw: false })
             })
             .collect();
-        let used: BTreeSet<PathBuf> = entries.iter().flat_map(|e| e.files.clone()).collect();
         let newest = files.iter().filter_map(|f| f.1).max();
-        entries.extend(files.into_iter().filter(|f| !used.contains(&f.0)).map(|f| Entry { files: vec![f.0], saved: None }));
+        let mut entries: Vec<Entry> = files
+            .into_iter()
+            .map(|(file, _)| {
+                let from: Vec<(&SavedPage, bool)> = made
+                    .iter()
+                    .filter_map(|e| {
+                        let (at, p) = (e.files.iter().position(|f| *f == file)?, e.saved.as_ref()?);
+                        Some((p.sides.get(at).unwrap_or(p), e.removed))
+                    })
+                    .collect();
+                Entry { saved: from.first().map(|p| p.0.plain()), removed: !from.is_empty() && from.iter().all(|p| p.1), files: vec![file], raw: true }
+            })
+            .collect();
+        entries.extend(made.into_iter().filter(|e| e.saved.as_ref().is_some_and(|p| !p.is_plain())));
         if entries.is_empty() {
             return;
         }
@@ -517,11 +562,15 @@ pub(crate) fn show_folder(s: &mut State, i: usize) {
     let Some(entries) = e.list.as_ref().and_then(|l| l.get(i)).map(|f| f.entries.clone()) else { return };
     let turn = TURN.fetch_add(1, Ordering::SeqCst) + 1;
     std::thread::spawn(move || {
-        for (index, entry) in entries.iter().enumerate() {
+        // A scan and the pages made from it one after the other: they share its file.
+        let mut order: Vec<usize> = (0..entries.len()).collect();
+        order.sort_by_key(|&i| &entries[i].files[0]);
+        let mut last = None;
+        for index in order {
             if TURN.load(Ordering::SeqCst) != turn {
                 return;
             }
-            jobs::send(Event::EarlierPicture { turn, index, picture: picture(entry) });
+            jobs::send(Event::EarlierPicture { turn, index, picture: picture(&entries[index], &mut last) });
         }
     });
 }
@@ -533,12 +582,17 @@ pub(crate) fn drawn(s: &mut State, turn: u64, index: usize, picture: Option<(u32
 }
 
 /// A small picture of a page as it was left, made from a reduced copy of its original.
-fn picture(entry: &Entry) -> Option<(u32, u32, Vec<u8>)> {
-    let make = |file: &Path, saved: Option<&SavedPage>| -> Option<Image16> {
-        let (img, _) = jobs::load_image(file).ok()?;
-        let small = shinscan_image::reduce(&img, 1000);
-        let Some(p) = saved.filter(|p| p.size == img.size()) else { return Some(small) };
-        let f = small.width as f32 / img.width as f32;
+/// `last` is the file read last, reduced, and its full size.
+fn picture(entry: &Entry, last: &mut Option<(PathBuf, Image16, (u32, u32))>) -> Option<(u32, u32, Vec<u8>)> {
+    let mut make = |file: &Path, saved: Option<&SavedPage>| -> Option<Image16> {
+        if last.as_ref().is_none_or(|l| l.0 != file) {
+            let (img, _) = jobs::load_image(file).ok()?;
+            *last = Some((file.to_path_buf(), shinscan_image::reduce(&img, 1000), img.size()));
+        }
+        let (_, small, size) = last.as_ref()?;
+        let small = small.clone();
+        let Some(p) = saved.filter(|p| p.size == *size) else { return Some(small) };
+        let f = small.width as f32 / size.0 as f32;
         let small = Image16 { srgb: p.srgb, ..small };
         let region = p.region.map(|r| Item { center: r.center.map(|v| v * f), size: r.size.map(|v| v * f), angle_deg: r.angle_deg });
         // The way up is known; it could be read wrong on the small picture.
@@ -586,24 +640,41 @@ struct Opening {
     unreadable: bool,
 }
 
+/// What to call them.
+pub(crate) fn noun<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> &'static str {
+    let mut kinds: Vec<bool> = entries.into_iter().map(|e| e.raw).collect();
+    kinds.dedup();
+    match kinds[..] {
+        [true] => "scan",
+        [false] => "page",
+        _ => "item",
+    }
+}
+
 /// Files the loader has handed over that became pages, so it never runs far ahead.
 static TAKEN: AtomicUsize = AtomicUsize::new(0);
 
 /// The page in the document an entry of `folder` is shown by, if it is there.
 pub(crate) fn open_page(s: &State, folder: &Path, entry: &Entry) -> Option<u64> {
+    if entry.raw {
+        let whole = |p: &&doc::Page| p.original_file.as_ref() == entry.files.first() && snapshot(s, p, folder).is_some_and(|p| p.is_plain());
+        return s.pages.iter().find(whole).map(|p| p.id);
+    }
     let saved = entry.saved.as_ref().filter(|p| !p.removed)?;
     s.pages.iter().find(|p| home(s, p).as_deref() == Some(folder) && snapshot(s, p, folder).as_ref() == Some(saved)).map(|p| p.id)
 }
 
-/// What the main button opens: the picked pages, or all that weren't removed. When every page
-/// was removed, as after clearing a finished document, all of them.
+/// What the main button opens: what is picked, or all raw scans that weren't removed. When every
+/// one was removed, as after clearing a finished document, all of them.
 pub(crate) fn chosen(s: &State) -> Vec<usize> {
     let Some(f) = s.earlier.list.as_ref().and_then(|l| l.get(s.earlier.at)) else { return Vec::new() };
     if !s.earlier.picked.is_empty() {
         return s.earlier.picked.iter().copied().collect();
     }
-    let all = f.entries.iter().all(Entry::removed);
-    (0..f.entries.len()).filter(|&i| all || !f.entries[i].removed()).collect()
+    // Pages can be made from the scans of another folder.
+    let raw = f.entries.iter().any(|e| e.raw);
+    let all = f.entries.iter().filter(|e| e.raw == raw).all(|e| e.removed);
+    (0..f.entries.len()).filter(|&i| f.entries[i].raw == raw && (all || !f.entries[i].removed)).collect()
 }
 
 /// Opens what is chosen in the dialog.
@@ -633,14 +704,14 @@ fn open(s: &mut State, folder: Folder, chosen: &[usize]) {
     let files: BTreeSet<&PathBuf> = entries.iter().flat_map(|e| &e.files).collect();
     for i in (0..folder.entries.len()).filter(|i| !is_chosen(i) && here[*i].is_none()) {
         let e = &folder.entries[i];
-        if let Some(p) = e.saved.as_ref().filter(|_| e.files.iter().any(|f| files.contains(f))) {
+        if let Some(p) = e.saved.as_ref().filter(|_| !e.raw && e.files.iter().any(|f| files.contains(f))) {
             let item = (folder.path.clone(), p.clone());
             if !s.earlier.aside.contains(&item) {
                 s.earlier.aside.push(item);
             }
         }
     }
-    s.earlier.aside.retain(|(f, p)| *f != folder.path || !entries.iter().any(|e| e.saved.as_ref() == Some(p)));
+    s.earlier.aside.retain(|(f, p)| *f != folder.path || !entries.iter().any(|e| !e.raw && e.saved.as_ref() == Some(p)));
 
     let mut paths: Vec<PathBuf> = Vec::new();
     for f in entries.iter().flat_map(|e| &e.files) {
@@ -649,8 +720,8 @@ fn open(s: &mut State, folder: Folder, chosen: &[usize]) {
         }
     }
     s.status = match entries.len() {
-        1 => "Opening the page…".into(),
-        n => format!("Opening {n} pages…"),
+        1 => format!("Opening the {}…", noun(&entries)),
+        n => format!("Opening {n} {}s…", noun(&entries)),
     };
     s.earlier.opening = Some(Opening { entries, left: paths.len(), made: Vec::new(), failed: Vec::new(), unreadable: folder.unreadable });
     let start = TAKEN.load(Ordering::SeqCst);
@@ -701,7 +772,7 @@ pub(crate) fn loaded(s: &mut State, path: PathBuf, result: Result<(Image16, Sour
 /// Adds the pages of one original; true when the file isn't the one the edits were made on.
 fn add(s: &mut State, mut img: Image16, mut meta: SourceFacts, path: &Path, pages: Vec<Option<SavedPage>>) -> (Vec<u64>, bool) {
     let size = img.size();
-    let changed = pages.iter().flatten().any(|p| p.size != size);
+    let changed = pages.iter().flatten().any(|p| p.size != size && !p.is_plain());
     if let Some(p) = pages.iter().flatten().find(|p| p.size == size) {
         (img.srgb, meta) = (p.srgb, p.facts.clone());
     }
@@ -733,8 +804,9 @@ fn add(s: &mut State, mut img: Image16, mut meta: SourceFacts, path: &Path, page
             Some(p) => {
                 page.region = p.region;
                 p.restore(&mut page);
+                page.offer = p.is_plain().then(Default::default);
             }
-            None => page.offer = Some(Vec::new()),
+            None => page.offer = Some(Default::default()),
         }
         let id = page.id;
         s.pages.push(page);
@@ -771,8 +843,10 @@ fn done(s: &mut State, mut o: Opening) {
     let opened = o.entries.iter().enumerate().filter(|(i, _)| o.made.iter().any(|m| m.0 == *i)).count();
     s.status = match opened {
         0 => "Nothing was opened.".into(),
+        1 if o.entries.iter().all(|e| e.raw) => "Opened the raw scan.".into(),
+        n if o.entries.iter().all(|e| e.raw) => format!("Opened {n} raw scans."),
         1 => "Opened the page as you left it.".into(),
-        n => format!("Opened {n} pages as you left them."),
+        n => format!("Opened {n} {}s.", noun(&o.entries)),
     };
     if o.unreadable {
         o.failed.push("The edits of these scans couldn't be read, so they opened as scanned. Check for anything you had blacked out.".into());
@@ -829,34 +903,125 @@ pub(crate) fn settle(s: &mut State) -> bool {
     true
 }
 
-/// A single original opened as a file: its pages come back as they were left. Returns the image
-/// when there is nothing to bring back.
-pub(crate) fn opened_file(s: &mut State, path: &Path, img: Image16, meta: SourceFacts) -> Option<(Image16, SourceFacts)> {
+/// A single original opened as a file comes as it was scanned. The pages made from it keep
+/// their edits and stay under Earlier scans.
+pub(crate) fn opened_file(s: &mut State, path: &Path) {
     let root = options::resolved_originals_folder(&s.panel);
     let live = |p: &doc::Page| p.original_file.as_deref() == Some(path) || p.sides.iter().any(|q| q.original_file.as_deref() == Some(path));
-    // A scan that is open already is wanted as it was scanned.
-    let Some(folder) = path.parent().filter(|_| path.starts_with(&root) && !s.pages.iter().any(live)) else { return Some((img, meta)) };
+    let Some(folder) = path.parent().filter(|_| path.starts_with(&root) && !s.pages.iter().any(live)) else { return };
     save(s);
     let name = file_name(path);
-    let mut pages: Vec<SavedPage> = Vec::new();
-    for p in known(s, folder) {
-        if p.sides.is_empty() {
-            pages.extend((p.file == name).then(|| p.clone()));
-        } else {
-            pages.extend(p.sides.iter().filter(|q| q.file == name).cloned());
+    let kept: Vec<SavedPage> = known(s, folder).iter().filter(|p| p.files().contains(&name.as_str())).cloned().collect();
+    for p in kept {
+        let item = (folder.to_path_buf(), p);
+        if !s.earlier.aside.contains(&item) {
+            s.earlier.aside.push(item);
         }
     }
-    let all = pages.iter().all(|p| p.removed);
-    let (open, rest): (Vec<_>, Vec<_>) = pages.into_iter().partition(|p| all || !p.removed);
-    if open.is_empty() {
-        return Some((img, meta));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Importing
+// ---------------------------------------------------------------------------------------------
+
+/// Asks for scans from anywhere: another person, another computer.
+pub(crate) fn import(s: &mut State, tx: &mut Tx) {
+    let _ = s;
+    let o = rune::FileDialogOptions { title: "Import scans".into(), ..Default::default() }.filter("Images and PDFs", &doc::OPENABLE);
+    tx.open_files(o, |s: &mut State, r, _: &mut Tx| match r {
+        Ok(Some(paths)) if !paths.is_empty() => import_files(s, paths),
+        Ok(_) => {}
+        Err(e) => s.status = format!("Couldn't open the file dialog: {e}"),
+    });
+}
+
+/// Copies `paths` into a folder of their own among the originals, and shows it.
+fn import_files(s: &mut State, paths: Vec<PathBuf>) {
+    let turn = TURN.fetch_add(1, Ordering::SeqCst) + 1;
+    let e = &mut s.earlier;
+    (e.list, e.at) = (None, 0);
+    e.picked.clear();
+    e.pictures.clear();
+    s.status = "Importing…".into();
+    let root = options::resolved_originals_folder(&s.panel);
+    std::thread::spawn(move || {
+        let now = jobs::local_now();
+        let (y, mo, d, h, mi, _) = now;
+        let name = format!("{y:04}-{mo:02}-{d:02} Imported {h:02}.{mi:02}");
+        let folder = free(&root, &name, "");
+        let (count, failed) = copy_in(&paths, &folder);
+        jobs::send(Event::EarlierImported { turn, folders: list(&root, now), folder, count, failed });
+    });
+}
+
+pub(crate) fn imported(s: &mut State, turn: u64, folders: Vec<Folder>, folder: &Path, count: usize, failed: &[String]) {
+    s.status = match (count, failed) {
+        (_, [first, ..]) => format!("Couldn't import {first}"),
+        (1, _) => "Imported 1 scan.".into(),
+        (n, _) => format!("Imported {n} scans."),
+    };
+    if turn == TURN.load(Ordering::SeqCst) {
+        let at = folders.iter().position(|f| f.path == folder).unwrap_or(0);
+        s.earlier.list = Some(folders);
+        show_folder(s, at);
     }
-    s.earlier.aside.retain(|(f, p)| f != folder || p.files() != [name.as_str()]);
-    s.earlier.aside.extend(rest.into_iter().map(|p| (folder.to_path_buf(), p)));
-    let (ids, changed) = add(s, img, meta, path, open.into_iter().map(Some).collect());
-    doc::select_id(s, ids[0]);
-    s.status = if changed { format!("{name} was changed since, so it opened without its edits.") } else { format!("Opened {name} as you left it.") };
-    None
+}
+
+/// `dir/name.ext`, numbered when that is taken.
+fn free(dir: &Path, name: &str, ext: &str) -> PathBuf {
+    (1u32..).map(|n| dir.join(if n == 1 { format!("{name}{ext}") } else { format!("{name} {n}{ext}") })).find(|p| !p.exists()).unwrap_or_default()
+}
+
+/// Copies images as they are, and the pages of PDFs as pictures. Nothing is taken from where
+/// they were. Returns how many scans came in, and what didn't.
+fn copy_in(paths: &[PathBuf], folder: &Path) -> (usize, Vec<String>) {
+    if let Err(e) = std::fs::create_dir_all(folder) {
+        return (0, vec![format!("into {}: {e}", folder.display())]);
+    }
+    let (mut count, mut failed, mut renamed) = (0, Vec::new(), false);
+    for path in paths {
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let name = file_name(path);
+        if doc::is_pdf(path) {
+            let done = std::fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| {
+                crate::pdf::render_pages(bytes, |_| {}, |i, n, page| {
+                    let to = free(folder, &if n == 1 { stem.clone() } else { format!("{stem} {:03}", i + 1) }, ".png");
+                    let kept = page.and_then(|(img, f)| {
+                        let native = shinscan_image::NativeImage::from_rgba16_with_facts(&img, &f);
+                        shinscan_image::save_original_native(&to, &native, f.bits_per_sample, Some((f.dpi_x, f.dpi_y)), f.color_model != SourceColorModel::Rgb)
+                    });
+                    match kept {
+                        Ok(_) => count += 1,
+                        Err(e) => failed.push(format!("page {} of {name}: {e}", i + 1)),
+                    }
+                })
+            });
+            if let Err(e) = done {
+                failed.push(format!("{name}: {e}"));
+            }
+            continue;
+        }
+        let ext = path.extension().map_or(String::new(), |e| format!(".{}", e.to_string_lossy()));
+        let to = free(folder, &stem, &ext);
+        renamed |= to.file_name() != path.file_name();
+        match std::fs::copy(path, &to) {
+            Ok(_) => count += 1,
+            Err(e) => failed.push(format!("{name}: {e}")),
+        }
+    }
+    // Scans from ShinScan on another computer bring the pages made from them.
+    let mut from: Vec<_> = paths.iter().map(|p| p.parent()).collect();
+    from.dedup();
+    if let ([Some(from)], false) = (&from[..], renamed) {
+        if from.join(FILE).is_file() {
+            std::fs::copy(from.join(FILE), folder.join(FILE)).ok();
+        }
+    }
+    if count == 0 {
+        // Only goes when it is empty.
+        std::fs::remove_dir(folder).ok();
+    }
+    (count, failed)
 }
 
 #[cfg(test)]

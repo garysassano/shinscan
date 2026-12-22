@@ -1312,15 +1312,15 @@ fn handle(s: &mut State, e: Event) {
                 s.evict_to_budget(0);
                 return;
             }
-            if first && p.auto_identify {
+            let several = first && (p.auto_identify || p.offer.is_some()) && result.apart.len() >= 2 && multi::available(p);
+            if first {
+                p.offer = several.then(|| multi::Offer::new(&result.apart));
+            }
+            if several && p.auto_identify {
+                // Which of them would be the other side is anyone's guess.
+                s.other_side = None;
+            } else if first && p.auto_identify {
                 p.auto_identify = false;
-                if multi::split_apart(s, id, &result.apart) {
-                    // Which of them would be the other side is anyone's guess.
-                    s.other_side = None;
-                    s.evict_to_budget(0);
-                    return;
-                }
-                let Some(p) = doc::find_mut(s, id) else { return };
                 if let Some(kind) = result.suggested_kind {
                     p.kind = kind;
                     p.auto_detected = true;
@@ -1342,8 +1342,7 @@ fn handle(s: &mut State, e: Event) {
                     doc::refresh_image(s, first);
                 }
             }
-            if first && let Some(p) = doc::find_mut(s, id) && let Some(offer) = &mut p.offer {
-                *offer = result.apart;
+            if several {
                 multi::offer(s);
             }
             if back {
@@ -1482,14 +1481,14 @@ fn handle(s: &mut State, e: Event) {
         }
         Event::FileOpened { path, name, result } => match result {
             Ok((img, meta)) => {
-                if let Some((img, meta)) = earlier::opened_file(s, &path, img, meta) {
-                    doc::add_opened_with_meta(s, img, meta, &path, name, false);
-                }
+                earlier::opened_file(s, &path);
+                doc::add_opened_with_meta(s, img, meta, &path, name, false);
                 s.evict_to_budget(0);
             }
             Err(e) => s.status = e,
         },
         Event::EarlierFound { turn, folders } => earlier::found(s, turn, folders),
+        Event::EarlierImported { turn, folders, folder, count, failed } => earlier::imported(s, turn, folders, &folder, count, &failed),
         Event::EarlierPicture { turn, index, picture } => earlier::drawn(s, turn, index, picture),
         Event::EarlierLoaded { path, result } => earlier::loaded(s, path, result),
         Event::EditsNotKept(e) => s.status = format!("Couldn't keep your edits beside the original: {e}"),

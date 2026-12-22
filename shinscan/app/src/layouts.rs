@@ -364,6 +364,8 @@ fn summary(p: &doc::Page, i: usize) -> String {
             (true, true) => "Page edges, straight",
             (true, false) => "Page edges",
             (false, true) => "Straight",
+            _ if !p.sides.is_empty() => "Two items",
+            _ if p.region.is_some() => "Cut from the scan",
             _ => "Whole scan",
         }
         .into(),

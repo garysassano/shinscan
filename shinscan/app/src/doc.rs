@@ -79,8 +79,9 @@ pub struct Page {
     pub(crate) suggested_kind: Option<crate::identify::Kind>,
     /// Live scanner captures auto-apply `suggested_kind` once on first render.
     pub(crate) auto_identify: bool,
-    /// For an opened scan without settings: what lies on the glass, until it has been shown.
-    pub(crate) offer: Option<Vec<(shinscan_image::Item, crate::identify::Kind)>>,
+    /// What lies on the glass when that is several things, until the scan is split or kept as one
+    /// item. Empty while an opened scan waits to be looked at.
+    pub(crate) offer: Option<crate::multi::Offer>,
     /// True when the active `kind` was chosen automatically (cleared on any manual type choice).
     pub(crate) auto_detected: bool,
     /// Which connection failed over, if any.
@@ -1446,8 +1447,8 @@ pub fn add_opened_with_meta(s: &mut State, original: Image16, meta: shinscan_ima
     };
     let mut page = new_page_with_meta(s, original, req, meta, name);
     page.original_file = Some(path.to_path_buf());
+    page.offer = Some(Default::default());
     if !is_pdf(path) {
-        page.offer = Some(Vec::new());
         if let Some(rec) = s.captures.get_mut(page.capture_id) {
             let bytes = std::fs::metadata(path).map_or(0, |m| m.len());
             rec.backing = crate::capture::BackingState::OpenedFile {

@@ -11,6 +11,20 @@ pub(crate) struct Candidate {
     pub sure: bool,
 }
 
+/// Items found on a page's scan, for when it is shown.
+#[derive(Clone, Default)]
+pub(crate) struct Offer {
+    pub items: Vec<Candidate>,
+    /// Not shown yet.
+    pub new: bool,
+}
+
+impl Offer {
+    pub fn new(found: &[(shinscan_image::Item, crate::identify::Kind)]) -> Self {
+        Self { items: found.iter().map(|&(region, kind)| Candidate { region, kind, sure: true }).collect(), new: true }
+    }
+}
+
 pub(crate) fn reviewing(s: &State) -> bool {
     !doc::on_preview(s)
         && s.panel_tab == crate::workspace::IDENTIFY
@@ -68,16 +82,50 @@ pub(crate) fn find(s: &mut State) {
     doc::refresh_image(s, true);
 }
 
-/// Shows what an opened scan holds, once: numbered, to be checked and then split.
+/// Shows what the shown page's scan holds: numbered, to be checked and then split. The first time
+/// it brings up its panel; later only where that is open.
 pub(crate) fn offer(s: &mut State) {
-    let Some(p) = doc::shown(s).filter(|p| !doc::on_preview(s) && p.offer.as_ref().is_some_and(|o| o.len() >= 2) && p.opts.is_none() && available(p)) else {
+    if s.live_size.is_some() || doc::on_preview(s) || reviewing(s) {
         return;
-    };
+    }
+    let on_panel = s.panel_tab == crate::workspace::IDENTIFY;
+    let Some(p) = doc::shown_mut(s).filter(|p| available(p)) else { return };
     let id = p.id;
-    let Some(found) = doc::shown_mut(s).and_then(|p| p.offer.take()) else { return };
-    s.status = format!("{} items found. Check them, then split.", found.len());
-    s.multi_items = Some((id, found.into_iter().map(|(region, kind)| Candidate { region, kind, sure: true }).collect()));
-    s.panel_tab = crate::workspace::IDENTIFY;
+    let Some(o) = p.offer.as_mut().filter(|o| !o.items.is_empty() && (o.new || on_panel)) else { return };
+    let (items, new) = (o.items.clone(), std::mem::take(&mut o.new));
+    if new {
+        s.status = format!("{} items found. Check them, then split.", items.len());
+        s.panel_tab = crate::workspace::IDENTIFY;
+    }
+    s.multi_items = Some((id, items));
+    doc::refresh_image(s, true);
+}
+
+/// Leaves the items for now, as they are; their page shows them again.
+pub(crate) fn put_away(s: &mut State) {
+    if let Some((id, items)) = s.multi_items.take()
+        && let Some(p) = s.pages.iter_mut().find(|p| p.id == id)
+    {
+        p.offer = Some(Offer { items, new: false });
+    }
+}
+
+/// The scan is one item. A new one gets the type it looks like, which waited for this.
+pub(crate) fn keep_whole(s: &mut State) {
+    s.multi_items = None;
+    if let Some(id) = doc::shown(s).map(|p| p.id) {
+        let paper = doc::binder_paper(s, id);
+        let Some(p) = doc::shown_mut(s) else { return };
+        p.offer = None;
+        if std::mem::take(&mut p.auto_identify)
+            && let Some(kind) = p.suggested_kind.filter(|_| p.opts.is_none())
+        {
+            p.kind = kind;
+            p.auto_detected = true;
+            p.opts = kind.recipe_in(p, paper);
+            doc::render(s, id);
+        }
+    }
     doc::refresh_image(s, true);
 }
 
@@ -101,8 +149,7 @@ pub(crate) fn set_kind(s: &mut State, n: usize, kind: crate::identify::Kind) {
     let Some(c) = s.multi_items.as_mut().and_then(|(_, items)| items.get_mut(n)) else { return };
     c.kind = kind;
     let (at, sure) = (c.region, c.sure);
-    let sized = !matches!(kind.profile(), shinscan_image::ItemProfile::Automatic | shinscan_image::ItemProfile::Receipt | shinscan_image::ItemProfile::Photo);
-    if sure && !sized {
+    if sure && !sized(kind.profile()) {
         return;
     }
     let Ok(res) = doc::ensure_resident_sync(s, cap_id) else { return };
@@ -112,6 +159,27 @@ pub(crate) fn set_kind(s: &mut State, n: usize, kind: crate::identify::Kind) {
         (c.region, c.sure) = (region, true);
         s.status = format!("Item {} now follows the edges of its type.", n + 1);
     }
+}
+
+/// A page split from its scan got another type: as in the list before the split, its size can
+/// tell its edges better. Hand edits lie on the old outline and keep it.
+pub(crate) fn refit(s: &mut State) {
+    let Some(p) = doc::shown(s).filter(|p| p.sides.is_empty() && p.crop.is_none() && p.marks.is_empty() && p.redactions.is_empty()) else { return };
+    let (id, cap_id, dpi, kind) = (p.id, p.capture_id, p.dpi(), p.kind.profile());
+    let Some(at) = p.region.filter(|_| sized(kind)) else { return };
+    let Ok(res) = doc::ensure_resident_sync(s, cap_id) else { return };
+    let Ok(orig) = res.native.to_rgba16() else { return };
+    if let Some(region) = shinscan_image::thing_like(&orig, dpi, &at, kind) {
+        if let Some(p) = doc::shown_mut(s) {
+            p.region = Some(region);
+        }
+        doc::render(s, id);
+    }
+}
+
+fn sized(kind: shinscan_image::ItemProfile) -> bool {
+    use shinscan_image::ItemProfile::{Automatic, Photo, Receipt};
+    !matches!(kind, Automatic | Receipt | Photo)
 }
 
 pub(crate) fn remove(s: &mut State, n: usize) {
@@ -130,27 +198,11 @@ pub(crate) fn split(s: &mut State) {
     }
     let Some((_, items)) = s.multi_items.take() else { return };
     if items.len() >= 2 {
+        let n = items.len();
         split_page(s, i, items);
         doc::select(s, i);
+        s.status = format!("Split into {n} pages. Undo split brings the scan back.");
     }
-}
-
-/// Gives each thing its own page when a fresh scan holds several of known types and nothing else.
-pub(crate) fn split_apart(s: &mut State, id: u64, things: &[(shinscan_image::Item, crate::identify::Kind)]) -> bool {
-    let Some(i) = s.pages.iter().position(|p| p.id == id).filter(|&i| things.len() >= 2 && available(&s.pages[i])) else {
-        return false;
-    };
-    let shown = s.selection == crate::Selection::Page(id);
-    split_page(s, i, things.iter().map(|&(region, kind)| Candidate { region, kind, sure: true }).collect());
-    for p in &mut s.pages[i..i + things.len()] {
-        p.auto_detected = true;
-    }
-    if shown {
-        doc::select(s, i);
-    }
-    let cards = things.iter().all(|t| t.1 == crate::identify::Kind::Id);
-    s.status = format!("{} {} found. Each is its own page; Identify can undo the split.", things.len(), if cards { "cards" } else { "items" });
-    true
 }
 
 /// The pages one scan was split into, when they can go back together without losing hand edits.
@@ -165,7 +217,7 @@ pub(crate) fn can_join(s: &State) -> bool {
     parts(s).is_some()
 }
 
-/// Undoes a split: the whole scan is one page again, with no type of its own.
+/// Undoes a split: the scan is one page again and shows its items, to be split another way.
 pub(crate) fn join(s: &mut State) {
     let Some(of) = parts(s) else { return };
     let i = of[0];
@@ -173,12 +225,14 @@ pub(crate) fn join(s: &mut State) {
     let (id, capture_id, req, name, path) = (p.id, p.capture_id, p.req.clone(), p.name.clone(), p.original_file.clone());
     let mut whole = doc::new_page_for_capture(s, capture_id, req, name, Some(id));
     whole.original_file = path;
+    let items: Vec<_> = of.iter().filter_map(|&i| Some((s.pages[i].region?, s.pages[i].kind))).collect();
+    whole.offer = Some(Offer { new: true, ..Offer::new(&items) });
     s.pages.retain(|p| p.capture_id != capture_id);
     s.pages.insert(i, whole);
     s.multi_items = None;
     doc::render(s, id);
     doc::select(s, i);
-    s.status = "The scan is one page again.".into();
+    s.status = "The scan is one page again. Its items can be changed and split once more.".into();
 }
 
 fn split_page(s: &mut State, i: usize, items: Vec<Candidate>) {
