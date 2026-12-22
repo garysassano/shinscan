@@ -31,10 +31,10 @@ pub fn deepen_receipt(img: &mut Image16, strength: Strength) {
 pub enum ItemProfile {
     #[default]
     Automatic,
+    /// A roll 57–58 or 80 mm wide. Earlier versions had a profile for each width.
+    #[serde(alias = "NarrowReceipt", alias = "WideReceipt")]
     Receipt,
     Card,
-    NarrowReceipt,
-    WideReceipt,
     /// Dimensions in tenths of a millimetre. Either orientation is valid.
     Fixed(u16, u16),
     /// A photo print of any size. Alone on the glass it is cut at its edges; otherwise it is
@@ -44,7 +44,7 @@ pub enum ItemProfile {
 
 impl ItemProfile {
     pub fn receipt(self) -> bool {
-        matches!(self, Self::Receipt | Self::NarrowReceipt | Self::WideReceipt)
+        self == Self::Receipt
     }
 }
 
@@ -539,8 +539,6 @@ fn fit_outline(
     let near = |n: usize, target: f32, tol: f32| (n as f32 / scale - target).abs() <= tol;
     let matches_roll = |n: usize| match profile {
         ItemProfile::Receipt => near(n, 57.5, 2.5) || near(n, 79.5, 2.5),
-        ItemProfile::NarrowReceipt => near(n, 57.5, 2.5),
-        ItemProfile::WideReceipt => near(n, 79.5, 2.5),
         _ => false,
     };
 
@@ -669,8 +667,6 @@ fn fit_outline(
         let depth = last.pos - first.pos;
         let (width, height) = match profile {
             ItemProfile::Receipt if near(span, 57.5, 2.5) || near(span, 79.5, 2.5) => (span, depth),
-            ItemProfile::NarrowReceipt if near(span, 57.5, 2.5) => (span, depth),
-            ItemProfile::WideReceipt if near(span, 79.5, 2.5) => (span, depth),
             ItemProfile::Card | ItemProfile::Fixed(..) => {
                 let (short, long) = match profile {
                     ItemProfile::Fixed(x, y) => (x.min(y) as f32 / 10., x.max(y) as f32 / 10.),
@@ -852,12 +848,13 @@ mod tests {
         let mut img = paper(228, 420, 0);
         for profile in [
             ItemProfile::Automatic,
-            ItemProfile::WideReceipt,
             ItemProfile::Card,
             ItemProfile::Fixed(1400, 2100),
         ] {
             assert!(fit_profile(&img, DPI, profile, true).is_none());
         }
+        // Between the two roll widths there is no receipt.
+        assert!(fit_profile(&paper(270, 420, 0), DPI, ItemProfile::Receipt, true).is_none());
         let row = img.width as usize * 4;
         img.data[80 * row..81 * row].fill(253 * 257);
         assert!(fit_profile(&img, DPI, ItemProfile::Receipt, true).is_none());

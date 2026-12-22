@@ -381,3 +381,34 @@ fn a_page_keeps_its_way_up_when_another_one_is_found_now() {
     let kept = read(&folder).unwrap();
     assert_eq!((kept[0].turns, kept[0].upright), (3, Some(0)));
 }
+
+#[test]
+fn a_receipt_saved_with_one_of_the_old_types_keeps_its_edits() {
+    for (kind, profile) in [("Terminal", "NarrowReceipt"), ("Store", "WideReceipt")] {
+        let dir = Dir::new(kind);
+        let folder = dir.0.join("2026-12-21 20.49.31");
+        let file = write_scan(&folder, "scan0001-original.tif", &image(320, 480, 6));
+        let mut s = state(&dir.0);
+        let id = scan(&mut s, &file);
+        let p = page(&mut s, id);
+        p.kind = Kind::Receipt;
+        p.opts = Some(PageOptions { clean: true, profile: shinscan_image::ItemProfile::Receipt, ..Default::default() });
+        p.redactions = vec![[0.3, 0.3, 0.5, 0.4]];
+        doc::render_now(&mut s, id);
+        close_app(&mut s);
+
+        let edits = folder.join("edits.json");
+        let now = std::fs::read_to_string(&edits).unwrap();
+        let old = now.replace(r#""kind": "Receipt""#, &format!(r#""kind": "{kind}""#)).replace(r#""profile": "Receipt""#, &format!(r#""profile": "{profile}""#));
+        let old = old.replace(r#""kind":"Receipt""#, &format!(r#""kind":"{kind}""#)).replace(r#""profile":"Receipt""#, &format!(r#""profile":"{profile}""#));
+        assert!(old.contains(kind) && old.contains(profile), "{old}");
+        std::fs::write(&edits, old).unwrap();
+
+        let mut s = state(&dir.0);
+        reopen(&mut s, &dir.0, 0, None);
+        let p = &s.pages[0];
+        assert_eq!((p.kind, p.opts.unwrap().profile), (Kind::Receipt, shinscan_image::ItemProfile::Receipt));
+        assert_eq!(p.redactions, [[0.3, 0.3, 0.5, 0.4]]);
+        close_app(&mut s);
+    }
+}

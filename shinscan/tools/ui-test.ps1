@@ -73,7 +73,7 @@ $results = 'rail', 'tabs', 'accordion' | ForEach-Object -ThrottleLimit 3 -Parall
     }
     if ($s.Key -eq 'ws-identify') {
       Press 'all-types' 'types'
-      Press 'type-group-2' 'receipts'
+      Press 'type-group-1' 'paper'
       Escape 'closed'
     }
     if ($list) { Press $s.Key }
@@ -152,9 +152,9 @@ $results = 'rail', 'tabs', 'accordion' | ForEach-Object -ThrottleLimit 3 -Parall
   $cards = @($trees['sizes'] | Where-Object { $_.key -match '^sheet-\d+$' -and $_.role -eq 'button' }).Count
   Check ($cards -eq 26) "the size gallery has all 26 sizes ($cards)"
   $types = @($trees['types'] | Where-Object { $_.key -like 'type-*' -and $_.key -notlike 'type-group-*' }).Count
-  Check ($types -eq 14) "the type gallery has all 14 types ($types)"
-  Check ((Has 'receipts' 'type-terminal') -and (Has 'receipts' 'type-store') -and !(Has 'receipts' 'type-invoice')) 'its Receipts filter shows receipts'
-  Check (!(Has 'closed' 'type-terminal')) 'Escape closes the gallery'
+  Check ($types -eq 12) "the type gallery has all 12 types ($types)"
+  Check ((Has 'paper' 'type-receipt') -and (Has 'paper' 'type-invoice') -and !(Has 'paper' 'type-id')) 'its Paper filter shows paper'
+  Check (!(Has 'closed' 'type-receipt')) 'Escape closes the gallery'
   $page = @($trees['earlier'] | Where-Object key -eq 'earlier-page-0')
   Check ((Has 'earlier' 'earlier-folder-0') -and !(Has 'earlier' 'earlier-folder-1') -and $page.Count -eq 1) 'Earlier scans lists the kept original'
   Check (!(Has 'earlier-closed' 'earlier-page-0')) 'Escape closes Earlier scans'

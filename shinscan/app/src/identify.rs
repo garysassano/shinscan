@@ -19,9 +19,9 @@ pub(crate) enum Kind {
     Text,
     Faded,
     Notes,
+    // Earlier versions had a type of its own for each roll width.
+    #[serde(alias = "Terminal", alias = "Store")]
     Receipt,
-    Terminal,
-    Store,
     Id,
     Business,
     Photo,
@@ -36,8 +36,6 @@ const TYPES: &[Kind] = &[
     Document,
     Invoice(1400, 2100),
     Receipt,
-    Terminal,
-    Store,
     Id,
     Business,
     Photo,
@@ -47,7 +45,7 @@ const TYPES: &[Kind] = &[
     Faded,
     Notes,
 ];
-const GROUPS: &[&str] = &["All", "Paper", "Receipts", "Cards", "Photos"];
+const GROUPS: &[&str] = &["All", "Paper", "Cards", "Photos"];
 
 impl Kind {
     // Stable key, gallery heading, example and processing summary.
@@ -59,9 +57,7 @@ impl Kind {
             Text => ("text", "Text page", "Books and contracts", "Grayscale · sharpen"),
             Faded => ("faded", "Faded copy", "Light ink and old faxes", "Strong cleanup"),
             Notes => ("notes", "Handwriting", "Pencil and colored notes", "Gentle cleanup"),
-            Receipt => ("receipt", "Receipt", "Thermal and paper receipts", "57–58 or 80 mm roll"),
-            Terminal => ("terminal", "Payment slip", "Card terminal receipts", "57–58 mm roll"),
-            Store => ("store", "Shop receipt", "Checkout and grocery bills", "80 mm roll"),
+            Receipt => ("receipt", "Receipt", "Cash register, card terminal", "57–58 or 80 mm roll"),
             Id => ("id", "ID or bank card", "Licenses and credit cards", "85.6 × 53.98 mm"),
             Business => ("business", "Business card", "Printed contact cards", "85 × 55 mm"),
             Photo => ("photo", "Photo print", "Camera and family prints", "Color · reduce grain"),
@@ -71,9 +67,8 @@ impl Kind {
     }
     fn group(self) -> usize {
         match self {
-            Receipt | Terminal | Store => 2,
-            Id | Business => 3,
-            Photo | Postcard | Magazine => 4,
+            Id | Business => 2,
+            Photo | Postcard | Magazine => 3,
             _ => 1,
         }
     }
@@ -83,8 +78,6 @@ impl Kind {
     pub(crate) fn profile(self) -> ItemProfile {
         match self {
             Receipt => ItemProfile::Receipt,
-            Terminal => ItemProfile::NarrowReceipt,
-            Store => ItemProfile::WideReceipt,
             Id => ItemProfile::Card,
             Business => ItemProfile::Fixed(850, 550),
             Postcard => ItemProfile::Fixed(1000, 1500),
@@ -98,7 +91,7 @@ impl Kind {
         // been overridden in a different workspace.
         match self {
             Invoice(w, h) => format!("{} × {} mm", w as f32 / 10., h as f32 / 10.),
-            Receipt | Terminal | Store | Id | Business | Postcard => self.info().3.into(),
+            Receipt | Id | Business | Postcard => self.info().3.into(),
             _ => self.info().2.into(),
         }
     }
@@ -109,7 +102,7 @@ impl Kind {
     pub(crate) fn default_sheet_mode(self) -> shinscan_image::SheetMode {
         match self {
             Document | Invoice(..) | Text | Faded | Notes | Magazine => shinscan_image::SheetMode::Blend,
-            Raw | Receipt | Terminal | Store | Id | Business | Photo | Postcard => shinscan_image::SheetMode::Embed,
+            Raw | Receipt | Id | Business | Photo | Postcard => shinscan_image::SheetMode::Embed,
         }
     }
 
@@ -127,7 +120,7 @@ impl Kind {
             binder_paper
         } else if matches!(self, Document | Invoice(..) | Text | Faded | Notes | Magazine) {
             Some(infer_standard_paper(p).unwrap_or((210.0, 297.0)))
-        } else if matches!(self, Receipt | Terminal | Store | Id | Business) {
+        } else if matches!(self, Receipt | Id | Business) {
             Some((210.0, 297.0))
         } else {
             None
@@ -143,9 +136,9 @@ impl Kind {
         o.profile = self.profile();
         o.straighten = self != Raw && p.region.is_none();
         o.crop = self != Raw && p.region.is_none();
-        o.clean = matches!(self, Document | Invoice(..) | Notes | Text | Faded | Receipt | Terminal | Store);
+        o.clean = matches!(self, Document | Invoice(..) | Notes | Text | Faded | Receipt);
         o.despeckle = o.clean && self != Notes;
-        let prefers_gray = matches!(self, Text | Faded | Receipt | Terminal | Store);
+        let prefers_gray = matches!(self, Text | Faded | Receipt);
         let region_rect = p.region.as_ref().map(|it| {
             let (w, h) = (p.original_size.0.max(1) as f32, p.original_size.1.max(1) as f32);
             [
@@ -345,11 +338,9 @@ pub(crate) fn classify(
     let ink_frac = dark_ink as f32 / total as f32;
     let has_color = has_meaningful_color(img, detected_rect);
 
-    if (51.0..=63.0).contains(&short_mm) && long_mm >= 65.0 && paper_frac >= 0.40 && color_frac < 0.25 {
-        return Some(Terminal);
-    }
-    if (74.0..=86.0).contains(&short_mm) && long_mm >= 85.0 && paper_frac >= 0.40 && color_frac < 0.25 {
-        return Some(Store);
+    let roll = (51.0..=63.0).contains(&short_mm) && long_mm >= 65.0 || (74.0..=86.0).contains(&short_mm) && long_mm >= 85.0;
+    if roll && paper_frac >= 0.40 && color_frac < 0.25 {
+        return Some(Receipt);
     }
     if (50.0..=58.0).contains(&short_mm) && (80.0..=91.0).contains(&long_mm) {
         return Some(Id);
@@ -768,13 +759,8 @@ fn symbol(k: &Kit, kind: Kind, active: bool) -> El {
             p
         };
         let (outline, detail) = match kind {
-            Receipt | Terminal | Store => {
-                let x = match kind {
-                    Terminal => 10.,
-                    Store => 4.,
-                    _ => 7.,
-                };
-                let y = 42. - x;
+            Receipt => {
+                let (x, y) = (7., 35.);
                 (
                     path(&[(x, 2.), (y, 2.), (y, 37.), (y - 4., 34.), (21., 38.), (x + 4., 34.), (x, 37.)]).close(),
                     path(&[(x + 4., 9.), (y - 4., 9.)])
@@ -1021,7 +1007,7 @@ mod tests {
         assert!(p.opts.is_none());
         assert!(p.image().unwrap().data == raw_img.data);
         let req = p.req.clone();
-        let mut typed = Terminal.recipe(p).unwrap();
+        let mut typed = Receipt.recipe(p).unwrap();
         // Full glass contains the vivid blue photo (item 1), so smart color detection preserves Color.
         assert!(typed.color == shinscan_image::OutputColor::Color && typed.clean && typed.crop && typed.straighten);
         typed.paper = Some((210., 297.));
@@ -1099,7 +1085,7 @@ mod tests {
         let original = s.captures.get(cap_id).unwrap().resident.clone().unwrap();
         multi::find(&mut s);
         assert_eq!(s.multi_items.as_ref().unwrap().1.len(), 2);
-        for (i, kind) in [(0, Terminal), (1, Photo)] {
+        for (i, kind) in [(0, Receipt), (1, Photo)] {
             open_item(&mut s, i);
             pick(&mut s, kind);
         }
@@ -1109,7 +1095,7 @@ mod tests {
         assert_eq!(s.pages.len(), 2);
         assert!(s.pages.iter().all(|p| p.region.is_some() && p.capture_id == cap_id));
         assert!(Arc::ptr_eq(s.captures.get(cap_id).unwrap().resident.as_ref().unwrap(), &original));
-        assert_eq!(s.pages[0].kind, Terminal);
+        assert_eq!(s.pages[0].kind, Receipt);
         assert_eq!(s.pages[0].opts.unwrap().color, shinscan_image::OutputColor::Gray);
         assert_eq!(s.pages[1].kind, Photo);
         assert_eq!(s.pages[1].opts.unwrap().color, shinscan_image::OutputColor::Color);
@@ -1200,10 +1186,10 @@ mod tests {
         let det_h_mm = (b - t) as f32 / ppmm;
         assert!((50.0..=66.0).contains(&det_w_mm), "detected receipt width {det_w_mm:.1} mm out of range");
         assert!((112.0..=138.0).contains(&det_h_mm), "detected receipt height {det_h_mm:.1} mm out of range");
-        // Classification must recognize Receipt (Terminal), never Text page.
+        // Classification must recognize Receipt, never Text page.
         let ink = shinscan_image::ink(&raw);
         let kind = classify(&raw, dpi, Some(rect), ink);
-        assert_eq!(kind, Some(Terminal), "tilted 58mm receipt should auto-classify as Terminal Receipt, got {kind:?}");
+        assert_eq!(kind, Some(Receipt), "tilted 58mm receipt should auto-classify as Receipt, got {kind:?}");
         // Full Receipt recipe with upright enabled must NOT rotate it 90° sideways.
         let opts = shinscan_image::PageOptions {
             crop: true,
@@ -1212,7 +1198,7 @@ mod tests {
             clean: true,
             despeckle: true,
             color: shinscan_image::OutputColor::Gray,
-            profile: ItemProfile::NarrowReceipt,
+            profile: ItemProfile::Receipt,
             ..Default::default()
         };
         let (final_img, final_report) = crate::jobs::render_page(&raw, None, Some(opts), 0, dpi);
@@ -1335,12 +1321,12 @@ mod tests {
         doc::select_id(&mut s, p1_id);
 
         // Receipt scanned FIRST in an empty binder still defaults to A4 + Embed!
-        let solo_receipt = Terminal.recipe_in(&s.pages[0], None).unwrap();
+        let solo_receipt = Receipt.recipe_in(&s.pages[0], None).unwrap();
         assert_eq!(solo_receipt.paper, Some((210.0, 297.0)), "receipt should default to A4 sheet");
         assert_eq!(solo_receipt.sheet_mode, SheetMode::Embed, "receipt should default to Embed mode");
 
         // Receipt first -> Document second produces BOTH A4 (Embed on receipt, Blend on document)!
-        edit_page(&mut s, PageEdit::ApplyKind(Terminal));
+        edit_page(&mut s, PageEdit::ApplyKind(Receipt));
         let o1 = s.pages[0].effective_opts();
         assert_eq!(o1.paper, Some((210.0, 297.0)));
         assert_eq!(o1.sheet_mode, SheetMode::Embed);
@@ -1448,6 +1434,6 @@ mod tests {
             b as f32 / raw.height as f32,
         ];
         let kind = classify(&raw, dpi, Some(rect), shinscan_image::ink(&raw));
-        assert_eq!(kind, Some(Terminal), "receipt with isolated glass dust must auto-classify as Terminal, got {kind:?}");
+        assert_eq!(kind, Some(Receipt), "receipt with isolated glass dust must auto-classify as Receipt, got {kind:?}");
     }
 }
