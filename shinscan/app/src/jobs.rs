@@ -704,8 +704,8 @@ pub fn process(job: RenderJob) {
                     // A newly acquired page can share the expanded buffer when no fixes apply.
                     let (img, result) = if j.opts.is_none() && j.region.is_none() && j.turns == 0 {
                         let ink = shinscan_image::ink(&original);
-                        let (detected_rect, suggested_kind, cards) = recognize(&original, j.dpi, ink);
-                        (Arc::new(original), PageResult { ink, detected_rect, suggested_kind, cards, ..Default::default() })
+                        let (detected_rect, suggested_kind, apart) = recognize(&original, j.dpi, ink);
+                        (Arc::new(original), PageResult { ink, detected_rect, suggested_kind, apart, ..Default::default() })
                     } else {
                         let (img, result) = render_page_axes(&original, j.region, j.opts, j.turns, j.dpi, j.axes);
                         drop(original);
@@ -743,8 +743,8 @@ pub struct PageResult {
     pub detected_rect: Option<[f32; 4]>,
     /// Auto-detected document type from physical size, paper/color balance, and ink.
     pub(crate) suggested_kind: Option<crate::identify::Kind>,
-    /// Two or more cards with nothing else on the glass.
-    pub(crate) cards: Vec<shinscan_image::Item>,
+    /// Two or more things on the glass, each of a known type, and nothing else.
+    pub(crate) apart: Vec<(shinscan_image::Item, crate::identify::Kind)>,
 }
 
 fn normalize_fit_rect(crop: [f32; 4], (w, h): (u32, u32)) -> Option<[f32; 4]> {
@@ -761,26 +761,86 @@ fn normalize_fit_rect(crop: [f32; 4], (w, h): (u32, u32)) -> Option<[f32; 4]> {
     (area > 0.005 && area < 0.94).then_some(r)
 }
 
-/// The box around a card on the glass, as fractions of the scan.
-fn card_rect(card: &shinscan_image::Card, size: (u32, u32)) -> Option<[f32; 4]> {
-    let p = shinscan_image::item_corners(&card.item);
+/// The box around an item on the glass, as fractions of the scan.
+fn item_rect(item: &shinscan_image::Item, size: (u32, u32)) -> Option<[f32; 4]> {
+    let p = shinscan_image::item_corners(item);
     let range = |k: usize| p.iter().fold((f32::MAX, f32::MIN), |(a, b), c| (a.min(c[k]), b.max(c[k])));
     let ((x0, x1), (y0, y1)) = (range(0), range(1));
     normalize_fit_rect([x0, y0, x1, y1], size)
 }
 
 /// What a scan without settings of its own shows: where the item lies, its likely type, and
-/// the cards when there are several.
-fn recognize(img: &Image16, dpi: f32, ink: shinscan_image::Ink) -> (Option<[f32; 4]>, Option<crate::identify::Kind>, Vec<shinscan_image::Item>) {
-    let mut cards = shinscan_image::only_cards(img, dpi);
-    if cards.iter().any(|c| c.radius_mm <= 0.0) {
-        cards.clear();
+/// each thing with its type when there are several and every one of them is known.
+fn recognize(img: &Image16, dpi: f32, ink: shinscan_image::Ink) -> (Option<[f32; 4]>, Option<crate::identify::Kind>, Vec<(shinscan_image::Item, crate::identify::Kind)>) {
+    use crate::identify::Kind;
+    let cards = shinscan_image::find_cards(img, dpi);
+    let alone = cards.iter().all(|c| c.radius_mm > 0.0) && shinscan_image::nothing_else(img, dpi, &cards);
+    if let ([card], true) = (&cards[..], alone) {
+        return (item_rect(&card.item, img.size()), Some(Kind::Id), Vec::new());
     }
-    if let [card] = cards[..] {
-        return (card_rect(&card, img.size()), Some(crate::identify::Kind::Id), Vec::new());
+    let mut apart: Vec<_> = cards.iter().filter(|_| alone).map(|c| (c.item, Kind::Id)).collect();
+    if apart.is_empty() {
+        let things = shinscan_image::things(img, dpi, &cards);
+        let known: Vec<_> = things.iter().filter_map(|t| thing_kind(img, dpi, t).map(|kind| (t.item, kind))).collect();
+        if let ([(it, Kind::Passport)], [_]) = (&known[..], &things[..]) {
+            return (item_rect(it, img.size()), Some(Kind::Passport), Vec::new());
+        }
+        // One unknown thing may be a page that the others are printed on.
+        if known.len() >= 2 && known.len() == things.len() {
+            apart = known;
+        }
     }
-    let rect = detect_glass_rect(img, dpi, shinscan_image::ItemProfile::Automatic);
-    (rect, crate::identify::classify(img, dpi, rect, ink), cards.iter().map(|c| c.item).collect())
+    // A plain cover has no grain to be found by.
+    let lone = shinscan_image::lone_photo(img, dpi);
+    if let Some(it) = lone.filter(|it| apart.is_empty() && is_passport(img, dpi, it)) {
+        return (item_rect(&it, img.size()), Some(Kind::Passport), Vec::new());
+    }
+    // What lifts the lid leaves a dark strip along the glass, and the whole glass looks like the page.
+    let rect = detect_glass_rect(img, dpi, shinscan_image::ItemProfile::Automatic)
+        .or_else(|| lone.and_then(|it| item_rect(&it, img.size())));
+    (rect, crate::identify::classify(img, dpi, rect, ink), apart)
+}
+
+/// The type of one thing among others, when its own edges leave no doubt.
+pub(crate) fn thing_kind(img: &Image16, dpi: f32, t: &shinscan_image::Thing) -> Option<crate::identify::Kind> {
+    use crate::identify::Kind;
+    let mm = |v: f32| v * 25.4 / dpi;
+    let (short, long) = (mm(t.item.size[0].min(t.item.size[1])), mm(t.item.size[0].max(t.item.size[1])));
+    if !t.sure {
+        None
+    } else if t.look == shinscan_image::Look::Card {
+        Some(Kind::Id)
+    } else if is_passport(img, dpi, &t.item) {
+        Some(Kind::Passport)
+    } else if (54.0..=60.0).contains(&short) && long >= 92.0 || (76.5..=82.0).contains(&short) && long >= 95.0 {
+        // The usual rolls; shorter ones could be a business card.
+        Some(Kind::Receipt).filter(|_| t.look == shinscan_image::Look::Paper)
+    } else {
+        None
+    }
+}
+
+/// A passport by its size: 125 × 88 mm closed (a cover is up to 1.5 mm longer), where a 9 × 13 cm
+/// photo is 89 × 127 mm. Open it is as large as a B6 page and a 13 × 18 cm photo hardly larger,
+/// so it must also have light pages and the fold between them.
+fn is_passport(img: &Image16, dpi: f32, it: &shinscan_image::Item) -> bool {
+    let mm = |v: f32| v * 25.4 / dpi;
+    let (short, long) = (mm(it.size[0].min(it.size[1])), mm(it.size[0].max(it.size[1])));
+    if (85.5..=88.2).contains(&short) && (123.5..=127.2).contains(&long) {
+        return true;
+    }
+    if !(122.5..=127.0).contains(&short) || !(171.0..=179.0).contains(&long) {
+        return false;
+    }
+    let (s, c) = it.angle_deg.to_radians().sin_cos();
+    let light = (0..2500).filter(|i| {
+        let (u, v) = (((i % 50) as f32 / 49.0 - 0.5) * 0.9 * it.size[0], ((i / 50) as f32 / 49.0 - 0.5) * 0.9 * it.size[1]);
+        let (x, y) = (it.center[0] + u * c - v * s, it.center[1] + u * s + v * c);
+        let (x, y) = (x.clamp(0.0, img.width as f32 - 1.0) as usize, y.clamp(0.0, img.height as f32 - 1.0) as usize);
+        let p = &img.data[(y * img.width as usize + x) * 4..];
+        p[0] as u32 + 2 * p[1] as u32 + p[2] as u32 > 4 * 165 * 257
+    }).count();
+    light >= 1500 && shinscan_image::fold(img, dpi, it) >= 8.0
 }
 
 fn detect_glass_rect(img: &Image16, dpi: f32, profile: shinscan_image::ItemProfile) -> Option<[f32; 4]> {
@@ -881,6 +941,8 @@ fn render_with(
     if opts.is_some_and(|o| o.upright) {
         result.upright = if is_card {
             crate::ocr::card_turns(&img, dpi).unwrap_or(0)
+        } else if let Some(turns) = opts.filter(|o| o.profile == shinscan_image::ItemProfile::Passport).and_then(|_| crate::ocr::passport_turns(&img, dpi)) {
+            turns
         } else {
             shinscan_image::upright(&img, dpi).map_or(0, |u| u.turns)
         };
@@ -896,13 +958,16 @@ fn render_with(
         detected_rect = detected_rect.map(|r| rotate_frac_rect(r, total_turns));
     }
     result.detected_rect = detected_rect;
-    result.suggested_kind = if let Some((_, kind, cards)) = plain {
-        result.cards = cards;
+    result.suggested_kind = if let Some((_, kind, apart)) = plain {
+        result.apart = apart;
         kind
-    } else if is_card && result.matched_profile == Some(true) {
+    } else if is_card && (region.is_some() || result.matched_profile == Some(true)) {
         Some(crate::identify::Kind::Id)
+    } else if region.is_some_and(|it| is_passport(original, dpi, &it)) || (opts.is_some_and(|o| o.profile == shinscan_image::ItemProfile::Passport) && result.matched_profile == Some(true)) {
+        Some(crate::identify::Kind::Passport)
     } else {
-        crate::identify::classify(original, dpi, detected_rect, result.ink)
+        // A part of the scan is judged by itself.
+        crate::identify::classify(original, dpi, region.and_then(|it| item_rect(&it, original.size())).or(detected_rect), result.ink)
     };
     if let Some(o) = opts {
         if let Some(paper) = o.paper {
@@ -2282,7 +2347,7 @@ mod tests {
         let both = glass(true);
         let seen = super::render_page(&both, None, None, 0, dpi).1;
         assert_ne!(seen.suggested_kind, Some(Kind::Id));
-        assert_eq!(seen.cards.len(), 2);
+        assert_eq!(seen.apart.len(), 2);
         for card in shinscan_image::find_cards(&both, dpi) {
             let part = shinscan_image::PageOptions { crop: false, straighten: false, ..opts };
             let (page, _) = super::render_page(&both, Some(card.item), Some(part), 0, dpi);
@@ -2292,7 +2357,132 @@ mod tests {
         // A page of print stays what it was.
         let print = shinscan_image::synthetic_print(1700, 2338);
         let seen = super::render_page(&print, None, None, 0, dpi).1;
-        assert!(seen.suggested_kind != Some(Kind::Id) && seen.cards.is_empty());
+        assert!(seen.suggested_kind != Some(Kind::Id) && seen.apart.is_empty());
+    }
+
+    /// Measured on a real passport: the booklet lifts the lid, so the lid is gray and the edge
+    /// of the glass dark.
+    #[test]
+    fn a_closed_passport_is_recognized_under_a_lifted_lid_and_a_photo_stays_a_photo() {
+        use crate::identify::Kind;
+        let mm = 200.0 / 25.4;
+        let glass = |w_mm: f32, h_mm: f32, tilt: f32| {
+            let mut img = Image16 { width: 1700, height: 2338, data: vec![65535; 1700 * 2338 * 4], srgb: true };
+            let (s, c) = tilt.to_radians().sin_cos();
+            for (i, p) in img.data.chunks_exact_mut(4).enumerate() {
+                let (col, row) = (i % 1700, i / 1700);
+                let edge = (col as f32 / mm).min((2338 - row) as f32 / mm);
+                // Softer and wider at the right, most where the item lies.
+                let far = (1699 - col) as f32 / mm + (row as f32 / mm - 110.0).abs() / 12.0;
+                let (x, y) = (col as f32 + 0.5 - 830.0, row as f32 + 0.5 - 950.0);
+                let (u, v) = ((x * c + y * s).abs() / mm, (y * c - x * s).abs() / mm);
+                let noise = ((i * 7919) % 5) as u16;
+                let color = if u < w_mm / 2.0 && v < h_mm / 2.0 {
+                    if u < 18.0 && v < 14.0 && (u + v) % 5.0 < 1.5 { [190, 160, 90] } else { [90 + noise, 42, 62] }
+                } else {
+                    [if edge < 1.5 { 30 + (edge * 60.0) as u16 } else { 225 + (row / 90) as u16 + noise - (45.0 * (1.0 - far / 9.0).clamp(0.0, 1.0)) as u16 }; 3]
+                };
+                p[..3].copy_from_slice(&color.map(|v| v * 257));
+            }
+            img
+        };
+        for (w, h, tilt, kind) in [
+            (87.0, 126.2, 0.1, Kind::Passport), (126.2, 87.0, 3.0, Kind::Passport), (125.0, 88.0, 0.0, Kind::Passport),
+            (88.9, 127.0, 0.0, Kind::Photo), (100.0, 150.0, 2.0, Kind::Photo),
+        ] {
+            let img = glass(w, h, tilt);
+            let (_, seen) = super::render_page(&img, None, None, 0, 200.0);
+            assert_eq!(seen.suggested_kind, Some(kind), "{w} × {h} mm, tilt {tilt}: {:?}", seen.detected_rect);
+            let opts = shinscan_image::PageOptions { profile: kind.profile(), crop: true, straighten: true, ..Default::default() };
+            let (page, seen) = super::render_page(&img, None, Some(opts), 0, 200.0);
+            assert_eq!(seen.suggested_kind, Some(kind), "the same once it is cut");
+            assert!((page.width as f32 / mm - w).abs() < 0.8 && (page.height as f32 / mm - h).abs() < 0.8, "{:?}", page.size());
+        }
+    }
+
+    /// Laid out as measured on a real glass: an open passport close to the edge under a lifted
+    /// lid, a white slip on the white lid, and two cards lying a little askew.
+    #[test]
+    fn a_passport_a_slip_and_two_cards_come_apart_and_a_page_stays_whole() {
+        use crate::identify::Kind;
+        const DPI: f32 = 200.0;
+        let mm = DPI / 25.4;
+        type Paint = fn(f32, f32) -> Option<[u16; 3]>;
+        // Center, size, tilt, corner radius (mm), and the print at a place from the center.
+        type Thing = ([f32; 2], [f32; 2], f32, f32, Paint);
+        /// 0–1, the same for every place within one cell.
+        fn any(u: f32, v: f32, cell: [f32; 2]) -> f32 {
+            let (a, b) = ((u / cell[0]).floor() as i32, (v / cell[1]).floor() as i32);
+            ((a.wrapping_mul(73_856_093) ^ b.wrapping_mul(19_349_663)).wrapping_mul(83_492_791) as u32 >> 16) as f32 / 65535.0
+        }
+        let booklet: Paint = |u, v| Some(if v.abs() < 0.4 { [150, 150, 145] } else {
+            let wave = (any(u, v, [0.4, 0.4]) * 30.0 - 15.0) as i32;
+            [(212 + wave) as u16, (206 + wave) as u16, 196]
+        });
+        // With a ruled line across, close to where its print ends.
+        let slip: Paint = |u, v| Some(if u.abs() < 26.5 && (v - 46.0).abs() < 0.4 { [60; 3] } else if u.abs() < 21.0 && v.abs() < 48.0 && v.rem_euclid(4.0) < 2.0 && any(u, v, [1.5, 4.0]) > 0.4 { [70; 3] } else { [253; 3] });
+        let card: Paint = |u, v| Some([(120.0 + 40.0 * (u * 0.9).sin()) as u16, (130.0 + 30.0 * (v * 1.1).sin()) as u16, 170]);
+        let photo: Paint = |u, v| Some([(150.0 + 70.0 * (u * 0.8).sin()) as u16, (120.0 + 60.0 * (v * 0.6).sin()) as u16, 90]);
+        // Print alone: the paper around it is the page's.
+        let text: Paint = |u, v| (v.rem_euclid(5.0) < 2.2 && any(u, v, [1.7, 5.0]) > 0.3).then_some([50; 3]);
+        // `page`: everything is printed on one white sheet that fills the glass.
+        let glass = |things: &[Thing], page: bool| {
+            let mut img = Image16 { width: 1700, height: 2338, data: vec![65535; 1700 * 2338 * 4], srgb: true };
+            for (i, p) in img.data.chunks_exact_mut(4).enumerate() {
+                let (x, y) = (((i % 1700) as f32 + 0.5) / mm, ((i / 1700) as f32 + 0.5) / mm);
+                // The dark end of the glass, then shadows next to whatever lies there.
+                let edge = x.min(y).min(215.9 - x).min(296.9 - y);
+                let mut lid = 249.0 - if page { 0.0 } else { (190.0 - 70.0 * edge).max(0.0) };
+                let mut on = None;
+                for &([cx, cy], [w, h], tilt, radius, paint) in things {
+                    let (s, c) = tilt.to_radians().sin_cos();
+                    let (u, v) = ((x - cx) * c + (y - cy) * s, (y - cy) * c - (x - cx) * s);
+                    let (a, b) = (u.abs() - w / 2.0 + radius, v.abs() - h / 2.0 + radius);
+                    let out = a.max(0.0).hypot(b.max(0.0)) + a.max(b).min(0.0) - radius;
+                    if out <= 0.0 {
+                        on = on.or(paint(u, v));
+                    } else if !page {
+                        lid -= 32.0 * (-out / 3.0).exp();
+                    }
+                }
+                let color = on.unwrap_or([if page { 253 } else { lid.max(12.0) as u16 }; 3]);
+                p[..3].copy_from_slice(&color.map(|v| v * 257));
+            }
+            img
+        };
+        let first = |img: &Image16| super::render_page(img, None, None, 0, DPI).1;
+        let four: [Thing; 4] = [
+            ([67.5, 105.5], [125.0, 177.0], 0.2, 0.0, booklet), ([173.8, 95.4], [56.5, 117.0], 0.0, 0.0, slip),
+            ([59.0, 228.0], [85.6, 53.98], 1.0, 3.18, card), ([156.0, 229.0], [85.6, 53.98], 1.1, 3.18, card),
+        ];
+        let all = glass(&four, false);
+        let seen = first(&all).apart;
+        assert_eq!(seen.iter().map(|t| t.1).collect::<Vec<_>>(), [Kind::Passport, Kind::Receipt, Kind::Id, Kind::Id], "{seen:?}");
+        for ((it, kind), (at, size, tilt, ..)) in seen.iter().zip(four) {
+            let off = (0..2).map(|k| (it.size[k] / mm - size[k]).abs().max((it.center[k] / mm - at[k]).abs())).fold(0.0, f32::max);
+            assert!(off < 0.8 && (it.angle_deg - tilt).abs() < 0.3, "{kind:?} {it:?}");
+        }
+        // A loose box around the slip ends at the slip, and not at the line printed across it.
+        let [l, t, r, b] = [143.0, 35.5, 206.5, 158.0].map(|v| v * mm);
+        let own = shinscan_image::thing_in(&all, DPI, [l, t, r, b]);
+        assert!(own.sure && (own.item.size[1] / mm - 117.0).abs() < 0.8, "{own:?}");
+
+        // The same things printed on a page, or beside something unknown, are left as they are.
+        let words: Thing = ([105.0, 150.0], [170.0, 230.0], 0.0, 0.0, text);
+        for (what, things, page) in [
+            ("a copy of them on one sheet", &[four[0], four[1], ([105.0, 270.0], [150.0, 30.0], 0.0, 0.0, text)][..], true),
+            ("a letter with two pictures", &[([60.0, 60.0], [80.0, 60.0], 0.0, 0.0, photo), ([150.0, 200.0], [60.0, 90.0], 0.0, 0.0, photo), words], true),
+            ("two cards and a plain folder", &[([110.0, 90.0], [150.0, 110.0], 0.0, 0.0, |_, _| Some([60, 66, 90])), four[2], four[3]], false),
+            ("a passport and a photo", &[four[0], ([170.0, 100.0], [70.0, 100.0], 0.0, 0.0, photo)], false),
+        ] {
+            assert!(first(&glass(things, page)).apart.is_empty(), "{what}");
+        }
+        // As large as an open passport, but no fold, or no light pages.
+        for paint in [photo, |u, v| Some([(215.0 + 12.0 * (u * 1.9).sin()) as u16, (205.0 + 12.0 * (v * 2.1).sin()) as u16, 200])] {
+            let seen = first(&glass(&[([90.0, 120.0], [126.0, 177.0], 0.0, 0.0, paint)], false));
+            assert_ne!(seen.suggested_kind, Some(Kind::Passport));
+        }
+        assert_eq!(first(&glass(&[([90.0, 120.0], [125.0, 177.0], 0.0, 0.0, booklet)], false)).suggested_kind, Some(Kind::Passport));
     }
 
     #[test]

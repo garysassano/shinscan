@@ -60,17 +60,32 @@ fn telling(word: &str) -> bool {
 /// tells. Text decides first, together with the chip or stripe. A card lies on its long side
 /// unless its text clearly stands on the short one.
 pub(crate) fn card_turns(img: &Image16, dpi: f32) -> Option<u8> {
-    use std::sync::Mutex;
-    // Every edit renders the page again: remember the last few cards.
-    static SEEN: Mutex<Vec<(u32, Option<u8>)>> = Mutex::new(Vec::new());
+    static SEEN: Seen = Seen::new(Vec::new());
+    remembered(&SEEN, img, || decide(texts(img, dpi), shinscan_image::card_marks(img, dpi), img.height > img.width))
+}
+
+/// Quarter turns clockwise that put a passport the right way up, or `None` when too little of it
+/// can be read, as on its cover. It lies on either side: open it stands, closed it can do both.
+pub(crate) fn passport_turns(img: &Image16, dpi: f32) -> Option<u8> {
+    static SEEN: Seen = Seen::new(Vec::new());
+    remembered(&SEEN, img, || clear_best(texts(img, dpi), &[0, 1, 2, 3]))
+}
+
+/// What can be read at each quarter turn.
+fn texts(img: &Image16, dpi: f32) -> [f32; 4] {
+    std::array::from_fn(|q| readable(&shinscan_image::rotate_quarters(img, q as u8), dpi).unwrap_or(0.0))
+}
+
+type Seen = std::sync::Mutex<Vec<(u32, Option<u8>)>>;
+
+/// Every edit renders the page again: the answers for the last few pictures are kept.
+fn remembered(seen: &Seen, img: &Image16, find: impl FnOnce() -> Option<u8>) -> Option<u8> {
     let key = shinscan_image::crc32_bytes(img.bytes()) ^ img.width;
-    if let Some(&(_, t)) = SEEN.lock().ok()?.iter().find(|(k, _)| *k == key) {
+    if let Some(&(_, t)) = seen.lock().ok()?.iter().find(|(k, _)| *k == key) {
         return t;
     }
-    let marks = shinscan_image::card_marks(img, dpi);
-    let text: [f32; 4] = std::array::from_fn(|q| readable(&shinscan_image::rotate_quarters(img, q as u8), dpi).unwrap_or(0.0));
-    let turns = decide(text, marks, img.height > img.width);
-    let mut seen = SEEN.lock().ok()?;
+    let turns = find();
+    let mut seen = seen.lock().ok()?;
     if seen.len() >= 16 {
         seen.remove(0);
     }
@@ -81,17 +96,20 @@ pub(crate) fn card_turns(img: &Image16, dpi: f32) -> Option<u8> {
 /// Least worth of the text or marks that say how a card lies, in letters.
 const ENOUGH: f32 = 25.0;
 
+/// The turn with clearly the most, among some of them.
+fn clear_best(total: [f32; 4], among: &[usize]) -> Option<u8> {
+    let best = *among.iter().max_by(|&&a, &&b| total[a].total_cmp(&total[b]))?;
+    let second = among.iter().filter(|&&q| q != best).map(|&q| total[q]).fold(0.0, f32::max);
+    (total[best] >= ENOUGH && total[best] >= second * 1.3 + 10.0).then_some(best as u8)
+}
+
 fn decide(text: [f32; 4], marks: [f32; 4], tall: bool) -> Option<u8> {
     let total: [f32; 4] = std::array::from_fn(|q| {
         // A mark counts by how much clearer it is than in the opposite place.
         let mark = if marks[q] > 0.3 { (marks[q] - marks[(q + 2) % 4]).max(0.0) } else { 0.0 };
         text[q] + 2.0 * TELLING * mark
     });
-    let clear = |among: &[usize]| {
-        let best = *among.iter().max_by(|&&a, &&b| total[a].total_cmp(&total[b]))?;
-        let second = among.iter().filter(|&&q| q != best).map(|&q| total[q]).fold(0.0, f32::max);
-        (total[best] >= ENOUGH && total[best] >= second * 1.3 + 10.0).then_some(best as u8)
-    };
+    let clear = |among: &[usize]| clear_best(total, among);
     let (long, short) = if tall { ([1, 3], [0, 2]) } else { ([0, 2], [1, 3]) };
     let most = |of: [usize; 2]| text[of[0]].max(text[of[1]]);
     // A driving licence has its legend along the short side, with more words than the rest of

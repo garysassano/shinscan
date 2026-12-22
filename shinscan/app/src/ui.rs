@@ -309,6 +309,7 @@ fn detected_bounds_overlay(s: &State, k: &Kit) -> Option<El> {
     if !s.show_detected
         || !matches!(s.panel_tab, workspace::IDENTIFY | workspace::CROP)
         || s.compare
+        || crate::multi::reviewing(s)
         || !matches!(s.tool, CanvasTool::Move)
         || s.live_size.is_some()
         || doc::on_preview(s)

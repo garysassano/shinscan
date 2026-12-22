@@ -79,6 +79,8 @@ pub struct Page {
     pub(crate) suggested_kind: Option<crate::identify::Kind>,
     /// Live scanner captures auto-apply `suggested_kind` once on first render.
     pub(crate) auto_identify: bool,
+    /// For an opened scan without settings: what lies on the glass, until it has been shown.
+    pub(crate) offer: Option<Vec<(shinscan_image::Item, crate::identify::Kind)>>,
     /// True when the active `kind` was chosen automatically (cleared on any manual type choice).
     pub(crate) auto_detected: bool,
     /// Which connection failed over, if any.
@@ -390,6 +392,7 @@ pub fn new_page_for_capture(
         detected_rect: None,
         suggested_kind: None,
         auto_identify: false,
+        offer: None,
         auto_detected: false,
         failover: String::new(),
         original_file: None,
@@ -575,6 +578,7 @@ pub fn select_id(s: &mut State, id: u64) {
     s.compare = false;
     s.reveal_page = true;
     refresh_image(s, true);
+    crate::multi::offer(s);
 }
 
 /// Shows the preview.
@@ -847,6 +851,7 @@ pub fn duplicate_selected(s: &mut State) {
         detected_rect: p.detected_rect,
         suggested_kind: p.suggested_kind,
         auto_identify: false,
+        offer: None,
         auto_detected: p.auto_detected,
         failover: p.failover.clone(),
         original_file: p.original_file.clone(),
@@ -1442,6 +1447,7 @@ pub fn add_opened_with_meta(s: &mut State, original: Image16, meta: shinscan_ima
     let mut page = new_page_with_meta(s, original, req, meta, name);
     page.original_file = Some(path.to_path_buf());
     if !is_pdf(path) {
+        page.offer = Some(Vec::new());
         if let Some(rec) = s.captures.get_mut(page.capture_id) {
             let bytes = std::fs::metadata(path).map_or(0, |m| m.len());
             rec.backing = crate::capture::BackingState::OpenedFile {

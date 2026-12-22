@@ -53,6 +53,8 @@ pub(crate) struct CropEdit {
     /// The rect when the drag started, and the page point (fractions) under the press.
     start: CropRect,
     at: [f32; 2],
+    /// The box goes around an item to add, and crops nothing.
+    pub(crate) item: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -75,8 +77,16 @@ pub fn begin_with(s: &mut State, rect: CropRect) {
     if !on_area(s) && p.rendered.is_none() {
         return;
     }
-    crate::page_state::set_tool(s, CanvasTool::Crop(CropEdit { rect, grab: Grab::None, start: rect, at: [0.0; 2] }));
+    crate::page_state::set_tool(s, CanvasTool::Crop(CropEdit { rect, grab: Grab::None, start: rect, at: [0.0; 2], item: false }));
     doc::refresh_image(s, true);
+}
+
+/// Opens the tool to draw a box around an item the detection missed.
+pub(crate) fn begin_item(s: &mut State) {
+    begin_with(s, [0.3, 0.35, 0.7, 0.65]);
+    if let CanvasTool::Crop(e) = &mut s.tool {
+        e.item = true;
+    }
 }
 
 /// Switches an auto-cropped flatbed page back to the full glass and opens the Crop tool
@@ -110,7 +120,11 @@ pub fn begin(s: &mut State) {
 /// Closes the tool, keeping the box (`keep`) or leaving the page as it was.
 pub fn finish(s: &mut State, keep: bool) {
     let CanvasTool::Crop(e) = std::mem::replace(&mut s.tool, CanvasTool::Move) else { return };
-    if keep && on_area(s) {
+    if e.item {
+        if keep {
+            crate::multi::add(s, e.rect);
+        }
+    } else if keep && on_area(s) {
         let whole = e.rect.iter().zip(WHOLE).all(|(a, b)| (a - b).abs() < 1e-4);
         if let Some(p) = doc::shown(s) {
             let (gw, gh) = (p.original_size.0 as f32 / p.dpi() * 25.4, p.original_size.1 as f32 / p.dpi() * 25.4);
@@ -294,7 +308,10 @@ pub fn bar(s: &State, k: &Kit, available: f32) -> Option<El> {
     let narrow = available < crate::ui::sz(215.0);
     if !matches!(s.tool, CanvasTool::Crop(_)) { return None; }
     let area = on_area(s);
-    let (name, hint, reset, cancel, done) = if area {
+    let item = matches!(s.tool, CanvasTool::Crop(e) if e.item);
+    let (name, hint, reset, cancel, done) = if item {
+        ("Add an item", "Drag a box around it", "The whole glass", "Add nothing (Esc)", "Add what is in the box (Enter)")
+    } else if area {
         ("Scan area", "Draw the part of the glass to scan", "The whole glass", "Keep the area as it was (Esc)", "Scan only this area (Enter)")
     } else {
         ("Crop", "Drag the edges, or draw a new box", "Show the whole page", "Leave the page as it was (Esc)", "Keep this crop (Enter)")

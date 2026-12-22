@@ -382,7 +382,7 @@ pub(crate) fn set_tool(s: &mut State, next: CanvasTool) {
     match prev {
         CanvasTool::Crop(e) => {
             s.tool = CanvasTool::Crop(e);
-            crop::finish(s, true);
+            crop::finish(s, !e.item);
         }
         CanvasTool::Brush(b) => {
             s.brush_size = b.size;

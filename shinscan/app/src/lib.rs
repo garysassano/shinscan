@@ -1314,7 +1314,7 @@ fn handle(s: &mut State, e: Event) {
             }
             if first && p.auto_identify {
                 p.auto_identify = false;
-                if multi::split_cards(s, id, &result.cards) {
+                if multi::split_apart(s, id, &result.apart) {
                     // Which of them would be the other side is anyone's guess.
                     s.other_side = None;
                     s.evict_to_budget(0);
@@ -1341,6 +1341,10 @@ fn handle(s: &mut State, e: Event) {
                 } else {
                     doc::refresh_image(s, first);
                 }
+            }
+            if first && let Some(p) = doc::find_mut(s, id) && let Some(offer) = &mut p.offer {
+                *offer = result.apart;
+                multi::offer(s);
             }
             if back {
                 let n = s.pages.iter().position(|q| q.id == id).map_or(0, |i| i + 1);
@@ -2098,8 +2102,15 @@ mod tests {
     use super::*;
     use shinscan_devices::{ColorMode, Error, ErrorKind, ScanRequest, Source};
 
+    /// Tests that empty the workers' queue take turns, or one takes what another waits for.
+    fn queue() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        ONE.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     #[test]
     fn close_waits_for_the_batch_and_surfaces_a_failed_final_save() {
+        let _queue = queue();
         for fail in [false, true] {
             let mut s = initial_state();
             let dir = std::env::temp_dir().join(format!("shinscan-close-{}-{fail}", std::process::id()));
@@ -2438,6 +2449,7 @@ mod tests {
 
     #[test]
     fn stage1_failed_save_stays_pinned_and_recovers_via_retry_or_save_elsewhere() {
+        let _queue = queue();
         let dir = std::env::temp_dir().join(format!("shinscan-stage1-fail-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -2490,6 +2502,7 @@ mod tests {
 
     #[test]
     fn stage1_keep_originals_off_and_session_cache_and_stale_or_corrupt_reload() {
+        let _queue = queue();
         let dir = std::env::temp_dir().join(format!("shinscan-stage1-policy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

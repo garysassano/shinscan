@@ -76,8 +76,13 @@ pub fn lone_card(img: &Image16, dpi: f32) -> Option<Card> {
 /// The cards on the glass when nothing else lies there; none when they are part of a page.
 pub fn only_cards(img: &Image16, dpi: f32) -> Vec<Card> {
     let cards = find_cards(img, dpi);
+    if nothing_else(img, dpi, &cards) { cards } else { Vec::new() }
+}
+
+/// Whether these cards are all that lies on the glass.
+pub fn nothing_else(img: &Image16, dpi: f32, cards: &[Card]) -> bool {
     if cards.is_empty() {
-        return cards;
+        return false;
     }
     let mm = dpi / 25.4;
     let cell = (mm.round() as usize).max(1);
@@ -118,7 +123,7 @@ pub fn only_cards(img: &Image16, dpi: f32) -> Vec<Card> {
     let print = (0..cw * ch)
         .filter(|&i| marked[i] && [1, cw - 1, cw, cw + 1].iter().filter(|&&d| marked[i - d] || marked[i + d]).count() >= 2)
         .count();
-    if print < 12 { cards } else { Vec::new() }
+    print < 12
 }
 
 impl Card {

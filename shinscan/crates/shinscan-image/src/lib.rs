@@ -2,6 +2,7 @@
 //! that develop the image and build its histogram on the GPU, and the CPU mirror of the same
 //! maths for saving full-resolution output. No UI or wgpu dependency.
 
+mod apart;
 mod cards;
 mod curve;
 mod develop;
@@ -52,10 +53,11 @@ pub use resample::{
     stream_export_rgb16_bands_exact_px, threshold_to_bw1_packed,
 };
 pub use document::{Cleanup, Ink, ItemEdges, Placement, Strength, center_content, center_content_with, clean_borders, clean_document, clean_document_at, clean_document_with, remove_specks_at, place_on_paper_fed, place_on_paper_axes, place_on_sheet_axes, place_on_sheet_aligned, content_bounds, find_item, place_on_paper, ink, keep_printing, remove_specks, remove_stains};
-pub use cards::{CARD_MM, CARD_RADIUS_MM, Card, card_at, card_marks, cut_card, find_cards, lone_card, only_cards, synthetic_cards};
+pub use cards::{CARD_MM, CARD_RADIUS_MM, Card, card_at, card_marks, cut_card, find_cards, lone_card, nothing_else, only_cards, synthetic_cards};
 pub use curve::{CURVE_MAX, Curve};
 pub use filters::{Filters, apply_filters};
-pub use items::{Item, cut_item, find_items, item_corners, suggest_area};
+pub use apart::{Look, Thing, fold, thing_in, thing_like, things};
+pub use items::{Item, cut_item, find_items, item_corners, lone_photo, suggest_area};
 pub use marks::{Mark, apply_marks, burn_boxes};
 pub use orient::{Upright, upright};
 pub use page::{OutputColor, PageFit, PageOptions, SheetAlign, SheetMode, SheetOrientation, find_page, find_page_with, resolve_sheet_mm, sheet_offset_mm, straighten, to_black_and_white, to_gray};

@@ -729,9 +729,12 @@ fn add(s: &mut State, mut img: Image16, mut meta: SourceFacts, path: &Path, page
         };
         capture = Some(page.capture_id);
         page.original_file = Some(path.to_path_buf());
-        if let Some(p) = &saved {
-            page.region = p.region;
-            p.restore(&mut page);
+        match &saved {
+            Some(p) => {
+                page.region = p.region;
+                p.restore(&mut page);
+            }
+            None => page.offer = Some(Vec::new()),
         }
         let id = page.id;
         s.pages.push(page);

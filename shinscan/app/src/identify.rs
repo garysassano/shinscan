@@ -436,9 +436,7 @@ fn current(s: &State) -> Option<Kind> {
 
 fn apply(s: &mut State, kind: Kind) {
     if let Some(i) = picker_ref(s).and_then(|p| p.item) {
-        if let Some(c) = s.multi_items.as_mut().and_then(|(_, cs)| cs.get_mut(i)) {
-            c.kind = kind;
-        }
+        multi::set_kind(s, i, kind);
         s.modal = ActiveModal::None;
         return;
     }
@@ -639,23 +637,45 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
         body = body.child(control);
         if several {
             let n = s.multi_items.as_ref().map_or(0, |(_, it)| it.len());
-            if n < 2 {
-                return body.child(hint(k, "No separate items found. Try One item, or leave more space between items."));
-            }
-            body = body
-                .child(label(k, &format!("{n} items found")))
-                .child(hint(k, "Click a number on the scan or choose a type below. Split to preview each page."));
+            body = if n < 2 {
+                body.child(hint(k, "Several items need some space between them to be found. Add what is missing by hand."))
+            } else {
+                body.child(label(k, &format!("{n} items found")))
+                    .child(hint(k, "Click a number on the scan or an item below to change its type."))
+            };
             if let Some((_, items)) = &s.multi_items {
                 for (n, c) in items.iter().enumerate() {
                     let title = format!("{}    {}", n + 1, c.kind.info().1);
                     body = body.child(
-                        button(k, Button::new(title)
-                            .trailing_with(|c| rune::icon(&rune_kit::glyphs::CHEVRON_RIGHT, px(14.)).color(c))
-                            .on_press(move |s: &mut State| open_item(s, n)), Style::Bordered, 36., 14.)
+                        row()
                             .w_full()
-                            .key(format!("set-item-{n}")),
+                            .center_y()
+                            .gap(px(4.))
+                            .child(
+                                button(k, Button::new(title)
+                                    .trailing_with(|c| rune::icon(&rune_kit::glyphs::CHEVRON_RIGHT, px(14.)).color(c))
+                                    .on_press(move |s: &mut State| open_item(s, n)), Style::Bordered, 36., 14.)
+                                    .w(0.)
+                                    .grow(1.)
+                                    .key(format!("set-item-{n}")),
+                            )
+                            .child(
+                                rune_kit::IconButton::new(&rune_kit::glyphs::CLOSE)
+                                    .label(format!("Leave out item {}", n + 1))
+                                    .on_press(move |s: &mut State| multi::remove(s, n))
+                                    .build(k)
+                                    .key(format!("remove-item-{n}")),
+                            ),
                     );
                 }
+            }
+            body = body.child(
+                button(k, Button::new("Add an item").help("Draw a box around something that wasn't found").on_press(crate::crop::begin_item), Style::Quiet, 36., 14.)
+                    .w_full()
+                    .key("add-item"),
+            );
+            if n < 2 {
+                return body;
             }
             return body.child(
                 button(k, Button::new(format!("Split into {n} pages")).on_press(multi::split), Style::Primary, 36., 14.)
@@ -1067,11 +1087,12 @@ mod tests {
         let card = |y: f32| shinscan_image::Item { center: [400., y], size: [337., 212.5], angle_deg: 0. };
         // `fresh`: the first render of a new scan; anything else must leave the page alone.
         let render = |s: &mut State, fresh: bool, cards: Vec<shinscan_image::Item>| {
+            let apart = cards.into_iter().map(|it| (it, Id)).collect();
             let img = s.pages[0].rendered.clone().unwrap();
             let p = &mut s.pages[0];
             p.auto_identify = fresh;
             p.rendered_size = None;
-            let result = crate::jobs::PageResult { cards, ..Default::default() };
+            let result = crate::jobs::PageResult { apart, ..Default::default() };
             let ev = crate::jobs::Event::Processed { id: p.id, rev: p.rev, small: img.clone(), image: img, result };
             crate::handle(s, ev);
         };
@@ -1099,6 +1120,38 @@ mod tests {
         let p = &s.pages[0];
         assert!(p.id == id && p.region.is_none() && p.opts.is_none() && p.kind == Raw && !p.auto_identify);
         assert_eq!(doc::selected_index(&s), Some(0));
+    }
+
+    #[test]
+    fn an_opened_scan_shows_its_items_and_takes_one_drawn_by_hand() {
+        let mut s = two_items();
+        multi::find(&mut s);
+        let found: Vec<_> = s.multi_items.take().unwrap().1.iter().map(|c| (c.region, Id)).collect();
+        s.panel_tab = crate::workspace::CLEAN;
+        s.pages[0].offer = Some(found.clone());
+        doc::select(&mut s, 0);
+        let items = |s: &State| s.multi_items.as_ref().map(|(_, v)| v.iter().map(|c| (c.region, c.kind)).collect::<Vec<_>>());
+        assert!(multi::reviewing(&s) && items(&s) == Some(found.clone()) && s.pages.len() == 1);
+
+        // One is left out, and comes back by a loose box around it; giving up adds nothing.
+        multi::remove(&mut s, 0);
+        let (w, h) = (s.pages[0].original_size.0 as f32, s.pages[0].original_size.1 as f32);
+        let it = found[0].0;
+        let around = [(it.center[0] - it.size[0] / 2.0 - 9.0) / w, (it.center[1] - it.size[1] / 2.0 - 7.0) / h, (it.center[0] + it.size[0] / 2.0 + 6.0) / w, (it.center[1] + it.size[1] / 2.0 + 8.0) / h];
+        for keep in [false, true] {
+            crate::crop::begin_item(&mut s);
+            let crate::page_state::CanvasTool::Crop(e) = &mut s.tool else { panic!("no box") };
+            e.rect = around;
+            crate::crop::finish(&mut s, keep);
+            assert_eq!(items(&s).unwrap().len(), 1 + usize::from(keep));
+        }
+        let back = items(&s).unwrap()[1].0;
+        assert!((0..2).all(|k| (back.center[k] - it.center[k]).abs() < 10.0 && (back.size[k] - it.size[k]).abs() < 17.0), "{back:?} {it:?}");
+        assert!(s.pages[0].crop.is_none());
+
+        // Shown once: coming back to the page doesn't bring them up again.
+        doc::select(&mut s, 0);
+        assert!(s.multi_items.is_none());
     }
 
     #[test]

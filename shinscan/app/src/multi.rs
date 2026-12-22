@@ -7,6 +7,8 @@ use rune_kit::Kit;
 pub(crate) struct Candidate {
     pub region: shinscan_image::Item,
     pub kind: crate::identify::Kind,
+    /// Cut at its own edges.
+    pub sure: bool,
 }
 
 pub(crate) fn reviewing(s: &State) -> bool {
@@ -38,25 +40,84 @@ pub(crate) fn find(s: &mut State) {
     let Ok(orig) = res.native.to_rgba16() else {
         return;
     };
-    let cards = shinscan_image::find_cards(&orig, dpi);
-    let on_card = |it: &shinscan_image::Item| {
-        cards.iter().any(|c| (c.item.center[0] - it.center[0]).hypot(c.item.center[1] - it.center[1]) < 20.0 * dpi / 25.4)
-    };
-    let mut items: Vec<Candidate> = shinscan_image::find_items(&orig, dpi)
-        .into_iter()
-        .filter(|it| it.size[0] * it.size[1] < orig_size.0 as f32 * orig_size.1 as f32 * 0.9)
-        .filter(|it| !on_card(it))
-        .map(|region| Candidate { region, kind })
+    let things = shinscan_image::things(&orig, dpi, &shinscan_image::find_cards(&orig, dpi));
+    let mut items: Vec<Candidate> = things
+        .iter()
+        .filter(|t| t.sure)
+        .map(|t| Candidate { region: t.item, kind: crate::jobs::thing_kind(&orig, dpi, t).unwrap_or(kind), sure: true })
         .collect();
-    items.extend(cards.iter().map(|c| Candidate {
-        region: c.item,
-        kind: if c.radius_mm > 0.0 { crate::identify::Kind::Id } else { kind },
-    }));
+    // And, unless that is everything, what only stands out from the lid: none of these, nor around them.
+    let all = items.len() >= 2 && items.len() == things.len();
+    let within = |c: [f32; 2], it: &shinscan_image::Item| {
+        let (s, k) = it.angle_deg.to_radians().sin_cos();
+        let (dx, dy) = (c[0] - it.center[0], c[1] - it.center[1]);
+        (dx * k + dy * s).abs() < it.size[0] / 2.0 && (dy * k - dx * s).abs() < it.size[1] / 2.0
+    };
+    let others: Vec<Candidate> = shinscan_image::find_items(&orig, dpi)
+        .into_iter()
+        .filter(|_| !all)
+        .filter(|it| it.size[0] * it.size[1] < orig_size.0 as f32 * orig_size.1 as f32 * 0.9)
+        .filter(|it| !items.iter().any(|t| within(it.center, &t.region) || within(t.region.center, it)))
+        .map(|region| Candidate { region, kind, sure: false })
+        .collect();
+    items.extend(others);
     // Reading order: rows of about 4 cm, then left to right.
-    let row = |c: &Candidate| (c.region.center[1] / (40.0 * dpi / 25.4)) as i32;
+    let row = |c: &Candidate| ((c.region.center[1] - c.region.size[1] / 2.0) / (40.0 * dpi / 25.4)) as i32;
     items.sort_by(|a, b| row(a).cmp(&row(b)).then(a.region.center[0].total_cmp(&b.region.center[0])));
     s.multi_items = Some((id, items));
     doc::refresh_image(s, true);
+}
+
+/// Shows what an opened scan holds, once: numbered, to be checked and then split.
+pub(crate) fn offer(s: &mut State) {
+    let Some(p) = doc::shown(s).filter(|p| !doc::on_preview(s) && p.offer.as_ref().is_some_and(|o| o.len() >= 2) && p.opts.is_none() && available(p)) else {
+        return;
+    };
+    let id = p.id;
+    let Some(found) = doc::shown_mut(s).and_then(|p| p.offer.take()) else { return };
+    s.status = format!("{} items found. Check them, then split.", found.len());
+    s.multi_items = Some((id, found.into_iter().map(|(region, kind)| Candidate { region, kind, sure: true }).collect()));
+    s.panel_tab = crate::workspace::IDENTIFY;
+    doc::refresh_image(s, true);
+}
+
+/// Adds what lies in a box drawn on the scan (fractions).
+pub(crate) fn add(s: &mut State, [l, t, r, b]: shinscan_image::CropRect) {
+    let Some((cap_id, dpi, kind)) = doc::shown(s).filter(|_| reviewing(s)).map(|p| (p.capture_id, p.dpi(), p.kind)) else { return };
+    let Ok(res) = doc::ensure_resident_sync(s, cap_id) else { return };
+    let Ok(orig) = res.native.to_rgba16() else { return };
+    let (w, h) = (orig.width as f32, orig.height as f32);
+    let thing = shinscan_image::thing_in(&orig, dpi, [l * w, t * h, r * w, b * h]);
+    let kind = crate::jobs::thing_kind(&orig, dpi, &thing).unwrap_or(kind);
+    if let Some((_, items)) = &mut s.multi_items {
+        items.push(Candidate { region: thing.item, kind, sure: thing.sure });
+        s.status = if thing.sure { "Added, cut at its own edges." } else { "Added as you drew it. Its edges can't be told from the lid." }.into();
+    }
+}
+
+/// Item `n` is a `kind`. Its size, when it has one, tells its edges better than before.
+pub(crate) fn set_kind(s: &mut State, n: usize, kind: crate::identify::Kind) {
+    let Some((cap_id, dpi)) = doc::shown(s).map(|p| (p.capture_id, p.dpi())) else { return };
+    let Some(c) = s.multi_items.as_mut().and_then(|(_, items)| items.get_mut(n)) else { return };
+    c.kind = kind;
+    let (at, sure) = (c.region, c.sure);
+    let sized = !matches!(kind.profile(), shinscan_image::ItemProfile::Automatic | shinscan_image::ItemProfile::Receipt | shinscan_image::ItemProfile::Photo);
+    if sure && !sized {
+        return;
+    }
+    let Ok(res) = doc::ensure_resident_sync(s, cap_id) else { return };
+    let Ok(orig) = res.native.to_rgba16() else { return };
+    let Some(region) = shinscan_image::thing_like(&orig, dpi, &at, kind.profile()) else { return };
+    if let Some(c) = s.multi_items.as_mut().and_then(|(_, items)| items.get_mut(n)) {
+        (c.region, c.sure) = (region, true);
+        s.status = format!("Item {} now follows the edges of its type.", n + 1);
+    }
+}
+
+pub(crate) fn remove(s: &mut State, n: usize) {
+    if let Some((_, items)) = s.multi_items.as_mut().filter(|(_, items)| n < items.len()) {
+        items.remove(n);
+    }
 }
 
 pub(crate) fn split(s: &mut State) {
@@ -74,20 +135,21 @@ pub(crate) fn split(s: &mut State) {
     }
 }
 
-/// Gives each card its own page when a fresh scan holds several and nothing else.
-pub(crate) fn split_cards(s: &mut State, id: u64, cards: &[shinscan_image::Item]) -> bool {
-    let Some(i) = s.pages.iter().position(|p| p.id == id).filter(|&i| cards.len() >= 2 && available(&s.pages[i])) else {
+/// Gives each thing its own page when a fresh scan holds several of known types and nothing else.
+pub(crate) fn split_apart(s: &mut State, id: u64, things: &[(shinscan_image::Item, crate::identify::Kind)]) -> bool {
+    let Some(i) = s.pages.iter().position(|p| p.id == id).filter(|&i| things.len() >= 2 && available(&s.pages[i])) else {
         return false;
     };
     let shown = s.selection == crate::Selection::Page(id);
-    split_page(s, i, cards.iter().map(|&region| Candidate { region, kind: crate::identify::Kind::Id }).collect());
-    for p in &mut s.pages[i..i + cards.len()] {
+    split_page(s, i, things.iter().map(|&(region, kind)| Candidate { region, kind, sure: true }).collect());
+    for p in &mut s.pages[i..i + things.len()] {
         p.auto_detected = true;
     }
     if shown {
         doc::select(s, i);
     }
-    s.status = format!("{} cards found. Each is its own page; Identify can undo the split.", cards.len());
+    let cards = things.iter().all(|t| t.1 == crate::identify::Kind::Id);
+    s.status = format!("{} {} found. Each is its own page; Identify can undo the split.", things.len(), if cards { "cards" } else { "items" });
     true
 }
 

@@ -48,7 +48,7 @@ pub enum ItemProfile {
 
 impl ItemProfile {
     /// The sizes an item of this kind can have, short side first, in mm. None for the others.
-    fn sizes(self) -> Vec<(f32, f32)> {
+    pub(crate) fn sizes(self) -> Vec<(f32, f32)> {
         match self {
             Self::Card => vec![(53.98, 85.6)],
             Self::BusinessCard => vec![(55.0, 85.0), (50.8, 88.9)],
@@ -409,7 +409,9 @@ fn lone_photo_like(img: &Image16, dpi: f32, profile: ItemProfile) -> Option<crat
     if profile == ItemProfile::Card || (sizes.is_empty() && profile != ItemProfile::Photo) {
         return None;
     }
-    crate::items::lone_photo(img, dpi).filter(|it| {
+    // A booklet lifts the lid, and its shadow is no part of it.
+    let booklet = (profile == ItemProfile::Passport).then(|| crate::apart::lone_solid(img, dpi)).flatten();
+    booklet.into_iter().chain(crate::items::lone_photo(img, dpi)).find(|it| {
         let mm = |v: f32| v * 25.4 / dpi;
         let (short, long) = (mm(it.size[0].min(it.size[1])), mm(it.size[0].max(it.size[1])));
         sizes.is_empty() || sizes.iter().any(|(a, b)| (short - a).abs() <= 3.0 && (long - b).abs() <= 3.0)

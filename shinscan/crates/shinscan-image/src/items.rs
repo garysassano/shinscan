@@ -43,7 +43,7 @@ pub(crate) struct Glass {
     /// Luminance and chroma (0–1).
     light: Vec<f32>,
     color: Vec<f32>,
-    lid: [f32; 2],
+    pub(crate) lid: [f32; 2],
     /// Median distance of the frame's luminance from the lid's.
     noise: f32,
 }
@@ -93,12 +93,13 @@ impl Glass {
     pub(crate) fn items(&self, min_l: f32, min_c: f32) -> Vec<Item> {
         let mm = 25.4 / self.dpi;
         let large = |it: &Item| (it.size[0].min(it.size[1]) + 0.5 * self.k as f32) * mm >= MIN_SIDE_MM;
-        in_reading_order(self.outlines(min_l, min_c, MIN_AREA_MM2).into_iter().map(|(it, _)| it).filter(large).collect())
+        in_reading_order(self.outlines(min_l, min_c, MIN_AREA_MM2).into_iter().map(|(it, ..)| it).filter(large).collect())
     }
 
     /// Everything of at least `min_area` mm² that differs from the lid: the rectangle around it,
-    /// and the share of the rectangle it covers.
-    fn outlines(&self, min_l: f32, min_c: f32, min_area: f32) -> Vec<(Item, f32)> {
+    /// the share of the rectangle it covers, and whether it is a line along the edge of the glass:
+    /// the scanner's frame, or the dark strip where something thick lifts the lid.
+    fn outlines(&self, min_l: f32, min_c: f32, min_area: f32) -> Vec<(Item, f32, bool)> {
         let &Glass { w, h, k, dpi, .. } = self;
         // Noise in the frame sets how far from the lid counts as an item.
         let t_l = (self.noise * 6.0).max(min_l);
@@ -138,8 +139,21 @@ impl Glass {
         }
         let large = |p: usize| (count[p] as f32) * mm * mm >= min_area;
         let mut edges: std::collections::BTreeMap<u32, Vec<[f32; 2]>> = Default::default();
+        // Of each part, how much lies in the outermost 3 mm and 8 mm, and whether it touches the edge.
+        let rims = [3.0, 8.0].map(|r| (r / mm).round() as usize);
+        let mut at_rim = vec![([0usize; 2], false); on.runs.len()];
         for y in 0..h {
             for i in on.row(y).filter(|&i| large(part[i] as usize)) {
+                let (from, to) = (on.runs[i].from as usize, on.runs[i].to as usize);
+                let at = &mut at_rim[part[i] as usize];
+                for (sum, rim) in at.0.iter_mut().zip(rims) {
+                    *sum += if y < rim || y + rim >= h {
+                        to - from
+                    } else {
+                        rim.min(to).saturating_sub(from) + to.saturating_sub(from.max(w.saturating_sub(rim)))
+                    };
+                }
+                at.1 |= y == 0 || y == h - 1 || from == 0 || to == w;
                 // Pixel corners, so the rectangle covers whole pixels.
                 let (x0, x1, y) = (on.runs[i].from as f32, on.runs[i].to as f32, y as f32);
                 edges.entry(part[i]).or_default().extend([[x0, y], [x1, y], [x0, y + 1.0], [x1, y + 1.0]]);
@@ -153,7 +167,10 @@ impl Glass {
             let inset = 0.5 * kf;
             let angle_deg = if a.to_degrees().abs() < 0.3 { 0.0 } else { a.to_degrees() };
             let item = Item { center: [c[0] * kf, c[1] * kf], size: [(s[0] * kf - inset).max(1.0), (s[1] * kf - inset).max(1.0)], angle_deg };
-            items.push((item, count[p as usize] as f32 / (s[0] * s[1]).max(1.0)));
+            let (all, ([rim, wide], touches)) = (count[p as usize], at_rim[p as usize]);
+            let covered = all as f32 / (s[0] * s[1]).max(1.0);
+            // The shadow is wider where the lid stands higher: 7 mm were measured beside a passport.
+            items.push((item, covered, rim == all || (touches && covered < 0.1 && wide * 20 >= all * 19)));
         }
         items
     }
@@ -174,19 +191,16 @@ impl Item {
 /// A photo that lies alone on the glass. `None` when anything else lies there too, such as a
 /// caption or a second photo, when it is no full rectangle, or when it fills the glass: then
 /// cutting could lose something, or there is nothing to cut.
-pub(crate) fn lone_photo(img: &Image16, dpi: f32) -> Option<Item> {
+pub fn lone_photo(img: &Image16, dpi: f32) -> Option<Item> {
     /// Dust is smaller; a word is larger.
     const SPECK_MM2: f32 = 8.0;
     let glass = Glass::new(img, dpi)?;
     let mm = dpi / 25.4;
     let (w, h) = (img.width as f32, img.height as f32);
     let mut lone = None;
-    for (it, covered) in glass.outlines(0.06, 0.08, SPECK_MM2) {
+    for (it, covered, rim) in glass.outlines(0.06, 0.08, SPECK_MM2) {
         let (short, area) = (it.size[0].min(it.size[1]) / mm, it.size[0] * it.size[1] / (mm * mm));
-        // The scanner's frame shows as a line along the edge of the scan.
-        let near = 3.0 * mm;
-        let at_edge = it.center[0] < near || it.center[1] < near || it.center[0] > w - near || it.center[1] > h - near;
-        if short < 3.0 && at_edge {
+        if rim {
             continue;
         }
         if lone.is_some() || short < MIN_SIDE_MM || area < MIN_AREA_MM2 || covered < 0.93 || it.size[0] * it.size[1] > 0.85 * w * h {
@@ -357,7 +371,7 @@ fn dilate(m: &[u8], w: usize, r: usize) -> Vec<u8> {
 }
 
 /// Convex hull (Andrew's monotone chain), counter-clockwise in y-down coordinates' mirror.
-fn hull(mut p: Vec<[f32; 2]>) -> Vec<[f32; 2]> {
+pub(crate) fn hull(mut p: Vec<[f32; 2]>) -> Vec<[f32; 2]> {
     p.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
     p.dedup();
     if p.len() < 3 {
@@ -385,7 +399,7 @@ fn hull(mut p: Vec<[f32; 2]>) -> Vec<[f32; 2]> {
 }
 
 /// Minimum-area rectangle around a hull: (centre, [w, h], angle in radians within ±45°).
-fn min_rect(hull: &[[f32; 2]]) -> Option<([f32; 2], [f32; 2], f32)> {
+pub(crate) fn min_rect(hull: &[[f32; 2]]) -> Option<([f32; 2], [f32; 2], f32)> {
     if hull.len() < 3 {
         return None;
     }
