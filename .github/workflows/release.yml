@@ -34,11 +34,7 @@ jobs:
           submodules: true
           persist-credentials: false
       - run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
-      # Skipped: a known bug (docs/UI-AND-CODE-PLAN.md, 1.1). It leaves temporary files behind
-      # after a crash and loses nothing. Remove the skip with the fix.
-      - run: >
-          cargo test --release --workspace --locked --no-fail-fast --
-          --skip orphan_detection_and_abandoned_staging_cleanup_preserve_valid_and_damaged_files
+      - run: cargo test --release --workspace --locked --no-fail-fast
         working-directory: shinscan
 
   package:
