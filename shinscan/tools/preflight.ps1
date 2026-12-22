@@ -21,7 +21,7 @@
     7. ExportDialog end-to-end flow (scope toggle, format/DPI/encoding matrix, disabled states,
        Escape cleanup, real file export) and Light-theme visual check.
     8. A real window with several pages comes to rest (no endless repainting, which snapshots
-       can't show because the pictures then stay outside the graphics card).
+       can't show), and no picture is of Rune's GPU-only kind, which can cause it.
 
 .EXAMPLE
   pwsh -File shinscan\tools\preflight.ps1
@@ -437,6 +437,8 @@ if ($code -eq 0) {
 }
 
 Write-Host '=== 8. Idle Window Check ==='
+$gpuOnly = @(Get-ChildItem (Join-Path $workspace 'app\src') -Recurse -Filter *.rs | Select-String -Pattern 'from_rgba_gpu_only|set_(shared_)?gpu_only')
+Check ($gpuOnly.Count -eq 0) '[idle] no GPU-only pictures, which Rune asks for again without end while the window is covered'
 $idlePages = @(1..8 | ForEach-Object {
   $file = Join-Path $tmp "idle$_.png"
   $bmp = [Drawing.Bitmap]::new(674, 425)

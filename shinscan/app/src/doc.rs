@@ -1127,7 +1127,7 @@ pub fn update_thumbs(s: &mut State) -> bool {
             *tone = p.tone;
             px.set(small.width, small.height, rgba);
         } else {
-            // Not the GPU-only kind: with several on screen, Rune asks for those again forever.
+            // Not the GPU-only kind: Rune can ask for those again and again, and the list flickers.
             p.thumb = Some((p.tone, rune::Pixels::from_rgba(small.width, small.height, rgba)));
         }
         built += 1;
