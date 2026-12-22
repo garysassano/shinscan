@@ -78,6 +78,13 @@ Check (Test-Path (Join-Path $exeDir 'dxcompiler.dll')) 'dxcompiler.dll sits besi
 Write-Host '=== 3. Per-Page State Isolation Suite ==='
 & pwsh -File (Join-Path $PSScriptRoot 'ui-page-state.ps1')
 Check ($LASTEXITCODE -eq 0) 'ui-page-state.ps1 passed'
+foreach ($test in 'ui-test.ps1', 'ui-resize-test.ps1') {
+  # Their own lines only when something is wrong.
+  $said = & pwsh -NoProfile -File (Join-Path $PSScriptRoot $test) -Exe $Exe 2>&1 | ForEach-Object { "$_" }
+  $passed = $LASTEXITCODE -eq 0
+  if (!$passed) { $said | Where-Object { $_ -notlike '  ok *' } | Out-Host }
+  Check $passed "$test passed"
+}
 
 Write-Host '=== 4. Inspector Style Matrix ==='
 New-Item -ItemType Directory -Force $Out | Out-Null
