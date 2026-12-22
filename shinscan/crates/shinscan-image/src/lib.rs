@@ -32,7 +32,7 @@ pub use develop::{
     develop_px, develop_rgb16, histogram, is_developed_crop_gray8, is_developed_crop_gray16,
 };
 pub use io::{
-    JPEG_QUALITY, MasterFormat, PdfColorSpace, PdfPage, PdfPicture, PdfSheet, PdfStreamWriter, crc32_bytes,
+    JPEG_QUALITY, MasterFormat, PDF_JPEG_QUALITY, PdfColorSpace, PdfPage, PdfPicture, PdfSheet, PdfStreamWriter, crc32_bytes,
     crc32_file, inspect_master_native, inspect_master_rgba16, load_master_native, save_jpeg,
     save_jpeg_mode, save_jpeg_streamed, save_original_native, save_original_rgba16, save_original_verified, save_pdf, save_pdf_pages,
     save_pdf_pages_with_info, save_png1_bw_dpi, save_png8, save_png8_axes_dpi, save_png8_dpi,

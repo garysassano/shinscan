@@ -8,6 +8,12 @@ use shinscan_image::{ExportDpi, ExportEncoding, ExportFormat, ExportOptions, Out
 use crate::page_state::ActiveModal;
 use crate::{State, doc, options};
 
+/// The colors a page is stored in, and whether a PDF holds it as JPEG.
+fn stored_as(opts: ExportOptions) -> String {
+    let jpeg = opts.format == ExportFormat::Pdf && opts.pdf_jpeg && opts.encoding != ExportEncoding::Bw1;
+    format!("{}{}", opts.encoding.label(), if jpeg { " · JPEG" } else { "" })
+}
+
 /// Builds a concise, human-readable summary of the exact output geometry & encoding
 /// for the targeted pages under `opts`.
 pub(crate) fn export_summary(targets: &[&doc::Page], opts: ExportOptions) -> String {
@@ -43,7 +49,7 @@ pub(crate) fn export_summary(targets: &[&doc::Page], opts: ExportOptions) -> Str
         return format!(
             "{} · {dpi_part} · {dw} × {dh} px · {phys_part} · {}",
             opts.format.label(),
-            opts.encoding.label()
+            stored_as(opts)
         );
     }
 
@@ -80,7 +86,7 @@ pub(crate) fn export_summary(targets: &[&doc::Page], opts: ExportOptions) -> Str
         "{} · {} pages · {dpi_range}{change_note} · {}",
         opts.format.label(),
         targets.len(),
-        opts.encoding.label()
+        stored_as(opts)
     )
 }
 
@@ -161,7 +167,7 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<rune::El>) {
     }
 
     // Format row.
-    let mut fmt_row = row().w_full().gap(6.0);
+    let mut fmt_row = row().gap(6.0);
     for fmt in ExportFormat::ALL {
         let active = opts.format == fmt;
         fmt_row = fmt_row.child(
@@ -178,7 +184,31 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<rune::El>) {
                 .key(format!("export-fmt-{}", fmt.key())),
         );
     }
-    body = body.child(col().w_full().gap(6.0).child(crate::ui::label(k, "Format")).child(fmt_row));
+    let mut formats = row().w_full().gap(24.0).wrap().child(col().key("export-format").gap(6.0).child(crate::ui::label(k, "Format")).child(fmt_row));
+
+    // Beside the formats, so the dialog is no taller and still fits the smallest window.
+    if opts.format == ExportFormat::Pdf {
+        // Black and white pages have a lossless form of their own that is smaller still.
+        let bw = opts.encoding == ExportEncoding::Bw1;
+        let mut size_row = row().gap(6.0);
+        for (jpeg, name, key, tip) in [
+            (false, "Lossless", "lossless", "Every pixel exactly as you see it"),
+            (true, "Smaller file", "jpeg", "Stores images as high-quality JPEG, often about a quarter of the size"),
+        ] {
+            size_row = size_row.child(
+                Button::new(name)
+                    .control_size(rune_kit::ControlSize::Small)
+                    .variant(if (opts.pdf_jpeg && !bw) == jpeg { ButtonVariant::Contrast } else { ButtonVariant::Neutral })
+                    .disabled(bw && jpeg)
+                    .help(if bw && jpeg { "B&W 1 is already small without loss" } else { tip })
+                    .on_press(move |s: &mut State| s.export_opts.pdf_jpeg = jpeg)
+                    .build(k)
+                    .key(format!("export-pdf-{key}")),
+            );
+        }
+        formats = formats.child(col().key("export-pdf-images").gap(6.0).child(crate::ui::label(k, "PDF images")).child(size_row));
+    }
+    body = body.child(formats);
 
     // Output resolution row (independent of capture resolution; never upscales).
     let mut dpi_row = row().w_full().gap(6.0).wrap();
@@ -339,6 +369,13 @@ mod tests {
         assert!(one.contains("600 → 300 dpi"), "got: {one}");
         assert!(one.contains("2480 × 3508 px"), "got: {one}");
         assert!(one.contains("A4"), "got: {one}");
+
+        assert!(!one.contains("JPEG"), "got: {one}");
+        let jpeg = ExportOptions { pdf_jpeg: true, ..opts };
+        assert!(export_summary(&[&p1], jpeg).ends_with("· JPEG") && export_summary(&[&p1, &p2], jpeg).ends_with("· JPEG"));
+        for other in [ExportOptions { encoding: ExportEncoding::Bw1, ..jpeg }, ExportOptions { format: ExportFormat::Png, ..jpeg }] {
+            assert!(!export_summary(&[&p1], other).contains("JPEG"));
+        }
 
         let mixed = export_summary(&[&p1, &p2], opts);
         assert!(mixed.contains("2 pages"), "got: {mixed}");

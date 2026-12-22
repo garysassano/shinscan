@@ -8,7 +8,7 @@ Rule: **Every setting or action has ONE canonical UI home and ONE state mutation
 | Source, Scan resolution, Bit depth, Auto-feed, Skip blank | `State.panel` (`input.*`) | **Scan** | Acquisition only (always captures Color when supported; valid per-profile combinations); never mutates pages |
 | Capture presets (select / save / update / remove) | `State.purpose`, `State.own_purposes` | **Scan** | Acquisition settings only |
 | Scan page / Cancel / Open files / Preview | `State.busy` / `jobs` | **Scan** (bottom) | `Ctrl+Enter`, `Esc`, `Ctrl+O`, `Ctrl+P` |
-| Export & Export dialog (Scope, Format, Output resolution, Color & depth) | `State.export_opts`, `doc::export` | **Top bar** → `ActiveModal::ExportDialog` | `Ctrl+E` / `Ctrl+S` (all), `Ctrl+Shift+E` (page), `Esc` (cancel active export); defaults `Original` + `Match page` |
+| Export & Export dialog (Scope, Format, PDF images, Output resolution, Color & depth) | `State.export_opts`, `doc::export` | **Top bar** → `ActiveModal::ExportDialog` | `Ctrl+E` / `Ctrl+S` (all), `Ctrl+Shift+E` (page), `Esc` (cancel active export); defaults `Lossless` + `Original` + `Match page` |
 | Pages strip (select, drag reorder, turn, move, duplicate, delete) | `State.pages`, `State.selection` | **Pages panel** | `Ctrl+R`, `Ctrl+Shift+R`, `Ctrl+D`, `Delete`, `Alt+Arrows` |
 | Copy page image | `desktop::copy_page` | **Page right-click menu** | `Ctrl+C` while the pages panel has focus; copies what an export would contain |
 | Page right-click menu | `desktop::page_menu` | **Pages panel**, on a page | Shortcut only: apart from Copy, every entry calls the function its button calls |

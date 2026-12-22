@@ -1,7 +1,7 @@
 //! Writing output files: atomic staging, row-streamed PNG/TIFF, and page-at-a-time streaming PDF.
 
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -1120,6 +1120,9 @@ pub fn save_png1_bw_dpi(path: &Path, width: u32, height: u32, packed_rows: &[u8]
 /// JPEG quality for exports: high enough that text edges and paper stay clean.
 pub const JPEG_QUALITY: u8 = 92;
 
+/// JPEG quality of the smaller PDFs: about a quarter of the lossless size, fine print still clean.
+pub const PDF_JPEG_QUALITY: u8 = 90;
+
 /// 8-bit RGB JPEG from display-encoded 16-bit RGB, full colour resolution (4:4:4, no chroma
 /// subsampling, so coloured text and stamps keep sharp edges), with the resolution recorded.
 /// JPEG's limit is 65,535 px a side.
@@ -1274,6 +1277,8 @@ pub struct PdfStreamWriter {
     /// Object byte offsets indexed by `(obj_id - 1)`. Object 1 = Catalog, Object 2 = Pages.
     offsets: Vec<u64>,
     page_ids: Vec<usize>,
+    /// Color and gray images are stored as JPEG of this quality where that is smaller.
+    jpeg_quality: Option<u8>,
     finished: bool,
 }
 
@@ -1293,8 +1298,15 @@ impl PdfStreamWriter {
             out: Some(out),
             offsets: vec![0, 0],
             page_ids: Vec::new(),
+            jpeg_quality: None,
             finished: false,
         })
+    }
+
+    /// From here on, stores each color or gray image as JPEG of this quality if that takes less
+    /// room than the lossless form. `None`, the default, keeps every image lossless.
+    pub fn set_jpeg_quality(&mut self, quality: Option<u8>) {
+        self.jpeg_quality = quality;
     }
 
     fn alloc_obj(&mut self) -> usize {
@@ -1381,11 +1393,27 @@ impl PdfStreamWriter {
             let (picture, gray) = pictures[n];
             let row = picture.width as usize * 3;
             let cs = if gray { PdfColorSpace::DeviceGray8 } else { PdfColorSpace::DeviceRgb8 };
-            writer.write_flate_image(img_id, picture.width, picture.height, cs, |z| {
+            // JPEG ends at 65,535 pixels a side; longer pictures stay lossless.
+            let mut jpeg = match (writer.jpeg_quality, u16::try_from(picture.width), u16::try_from(picture.height)) {
+                (Some(quality), Ok(w), Ok(h)) => Some(Jpeg::new(w, h, gray, None, quality)),
+                _ => None,
+            };
+            let (length_id, lossless) = writer.write_flate_image(img_id, picture.width, picture.height, cs, |z| {
                 produce(n, &mut |_y0, _y1, band| {
+                    if let Some(jpeg) = &mut jpeg {
+                        jpeg.rows(band)?;
+                    }
                     z.rows_with(band.len() / row, |i, out| export_row(&band[i * row..][..row], gray, false, u16::to_ne_bytes, out)).map_err(|e| e.to_string())
                 })
-            })
+            })?;
+            let mut lossy = Vec::new();
+            if let Some(jpeg) = jpeg {
+                jpeg.finish(&mut lossy).map_err(|e| e.to_string())?;
+            }
+            if lossy.is_empty() || lossy.len() as u64 >= lossless {
+                return Ok(());
+            }
+            writer.replace_with_jpeg(img_id, length_id, picture, gray, &lossy)
         })
     }
 
@@ -1555,7 +1583,7 @@ impl PdfStreamWriter {
     ) -> Result<(), String> {
         let (picture, page_mm) = PdfPicture::alone(width, height, phys_mm, sheet);
         self.write_page(page_mm, &[picture], |writer, _, img_id| {
-            writer.write_flate_image(img_id, width, height, cs, |z| z.rows(raw_samples).map_err(|e| e.to_string()))
+            writer.write_flate_image(img_id, width, height, cs, |z| z.rows(raw_samples).map_err(|e| e.to_string())).map(|_| ())
         })
     }
 
@@ -1568,7 +1596,7 @@ impl PdfStreamWriter {
         height: u32,
         cs: PdfColorSpace,
         samples: impl FnOnce(&mut Packer<&mut CountingWriter<BufWriter<File>>>) -> Result<(), String>,
-    ) -> Result<(), String> {
+    ) -> Result<(usize, u64), String> {
         let (space, bpc, colors) = match cs {
             PdfColorSpace::DeviceRgb8 => ("DeviceRGB", 8, 3usize),
             PdfColorSpace::DeviceGray8 => ("DeviceGray", 8, 1usize),
@@ -1595,7 +1623,26 @@ impl PdfStreamWriter {
         z.finish().map_err(|e| e.to_string())?;
         let length = out.pos - start;
         out.write_bytes(b"\nendstream\nendobj\n")?;
-        self.write_obj(length_id, length.to_string().as_bytes())
+        self.write_obj(length_id, length.to_string().as_bytes())?;
+        Ok((length_id, length))
+    }
+
+    /// Takes the image just written, the last thing in the file, out again and writes it as JPEG.
+    fn replace_with_jpeg(&mut self, img_id: usize, length_id: usize, picture: PdfPicture, gray: bool, jpeg: &[u8]) -> Result<(), String> {
+        let out = self.out.as_mut().ok_or("PDF writer already closed")?;
+        let start = self.offsets[img_id - 1];
+        out.inner.seek(SeekFrom::Start(start)).and_then(|_| out.inner.get_ref().set_len(start)).map_err(|e| e.to_string())?;
+        out.pos = start;
+        let (space, PdfPicture { width, height, .. }) = (if gray { "DeviceGray" } else { "DeviceRGB" }, picture);
+        out.write_bytes(
+            format!(
+                "{img_id} 0 obj\n<< /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /{space} /BitsPerComponent 8 /Filter /DCTDecode /Length {length_id} 0 R >>\nstream\n"
+            )
+            .as_bytes(),
+        )?;
+        out.write_bytes(jpeg)?;
+        out.write_bytes(b"\nendstream\nendobj\n")?;
+        self.write_obj(length_id, jpeg.len().to_string().as_bytes())
     }
 
     /// Finalizes the PDF, writes Catalog, Pages, optional Info, xref and trailer, syncs to disk,
@@ -1894,5 +1941,105 @@ mod master_tests {
         // Missing file must fail explicitly.
         assert!(load_master_native(&dir.join("missing.png"), (10, 10), None, true).unwrap_err().contains("missing"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Rows of a page: soft paper with grain and dark marks, or flat paper with the same marks.
+    fn paper(w: usize, h: usize, gray: bool, grain: bool) -> Vec<u16> {
+        let mut seed = 7u32;
+        let mut out = Vec::with_capacity(w * h * 3);
+        for i in 0..w * h {
+            let (x, y) = (i % w, i / w);
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let v = if y % 40 < 6 && x % 23 < 9 { 40 } else { 225 } + if grain { (seed >> 16) as u16 % 9 + (y * 12 / h) as u16 } else { 0 };
+            out.extend(if gray { [v; 3] } else { [v, v - 10, v - 30] }.map(|v| v * 257));
+        }
+        out
+    }
+
+    /// The PDF of these pages, after checking that every object is where the table says.
+    fn pdf_of(pages: &[(usize, usize, bool, Vec<u16>)], quality: Option<u8>) -> Vec<u8> {
+        let path = std::env::temp_dir().join(format!("shinscan-pdfjpeg-{}-{}.pdf", std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed)));
+        let mut writer = PdfStreamWriter::new(&path).unwrap();
+        writer.set_jpeg_quality(quality);
+        for (w, h, gray, rows) in pages {
+            // Bands of an odd height, as an export hands them over.
+            writer
+                .write_page_rgb16_streamed(*w as u32, *h as u32, (100.0, 100.0), None, *gray, |sink| {
+                    rows.chunks(w * 3 * 13).enumerate().try_for_each(|(i, band)| sink(i * 13, i * 13 + band.len() / (w * 3), band))
+                })
+                .unwrap();
+        }
+        writer.finish(&[("Title", "x")]).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let find = |from: usize, what: &[u8]| from + bytes[from..].windows(what.len()).position(|b| b == what).unwrap();
+        let tail = String::from_utf8_lossy(&bytes[bytes.len() - 60..]).into_owned();
+        let xref: usize = tail.lines().rev().nth(1).unwrap().parse().unwrap();
+        let table = String::from_utf8_lossy(&bytes[xref..]).into_owned();
+        assert!(table.starts_with("xref"));
+        let mut end = find(0, b"1 0 obj").min(bytes.len());
+        for (n, line) in table.lines().skip(3).take_while(|l| l.ends_with(" n ")).enumerate() {
+            let at: usize = line[..10].parse().unwrap();
+            assert!(bytes[at..].starts_with(format!("{} 0 obj\n", n + 1).as_bytes()), "object {}", n + 1);
+            end = end.max(at);
+        }
+        assert!(end < xref);
+        bytes
+    }
+
+    /// The streams of the images in a PDF, with what their dictionaries say.
+    fn images_of(pdf: &[u8]) -> Vec<(String, Vec<u8>)> {
+        let find = |from: usize, what: &[u8]| pdf[from..].windows(what.len()).position(|b| b == what).map(|i| from + i);
+        let (mut out, mut from) = (Vec::new(), 0);
+        while let Some(at) = find(from, b"/Subtype /Image") {
+            let start = find(at, b"stream\n").unwrap() + 7;
+            let dict = String::from_utf8_lossy(&pdf[at..start]).into_owned();
+            // The length is the object right after the stream.
+            let length: usize = {
+                let id = dict.split("/Length ").nth(1).unwrap().split(' ').next().unwrap();
+                let obj = find(start, format!("\nendobj\n{id} 0 obj\n").as_bytes()).unwrap() + 15 + id.len();
+                String::from_utf8_lossy(&pdf[obj..obj + 12]).lines().next().unwrap().parse().unwrap()
+            };
+            assert!(pdf[start + length..].starts_with(b"\nendstream\nendobj\n"));
+            out.push((dict, pdf[start..start + length].to_vec()));
+            from = start + length;
+        }
+        out
+    }
+
+    #[test]
+    fn a_smaller_pdf_holds_scans_as_jpeg_that_look_the_same() {
+        let (w, h) = (301, 403);
+        let pages: Vec<_> = [false, true].map(|gray| (w, h, gray, paper(w, h, gray, true))).into();
+        let (plain, small) = (pdf_of(&pages, None), pdf_of(&pages, Some(PDF_JPEG_QUALITY)));
+        assert!(small.len() * 2 < plain.len(), "{} and {}", small.len(), plain.len());
+        let images = images_of(&small);
+        assert_eq!(images.len(), 2);
+        for ((dict, jpeg), (_, _, gray, rows)) in images.iter().zip(&pages) {
+            assert!(dict.contains("/DCTDecode") && dict.contains(if *gray { "/DeviceGray" } else { "/DeviceRGB" }), "{dict}");
+            let mut decoder = jpeg_decoder::Decoder::new(&jpeg[..]);
+            let pixels = decoder.decode().unwrap();
+            let info = decoder.info().unwrap();
+            assert_eq!((info.width as usize, info.height as usize), (w, h));
+            let step = if *gray { 3 } else { 1 };
+            let off: u64 = pixels.iter().zip(rows.iter().step_by(step)).map(|(&a, &b)| a.abs_diff((b / 257) as u8) as u64).sum();
+            assert!(off < pixels.len() as u64 * 4, "mean error {}", off as f32 / pixels.len() as f32);
+        }
+    }
+
+    #[test]
+    fn a_pdf_stays_lossless_unless_asked_and_where_jpeg_would_not_help() {
+        let scan = || (301, 403, false, paper(301, 403, false, true));
+        let flat = || (301, 403, true, paper(301, 403, true, false));
+        // JPEG ends at 65,535 rows.
+        let long = || (8, 65_600, true, paper(8, 65_600, true, true));
+        assert!(images_of(&pdf_of(&[scan(), flat()], None)).iter().all(|(d, _)| d.contains("/FlateDecode")));
+        // Clean marks on flat paper are smaller without loss, and then nothing at all changes.
+        for page in [flat, long] {
+            assert!(pdf_of(&[page()], Some(PDF_JPEG_QUALITY)) == pdf_of(&[page()], None));
+        }
+        // Each image decides for itself, and the ones around a JPEG are not touched.
+        let (mixed, plain) = (images_of(&pdf_of(&[flat(), scan(), flat()], Some(PDF_JPEG_QUALITY))), images_of(&pdf_of(&[flat()], None)));
+        assert!(mixed[1].0.contains("/DCTDecode") && mixed[0].1 == plain[0].1 && mixed[2].1 == plain[0].1);
     }
 }
