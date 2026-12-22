@@ -950,7 +950,7 @@ fn fix_item(img: &mut Cow<Image16>, opts: PageOptions, dpi: f32, separate_item: 
 pub struct SavePlan {
     pub folder: PathBuf,
     pub originals_folder: PathBuf,
-    /// Session subfolder under `originals_folder` (e.g. `2026/12/21/session-1234`), created lazily.
+    /// Session subfolder under `originals_folder` (e.g. `2026-12-22 09.37.23`), created lazily.
     pub session_id: String,
     pub pattern: String,
 }
@@ -981,16 +981,30 @@ struct CaptureIndexEntry {
     crc32: u32,
 }
 
-/// Generates a session path component `YYYY/MM/DD/s<unix>-<pid>` without external date crates.
+/// The folder name for this run's originals: when ShinScan was opened, in the computer's own
+/// time. Names in order are in order of time, and hold no character Windows forbids.
 pub fn new_session_id() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let (y, mo, d, h, mi, s) = local_now();
+    format!("{y:04}-{mo:02}-{d:02} {h:02}.{mi:02}.{s:02}")
+}
+
+#[cfg(windows)]
+fn local_now() -> (i64, u32, u32, u32, u32, u32) {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    (t.wYear.into(), t.wMonth.into(), t.wDay.into(), t.wHour.into(), t.wMinute.into(), t.wSecond.into())
+}
+
+/// UTC: the standard library knows no time zones.
+#[cfg(not(windows))]
+fn local_now() -> (i64, u32, u32, u32, u32, u32) {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let (y, m, d) = civil_from_days((secs / 86_400) as i64);
-    format!("{y:04}/{m:02}/{d:02}/s{secs}-{}", std::process::id())
+    let day = (secs % 86_400) as u32;
+    (y, m, d, day / 3600, day / 60 % 60, day % 60)
 }
 
 /// Howard Hinnant's civil-from-days algorithm (UTC calendar date from Unix day count).
+#[cfg(not(windows))]
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -1877,7 +1891,8 @@ pub(crate) fn write_export_protected(
     Ok(planned_files)
 }
 
-/// The first unused stem: a run of `#` becomes a zero-padded counter (`scan####` → `scan0001`);
+/// The next unused stem: a run of `#` becomes a zero-padded counter (`scan####` → `scan0001`)
+/// that goes on after the highest number there, so newer files never sort before older ones;
 /// without one, `-2`, `-3`… are appended. A stem is taken when any file of that scan exists
 /// (`stem.*` or `stem-*`).
 pub fn next_stem(folder: &Path, pattern: &str) -> String {
@@ -1887,7 +1902,17 @@ pub fn next_stem(folder: &Path, pattern: &str) -> String {
     match (pattern.find('#'), pattern.rfind('#')) {
         (Some(a), Some(b)) => {
             let width = b - a + 1;
-            (1..).map(|n| format!("{}{n:0width$}{}", &pattern[..a], &pattern[b + 1..])).find(|s| !taken(s)).unwrap()
+            let (before, after) = (&pattern[..a], &pattern[b + 1..]);
+            // A much longer number is something else, such as a date.
+            let number = |name: &str| {
+                let rest = name.strip_prefix(before)?;
+                let len = rest.bytes().take_while(u8::is_ascii_digit).count();
+                let end = rest[len..].strip_prefix(after)?;
+                let ours = len == width || (len == width + 1 && !rest.starts_with('0'));
+                (ours && end.starts_with(['.', '-'])).then(|| rest[..len].parse::<u64>().ok()).flatten()
+            };
+            let next = names.iter().filter_map(|n| number(n)).max().unwrap_or(0) + 1;
+            (next..).map(|n| format!("{before}{n:0width$}{after}")).find(|s| !taken(s)).unwrap()
         }
         _ if !taken(pattern) => pattern.to_owned(),
         _ => (2..).map(|n| format!("{pattern}-{n}")).find(|s| !taken(s)).unwrap(),
@@ -2344,12 +2369,35 @@ mod tests {
     }
 
     #[test]
+    fn originals_are_filed_under_a_plain_date_and_time() {
+        let id = super::new_session_id();
+        assert_eq!(id.len(), "2026-12-22 09.37.23".len(), "{id}");
+        assert!(id.chars().all(|c| c.is_ascii_digit() || "-. ".contains(c)), "one folder with a name Windows allows: {id}");
+        assert_eq!(id.matches('-').count() + id.matches('.').count() + id.matches(' ').count(), 5, "{id}");
+    }
+
+    #[test]
     fn numbers_files() {
         let dir = std::env::temp_dir().join(format!("shinscan-names-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(super::next_stem(&dir, "scan####"), "scan0001");
         std::fs::write(dir.join("scan0001-original.png"), b"").unwrap();
         assert_eq!(super::next_stem(&dir, "scan####"), "scan0002");
+        // After the highest number, whatever is missing before it.
+        std::fs::write(dir.join("scan0060.pdf"), b"").unwrap();
+        assert_eq!(super::next_stem(&dir, "scan####"), "scan0061");
+        // Names that only look alike don't count.
+        for other in ["scan20261222.pdf", "scan0099b.pdf", "myscan0098.pdf", "scan97.pdf", "scan-0096.pdf"] {
+            std::fs::write(dir.join(other), b"").unwrap();
+        }
+        assert_eq!(super::next_stem(&dir, "scan####"), "scan0061");
+        std::fs::write(dir.join("scan9999-p2.pdf"), b"").unwrap();
+        assert_eq!(super::next_stem(&dir, "scan####"), "scan10000");
+        std::fs::write(dir.join("scan10000.pdf"), b"").unwrap();
+        assert_eq!(super::next_stem(&dir, "scan####"), "scan10001");
+        assert_eq!(super::next_stem(&dir, "#-bill"), "1-bill");
+        std::fs::write(dir.join("7-bill.pdf"), b"").unwrap();
+        assert_eq!(super::next_stem(&dir, "#-bill"), "8-bill");
         assert_eq!(super::next_stem(&dir, "photo"), "photo");
         std::fs::write(dir.join("photo.tif"), b"").unwrap();
         assert_eq!(super::next_stem(&dir, "photo"), "photo-2");
