@@ -22,7 +22,7 @@
 - **Puts front and back on one sheet.** Scan a card, turn it over, scan again. Both sides go on one A4 page at real size.
 - **Never touches the original.** Every change can be adjusted or reset later. ShinScan can also keep the untouched scans in a folder of their own.
 - **Opens earlier scans again.** Kept scans remember your edits. Open one next month, change something and export it again, without scanning it twice.
-- **Exports what you need.** PDF, TIFF, PNG or JPEG, at the resolution you choose. One page, all of them in one PDF, or a separate PDF for each.
+- **Exports what you need.** PDF, TIFF, PNG or JPEG, at the resolution you choose. One page, all of them in one PDF, or a separate PDF for each. Three ready-made qualities, or set every detail yourself.
 - **Stays on your computer.** No account, no cloud, no upload.
 
 | Compare with the original | Choose how to scan |

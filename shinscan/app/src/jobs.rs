@@ -1656,7 +1656,7 @@ pub(crate) fn write_export_protected(
         if opts.format == ExportFormat::Pdf {
             for (pages, stage) in pages.chunks(pages.len().div_ceil(staged.len())).zip(&staged) {
                 let mut writer = shinscan_image::PdfStreamWriter::new(&stage.0)?;
-                writer.set_jpeg_quality(opts.pdf_jpeg.then_some(shinscan_image::PDF_JPEG_QUALITY));
+                writer.set_jpeg_quality(opts.pdf_jpeg.then_some(opts.jpeg_quality));
                 for p in pages {
                     writer.check_cancel(cancel)?;
                     let (resolved, _memory) = ahead.next()?;
@@ -2016,6 +2016,28 @@ mod tests {
         let each = export(&pages, "each.pdf", true).unwrap();
         assert_eq!(each, ["each-1.pdf", "each-2.pdf", "each-3.pdf"].map(|n| dir.join(n)));
         assert_eq!(each.iter().map(|p| widths(p)).collect::<Vec<_>>(), [[30], [60], [90]]);
+        // The JPEG quality chosen counts, and only for a PDF with JPEG images.
+        let mut seed = 1u32;
+        let noise = Image16 { width: 300, height: 200, srgb: true, data: (0..240_000).map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 16) as u16
+        }).collect() };
+        let noisy = [ExportPage {
+            source: super::ExportSource::Ready(Arc::new(noise)),
+            crop: None, tone: Default::default(), dpi_x: 72., dpi_y: 72.,
+            blended_sheet_mm: None, sheet: None, redactions: Vec::new(), parts: Vec::new(), source_path: None,
+        }];
+        let size = |name: &str, pdf_jpeg: bool, jpeg_quality: u8| {
+            let opts = shinscan_image::ExportOptions { pdf_jpeg, jpeg_quality, ..Default::default() };
+            let files = write_export_protected(&noisy, &dir.join(name), opts, &[], &AtomicBool::new(false), &ExportPolicy::default()).unwrap();
+            fs::metadata(&files[0]).unwrap().len()
+        };
+        let (low, high) = (size("low.pdf", true, 50), size("high.pdf", true, 75));
+        let plain = size("plain.pdf", false, 50);
+        assert!(low * 5 < high * 4 && high < plain, "{low}, {high} and {plain} bytes");
+        assert_eq!(plain, size("plain-too.pdf", false, 95));
         // A single page needs no number.
         assert_eq!(export(&pages[..1], "single.pdf", true).unwrap(), [dir.join("single.pdf")]);
         // One name that is taken stops them all.

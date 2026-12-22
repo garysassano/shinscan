@@ -286,6 +286,10 @@ pub struct Saved {
     pub export_pdf_jpeg: bool,
     /// A PDF for each page instead of one for all.
     pub export_separate: bool,
+    /// JPEG quality of one's own; `None` is what suits the file type.
+    pub export_jpeg_quality: Option<u8>,
+    /// Darkness of black and white of one's own.
+    pub export_bw_threshold: Option<f32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -451,6 +455,8 @@ pub fn snapshot(s: &State) -> Saved {
         export_encoding: s.export_opts.encoding.key().into(),
         export_pdf_jpeg: s.export_opts.pdf_jpeg,
         export_separate: s.export_opts.separate,
+        export_jpeg_quality: Some(s.export_opts.jpeg_quality).filter(|q| *q != s.export_opts.format.jpeg_quality()),
+        export_bw_threshold: Some(s.export_opts.bw_threshold).filter(|t| *t != shinscan_image::ExportOptions::BW_THRESHOLD),
         failed_routes: match crate::jobs::registry_if_ready() {
             Some(r) => r.failures().iter().map(FailedRoute::from).collect(),
             None => s.saved.as_ref().map_or(Vec::new(), |p| p.failed_routes.clone()),
@@ -488,6 +494,7 @@ pub fn apply_start(s: &mut State, saved: &Saved) {
     s.clean_advanced = saved.clean_advanced;
     s.default_recipe = saved.default_recipe.clone();
     let export_format = shinscan_image::ExportFormat::from_key(&saved.export_format).unwrap_or(shinscan_image::ExportFormat::Pdf);
+    use shinscan_image::ExportOptions;
     let export_dpi = shinscan_image::ExportDpi::from_key(&saved.export_dpi);
     let mut export_encoding = shinscan_image::ExportEncoding::from_key(&saved.export_encoding);
     if export_format.check_encoding(export_encoding).is_err() {
@@ -499,7 +506,8 @@ pub fn apply_start(s: &mut State, saved: &Saved) {
         encoding: export_encoding,
         pdf_jpeg: saved.export_pdf_jpeg,
         separate: saved.export_separate,
-        ..Default::default()
+        jpeg_quality: saved.export_jpeg_quality.filter(|q| ExportOptions::JPEG_QUALITIES.contains(q)).unwrap_or(export_format.jpeg_quality()),
+        bw_threshold: saved.export_bw_threshold.filter(|t| ExportOptions::BW_THRESHOLDS.contains(t)).unwrap_or(ExportOptions::BW_THRESHOLD),
     };
     s.scan_rate = saved.scan_rate.iter().map(|(k, v)| (k.clone(), *v)).collect();
     s.capture = saved.capture.clone();
@@ -696,6 +704,7 @@ mod tests {
         s.export_opts.encoding = shinscan_image::ExportEncoding::Gray16;
         s.export_opts.pdf_jpeg = true;
         s.export_opts.separate = true;
+        (s.export_opts.jpeg_quality, s.export_opts.bw_threshold) = (75, 0.5);
         let snap = snapshot(&s);
         assert_eq!(snap.export_format, "png");
         assert_eq!(snap.export_dpi, "300");
@@ -707,11 +716,13 @@ mod tests {
         assert_eq!(s2.export_opts.dpi, shinscan_image::ExportDpi::Max(300));
         assert_eq!(s2.export_opts.encoding, shinscan_image::ExportEncoding::Gray16);
         assert!(s2.export_opts.pdf_jpeg && s2.export_opts.separate);
+        assert_eq!((s2.export_opts.jpeg_quality, s2.export_opts.bw_threshold), (75, 0.5));
 
         // Incompatible saved pair (e.g. JPEG + B&W 1) falls back cleanly to MatchPage.
-        let bad = Saved { export_format: "jpeg".into(), export_dpi: "300".into(), export_encoding: "bw1".into(), ..Default::default() };
+        let bad = Saved { export_format: "jpeg".into(), export_dpi: "300".into(), export_encoding: "bw1".into(), export_jpeg_quality: Some(3), export_bw_threshold: Some(7.0), ..Default::default() };
         apply_start(&mut s2, &bad);
         assert_eq!(s2.export_opts.format, shinscan_image::ExportFormat::Jpeg);
+        assert_eq!((s2.export_opts.jpeg_quality, s2.export_opts.bw_threshold), (shinscan_image::JPEG_QUALITY, 0.64));
         assert_eq!(s2.export_opts.dpi, shinscan_image::ExportDpi::Max(300));
         assert_eq!(s2.export_opts.encoding, shinscan_image::ExportEncoding::MatchPage);
     }

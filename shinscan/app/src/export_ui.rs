@@ -1,12 +1,12 @@
 //! The Export dialog: pages, file type, three quality choices and where the file goes, beside a
-//! picture of the first page. Exact resolution and color are one press away.
+//! picture of the first page. Advanced holds every setting the three choices stand for.
 
 use rune::{El, ScrollSpec, Tx, col, el, row, text};
-use rune_kit::{Button, Dialog, Kit};
+use rune_kit::{Button, Dialog, Kit, Slider};
 use shinscan_image::{ExportDpi, ExportEncoding, ExportFormat, ExportOptions, OutputColor, SourceColorModel};
 use shinscan_settings as settings;
 
-use crate::chrome::{Style, button, font, hline, look, px};
+use crate::chrome::{Style, button, disclosure, font, hline, look, px};
 use crate::page_state::{ActiveModal, Selection};
 use crate::{State, doc, jobs, options};
 
@@ -17,8 +17,10 @@ pub(crate) struct Flow {
     pub stem: String,
     /// The file picked with Change…, and whether it exists and may be replaced.
     pub picked: Option<(std::path::PathBuf, bool)>,
-    /// Exact resolution and color are showing.
+    /// Advanced is open.
     exact: bool,
+    /// It was just opened: a small window scrolls to it.
+    pub reveal: bool,
     /// The first page, in color or gray as it will be stored.
     picture: Option<(u64, bool, rune::Pixels)>,
 }
@@ -70,14 +72,17 @@ impl Quality {
             Self::Smallest if o.format.check_encoding(ExportEncoding::Bw1).is_ok() => (ExportDpi::Max(200), ExportEncoding::Bw1, true),
             Self::Smallest => (ExportDpi::Max(200), ExportEncoding::Gray8, true),
         };
-        ExportOptions { dpi, encoding, pdf_jpeg, ..o }
+        ExportOptions { dpi, encoding, pdf_jpeg, jpeg_quality: o.format.jpeg_quality(), bw_threshold: ExportOptions::BW_THRESHOLD, ..o }
     }
 
-    /// The choice these options amount to. How a PDF stores color matters only where it does.
+    /// The choice these options amount to. A setting matters only where it is used.
     fn of(o: ExportOptions) -> Option<Self> {
         Self::ALL.into_iter().find(|q| {
             let want = q.apply(o);
-            want.dpi == o.dpi && want.encoding == o.encoding && (!has_pdf_images(o) || want.pdf_jpeg == o.pdf_jpeg)
+            want.dpi == o.dpi && want.encoding == o.encoding
+                && (!has_pdf_images(o) || want.pdf_jpeg == o.pdf_jpeg)
+                && (!makes_jpeg(o) || want.jpeg_quality == o.jpeg_quality)
+                && (o.encoding != ExportEncoding::Bw1 || want.bw_threshold == o.bw_threshold)
         })
     }
 }
@@ -103,6 +108,28 @@ impl Scope {
 /// Whether the images of a PDF can be lossless or JPEG: black and white has its own small form.
 fn has_pdf_images(o: ExportOptions) -> bool {
     o.format == ExportFormat::Pdf && o.encoding != ExportEncoding::Bw1
+}
+
+/// Whether the JPEG quality matters.
+fn makes_jpeg(o: ExportOptions) -> bool {
+    o.format == ExportFormat::Jpeg || has_pdf_images(o) && o.pdf_jpeg
+}
+
+/// The settings in a few words, beside Advanced.
+fn in_short(o: ExportOptions) -> String {
+    let dpi = match o.dpi {
+        ExportDpi::Original => "Full resolution".to_owned(),
+        ExportDpi::Max(d) => format!("Up to {d} dpi"),
+    };
+    let mut parts = vec![dpi, color_name(o.encoding).0.to_owned()];
+    if makes_jpeg(o) {
+        parts.push(format!("JPEG {}", o.jpeg_quality));
+    } else if o.encoding != ExportEncoding::Bw1 {
+        parts.push("Lossless".into());
+    } else if o.bw_threshold != ExportOptions::BW_THRESHOLD {
+        parts.push(format!("Darkness {:.0}%", o.bw_threshold * 100.0));
+    }
+    parts.join(" · ")
 }
 
 fn set_format(s: &mut State, format: ExportFormat) {
@@ -270,7 +297,6 @@ fn quality_card(k: &Kit, q: Quality, format: ExportFormat, on: bool) -> El {
         .label(format!("{}: {}", q.name(format), q.note(format)))
         .on_press(move |s: &mut State| {
             s.export_opts = q.apply(s.export_opts);
-            s.export_flow.exact = false;
             refresh_picture(s);
         })
         .child(text(q.name(format)).font(font(14.0, 600.0)).color(k.c.text_base).a11y_hidden())
@@ -278,7 +304,23 @@ fn quality_card(k: &Kit, q: Quality, format: ExportFormat, on: bool) -> El {
     k.focus_ring(k.apply_interaction_motion(card), 2.0, 2.0)
 }
 
-/// Resolution, color and the images of a PDF, one row each.
+/// A slider with its value at the right.
+fn level(k: &Kit, key: &'static str, name: &str, v: f32, range: std::ops::RangeInclusive<f32>, shown: String, set: fn(&mut State, f32)) -> El {
+    let s = Slider::new(key, v).range(range).label(name.to_owned()).hide_label().value_text(shown.clone()).fill().on_change(move |s: &mut State, v, _| set(s, v)).build(k);
+    row().w_full().h(px(35.0)).gap(px(12.0)).center_y()
+        .child(col().w(0.0).grow(1.0).child(s))
+        .child(text(shown).font(font(13.0, 400.0)).color(k.c.text_muted).a11y_hidden())
+}
+
+fn jpeg_level(k: &Kit, opts: ExportOptions, shown: String) -> El {
+    let range = ExportOptions::JPEG_QUALITIES;
+    level(k, "export-jpeg-quality", "JPEG quality", f32::from(opts.jpeg_quality), f32::from(*range.start())..=f32::from(*range.end()), shown, |s, v| {
+        s.export_opts.jpeg_quality = v.round() as u8;
+    })
+    .help("Higher looks better, lower makes a smaller file")
+}
+
+/// Resolution, color and how it is stored, one row each.
 fn exact(k: &Kit, opts: ExportOptions) -> El {
     let ids: Vec<String> = ExportDpi::PRESETS.iter().map(|d| format!("export-dpi-{}", d.key())).collect();
     let names: Vec<String> = ExportDpi::PRESETS.iter().map(|d| match d {
@@ -302,10 +344,27 @@ fn exact(k: &Kit, opts: ExportOptions) -> El {
         .child(exact_row(k, "Color", color));
     if has_pdf_images(opts) {
         let ids = ["export-pdf-lossless".to_owned(), "export-pdf-jpeg".to_owned()];
-        let tips = [Some("Every pixel exactly as you see it"), Some("High-quality JPEG, often about a quarter of the size")];
-        rows = rows.child(exact_row(k, "Images", settings::segments_with_ids(k, "Images in the PDF", &ids, &["Lossless", "Smaller file"], Some(usize::from(opts.pdf_jpeg)), &tips, |s: &mut State, i| {
+        let tips = [Some("Every pixel exactly as you see it"), Some("Often about a quarter of the size")];
+        let kind = settings::segments_with_ids(k, "Images in the PDF", &ids, &["Lossless", "JPEG"], Some(usize::from(opts.pdf_jpeg)), &tips, |s: &mut State, i| {
             s.export_opts.pdf_jpeg = i == 1;
-        })));
+        });
+        let mut images = row().w_full().gap(px(16.0)).center_y().child(col().w(0.0).grow(1.0).child(kind));
+        // The place stays taken, so the two buttons keep their size.
+        let mut quality = col().w(0.0).grow(1.0);
+        if opts.pdf_jpeg {
+            quality = quality.child(jpeg_level(k, opts, format!("Quality {}", opts.jpeg_quality)));
+        }
+        images = images.child(quality);
+        rows = rows.child(exact_row(k, "Images", images));
+    }
+    if opts.format == ExportFormat::Jpeg {
+        rows = rows.child(exact_row(k, "Quality", jpeg_level(k, opts, opts.jpeg_quality.to_string())));
+    }
+    if opts.encoding == ExportEncoding::Bw1 {
+        let dark = level(k, "export-bw-darkness", "Darkness", opts.bw_threshold * 100.0, 40.0..=85.0, format!("{:.0}%", opts.bw_threshold * 100.0), |s, v| {
+            s.export_opts.bw_threshold = v.round() / 100.0;
+        });
+        rows = rows.child(exact_row(k, "Darkness", dark.help("Higher keeps faint print, lower drops smudges and shadows")));
     }
     rows
 }
@@ -318,7 +377,9 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
     let targets = doc::export_targets(s);
     let opts = s.export_opts;
     let w = px(900.0).min(width - 32.0);
-    let h = px(656.0).min(height - 32.0);
+    // Tall enough for Advanced to open without anything else moving.
+    let h = px(736.0).min(height - 32.0);
+    let pinned = h >= px(600.0);
     let narrow = w < px(780.0);
 
     // The file, or the files when every page gets its own.
@@ -391,11 +452,14 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
     if let Some(warn) = color_discard_warning(&targets, opts) {
         choices = choices.child(text(warn).key("export-warning").font(font(13.0, 400.0)).color(l.soft).wrap().w_full());
     }
-    choices = choices.child(if s.export_flow.exact {
-        exact(k, opts)
-    } else {
-        row().child(button(k, Button::new("Set resolution and color myself").on_press(|s: &mut State| s.export_flow.exact = true), Style::Quiet, 32.0, 10.0).key("export-exact-open").offset(-px(10.0), 0.0))
-    });
+    let short = if quality.is_none() { format!("Custom: {}", in_short(opts)) } else { in_short(opts) };
+    choices = choices.child(disclosure(k, "export-exact-open", "Advanced", short, s.export_flow.exact, |s| {
+        s.export_flow.exact = !s.export_flow.exact;
+        s.export_flow.reveal = s.export_flow.exact;
+    }));
+    if s.export_flow.exact {
+        choices = choices.child(exact(k, opts));
+    }
     body = body.child(group(k, "Quality", choices));
 
     let place = row().w_full().gap(px(8.0)).center_y()
@@ -405,7 +469,13 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
                 .help(folder),
         )
         .child(button(k, Button::new("Change…").help("Choose another folder or name for this export").on_press(|s: &mut State, tx: &mut Tx| doc::pick_export_dest(s, tx)), Style::Bordered, 36.0, 14.0).key("export-change"));
-    body = body.child(group(k, "Save to", place));
+    let place = group(k, "Save to", place);
+    let mut pin = None;
+    if pinned {
+        pin = Some(col().w_full().px(px(28.0)).pt(px(4.0)).pb(px(20.0)).child(place));
+    } else {
+        body = body.child(place);
+    }
     if narrow {
         body = body.child(summary(false));
     }
@@ -414,10 +484,12 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
     let footer = row().w_full().h(px(64.0)).px(px(28.0)).gap(px(8.0)).center_y().justify_end()
         .child(button(k, Button::new("Cancel").on_press(cancel), Style::Quiet, 40.0, 16.0).key("export-cancel"))
         .child(button(k, Button::new(go).disabled(targets.is_empty() || opts.validate().is_err()).on_press(proceed), Style::Primary, 40.0, 20.0).key("export-continue"));
-    let main = col().w(0.0).grow(1.0).h_full().min_h(0.0)
-        .child(col().key("export-body").w_full().grow(1.0).min_h(0.0).px(px(28.0)).py(px(24.0)).scroll(ScrollSpec::default()).child(body))
-        .child(hline(k))
-        .child(footer);
+    let mut main = col().w(0.0).grow(1.0).h_full().min_h(0.0)
+        .child(col().key("export-body").w_full().grow(1.0).min_h(0.0).px(px(28.0)).pt(px(24.0)).pb(px(if pinned { 12.0 } else { 24.0 })).scroll(ScrollSpec::default()).child(body));
+    if let Some(pin) = pin {
+        main = main.child(pin);
+    }
+    let main = main.child(hline(k)).child(footer);
     let mut content = row().w_full().h(h).min_h(0.0).clip_corners([15.0; 4]).fill(l.popover);
     if let Some(p) = targets.first().filter(|_| !narrow) {
         content = content.child(
@@ -498,6 +570,29 @@ mod tests {
         assert_eq!(Quality::of(ExportOptions { pdf_jpeg: true, ..Default::default() }), None, "full resolution as JPEG is a choice of one's own");
         assert_eq!(Quality::of(ExportOptions { pdf_jpeg: true, format: ExportFormat::Png, ..Default::default() }), Some(Quality::Original), "a PNG has no such setting");
         assert_eq!(Quality::of(ExportOptions::default()), Some(Quality::Original), "lossless unless asked otherwise");
+    }
+
+    #[test]
+    fn advanced_settings_make_a_choice_of_ones_own_only_where_they_are_used() {
+        let small = Quality::Small.apply(ExportOptions::default());
+        assert_eq!(in_short(small), "Up to 300 dpi · As edited · JPEG 90");
+        let own = ExportOptions { jpeg_quality: 70, ..small };
+        assert_eq!((Quality::of(own), in_short(own).as_str()), (None, "Up to 300 dpi · As edited · JPEG 70"));
+        assert_eq!(Quality::of(ExportOptions { pdf_jpeg: false, dpi: ExportDpi::Original, ..own }), Some(Quality::Original), "a lossless file has no JPEG quality");
+        let bw = Quality::Smallest.apply(ExportOptions::default());
+        assert_eq!(in_short(bw), "Up to 200 dpi · B&W");
+        let faint = ExportOptions { bw_threshold: 0.5, ..bw };
+        assert_eq!((Quality::of(faint), in_short(faint).as_str()), (None, "Up to 200 dpi · B&W · Darkness 50%"));
+        assert_eq!(Quality::of(ExportOptions { bw_threshold: 0.5, ..small }), Some(Quality::Small), "color has no darkness");
+
+        // Another file type keeps the quality of one's own, and a choice takes the one that suits.
+        let mut s = crate::initial_state();
+        s.export_opts = own;
+        set_format(&mut s, ExportFormat::Jpeg);
+        assert_eq!(s.export_opts.jpeg_quality, 70);
+        s.export_opts = small;
+        set_format(&mut s, ExportFormat::Jpeg);
+        assert_eq!((Quality::of(s.export_opts), s.export_opts.jpeg_quality), (Some(Quality::Small), 92));
     }
 
     #[test]

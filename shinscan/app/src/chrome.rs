@@ -201,6 +201,7 @@ pub(crate) fn disclosure(k: &Kit, key: &'static str, name: &str, summary: String
         .key(key)
         .w_full()
         .h(px(40.0))
+        .px(px(6.0))
         .gap(px(8.0))
         .center_y()
         .radius(px(8.0))

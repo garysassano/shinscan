@@ -1626,6 +1626,9 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         doc::export_to(s, path, opts);
     }
     changed |= doc::update_thumbs(s);
+    if std::mem::take(&mut s.export_flow.reveal) {
+        tx.scroll_into_view("export-exact");
+    }
     if std::mem::take(&mut s.reveal_page) {
         match s.selection {
             Selection::Preview => tx.scroll_into_view("page-preview"),

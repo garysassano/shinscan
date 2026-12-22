@@ -361,8 +361,11 @@ if ($code -ne 0) {
   $offered = @($e2.elements | Where-Object { $_.path -match '/export-enc-[a-z0-9]+$' }).Count
   Check ($offered -eq 6) "[export-dialog] PNG offers all six ways to store color ($offered)"
   $dlg = (Find-Key $e2 'export-body') | Select-Object -First 1
+  $rows = (Find-Key $e2 'export-exact') | Select-Object -First 1
+  $save0 = (Find-Key $e0 'export-change') | Select-Object -First 1
   $save = (Find-Key $e2 'export-change') | Select-Object -First 1
-  Check ($null -ne $dlg -and $null -ne $save -and (Rect-Inside $save.rect $dlg.rect 0.5)) '[export-dialog] the folder stays in view with the exact settings open'
+  Check ($null -ne $dlg -and $null -ne $rows -and (Rect-Inside $rows.rect $dlg.rect 0.5)) '[export-dialog] all advanced settings in view without scrolling'
+  Check ($null -ne $save0 -and $null -ne $save -and "$($save0.rect)" -eq "$($save.rect)") '[export-dialog] the folder stays in place when Advanced opens'
 
   Check (((Find-Key $e3 'export-continue').Count) -eq 0) '[export-dialog] Escape closes dialog cleanly'
   Check (((Find-Key $e4 'export-continue').Count) -eq 0) '[export-dialog] Continue closes dialog cleanly'
