@@ -862,7 +862,7 @@ fn clean_group(s: &State, k: &Kit) -> El {
                     Strength::Strong => "For faint copies and faxes. Darken text and remove larger marks.",
                     Strength::Normal if page.kind.profile().receipt() && o.clean =>
                         "Deepen thermal print. Choose Gentle to keep lighter grays.",
-                    Strength::Normal => "Whiten paper, deepen dark text and remove dust & staple marks.",
+                    Strength::Normal => "Whiten paper, deepen dark text and remove dust.",
                 },
             ));
         body = body.child(crate::ui::reveal_form(strength));

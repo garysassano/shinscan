@@ -661,33 +661,24 @@ fn clean_borders_removes_scan_edge_defects_while_preserving_content() {
 }
 
 #[test]
-fn remove_staple_marks_cleans_unrusted_corner_pinhole_pair_and_keeps_corner_text() {
-    let (w, h, dpi) = (1200usize, 1600usize, 150.0); // ~203×271 mm A4-ish sheet, ~5.9 px/mm
-    let mut img = si::Image16 { width: w as u32, height: h as u32, data: vec![64000; w * h * 4], srgb: true };
-    let mut paint = |x0: usize, y0: usize, x1: usize, y1: usize, v: u16| {
-        for y in y0..y1 {
-            for x in x0..x1 {
-                img.data[(y * w + x) * 4..][..3].fill(v);
+fn two_lone_characters_in_a_corner_are_never_taken_for_staple_holes() {
+    let (w, h, dpi) = (1200usize, 1600usize, 150.0); // ~203×271 mm
+    // Pairs 7 to 15 mm apart with nothing else near: digits, bullets, penciled letters.
+    for (pw, ph, dx, dy, v) in [(10, 16, 65, 0, 4_000), (7, 7, 0, 60, 4_000), (12, 16, 60, 10, 28_000)] {
+        for (cx, cy) in [(70, 60), (w - 150, 60), (70, h - 150), (w - 150, h - 150)] {
+            let mut img = si::Image16 { width: w as u32, height: h as u32, data: vec![64000; w * h * 4], srgb: true };
+            for (x0, y0) in [(cx, cy), (cx + dx, cy + dy)] {
+                for y in y0..y0 + ph {
+                    (x0..x0 + pw).for_each(|x| img.data[(y * w + x) * 4..][..3].fill(v));
+                }
             }
+            let before = img.data.clone();
+            for strength in [si::Strength::Gentle, si::Strength::Normal, si::Strength::Strong] {
+                assert_eq!(si::remove_specks_at(&mut img, dpi, strength), 0, "{pw}×{ph} at {cx},{cy}, {strength:?}");
+            }
+            assert!(img.data == before);
         }
-    };
-    // Top-left corner: two unrusted grey staple pinholes ~11 mm (65 px) apart diagonally,
-    // each with a tiny lifted-paper shadow fragment 1 mm below it (matching real pulled staples!).
-    paint(70, 60, 82, 68, 28000);
-    paint(72, 74, 80, 79, 46000);
-    paint(116, 106, 128, 114, 28000);
-    paint(118, 120, 126, 125, 46000);
-
-    // Top-right corner: a 2-digit page number "12" (two strokes 2 mm apart, NOT a staple!).
-    paint(w - 110, 60, w - 102, 82, 8000);
-    paint(w - 94, 60, w - 82, 82, 8000);
-
-    let removed = si::remove_staple_marks(&mut img, dpi);
-    assert_eq!(removed, 2, "expected the 2 corner staple pinholes to be removed");
-    assert!(img.data[(64 * w + 76) * 4] > 60000, "first staple pinhole must be whitened");
-    assert!(img.data[(110 * w + 122) * 4] > 60000, "second staple pinhole must be whitened");
-    assert!(img.data[(70 * w + w - 106) * 4] < 12000, "corner page number '1' must stay untouched");
-    assert!(img.data[(70 * w + w - 88) * 4] < 12000, "corner page number '2' must stay untouched");
+    }
 }
 
 #[test]
