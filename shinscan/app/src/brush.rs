@@ -1,8 +1,9 @@
 //! Manual cleanup on the rendered page. All tools share the same undo stack, and redactions
 //! are burned after these edits. The original scan stays intact.
 
+use crate::chrome::{Dress as _, Style};
 use rune::{Drag, El, Phase, PointerEvent, Tx, LineCap, Shape, canvas_with, col, el::el, row, text};
-use rune_kit::{Button, ButtonVariant, Kit, Slider};
+use rune_kit::{Button, Kit, Slider};
 use shinscan_image::{Mark, View, crop_pixels};
 
 use crate::page_state::CanvasTool;
@@ -290,9 +291,9 @@ pub fn controls(s: &State, k: &Kit) -> El {
         grid = grid.child(shinscan_settings::selection(k).key("brush-indicator").grid_place(i % 2, 1, i / 2, 1));
     }
     for (i, (which, name, key, icon)) in tools.into_iter().take(if film { 1 } else { 4 }).enumerate() {
-        let button = Button::new(name).icon(icon).variant(ButtonVariant::Ghost)
+        let button = Button::new(name).icon(icon)
             .pressed(active == Some(which)).on_press(move |s: &mut State| choose(s, which))
-            .build(k).key(key).grid_place(i % 2, 1, i / 2, 1).w_full().border(1.0, k.c.border_muted);
+            .dress(k, Style::Quiet).key(key).grid_place(i % 2, 1, i / 2, 1).w_full().h(crate::chrome::px(36.0)).radius(crate::chrome::px(8.0)).border(1.0, crate::chrome::look(k).edge);
         grid = grid.child(button);
     }
     // Reveal the new controls inside the space being opened for them. Stable
@@ -322,13 +323,13 @@ pub fn controls(s: &State, k: &Kit) -> El {
     }
     let pending = active_brush(s).is_some_and(|b| !b.corners.is_empty());
     let mut actions = row().key("brush-actions").w_full().center_y().gap(4.0)
-        .child(Button::new("Undo").variant(ButtonVariant::Ghost).disabled(!pending && marks == 0)
-            .help("Undo a corner or the last edit (Ctrl+Z)").on_press(|s: &mut State| { undo(s); }).build(k).key("undo-mark"))
-        .child(Button::new("Clear all").variant(ButtonVariant::Ghost).disabled(marks == 0)
-            .help("Remove all manual cleanup on this page").on_press(clear).build(k).key("clear-marks"));
+        .child(Button::new("Undo").disabled(!pending && marks == 0)
+            .help("Undo a corner or the last edit (Ctrl+Z)").on_press(|s: &mut State| { undo(s); }).dress(k, Style::Quiet).key("undo-mark"))
+        .child(Button::new("Clear all").disabled(marks == 0)
+            .help("Remove all manual cleanup on this page").on_press(clear).dress(k, Style::Quiet).key("clear-marks"));
     if active.is_some() {
-        actions = actions.child(col().grow(1.0)).child(Button::new("Done").variant(ButtonVariant::Submit)
-            .help("Return to moving the page (Esc)").on_press(end).build(k).key("finish-tool"));
+        actions = actions.child(col().grow(1.0)).child(Button::new("Done")
+            .help("Return to moving the page (Esc)").on_press(end).dress(k, Style::Primary).key("finish-tool"));
     }
     body.child(crate::ui::reveal_form(actions))
 }

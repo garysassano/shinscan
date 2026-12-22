@@ -10,8 +10,9 @@
 //! the glass shows as scanned (before page fixes, so the box is in glass coordinates), and the
 //! box becomes the area the next scan asks the scanner for. The preview then shows that area.
 
+use crate::chrome::{Dress as _, Style};
 use rune::{Drag, El, Phase, el::el, row, text};
-use rune_kit::{Button, ButtonVariant, Kit};
+use rune_kit::{Button, Kit};
 use shinscan_devices::Source;
 use shinscan_image::{CropRect, View, crop_pixels};
 
@@ -273,7 +274,8 @@ pub fn overlay(s: &State, k: &Kit) -> Option<El> {
             }
             None => format!("{:.0} × {:.0} mm · {pw} × {ph} px", mm(pw), mm(ph)),
         };
-        let (lx, ly) = (a[0].max(4.0), if a[1] > 30.0 { a[1] - 28.0 } else { a[1] + 8.0 });
+        // In the box's lower corner: the bar with Done floats over the upper edge.
+        let (lx, ly) = (a[0].max(0.0) + 8.0, (b[1].min(s.rect_px.1 / s.scale) - 34.0).max(a[1] + 6.0));
         o = o.child(
             row()
                 .absolute(lx, ly)
@@ -307,24 +309,24 @@ pub fn bar(s: &State, k: &Kit, available: f32) -> Option<El> {
                     .gap(6.0)
                     .padding(6.0)
                     .center_y()
-                    .radius(10.0)
+                    .radius(crate::chrome::px(11.0))
                     .fill(k.c.bg_base)
-                    .border(1.0, k.c.border_base)
+                    .border(1.0, crate::chrome::look(k).edge_strong)
                     .role("toolbar")
                     .label(name)
                     .help(hint)
                     .children((available >= crate::ui::sz(485.0)).then(|| text(hint).font(k.ty.text_small).color(k.c.text_muted).px(6.0)))
-                    .child(Button::new("Reset").control_size(rune_kit::ControlSize::Small).variant(ButtonVariant::Ghost).help(reset).on_press(|s: &mut State| {
+                    .child(Button::new("Reset").help(reset).on_press(|s: &mut State| {
                         if let CanvasTool::Crop(e) = &mut s.tool {
                             e.rect = WHOLE;
                             e.start = WHOLE;
                         }
-                    }).build(k))
+                    }).dress_small(k, Style::Quiet))
                     .child(if narrow {
                         rune_kit::IconButton::new(&rune_kit::glyphs::CLOSE).label("Cancel").help(cancel)
                             .on_press(|s: &mut State| finish(s, false)).build(k)
-                    } else { Button::new("Cancel").variant(ButtonVariant::Ghost).shortcut("Esc").help(cancel).on_press(|s: &mut State| finish(s, false)).build(k) })
-                    .child(Button::new("Done").variant(ButtonVariant::Submit).shortcut("Enter").help(done).on_press(|s: &mut State| finish(s, true)).build(k)),
+                    } else { Button::new("Cancel").shortcut("Esc").help(cancel).on_press(|s: &mut State| finish(s, false)).dress(k, Style::Quiet) })
+                    .child(Button::new("Done").shortcut("Enter").help(done).on_press(|s: &mut State| finish(s, true)).dress(k, Style::Primary)),
             ),
     )
 }

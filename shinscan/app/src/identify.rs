@@ -1,11 +1,13 @@
 //! Recipes belong to completed pages. Nothing here changes a device request.
+use crate::chrome::Dress as _;
+use crate::chrome::{Style, button, font, look, px};
 use crate::page_state::{ActiveModal, PageEdit, edit_page, open_modal};
 use crate::{
     State, doc, multi, sides, panels,
     ui::{hint, label, sz},
 };
 use rune::{El, ScrollSpec, TextEdit, col, row, text};
-use rune_kit::{Button, ButtonVariant, Dialog, Kit, TextInput};
+use rune_kit::{Button, Dialog, Kit, TextInput};
 use shinscan_image::{ItemProfile, PageOptions, Strength};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -487,9 +489,8 @@ fn invoice_dialog(fields: &[TextEdit; 2], k: &Kit, layer: &mut Vec<El>, width: f
             let chosen = valid == Some(Invoice((w * 10.) as u16, (h * 10.) as u16));
             line = line.child(
                 Button::new(title)
-                    .variant(if chosen { ButtonVariant::Submit } else { ButtonVariant::Neutral })
                     .on_press(move |s: &mut State| set_dims(s, w, h))
-                    .build(k)
+                    .dress(k, if chosen { Style::Primary } else { Style::Bordered })
                     .key(format!("invoice-{}", w as u32))
                     .w(0.)
                     .grow(1.),
@@ -511,21 +512,19 @@ fn invoice_dialog(fields: &[TextEdit; 2], k: &Kit, layer: &mut Vec<El>, width: f
         .justify_end()
         .child(
             Button::new("Back")
-                .variant(ButtonVariant::Ghost)
                 .on_press(|s: &mut State| {
                     if let Some(p) = picker_mut(s) {
                         p.invoice = None;
                     }
                 })
-                .build(k)
+                .dress(k, Style::Quiet)
                 .key("invoice-back"),
         )
         .child(
             Button::new("Use invoice")
-                .variant(ButtonVariant::Submit)
                 .disabled(valid.is_none())
                 .on_press(accept_invoice)
-                .build(k)
+                .dress(k, Style::Primary)
                 .key("invoice-apply"),
         );
     Dialog::new("invoice-dimensions", "Invoice size")
@@ -568,21 +567,18 @@ fn joined(p: &doc::Page, k: &Kit) -> El {
     }
     body = body
         .child(
-            Button::new("Swap upper and lower")
-                .variant(ButtonVariant::Neutral)
+            button(k, Button::new("Swap upper and lower")
                 .disabled(!sides::allows(p, sides::Change::Swap))
-                .on_press(|s: &mut State| sides::change(s, sides::Change::Swap))
-                .build(k)
+                .on_press(|s: &mut State| sides::change(s, sides::Change::Swap)), Style::Bordered, 36., 14.)
                 .w_full()
                 .key("swap-sides"),
         )
         .child(
             Button::new("Separate pages")
-                .variant(ButtonVariant::Ghost)
                 .disabled(!sides::can_separate(p))
                 .help("Give each its own page again, as it was")
                 .on_press(sides::separate)
-                .build(k)
+                .dress(k, Style::Quiet)
                 .key("separate-sides"),
         );
     if !sides::can_separate(p) {
@@ -645,59 +641,47 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
                 for (n, c) in items.iter().enumerate() {
                     let title = format!("{}    {}", n + 1, c.kind.info().1);
                     body = body.child(
-                        Button::new(title)
-                            .variant(ButtonVariant::Neutral)
-                            .trailing_with(|c| rune::icon(&crate::icons::RIGHT, sz(12.)).color(c))
-                            .on_press(move |s: &mut State| open_item(s, n))
-                            .build(k)
+                        button(k, Button::new(title)
+                            .trailing_with(|c| rune::icon(&rune_kit::glyphs::CHEVRON_RIGHT, px(14.)).color(c))
+                            .on_press(move |s: &mut State| open_item(s, n)), Style::Bordered, 36., 14.)
                             .w_full()
                             .key(format!("set-item-{n}")),
                     );
                 }
             }
             return body.child(
-                Button::new(format!("Split into {n} pages"))
-                    .variant(ButtonVariant::Submit)
-                    .on_press(multi::split)
-                    .build(k)
+                button(k, Button::new(format!("Split into {n} pages")).on_press(multi::split), Style::Primary, 36., 14.)
                     .w_full()
                     .key("split-items"),
             );
         }
     }
     let (key, title, _, _) = p.kind.info();
-    let choose = Button::new("All types")
-        .variant(ButtonVariant::Ghost)
-        .trailing_with(|c| rune::icon(&crate::icons::RIGHT, sz(12.)).color(c))
-        .on_press(open)
-        .build(k)
-        .key("all-types");
+    let (title, detail) = match key {
+        "raw" => (title, "Choose what this page is".to_string()),
+        _ if p.auto_detected => (title, format!("Recognized. {}", p.kind.detail())),
+        _ => (title, p.kind.detail()),
+    };
+    let l = look(k);
+    let wide = |b: Button, key: &'static str| button(k, b, Style::Bordered, 36., 14.).w_full().key(key);
+    let quiet = |b: Button, key: &'static str| row().child(button(k, b, Style::Quiet, 34., 10.).key(key));
     let mut kind = col()
         .w_full()
-        .gap(9.)
+        .gap(px(10.))
         .child(
             row()
                 .w_full()
                 .center_y()
-                .child(label(k, "Document type"))
-                .child(col().grow(1.))
-                .child(choose),
-        )
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(12.)
-                .padding(12.)
-                .radius(9.)
-                .fill(k.c.bg_deep)
-                .border(1., k.c.border_muted)
+                .gap(px(12.))
+                .padding(px(12.))
+                .radius(px(10.))
+                .border(1., l.edge)
                 .role("button")
-                .label(format!("Change type, {title}"))
-                .hover_fill(k.c.surface_raised)
-                .hover_border(k.c.border_strong)
-                .press_fill(k.c.layer_01)
-                .key("current-type")
+                .label(format!("Document type, {title}"))
+                .help("Paper, receipts, cards and photos, with what each one sets")
+                .hover_fill(l.raised)
+                .hover_border(l.edge_strong)
+                .key("all-types")
                 .focusable(true)
                 .on_press(open)
                 .child(symbol(k, p.kind, true))
@@ -706,23 +690,23 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
                         .w(0.)
                         .grow(1.)
                         .gap(2.)
-                        .child(label(k, title))
-                        .child(hint(k, if p.auto_detected { format!("Auto-detected · {}", p.kind.detail()) } else { p.kind.detail() })),
-                ),
+                        .child(text(title).font(font(14., 500.)).color(k.c.text_base))
+                        .child(text(detail)
+                            .font(font(13., 400.)).color(k.c.text_muted).wrap().w_full()),
+                )
+                .child(rune::icon(&rune_kit::glyphs::CHEVRON_RIGHT, px(14.)).color(k.c.text_muted)),
         );
     if key == "raw" {
         if let Some(suggested) = p.suggested_kind {
-            kind = kind.child(
-                Button::new(format!("Use detected: {}", suggested.title()))
-                    .variant(ButtonVariant::Neutral)
-                    .help("Apply the auto-detected document type (you can swap or clear it anytime)")
-                    .on_press(move |s: &mut State| apply(s, suggested))
-                    .build(k)
-                    .w_full()
-                    .key("apply-suggested-type"),
-            );
+            kind = kind.child(wide(
+                Button::new(format!("Use {}", suggested.title()))
+                    .help("What ShinScan recognized. You can change or clear it at any time.")
+                    .on_press(move |s: &mut State| apply(s, suggested)),
+                "apply-suggested-type",
+            ));
         }
-        kind = kind.child(hint(k, "Choose a type to suggest settings. Your manual changes stay in place."));
+        let seen = p.suggested_kind.map_or(String::new(), |t| format!("This looks like: {}. ", t.title()));
+        kind = kind.child(hint(k, format!("{seen}A type sets the crop, clean-up and sheet that suit it. What you changed by hand stays.")));
     } else {
         if p.kind.profile().receipt() && p.opts.is_some_and(|o| o.color != shinscan_image::OutputColor::Color && o.clean) {
             kind = kind.child(hint(
@@ -730,30 +714,17 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
                 "Thermal print · darker ink and monochrome. Switch Color mode to Color in Clean up to keep color.",
             ));
         }
-        kind = kind.child(
-            Button::new("Clear type")
-                .variant(ButtonVariant::Ghost)
-                .on_press(|s: &mut State| apply(s, Raw))
-                .build(k)
-                .key("reset-type"),
-        );
+        kind = kind.child(quiet(Button::new("Clear type").on_press(|s: &mut State| apply(s, Raw)), "reset-type"));
     }
     if multi::can_join(s) {
-        kind = kind.child(
-            Button::new("Undo split")
-                .variant(ButtonVariant::Ghost)
-                .help("Put the items of this scan back on one page")
-                .on_press(multi::join)
-                .build(k)
-                .key("join-items"),
-        );
+        kind = kind.child(quiet(Button::new("Undo split").help("Put the items of this scan back on one page").on_press(multi::join), "join-items"));
     }
     if p.manual.iter().any(|&f| f != crate::page_state::PageField::Paper) {
-        kind = kind.child(Button::new("Restore type defaults").variant(ButtonVariant::Neutral)
-            .help("Reset manual switches and filters. Keep the output sheet and hand edits.")
+        kind = kind.child(wide(Button::new("Restore type defaults")
+            .help("Undoes your changes in Crop and rotate and Clean up. Keeps the sheet and what you drew.")
             .on_press(|s: &mut State| {
                 edit_page(s, PageEdit::RestoreTypeDefaults);
-            }).build(k).key("restore-defaults"));
+            }), "restore-defaults"));
     }
     if p.outline_uncertain && !p.pending {
         kind = kind.child(hint(k, "Outline uncertain. Check the automatic crop."));
@@ -762,28 +733,20 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
     if let Some((a, b)) = sides::pair(s) {
         body = body
             .child(label(k, "Front and back"))
-            .child(
+            .child(wide(
                 Button::new(format!("Put pages {} and {} on one sheet", a + 1, b + 1))
-                    .variant(ButtonVariant::Neutral)
                     .help("Both at real size, one above the other in the middle of the sheet")
-                    .on_press(sides::combine)
-                    .build(k)
-                    .w_full()
-                    .key("combine-sides"),
-            );
+                    .on_press(sides::combine),
+                "combine-sides",
+            ));
     } else if p.kind == Id {
         body = body
             .child(label(k, "Front and back"))
             .child(hint(k, "Turn the card over on the glass, then scan. Both sides go on one sheet."))
-            .child(
-                Button::new("Scan other side")
-                    .variant(ButtonVariant::Neutral)
-                    .disabled(!sides::can_scan(s))
-                    .on_press(sides::scan_other)
-                    .build(k)
-                    .w_full()
-                    .key("scan-other-side"),
-            );
+            .child(wide(
+                Button::new("Scan other side").disabled(!sides::can_scan(s)).on_press(sides::scan_other),
+                "scan-other-side",
+            ));
     }
     body
 }
@@ -1396,12 +1359,13 @@ mod tests {
         assert_eq!(s.pages[1].effective_opts().paper, None, "manual No frame choice must survive type change");
         assert_eq!(s.pages[1].effective_opts().sheet_mode, SheetMode::Blend);
 
-        // ApplyPaperToAll updates every page's sheet size while preserving each page's Embed vs Blend mode.
-        edit_page(&mut s, PageEdit::SetPaper(Some((210.0, 297.0))));
-        edit_page(&mut s, PageEdit::ApplyPaperToAll);
-        assert_eq!(s.pages[0].effective_opts().paper, Some((210.0, 297.0)));
+        // Using the page layout everywhere updates every page's sheet size while preserving each
+        // page's Embed vs Blend mode.
+        edit_page(&mut s, PageEdit::SetPaper(Some((148.0, 210.0))));
+        edit_page(&mut s, PageEdit::CopySection(crate::workspace::LAYOUT));
+        assert_eq!(s.pages[0].effective_opts().paper, Some((148.0, 210.0)));
         assert_eq!(s.pages[0].effective_opts().sheet_mode, SheetMode::Embed);
-        assert_eq!(s.pages[1].effective_opts().paper, Some((210.0, 297.0)));
+        assert_eq!(s.pages[1].effective_opts().paper, Some((148.0, 210.0)));
         assert_eq!(s.pages[1].effective_opts().sheet_mode, SheetMode::Blend);
     }
 

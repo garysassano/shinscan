@@ -6,8 +6,9 @@
 //! split into pages anyway, or when what's there fills nearly the whole glass. While a
 //! suggestion is up the preview shows the glass as scanned (its coordinates), as with items.
 
+use crate::chrome::{Dress as _, Style};
 use rune::{El, LineCap, Shape, canvas_with, el::el, row, text};
-use rune_kit::{Button, ButtonVariant, IconButton, Kit, glyphs};
+use rune_kit::{Button, IconButton, Kit, glyphs};
 use shinscan_devices::Source;
 
 use crate::crop::{ScanArea, area_for, to_screen};
@@ -103,7 +104,7 @@ pub(crate) fn overlay(s: &State, k: &Kit) -> Option<El> {
         .role("group")
         .label("Suggested scan area")
         .child(text(format!("{:.0} × {:.0} mm", m[2], m[3])).font(k.ty.text_small).color(k.c.text_muted).px(6.0))
-        .child(Button::new("Scan just this").variant(ButtonVariant::Submit).help("Make this the scan area: smaller files and faster scans").on_press(accept).build(k))
+        .child(Button::new("Scan just this").help("Make this the scan area: smaller files and faster scans").on_press(accept).dress(k, Style::Primary))
         .child(IconButton::new(&glyphs::CLOSE).label("No suggestion").help("Put the suggestion away").on_press(dismiss).build(k));
     // Above the box when there's room, else inside its top edge.
     let top = if a[1] > 48.0 { a[1] - 44.0 } else { a[1] + 6.0 };

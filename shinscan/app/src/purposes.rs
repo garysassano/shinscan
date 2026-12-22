@@ -1,8 +1,9 @@
 //! Scan presets. The list is filtered by scanner capabilities, while saved choices
 //! use stable names. Saving is a separate action below the scan settings.
 
+use crate::chrome::{Dress as _, Style};
 use rune::{Tx, col, row};
-use rune_kit::{Button, ButtonVariant, Dialog, Kit, TextInput};
+use rune_kit::{Button, Dialog, Kit, TextInput};
 
 use crate::page_state::{ActiveModal, OpenMenu};
 use crate::{State, options, prefs};
@@ -39,7 +40,7 @@ pub(crate) fn apply(s: &mut State, i: usize) {
 
 /// The menu's choice.
 pub(crate) fn choose(s: &mut State, picked: &str) {
-    s.menu = OpenMenu::None;
+    s.menu = OpenMenu::Scan;
     if let Some(i) = index_of(s, picked) {
         s.purpose = i;
         apply(s, i);
@@ -91,8 +92,8 @@ pub(crate) fn own_actions(s: &State, k: &Kit) -> Option<rune::El> {
     Some(
         row()
             .gap(4.0)
-            .child(Button::new("Update").variant(ButtonVariant::Ghost).help("Update this preset with the current scan settings").on_press(|s: &mut State| update(s)).build(k))
-            .child(Button::new("Remove").variant(ButtonVariant::Ghost).help("Remove this preset").on_press(|s: &mut State| remove(s)).build(k)),
+            .child(Button::new("Update").help("Update this preset with the current scan settings").on_press(|s: &mut State| update(s)).dress(k, Style::Quiet))
+            .child(Button::new("Remove").help("Remove this preset").on_press(|s: &mut State| remove(s)).dress(k, Style::Quiet)),
     )
 }
 
@@ -126,8 +127,8 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<rune::El>) {
         .w_full()
         .gap(8.0)
         .justify_end()
-        .child(Button::new("Cancel").variant(ButtonVariant::Ghost).shortcut("Esc").on_press(|s: &mut State| s.modal = ActiveModal::None).build(k))
-        .child(Button::new(if replaces { "Replace" } else { "Save" }).variant(ButtonVariant::Submit).shortcut("Enter").disabled(!ok).on_press(|s: &mut State| save(s)).build(k));
+        .child(Button::new("Cancel").shortcut("Esc").on_press(|s: &mut State| s.modal = ActiveModal::None).dress(k, Style::Quiet))
+        .child(Button::new(if replaces { "Replace" } else { "Save" }).shortcut("Enter").disabled(!ok).on_press(|s: &mut State| save(s)).dress(k, Style::Primary));
     Dialog::new("save-preset", "Save scan preset")
         .open(true)
         .fit()

@@ -8,12 +8,12 @@
     1. Static release sanity checks (GUI subsystem / no console popup, dxcompiler.dll).
     2. Full Rust unit + pipeline tests (paired do-no-harm filter tests, tilted receipt detection
        & upright orientation, staple removal, prefs round-trip, state invariants).
-    3. Page-state isolation suite (ui-page-state.ps1 across all 6 workspaces & 2 pages).
+    3. Page-state isolation suite (ui-page-state.ps1 across all 5 sections & 2 pages).
     4. All 3 inspector styles (Accordion / Tabs / Rail):
        - Zoomed A3 Embed + Red PDF Bounds + diagonal pan: mathematically asserts from --tree JSON
          that embed-sheet and pdf-bounds-overlay NEVER paint outside canvas-slot.
        - Asserts recipe-panel never overlaps canvas-stage.
-       - Asserts the top bar height and canvas top are identical in all three styles.
+       - Asserts the top bar height, canvas, page list and canvas tools are identical in all three styles.
        - Asserts tool-bounds lives on the canvas toolbar and remains visible on Clean up.
        - Asserts concise status bar (<= 75 chars) and Clean up Advanced collapsed by default.
     5. Startup loading silhouette checks (SHINSCAN_DEMO=loading).
@@ -161,7 +161,16 @@ foreach ($tag in $matrix) {
   $slot = (Find-Key $tZoom 'canvas-slot') | Select-Object -First 1
   $stage = (Find-Key $tZoom 'canvas-stage') | Select-Object -First 1
   $header = (Find-Key $tZoom 'top-header') | Select-Object -First 1
-  $headerRects[$tag] = if ($header -and $stage) { "bar $([math]::Round($header.rect[3], 1)), canvas top $([math]::Round($stage.rect[1], 1))" } else { 'missing' }
+  $toolsBar = (Find-Key $tZoom 'canvas-tools') | Select-Object -First 1
+  $pagesCol = (Find-Key $tZoom 'pages-panel') | Select-Object -First 1
+  $headerRects[$tag] = if ($header -and $stage -and $toolsBar -and $pagesCol) {
+    ($header, $stage, $toolsBar, $pagesCol | ForEach-Object { ($_.rect | ForEach-Object { [math]::Round($_, 1) }) -join ',' }) -join ' / '
+  } else { 'missing' }
+  if ($toolsBar -and $slot) {
+    Check ((Rect-Inside $toolsBar.rect $stage.rect 0.5)) "[$tag] canvas tools stay inside the canvas"
+    $picture = (Find-Key $tZoom 'image') | Select-Object -First 1
+    Check ($null -ne $picture -and (Rect-Disjoint $picture.rect $toolsBar.rect 0.5)) "[$tag] canvas tools never cover the page"
+  }
   Check ($null -ne $slot -and $slot.rect[2] -ge 260 -and $slot.rect[3] -ge 220) "[$tag] canvas-slot stays usable ($(if ($slot) { "$([math]::Round($slot.rect[2]))x$([math]::Round($slot.rect[3]))" } else { 'missing' }))"
 
   $embedSheet = (Find-Key $tZoom 'embed-sheet') | Select-Object -First 1
@@ -197,9 +206,9 @@ foreach ($tag in $matrix) {
   Check ($null -ne $boundsOnClean) "[$tag] pdf-bounds-overlay remains visible on Clean up tab"
 }
 
-# Switching the tools panel in Settings must not move the canvas or the panels.
+# Switching the adjustments panel in Settings must not move the canvas, the tools or the pages.
 $distinct = @($headerRects.Values | Select-Object -Unique)
-Check ($headerRects.Count -eq $matrix.Count -and $distinct.Count -eq 1 -and $distinct[0] -ne 'missing') "top bar height and canvas top are identical in all layouts ($($distinct -join ' | '))"
+Check ($headerRects.Count -eq $matrix.Count -and $distinct.Count -eq 1 -and $distinct[0] -ne 'missing') "top bar, canvas, canvas tools and page list are identical in all layouts ($($distinct -join ' | '))"
 
 Write-Host '=== 5. Startup Loading Silhouette Checks ==='
 $env:SHINSCAN_DEMO = 'loading'
@@ -267,7 +276,12 @@ if ($code -eq 0) {
   $bar = (Find-Key $mt 'status-bar') | Select-Object -First 1
   $zin = (Find-Key $mt 'zoom-in') | Select-Object -First 1
   $gear = (Find-Key $mt 'settings-trigger') | Select-Object -First 1
-  Check ($null -ne $win -and $null -ne $bar -and $null -ne $zin -and (Rect-Inside $zin.rect $bar.rect 2.0)) '[min-720x500] status bar & zoom fit cleanly inside 720x500'
+  $mstage = (Find-Key $mt 'canvas-stage') | Select-Object -First 1
+  $mslot = (Find-Key $mt 'canvas-slot') | Select-Object -First 1
+  $mtools = (Find-Key $mt 'canvas-tools') | Select-Object -First 1
+  Check ($null -ne $win -and $null -ne $bar -and (Rect-Inside $bar.rect $win.rect 0.5)) '[min-720x500] status bar fits inside 720x500'
+  Check ($null -ne $zin -and $null -ne $mtools -and (Rect-Inside $zin.rect $mtools.rect 0.5) -and (Rect-Inside $mtools.rect $mstage.rect 0.5)) '[min-720x500] canvas tools & zoom fit cleanly inside the canvas'
+  Check ($null -ne $mslot -and $mslot.rect[2] -ge 260 -and $mslot.rect[3] -ge 220) "[min-720x500] canvas-slot stays usable ($([math]::Round($mslot.rect[2]))x$([math]::Round($mslot.rect[3])))"
   Check ($null -ne $win -and $null -ne $gear -and (Rect-Inside $gear.rect $win.rect 2.0)) '[min-720x500] Settings gear stays inside window at 720x500'
 }
 
@@ -276,7 +290,7 @@ $exportOut = Join-Path $tmp 'preflight-export.png'
 $exportEvents = @(
   @{ t = 0.30; type = 'click'; key = 'duplicate-page'; wait_s = 3 },
   @{ t = 0.65; type = 'click'; key = 'export'; wait_s = 3 },
-  @{ t = 0.90; type = 'click'; key = 'export-all-menu'; wait_s = 3 },
+
   # t=1.20 -> snapshot 0: default PDF, All 2 pages, 16-bit PDF disabled
   @{ t = 1.40; type = 'click'; key = 'export-scope-page'; wait_s = 3 },
   @{ t = 1.65; type = 'click'; key = 'export-fmt-jpeg'; wait_s = 3 },
@@ -288,7 +302,7 @@ $exportEvents = @(
   @{ t = 3.20; type = 'key'; name = 'Escape' },
   # t=3.50 -> snapshot 3: dialog closed cleanly via Escape
   @{ t = 3.75; type = 'click'; key = 'export'; wait_s = 3 },
-  @{ t = 4.00; type = 'click'; key = 'export-page-menu'; wait_s = 3 },
+  @{ t = 4.00; type = 'click'; key = 'export-scope-page'; wait_s = 3 },
   @{ t = 4.30; type = 'click'; key = 'export-continue'; wait_s = 3 }
   # t=5.50 -> snapshot 4: dialog closed and exported PNG written to SHINSCAN_EXPORT_DEST
 )

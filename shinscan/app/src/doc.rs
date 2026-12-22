@@ -731,6 +731,12 @@ pub fn refresh_image(s: &mut State, refit: bool) {
     }
 }
 
+fn all_gone(s: &mut State) {
+    refresh_image(s, true);
+    s.status = "No pages. Scan one, or open files.".into();
+    s.status_detail.clear();
+}
+
 pub fn delete_selected(s: &mut State) {
     crate::page_state::set_tool(s, CanvasTool::Move);
     let fallback_index = match s.selection {
@@ -754,7 +760,7 @@ pub fn delete_selected(s: &mut State) {
     match (fallback_index, s.preview.is_some()) {
         (Some(i), _) => select(s, i),
         (None, true) => show_preview(s),
-        (None, false) => refresh_image(s, true),
+        (None, false) => all_gone(s),
     }
     s.prune_unreferenced_captures();
 }
@@ -770,7 +776,7 @@ pub fn remove_page(s: &mut State, id: u64) {
         match ((!s.pages.is_empty()).then_some(i.min(s.pages.len().saturating_sub(1))), s.preview.is_some()) {
             (Some(j), _) => select(s, j),
             (None, true) => show_preview(s),
-            (None, false) => refresh_image(s, true),
+            (None, false) => all_gone(s),
         }
     }
     s.prune_unreferenced_captures();

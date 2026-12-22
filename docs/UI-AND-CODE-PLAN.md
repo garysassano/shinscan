@@ -16,6 +16,7 @@ Findings marked *(read)* come from reading the code and have not been measured o
   - The taskbar button shows progress, and flashes when work ends while another window is in front.
   - Right-click menu on a page, with a new "Copy image" (also Ctrl+C in the pages panel).
   - When Windows runs low on memory, pages that can be reloaded are dropped from memory.
+- **The redesign** (2.1 to 2.5, 2.7, plus 1.3, 3.3 and the first half of 1.4): Settings as a dialog, recovery where the problem happens, one canvas tool bar, scan settings under the scanner button, five named sections with Reset and Use on all pages, and the first-scan screen. Left for later: the Export dialog (2.6), Undo (3.1 and 1.2) and precise crop (2.8).
 - **Small icon.** The rim was under half a pixel wide and broke into dashes. Sizes below 64 px now have their own drawing (`shinscan-small.svg`), and the top bar draws it at the exact pixel size.
 
 ## 1. Fix first: bugs and data safety

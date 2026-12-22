@@ -1,0 +1,395 @@
+//! The Settings dialog: what applies to the whole app rather than to one page or the next scan.
+//! Changes save as they are made.
+
+use rune::{El, ScrollSpec, Tx, col, el, row, text};
+use rune_kit::{Button, Dialog, Kit};
+use shinscan_settings as settings;
+
+use crate::chrome::{Style, button, font, hline, look, px, switch_row, vline};
+use crate::layouts::InspectorStyle;
+use crate::page_state::{ActiveModal, SettingsPage, open_modal};
+use crate::ui::{TEXT_SIZES, hint};
+use crate::{LENS, State, doc, icons, jobs, options};
+
+const PAGES: [(SettingsPage, &str, &str, &str); 5] = [
+    (SettingsPage::Appearance, "Appearance", "How ShinScan looks on this computer.", "settings-appearance"),
+    (SettingsPage::Saving, "Saving", "Where exported files go and what they are called.", "settings-saving"),
+    (SettingsPage::Originals, "Originals", "An untouched, lossless copy of every scan.", "settings-originals"),
+    (SettingsPage::NewPages, "New pages", "What a page starts with when it is scanned or opened.", "settings-new-pages"),
+    (SettingsPage::Shortcuts, "Shortcuts", "Everything you can do from the keyboard.", "settings-shortcuts"),
+];
+
+const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
+    ("Scan and files", &[
+        ("Scan a page", "Ctrl+Enter"),
+        ("Preview scan", "Ctrl+P"),
+        ("Open images or PDFs", "Ctrl+O"),
+        ("Export", "Ctrl+E"),
+        ("Export this page only", "Ctrl+Shift+E"),
+    ]),
+    ("Pages", &[
+        ("Previous or next page", "Page Up, Page Down"),
+        ("Turn right, turn left", "Ctrl+R, Ctrl+Shift+R"),
+        ("Duplicate", "Ctrl+D"),
+        ("Move earlier or later", "Alt+Up, Alt+Down"),
+        ("Copy the page", "Ctrl+C"),
+        ("Remove", "Delete"),
+    ]),
+    ("View", &[
+        ("Zoom in, zoom out", "Ctrl+=, Ctrl+-"),
+        ("Fit the page", "Ctrl+0"),
+        ("Actual pixels", "Ctrl+1"),
+        ("Compare with the original", "\\"),
+    ]),
+    ("Tools", &[
+        ("Finish a crop", "Enter"),
+        ("Leave a tool", "Esc"),
+        ("Undo a mark or a black box", "Ctrl+Z"),
+        ("Smaller or larger brush", "[ and ]"),
+    ]),
+];
+
+pub(crate) fn open(s: &mut State) {
+    open_modal(s, ActiveModal::Settings(SettingsPage::Appearance));
+}
+
+pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height: f32) {
+    let ActiveModal::Settings(page) = s.modal else { return };
+    let l = look(k);
+    let w = px(900.0).min(width - 32.0);
+    let h = px(600.0).min(height - 32.0);
+    let narrow = w < px(720.0);
+    let nav_w = px(if narrow { 148.0 } else { 208.0 });
+
+    let mut nav = col().w(nav_w).h_full().px(px(12.0)).py(px(18.0)).gap(px(2.0)).fill(k.c.bg_base).role("tablist").label("Settings")
+        .child(text("Settings").font(font(17.0, 600.0)).color(k.c.text_base).px(px(10.0)).pb(px(10.0)).role("heading"));
+    for (which, name, _, key) in PAGES {
+        let on = which == page;
+        let item = row()
+            .key(key)
+            .w_full()
+            .h(px(38.0))
+            .px(px(10.0))
+            .center_y()
+            .radius(px(8.0))
+            .fill(if on { l.selected } else { rune::Color::TRANSPARENT })
+            .hover_fill(if on { l.selected } else { l.raised })
+            .focusable(true)
+            .role("tab")
+            .checked(on)
+            .label(name)
+            .on_press(move |s: &mut State| s.modal = ActiveModal::Settings(which))
+            .child(text(name).font(font(14.0, if on { 500.0 } else { 400.0 })).color(if on { k.c.text_base } else { l.soft }).truncate());
+        nav = nav.child(k.focus_ring(k.apply_interaction_motion(item), 2.0, -2.0));
+    }
+
+    let (_, name, about, key) = PAGES.into_iter().find(|p| p.0 == page).unwrap_or(PAGES[0]);
+    let mut own = Vec::new();
+    let body = match page {
+        SettingsPage::Appearance => appearance(s, k, narrow),
+        SettingsPage::Saving => saving(s, k, narrow, &mut own),
+        SettingsPage::Originals => originals(s, k, narrow, &mut own),
+        SettingsPage::NewPages => new_pages(s, k),
+        SettingsPage::Shortcuts => shortcuts(k),
+    };
+    let head = col().w_full().px(px(28.0)).pt(px(22.0)).pb(px(14.0)).gap(px(2.0))
+        .child(text(name).font(font(20.0, 600.0)).color(k.c.text_base).role("heading"))
+        .child(text(about).font(font(13.0, 400.0)).color(k.c.text_muted).wrap().w_full());
+    let footer = row().w_full().h(px(60.0)).px(px(28.0)).gap(px(12.0)).center_y()
+        .child(text("Changes save as you make them").font(font(13.0, 400.0)).color(k.c.text_muted).truncate().w(0.0).grow(1.0))
+        .child(button(k, Button::new("Done").on_press(|s: &mut State| s.modal = ActiveModal::None), Style::Primary, 36.0, 18.0).key("settings-done"));
+    let main = col().w(0.0).grow(1.0).h_full().min_h(0.0)
+        .child(head)
+        .child(col().key(format!("{key}-body")).w_full().grow(1.0).min_h(0.0).px(px(28.0)).pb(px(20.0)).scroll(ScrollSpec::default()).child(body))
+        .child(hline(k))
+        .child(footer);
+    Dialog::new("settings", "Settings")
+        .open(true)
+        .header(false)
+        .body_padded(false)
+        .body_scrollable(false)
+        .width(w)
+        .height(h)
+        .focus_return("settings-trigger")
+        .child(row().w_full().h(h).min_h(0.0).clip_corners([15.0; 4]).fill(l.popover).child(nav).child(vline(k)).child(main))
+        .on_close(|s: &mut State| s.modal = ActiveModal::None)
+        .build(k, layer);
+    layer.append(&mut own);
+}
+
+/// A setting's name and note, with its control beside them, or under them when it's narrow.
+fn setting(k: &Kit, narrow: bool, name: &str, note: &str, control: El) -> El {
+    let mut words = col().gap(px(1.0)).child(text(name.to_owned()).font(font(14.0, 500.0)).color(k.c.text_base));
+    if !note.is_empty() {
+        words = words.child(text(note.to_owned()).font(font(13.0, 400.0)).color(k.c.text_muted).wrap().w_full());
+    }
+    if narrow {
+        col().w_full().gap(px(8.0)).child(words.w_full()).child(control.w_full())
+    } else {
+        row().w_full().gap(px(20.0)).center_y().child(words.w(0.0).grow(1.0)).child(col().w(px(340.0)).child(control.w_full()))
+    }
+}
+
+fn block(k: &Kit, name: &str, note: &str, control: El) -> El {
+    let mut c = col().w_full().gap(px(8.0)).child(text(name.to_owned()).font(font(14.0, 500.0)).color(k.c.text_base));
+    if !note.is_empty() {
+        c = c.child(text(note.to_owned()).font(font(13.0, 400.0)).color(k.c.text_muted).wrap().w_full());
+    }
+    c.child(control)
+}
+
+fn appearance(s: &State, k: &Kit, narrow: bool) -> El {
+    use rune::ColorScheme::*;
+    let theme = settings::segments(k, "Appearance", &["System", "Light", "Dark"], Some(match s.appearance {
+        System => 0,
+        Light => 1,
+        Dark => 2,
+    }), &[], |s: &mut State, i| {
+        s.appearance = match i {
+            1 => Light,
+            2 => Dark,
+            _ => System,
+        };
+    }).key("appearance-picker");
+    let names: Vec<&str> = TEXT_SIZES.iter().map(|(n, _)| *n).collect();
+    let size = TEXT_SIZES.iter().position(|(_, f)| (*f - s.text_size).abs() < 0.01);
+    let size = settings::segments(k, "Text size", &names, size, &[], |s: &mut State, i| s.text_size = TEXT_SIZES[i].1).key("text-size-picker");
+    let mut pictures = row().w_full().gap(px(12.0)).role("radiogroup").label("Adjustments panel").key("inspector-style-picker");
+    for (style, name, key) in [
+        (InspectorStyle::Rail, "Icon bar", "panel-style-rail"),
+        (InspectorStyle::Tabs, "Tabs", "panel-style-tabs"),
+        (InspectorStyle::Accordion, "List", "panel-style-list"),
+    ] {
+        pictures = pictures.child(panel_picture(k, style, name, s.inspector_style == style).key(key));
+    }
+    col().w_full().gap(px(22.0))
+        .child(setting(k, narrow, "Theme", "", theme))
+        .child(setting(k, narrow, "Text size", "On top of the size set in Windows", size))
+        .child(block(k, "Adjustments panel", "The page and everything around it stay in place, whichever you choose.", pictures))
+}
+
+/// A small drawing of the window with the panel in this style.
+fn panel_picture(k: &Kit, style: InspectorStyle, name: &'static str, on: bool) -> El {
+    let l = look(k);
+    let bar = |w: f32, h: f32, c: rune::Color| el().w(px(w)).h(px(h)).radius(px(1.5)).fill(c);
+    let ink = l.edge_strong;
+    let strong = k.c.text_muted;
+    let right = match style {
+        InspectorStyle::Rail => {
+            let mut icons = col().w(px(12.0)).h_full().gap(px(5.0)).py(px(6.0)).items_center().fill(l.raised);
+            for i in 0..5 {
+                icons = icons.child(bar(6.0, 6.0, if i == 2 { strong } else { ink }));
+            }
+            row().h_full().child(col().w(px(30.0)).h_full().padding(px(5.0)).gap(px(4.0)).child(bar(16.0, 3.0, strong)).child(bar(20.0, 3.0, ink)).child(bar(20.0, 3.0, ink))).child(icons)
+        }
+        InspectorStyle::Tabs => {
+            let mut tabs = row().gap(px(2.0));
+            for i in 0..5 {
+                tabs = tabs.child(bar(5.0, 5.0, if i == 2 { strong } else { ink }));
+            }
+            col().w(px(42.0)).h_full().padding(px(5.0)).gap(px(5.0)).child(tabs).child(bar(20.0, 3.0, strong)).child(bar(28.0, 3.0, ink)).child(bar(28.0, 3.0, ink))
+        }
+        InspectorStyle::Accordion => {
+            let mut list = col().w(px(42.0)).h_full().padding(px(5.0)).gap(px(3.0));
+            for i in 0..5 {
+                list = list.child(bar(32.0, 7.0, if i == 2 { strong } else { ink }));
+            }
+            list
+        }
+    };
+    let window = col().w_full().h(px(92.0)).radius(px(7.0)).clip_corners([px(7.0); 4]).fill(k.c.bg_base).border(1.0, l.edge)
+        .child(row().w_full().h(px(11.0)).px(px(5.0)).gap(px(4.0)).center_y().child(bar(26.0, 4.0, ink)).child(bar(9.0, 4.0, strong)))
+        .child(row().w_full().grow(1.0).min_h(0.0)
+            .child(col().w(px(16.0)).h_full().padding(px(4.0)).gap(px(3.0)).child(bar(8.0, 11.0, ink)).child(bar(8.0, 11.0, ink)))
+            .child(col().w(0.0).grow(1.0).h_full().center().fill(crate::ui::canvas_grey(k.dark)).child(el().w(px(34.0)).h(px(48.0)).fill(rune::Color::WHITE)))
+            .child(right));
+    let card = col().w(0.0).grow(1.0).padding(px(8.0)).gap(px(8.0)).radius(px(11.0))
+        .border(1.5, if on { k.c.text_base } else { l.edge })
+        .fill(if on { l.selected } else { rune::Color::TRANSPARENT })
+        .hover_fill(if on { l.selected } else { l.raised })
+        .focusable(true)
+        .role("radio")
+        .checked(on)
+        .label(name)
+        .on_press(move |s: &mut State| s.inspector_style = style)
+        .child(window.a11y_hidden())
+        .child(text(name).font(font(13.0, 500.0)).color(k.c.text_base).px(px(2.0)).a11y_hidden());
+    k.focus_ring(k.apply_interaction_motion(card), 2.0, 2.0)
+}
+
+fn folder_row(s: &State, k: &Kit, id: &'static str, title: &'static str, layer: &mut Vec<El>) -> El {
+    let browse = Button::new("Browse…").on_press(move |s: &mut State, tx: &mut Tx| {
+        let current = if id == options::ORIGINALS_FOLDER {
+            options::resolved_originals_folder(&s.panel)
+        } else {
+            s.panel.get::<String>(id).map(std::path::PathBuf::from).unwrap_or_default()
+        };
+        let o = rune::FileDialogOptions { title: title.into(), directory: current.is_dir().then_some(current), ..Default::default() };
+        tx.open_folder(o, move |s: &mut State, r, _: &mut Tx| match r {
+            Ok(Some(dir)) => s.panel.set(id, settings::Value::Text(dir.display().to_string())),
+            Ok(None) => {}
+            Err(e) => s.status = format!("Couldn't open the folder picker: {e}"),
+        });
+    });
+    row().w_full().gap(px(8.0)).center_y()
+        .child(col().w(0.0).grow(1.0).child(settings::control(&s.panel, LENS, id, false, k, layer)))
+        .child(button(k, browse, Style::Bordered, 34.0, 14.0))
+}
+
+fn saving(s: &State, k: &Kit, narrow: bool, layer: &mut Vec<El>) -> El {
+    let p = &s.panel;
+    let next = jobs::next_stem(std::path::Path::new(&p.get::<String>(options::FOLDER).unwrap_or_default()), &p.get::<String>(options::NAME).unwrap_or_default());
+    col().w_full().gap(px(22.0))
+        .child(block(k, "Folder", "", folder_row(s, k, options::FOLDER, "Folder for scans", layer)))
+        .child(setting(k, narrow, "File name", &format!("Next file: {next}"), settings::control(p, LENS, options::NAME, false, k, layer)))
+}
+
+fn originals(s: &State, k: &Kit, _narrow: bool, layer: &mut Vec<El>) -> El {
+    let on = s.panel.get::<bool>(options::KEEP).unwrap_or(false);
+    let keep = switch_row(k, "Keep originals", "Saved before any clean-up, so a page can always be redone. They are not redacted.", on, |s: &mut State| {
+        let on = s.panel.get::<bool>(options::KEEP).unwrap_or(false);
+        s.panel.set(options::KEEP, settings::Value::Bool(!on));
+    }).key(options::KEEP);
+    let mut body = col().w_full().gap(px(22.0))
+        .child(keep)
+        .child(block(k, "Folder", "Leave it empty for an Originals folder beside your scans.", folder_row(s, k, options::ORIGINALS_FOLDER, "Originals folder", layer)));
+    let folder = options::resolved_originals_folder(&s.panel);
+    let sum = OriginalsSummary::of(s);
+    let exists = folder.exists();
+    let reveal = folder.clone();
+    let mut line = row().w_full().gap(px(12.0)).padding(px(14.0)).center_y().radius(px(10.0)).border(1.0, look(k).edge)
+        .child(col().w(0.0).grow(1.0).gap(px(1.0))
+            .child(text(sum.headline()).font(font(14.0, 500.0)).color(if sum.failed > 0 { k.c.danger.fg } else { k.c.text_base }).wrap().w_full())
+            .child(text(crate::short_path(&folder)).font(font(13.0, 400.0)).color(k.c.text_muted).truncate().w_full()));
+    line = line.child(button(k, Button::new("Show in folder").disabled(!exists).on_press(move |_: &mut State, tx: &mut Tx| {
+        let _ = tx.reveal_path(&reveal);
+    }), Style::Bordered, 34.0, 12.0).key("reveal-originals"));
+    body = body.child(line);
+    if sum.failed > 0 {
+        body = body.child(row().w_full().gap(px(8.0))
+            .child(button(k, Button::new(format!("Retry failed ({})", sum.failed))
+                .help("Write the failed originals to this folder again")
+                .on_press(|s: &mut State| { crate::retry_failed_originals(s, None); }), Style::Primary, 36.0, 14.0).key("retry-originals"))
+            .child(button(k, Button::new("Save elsewhere…")
+                .help("Choose another folder for the failed originals")
+                .on_press(|_s: &mut State, tx: &mut Tx| {
+                    let o = rune::FileDialogOptions { title: "Save failed originals in…".into(), ..Default::default() };
+                    tx.open_folder(o, |s: &mut State, r, _: &mut Tx| match r {
+                        Ok(Some(dir)) => crate::retry_failed_originals(s, Some(dir)),
+                        Ok(None) => {}
+                        Err(e) => s.status = format!("Couldn't open the folder picker: {e}"),
+                    });
+                }), Style::Bordered, 36.0, 14.0).key("save-originals-elsewhere")));
+    }
+    body
+}
+
+/// What became of the originals of this session's scans.
+#[derive(Default)]
+pub(crate) struct OriginalsSummary {
+    pub verified: usize,
+    pub queued: usize,
+    pub failed: usize,
+    bytes: u64,
+}
+
+impl OriginalsSummary {
+    pub(crate) fn of(s: &State) -> Self {
+        let mut o = Self::default();
+        for st in s.original_saves.values() {
+            match st {
+                crate::OriginalSaveState::Verified(r) => {
+                    o.verified += 1;
+                    o.bytes += r.bytes;
+                }
+                crate::OriginalSaveState::Queued => o.queued += 1,
+                crate::OriginalSaveState::Failed(_) => o.failed += 1,
+                crate::OriginalSaveState::Disabled => {}
+            }
+        }
+        o
+    }
+
+    fn headline(&self) -> String {
+        if self.verified + self.queued + self.failed == 0 {
+            return "No originals saved since ShinScan was opened".into();
+        }
+        let mut parts = Vec::new();
+        if self.verified > 0 {
+            parts.push(format!("{} saved and verified ({:.1} MB)", self.verified, self.bytes as f64 / (1024.0 * 1024.0)));
+        }
+        if self.queued > 0 {
+            parts.push(format!("{} saving", self.queued));
+        }
+        if self.failed > 0 {
+            parts.push(format!("{} not saved", self.failed));
+        }
+        parts.join(", ")
+    }
+
+    /// For the bottom bar: nothing until there is something to say.
+    pub(crate) fn short(&self) -> Option<&'static str> {
+        match (self.failed, self.queued, self.verified) {
+            (1.., _, _) => Some("Some originals were not saved"),
+            (0, 1.., _) => Some("Saving originals…"),
+            (0, 0, 1..) => Some("Originals saved and verified"),
+            _ => None,
+        }
+    }
+}
+
+fn new_pages(s: &State, k: &Kit) -> El {
+    let current = doc::shown(s).map(|p| crate::prefs::DefaultRecipe::from_page(&p.effective_opts(), &p.tone));
+    let saved = s.default_recipe.as_ref();
+    let same = current.is_some() && current.as_ref() == saved;
+    let what = match saved {
+        Some(d) => d.summary(),
+        None => "The defaults of the document type ShinScan recognizes".into(),
+    };
+    let from = doc::selected_index(s).map_or("Use settings from this page".to_owned(), |i| format!("Use settings from page {}", i + 1));
+    let mut actions = row().w_full().gap(px(8.0)).child(
+        button(k, Button::new(if same { "These are in use".to_owned() } else { from })
+            .disabled(current.is_none() || same)
+            .help("New pages then start with this page's crop, clean-up, light and color, and layout")
+            .on_press(|s: &mut State| {
+                if let Some(p) = doc::shown(s) {
+                    s.default_recipe = Some(crate::prefs::DefaultRecipe::from_page(&p.effective_opts(), &p.tone));
+                }
+            }), Style::Bordered, 36.0, 14.0).key("save-default-recipe"),
+    );
+    if saved.is_some() {
+        actions = actions.child(button(k, Button::new("Restore defaults").on_press(|s: &mut State| s.default_recipe = None), Style::Quiet, 36.0, 12.0).key("clear-default-recipe"));
+    }
+    let mut body = col().w_full().gap(px(16.0))
+        .child(row().w_full().gap(px(12.0)).padding(px(14.0)).center_y().radius(px(10.0)).border(1.0, look(k).edge)
+            .child(rune::icon(&icons::SLIDERS, px(18.0)).color(k.c.text_muted))
+            .child(col().w(0.0).grow(1.0).gap(px(1.0))
+                .child(text("New pages start with").font(font(13.0, 400.0)).color(k.c.text_muted))
+                .child(text(what).font(font(14.0, 500.0)).color(k.c.text_base).wrap().w_full())))
+        .child(actions);
+    if current.is_none() {
+        body = body.child(hint(k, "Set up a page the way you like, then come back here to make it the starting point."));
+    }
+    body
+}
+
+fn shortcuts(k: &Kit) -> El {
+    let l = look(k);
+    let mut body = col().w_full().gap(px(20.0));
+    for (group, list) in SHORTCUTS {
+        let mut c = col().w_full().child(text(group).font(font(13.0, 600.0)).color(k.c.text_base).pb(px(4.0)).role("heading"));
+        for (what, keys) in list {
+            c = c.child(row().w_full().h(px(36.0)).gap(px(12.0)).center_y().border_sides([0.0, 0.0, 1.0, 0.0], l.line)
+                .child(text(*what).font(font(14.0, 400.0)).color(l.soft).truncate().w(0.0).grow(1.0))
+                .child(text(*keys).font(font(13.0, 400.0)).color(k.c.text_muted)));
+        }
+        body = body.child(c);
+    }
+    body
+}
+
+/// The Settings button in the bottom bar.
+pub(crate) fn trigger(k: &Kit) -> El {
+    button(k, Button::new("Settings").leading_with(|c| rune::icon(&icons::SLIDERS, px(15.0)).color(c)).help("Appearance, saving, originals and shortcuts").on_press(open), Style::Quiet, 28.0, 8.0)
+        .key("settings-trigger")
+}

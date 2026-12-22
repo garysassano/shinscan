@@ -10,9 +10,11 @@
 //! scan as the preview instead of a page; `SHINSCAN_DEMO=live` shows the test
 //! scanner's page half read, as the live view draws it mid-scan; `SHINSCAN_DEMO=glass` is `1`
 //! with the test scanner's glass (a printed page) instead of its film, so the paper settings
-//! show (used by `tools/ui-test.ps1`).
+//! show (used by `tools/ui-test.ps1`); one or more files, separated by `;`, open as pages with
+//! the test scanner ready (`SHINSCAN_DPI` when they don't say their resolution).
 
 mod capture;
+mod chrome;
 mod desktop;
 mod doc;
 mod export_ui;
@@ -36,6 +38,8 @@ mod crop;
 mod curves;
 mod panels;
 mod redact;
+mod scan_ui;
+mod settings_ui;
 mod sides;
 mod pdf;
 mod prefs;
@@ -435,12 +439,16 @@ fn init() -> State {
             // Headless startup-silhouette demo: stays in Discovering with no scanner yet.
             s.busy = Busy::Discovering;
             s.status = "Looking for scanners…".into();
-        } else if std::path::Path::new(&d).is_file() {
+        } else if std::env::split_paths(&d).all(|p| p.is_file()) {
+            demo_scanner(&mut s, false, Source::Flatbed);
             s.busy = Busy::Idle;
             let dpi = std::env::var("SHINSCAN_DPI").ok().and_then(|v| v.parse().ok());
-            if let Err(e) = doc::open_file(&mut s, std::path::Path::new(&d), dpi, true) {
-                s.status = e;
+            for path in std::env::split_paths(&d) {
+                if let Err(e) = doc::open_file(&mut s, &path, dpi, true) {
+                    s.status = e;
+                }
             }
+            doc::update_thumbs(&mut s);
         } else {
             demo(&mut s, d == "device", d == "glass");
             if d == "live" {
@@ -476,30 +484,36 @@ fn demo_live(s: &mut State) {
     s.status = "Scanning…".into();
 }
 
-/// Synchronous, for headless checks: discover, open and preview. `real` uses the first real
-/// scanner (flatbed); otherwise the test scanner's film source, or its glass when `glass`.
-fn demo(s: &mut State, real: bool, glass: bool) {
+/// Selects the test scanner, or the first real one, with its settings for `source`.
+fn demo_scanner(s: &mut State, real: bool, source: Source) -> Option<(Device, Capabilities)> {
     let all = jobs::registry().discover(std::time::Duration::from_secs(2));
     s.devices = all.into_iter().filter(|d| d.identity.starts_with("test:") != real).collect();
     let Some(dev) = s.devices.first().cloned() else {
         s.status = "Demo: no scanner found.".into();
-        return;
+        return None;
     };
     s.device = Some(0);
     let caps = match jobs::registry().capabilities(&dev) {
         Ok((c, _)) => c,
         Err(e) => {
             s.status = format!("Demo: {}", e.message);
-            return;
+            return None;
         }
     };
     options::apply_caps(&mut s.panel, &caps);
-    let source = if real || glass { Source::Flatbed } else { Source::Film };
     s.panel.set_choice_label(options::SOURCE, source.label());
     options::apply_source(&mut s.panel, &caps);
     s.panel.take_changes();
     s.caps = Some(caps.clone());
     s.busy = Busy::Idle;
+    Some((dev, caps))
+}
+
+/// Synchronous, for headless checks: discover, open and preview. `real` uses the first real
+/// scanner (flatbed); otherwise the test scanner's film source, or its glass when `glass`.
+fn demo(s: &mut State, real: bool, glass: bool) {
+    let source = if real || glass { Source::Flatbed } else { Source::Film };
+    let Some((dev, caps)) = demo_scanner(s, real, source) else { return };
     let req = options::preview_request(&s.panel, &caps).unwrap();
     match jobs::registry().scan(&dev, &req, &AtomicBool::new(false), &mut |_| {}) {
         Ok(out) => {
@@ -646,6 +660,7 @@ pub(crate) fn start_scan(s: &mut State, preview: bool) {
         return;
     }
     s.blanks_left_out = 0;
+    s.menu = page_state::OpenMenu::None;
     if !preview && feeder_chosen(s) && s.feeder == PaperSensor::Empty {
         s.busy = Busy::WaitingForPaper;
         s.error = None;
@@ -694,7 +709,7 @@ pub(crate) fn start_scan(s: &mut State, preview: bool) {
 pub(crate) const SCAN_SETUP_SECS: f32 = 1.5;
 
 /// Default and allowed width of the inspector panel, in points.
-pub(crate) const RECIPE_W: f32 = 340.0;
+pub(crate) const RECIPE_W: f32 = 328.0;
 pub(crate) const RECIPE_W_RANGE: (f32, f32) = (270.0, 560.0);
 
 /// About how long a scan of `mp` megapixels takes on the current scanner, from its own
@@ -729,7 +744,7 @@ pub(crate) fn sample_at(s: &mut State, p: [f32; 2]) {
         }
         Sampler::Grey => {
             shinscan_image::sampler::set_grey(&mut page.tone.levels, c);
-            format!("Grey set from {} — click another spot to refine, or press Esc when done.", rgb(c))
+            format!("Gray set from {} — click another spot to refine, or press Esc when done.", rgb(c))
         }
         Sampler::Black => {
             shinscan_image::sampler::set_black(&mut page.tone.levels, c);

@@ -7,8 +7,9 @@
 //! The Adjust tab lists a page's boxes (`list`): size and place in millimetres, a button to take
 //! each back, and the box outlined on the page while its row is hovered.
 
+use crate::chrome::{Dress as _, Style};
 use rune::{Drag, El, Phase, col, el::el, row, text};
-use rune_kit::{Button, ButtonVariant, IconButton, Kit, glyphs};
+use rune_kit::{Button, IconButton, Kit, glyphs};
 
 use crate::page_state::CanvasTool;
 use crate::{State, doc};
@@ -182,22 +183,22 @@ pub fn bar(s: &State, k: &Kit, available: f32) -> Option<El> {
                 .gap(6.0)
                 .padding(6.0)
                 .center_y()
-                .radius(10.0)
+                .radius(crate::chrome::px(11.0))
                 .fill(k.c.bg_base)
-                .border(1.0, k.c.border_base)
+                .border(1.0, crate::chrome::look(k).edge_strong)
                 .role("toolbar")
                 .label("Redact")
                 .help("Drag to black out an area. Exports are redacted. The saved original is unchanged.")
                 .children((available >= crate::ui::sz(525.0)).then(|| text("Redacts exports only. The original stays intact.")
                     .font(k.ty.text_small).color(k.c.text_muted).px(6.0)))
-                .child(Button::new("Undo").control_size(rune_kit::ControlSize::Small).variant(ButtonVariant::Ghost).shortcut("Ctrl+Z").disabled(n == 0).help("Take the last box back").on_press(|s: &mut State| {
+                .child(Button::new("Undo").shortcut("Ctrl+Z").disabled(n == 0).help("Take the last box back").on_press(|s: &mut State| {
                     undo(s);
-                }).build(k))
+                }).dress_small(k, Style::Quiet))
                 .child(if narrow {
                     IconButton::new(&crate::icons::TRASH).label("Clear all").disabled(n == 0)
                         .help("Take back every box on this page").on_press(clear).build(k)
-                } else { Button::new("Clear all").variant(ButtonVariant::Ghost).disabled(n == 0).help("Take back every box on this page").on_press(clear).build(k) })
-                .child(Button::new("Done").variant(ButtonVariant::Submit).shortcut("Esc").on_press(end).build(k)),
+                } else { Button::new("Clear all").disabled(n == 0).help("Take back every box on this page").on_press(clear).dress(k, Style::Quiet) })
+                .child(Button::new("Done").shortcut("Esc").on_press(end).dress(k, Style::Primary)),
         ),
     )
 }

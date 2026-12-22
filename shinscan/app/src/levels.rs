@@ -1,4 +1,4 @@
-//! Levels markers under the panel histogram (DESIGN §6): black, grey and white triangles, as in
+//! Levels markers under the panel histogram (DESIGN §6): black, gray and white triangles, as in
 //! Photoshop's Levels. The histogram shows the page *before* the black point, white point,
 //! midtones and curves (after brightness, film inversion and the samplers), so the markers sit
 //! on the tones they act on, and the shader dims and tints in amber what falls outside them
@@ -124,7 +124,7 @@ pub fn strip(s: &State, k: &Kit, h: f32) -> El {
         .role("slider")
         .label("Levels markers")
         .a11y_value(value)
-        .help("Drag the black, grey and white markers: what lies left of black becomes black, right of white becomes white (shown in amber on the histogram); grey sets the midtones. Double-click a marker to reset it")
+        .help("Drag the black, gray and white markers: what lies left of black becomes black, right of white becomes white (shown in amber on the histogram); gray sets the midtones. Double-click a marker to reset it")
         .focusable(true)
         .cursor(rune::Cursor::ResizeEw)
         .child(paint)

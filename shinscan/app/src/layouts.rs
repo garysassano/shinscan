@@ -1,24 +1,23 @@
-//! The ShinScan desktop shell: scanner bar on top, Pages on the left, canvas in the middle and the
-//! inspector on the right. [`InspectorStyle`] picks how the inspector's sections are reached:
-//! `Accordion` (List), `Tabs` or `Rail` (Icon bar).
+//! The ShinScan desktop shell: the next scan in the top bar, Pages on the left, the page with its
+//! tools in the middle and the page's settings on the right. [`InspectorStyle`] picks how the
+//! sections on the right are reached. It never changes where anything else is.
 
-use rune::{El, ScrollSpec, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, Kit, glyphs};
+use rune::{El, ScrollSpec, col, row, text};
+use rune_kit::{Button, Kit, glyphs};
 
-use crate::panels::{panel_body, pages_panel, recipe_panel};
-use crate::ui::{
-    canvas_stage, export_button, grip, label, logo, scan_body, scanner_picker,
-    select_workspace, status_bar, sz, tool_strip,
-};
+use crate::chrome::{Style, button, changed_dot, chevron, font, hline, look, px, vline};
+use crate::page_state::{reset_section, section_changed, use_on_all_pages};
+use crate::panels::{pages_panel, panel_body};
+use crate::ui::{canvas_stage, grip, logo, select_workspace, status_bar, tool_bar};
 use crate::{Busy, State, doc, icons, options, start_scan, workspace as ws};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InspectorStyle {
-    /// All sections stacked in one continuous accordion with live summary pills.
+    /// All sections in one list, each with a summary of what it is set to.
     Accordion,
-    /// Compact horizontal pill tabs across the top of the right inspector.
+    /// Tabs across the top of the right panel.
     Tabs,
-    /// Far-right vertical icon rail + floating bottom canvas tool pill.
+    /// An icon bar along the window's right edge.
     Rail,
 }
 
@@ -59,401 +58,402 @@ impl InspectorStyle {
     }
 
     pub fn from_env() -> Self {
-        Self::from_env_override().unwrap_or(Self::Accordion)
+        Self::from_env_override().unwrap_or(Self::Rail)
     }
 }
 
-/// Height of the top bar before text scaling. Every inspector style shares it, so switching
-/// the tools panel in Settings never moves the canvas or the panels below.
-pub(crate) const HEADER_H: f32 = 48.0;
+/// Heights of the top and bottom bars at normal text size. Every style shares them, so
+/// switching the panel in Settings never moves the canvas or the panels below.
+pub(crate) const HEADER_H: f32 = 56.0;
+pub(crate) const STATUS_H: f32 = 36.0;
+/// The icon bar. The other two styles give its width to the panel instead.
+const RAIL_W: f32 = 76.0;
+
+/// Widths of the areas between the bars, in points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Columns {
+    pub pages: f32,
+    pub canvas: f32,
+    pub panel: f32,
+    pub rail: f32,
+}
+
+/// Shares the window's width: the page list and icon bar get narrower in a small window, then
+/// the panel, before the canvas does. `unit` is a design point; `wanted` the panel's width as
+/// the user left it. The canvas is the same in every style.
+pub(crate) fn columns(width: f32, unit: f32, wanted: f32) -> Columns {
+    let small = width < 1080.0 * unit;
+    // Large text in a small window: neither may take more than its share.
+    let pages = (if small { 132.0 } else { 176.0 } * unit).min(width * 0.21);
+    let rail = (if small { 62.0 } else { RAIL_W } * unit).min(width * 0.1);
+    // Lines beside the list and the icon bar, and the grip.
+    let lines = 7.0;
+    let canvas = (width * 0.36).clamp(268.0, 520.0);
+    let room = width - pages - rail - lines;
+    let panel = wanted.max(300.0 * unit).min((room - canvas).max(244.0));
+    Columns { pages, canvas: (room - panel).max(0.0), panel, rail }
+}
 
 /// Builds the desktop shell for `s.inspector_style`.
-pub(crate) fn build(
-    s: &State,
-    k: &Kit,
-    layer: &mut Vec<El>,
-    width: f32,
-    height: f32,
-    dark: bool,
-    recipe_w: f32,
-    short: bool,
-) -> El {
-    let is_rail = s.inspector_style == InspectorStyle::Rail;
-    let rail_w = if is_rail { sz(64.0) } else { 0.0 };
-    let header_h = sz(HEADER_H);
-    let body_h = height - header_h - sz(34.0) - 2.0;
+pub(crate) fn build(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height: f32, dark: bool, short: bool) -> El {
+    let c = columns(width, px(1.0), s.recipe_w);
+    let rail = s.inspector_style == InspectorStyle::Rail;
+    let panel_w = if rail { c.panel } else { c.panel + c.rail + 1.0 };
+    let body_h = height - px(HEADER_H) - px(STATUS_H) - 2.0;
 
-    let left_w = sz(156.0);
-    let min_insp = if s.inspector_style == InspectorStyle::Accordion { sz(330.0) } else { 260.0 };
-    let insp_w = recipe_w.max(min_insp).min((width - left_w - rail_w - 280.0).max(260.0));
-    let stage_w = (width - left_w - insp_w - rail_w - 10.0).max(260.0);
-
-    // The rail floats its canvas tools over the bottom of the canvas instead of the top bar.
-    let header = top_capture_bar(s, k, layer, width, !is_rail);
-    let left_col = pages_panel(s, k, left_w, body_h);
-
-    // Center canvas stage (+ floating tool pill when in Rail style).
-    let mut center = col().grow(1.0).h_full().min_w(0.0).child(canvas_stage(s, k, dark, stage_w));
-    if is_rail {
-        let floating_hud = row()
-            .pin(None, None, None, Some(14.0))
-            .w_full()
-            .justify_center()
-            .child(
-                row()
-                    .gap(6.0)
-                    .px(8.0)
-                    .py(5.0)
-                    .center_y()
-                    .radius(12.0)
-                    .fill(k.c.bg_base.alpha(0.95))
-                    .border(1.0, k.c.border_base)
-                    .child(tool_strip(s, k)),
-            );
-        center = center.child(floating_hud);
+    let mut center = col().grow(1.0).h_full().min_w(0.0).child(canvas_stage(s, k, layer, dark, c.canvas, short));
+    if let Some(bar) = tool_bar(s, k, c.canvas) {
+        center = center.child(row().pin(None, None, None, Some(px(if short { 10.0 } else { 16.0 }))).w_full().justify_center().child(bar));
     }
-
-    let right_col = match s.inspector_style {
-        InspectorStyle::Accordion => unified_accordion_panel(s, k, layer, insp_w, short),
-        InspectorStyle::Tabs => tabs_inspector_panel(s, k, layer, insp_w, short),
-        InspectorStyle::Rail => col()
-            .w(insp_w)
-            .h_full()
-            .min_h(0.0)
-            .child(col().w_full().grow(1.0).min_h(0.0).child(recipe_panel(s, k, layer, insp_w, short))),
+    let right = match s.inspector_style {
+        InspectorStyle::Accordion => list_panel(s, k, layer, panel_w, short),
+        InspectorStyle::Tabs => section_panel(s, k, layer, panel_w, short, true),
+        InspectorStyle::Rail => section_panel(s, k, layer, panel_w, short, false),
     };
-
     let mut content = row()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .child(left_col)
-        .child(col().w(1.0).h_full().fill(k.c.border_muted))
+        .child(pages_panel(s, k, c.pages, body_h))
+        .child(vline(k))
         .child(center)
-        .child(grip(k, "recipe-grip", "Resize inspector", insp_w))
-        .child(right_col);
-
-    if is_rail {
-        content = content
-            .child(col().w(1.0).h_full().fill(k.c.border_muted))
-            .child(vertical_icon_rail(s, k, rail_w));
+        .child(grip(k, "recipe-grip", "Resize the settings panel", c.panel))
+        .child(right);
+    if rail {
+        content = content.child(vline(k)).child(icon_bar(s, k, c.rail));
     }
-
     col()
         .w_full()
         .h_full()
         .fill(k.c.page)
-        .child(header)
-        .child(col().w_full().h(1.0).fill(k.c.border_muted))
+        .child(top_bar(s, k, layer, width))
+        .child(hline(k))
         .child(content)
-        .child(status_bar(s, k, layer, width))
+        .child(status_bar(s, k, width))
 }
 
-// ---------------------------------------------------------------------------------------------
-// Building blocks
-// ---------------------------------------------------------------------------------------------
-
-/// The single Primary CTA of the main window: native `ButtonVariant::Contrast` (solid white on
-/// dark, solid black on light), switching to a clear Danger `Stop scan` button while scanning.
-fn scan_primary_button(s: &State, k: &Kit) -> El {
-    let connecting = matches!(s.busy, Busy::Discovering | Busy::Opening) && s.caps.is_none();
+/// The one main button of the window. It turns into Stop while a scan runs, in the same place
+/// and at the same width.
+fn scan_button(s: &State, k: &Kit) -> El {
     let scanning = matches!(s.busy, Busy::Scanning { .. });
-    let busy = !matches!(s.busy, Busy::Idle);
-    let disabled = !scanning && (busy || s.caps.is_none());
-    let btn = if scanning {
-        let skin = rune_kit::ButtonSkin::for_variant(k, ButtonVariant::Danger)
-            .fill(k.c.danger.bg)
-            .ring(Some((1.0, k.c.danger.border)))
-            .sheen(None);
-        Button::new("Stop scan")
-            .skin(skin)
+    let waiting = s.busy == Busy::WaitingForPaper;
+    let b = if scanning {
+        Button::new("Stop")
             .icon(&glyphs::CLOSE)
             .shortcut("Esc")
-            .help("Stop the current scan")
+            .help("Stop this scan")
             .on_press(|s: &mut State| s.cancel.store(true, std::sync::atomic::Ordering::Relaxed))
-            .build(k)
-    } else if connecting {
-        let loader = rune_kit::Loader::new().size(sz(14.0)).essential(true).build(k);
-        Button::new("Connecting…")
-            .variant(ButtonVariant::Loading)
-            .leading(loader)
-            .disabled(true)
-            .build(k)
+    } else if waiting {
+        Button::new("Stop").icon(&glyphs::CLOSE).shortcut("Esc").help("Stop waiting for paper").on_press(|s: &mut State| crate::stop_waiting(s))
     } else {
         Button::new("Scan")
-            .variant(ButtonVariant::Contrast)
             .icon(&icons::SCAN)
             .shortcut("Ctrl+Enter")
-            .help("Scan a page (Ctrl+Enter)")
-            .disabled(disabled)
+            .help("Scan with the settings under the scanner's name")
+            .disabled(s.caps.is_none() || s.busy != Busy::Idle)
             .on_press(|s: &mut State| start_scan(s, false))
-            .build(k)
     };
-    btn.key("primary-scan").h(sz(32.0)).radius(sz(8.0))
+    button(k, b, if scanning || waiting { Style::Danger } else { Style::Primary }, 40.0, 18.0).w(px(98.0)).key("primary-scan")
 }
 
-fn top_capture_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, show_tools: bool) -> El {
-    let picker_w = if width < sz(800.0) { sz(140.0) } else { sz(210.0) };
-    let mut bar = row()
+fn export_button(s: &State, k: &Kit, roomy: bool) -> El {
+    let n = s.pages.len();
+    let title = if roomy && n > 1 { format!("Export {n} pages") } else { "Export".into() };
+    let b = Button::new(title)
+        .icon(&icons::EXPORT)
+        .shortcut("Ctrl+E")
+        .help("Save as PDF, PNG, JPEG or TIFF")
+        .disabled(n == 0 || s.busy != Busy::Idle)
+        .on_press(|s: &mut State, tx: &mut rune::Tx| doc::export(s, tx));
+    button(k, b, Style::Bordered, 40.0, 16.0).key("export")
+}
+
+fn top_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32) -> El {
+    // Logo, buttons, gaps and padding take about this much beside the scanner button.
+    let scanner_w = (width - px(390.0)).clamp(px(150.0), px(300.0));
+    row()
         .key("top-header")
         .w_full()
-        .h(sz(HEADER_H))
-        .px(12.0)
-        .gap(8.0)
+        .h(px(HEADER_H))
+        .px(px(12.0))
+        .gap(px(8.0))
         .center_y()
         .fill(k.c.bg_base)
-        .child(logo(sz(24.0)))
-        .child(col().w(picker_w).child(scanner_picker(s, k, layer)))
-        .child(scan_primary_button(s, k));
-    if show_tools {
-        bar = bar.child(col().grow(1.0).center().child(tool_strip(s, k)));
-    } else {
-        bar = bar.child(col().grow(1.0));
-    }
-    bar.child(export_button(s, k, layer))
+        .child(logo(px(28.0)))
+        .child(col().w(px(2.0)))
+        .child(crate::scan_ui::scanner_button(s, k, layer, scanner_w))
+        .child(scan_button(s, k))
+        .child(col().grow(1.0))
+        .child(export_button(s, k, width >= px(760.0)))
 }
 
 // ---------------------------------------------------------------------------------------------
-// Inspector styles: Accordion, Tabs, and Vertical Icon Rail
+// The right panel
 // ---------------------------------------------------------------------------------------------
 
-fn accordion_section(
-    k: &Kit,
-    idx: usize,
-    tab: usize,
-    title: &'static str,
-    summary: String,
-    open: bool,
-    body: El,
-) -> El {
-    let chev = if open { "▾" } else { "▸" };
-    let header = row()
-        .key(ws::get(tab).key)
+fn section_icon(i: usize) -> &'static rune::Icon {
+    match i {
+        ws::IDENTIFY => &icons::DOCUMENT,
+        ws::CROP => &icons::CROP,
+        ws::CLEAN => &icons::BRUSH,
+        ws::LIGHT => &icons::SUN,
+        _ => &icons::SHEET,
+    }
+}
+
+fn changed(s: &State, i: usize) -> bool {
+    doc::shown(s).is_some_and(|p| section_changed(p, i))
+}
+
+fn panel(k: &Kit, width: f32, name: &str) -> El {
+    col().key("recipe-panel").w(width).h_full().min_h(0.0).fill(k.c.bg_base).role("region").label(name.to_owned())
+}
+
+fn heading(k: &Kit, title: &str, note: &str, short: bool) -> El {
+    col()
         .w_full()
-        .px(12.0)
-        .py(9.0)
-        .gap(8.0)
-        .center_y()
-        .radius(8.0)
-        .fill(if open { k.c.surface_raised } else { k.c.bg_deep })
-        .border(1.0, k.c.border_muted)
-        .hover_border(k.c.border_strong)
-        .focusable(true)
-        .role("button")
-        .label(title)
-        .on_press(move |s: &mut State| {
-            s.accordion[idx] = !s.accordion[idx];
-            if s.accordion[idx] {
-                select_workspace(s, tab);
-            }
-        })
-        .child(text(chev).font(k.ty.ui_medium).color(k.c.text_muted))
-        .child(text(title).font(k.ty.ui_medium).color(k.c.text_base).truncate().min_w(0.0))
-        .child(col().grow(1.0).min_w(0.0))
-        .child(text(summary).font(k.caption()).color(k.c.text_muted).truncate().min_w(0.0));
-    let mut card = col().w_full().gap(10.0).child(header);
-    if open {
-        card = card.child(col().w_full().px(4.0).pb(6.0).child(body));
-    }
-    card
+        .px(px(20.0))
+        .pt(px(if short { 9.0 } else { 14.0 }))
+        .pb(px(if short { 6.0 } else { 12.0 }))
+        .child(text(title.to_owned()).font(font(17.0, 600.0)).color(k.c.text_base).role("heading").truncate())
+        .child(text(note.to_owned()).font(font(13.0, 400.0)).color(k.c.text_muted).truncate())
+        .instant_changes()
 }
 
-fn unified_accordion_panel(
-    s: &State,
-    k: &Kit,
-    layer: &mut Vec<El>,
-    insp_w: f32,
-    short: bool,
-) -> El {
-    let p = doc::shown(s);
-    let id_sum = p.map_or("—".into(), |p| p.kind.title().to_owned());
-    let crop_sum = p.map_or("—".into(), |p| {
-        if p.effective_opts().crop { "Auto-crop".into() } else { "Full glass".into() }
-    });
-    let clean_sum = p.map_or("—".into(), |p| {
-        let o = p.effective_opts();
-        let mode = match o.color {
-            shinscan_image::OutputColor::Color => "Color",
-            shinscan_image::OutputColor::Gray | shinscan_image::OutputColor::BlackAndWhite => "Grayscale",
-        };
-        if o.clean { format!("{mode} · Clean") } else { mode.into() }
-    });
-    let light_sum = p.map_or("—".into(), |p| {
-        if p.tone.levels.is_identity() && p.tone.exposure.abs() < 0.05 { "Default".into() } else { "Adjusted".into() }
-    });
-    let layout_sum = p.map_or("—".into(), |p| {
-        let o = p.effective_opts();
-        match o.paper {
-            Some(mm) => format!(
-                "{} · {}",
-                options::PAPERS[options::paper_index(Some(mm))],
-                if o.sheet_mode == shinscan_image::SheetMode::Embed { "Embed" } else { "Blend" }
-            ),
-            None => "No frame".into(),
-        }
-    });
-
-    let mut sections = col().w_full().gap(10.0);
-    if p.is_none() {
-        sections = sections
-            .child(label(k, "Capture settings"))
-            .child(scan_body(s, k, layer));
-    } else {
-        sections = sections
-            .child(accordion_section(k, 0, ws::IDENTIFY, "Identify", id_sum, s.accordion[0], panel_body(s, k, layer, ws::IDENTIFY, insp_w, short)))
-            .child(accordion_section(k, 1, ws::CROP, "Crop & rotate", crop_sum, s.accordion[1], panel_body(s, k, layer, ws::CROP, insp_w, short)))
-            .child(accordion_section(k, 2, ws::CLEAN, "Clean up", clean_sum, s.accordion[2], panel_body(s, k, layer, ws::CLEAN, insp_w, short)))
-            .child(accordion_section(k, 3, ws::LIGHT, "Light & color", light_sum, s.accordion[3], panel_body(s, k, layer, ws::LIGHT, insp_w, short)))
-            .child(accordion_section(k, 4, ws::LAYOUT, "Page layout", layout_sum, s.accordion[4], panel_body(s, k, layer, ws::LAYOUT, insp_w, short)));
-        let cap_chev = if s.capture_open { "▾" } else { "▸" };
-        let cap_hdr = row()
-            .key("ws-scan")
+/// Reset and copy for one section. The type has neither: choosing a type is its own reset.
+fn section_actions(s: &State, k: &Kit, i: usize) -> Option<El> {
+    if i == ws::IDENTIFY || doc::shown(s).is_none() {
+        return None;
+    }
+    let reset = Button::new("Reset")
+        .disabled(!changed(s, i))
+        .help("Back to what this type of page starts with")
+        .on_press(move |s: &mut State| reset_section(s, i));
+    let copy = Button::new("Use on all pages")
+        .disabled(s.pages.len() < 2 || doc::on_preview(s))
+        .help("Give every page the settings of this section. Crops drawn by hand stay on their own page.")
+        .on_press(move |s: &mut State| use_on_all_pages(s, i));
+    Some(
+        row()
             .w_full()
-            .px(12.0)
-            .py(9.0)
-            .gap(8.0)
+            .gap(px(8.0))
             .center_y()
-            .radius(8.0)
-            .fill(if s.capture_open { k.c.surface_raised } else { k.c.bg_deep })
-            .border(1.0, k.c.border_muted)
-            .hover_border(k.c.border_strong)
+            .child(button(k, reset, Style::Quiet, 36.0, 10.0).key(format!("reset-{}", ws::get(i).key)))
+            .child(col().grow(1.0))
+            .child(button(k, copy, Style::Bordered, 36.0, 14.0).key(format!("all-{}", ws::get(i).key))),
+    )
+}
+
+/// What the panel says before there is a page to work on.
+fn no_page(k: &Kit) -> El {
+    col()
+        .w_full()
+        .grow(1.0)
+        .center()
+        .gap(px(4.0))
+        .px(px(28.0))
+        .child(text("No page yet").font(font(14.0, 500.0)).color(k.c.text_base))
+        .child(
+            text("Crop, clean-up, color and layout open here after the first scan.")
+                .font(font(13.0, 400.0))
+                .color(k.c.text_muted)
+                .align(rune::Align::Center)
+                .wrap()
+                .w_full(),
+        )
+}
+
+/// One section at a time: under the tabs, or chosen in the icon bar.
+fn section_panel(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, short: bool, tabs: bool) -> El {
+    let i = ws::index(s.panel_tab);
+    let w = ws::get(i);
+    let mut p = panel(k, width, w.name);
+    if tabs {
+        p = p.child(tab_bar(s, k)).child(hline(k));
+    }
+    if doc::shown(s).is_none() {
+        return p.child(no_page(k));
+    }
+    let inset = px(20.0);
+    p = p.child(heading(k, w.name, w.subtitle, short)).child(crate::ui::reveal_form(
+        col()
+            .key(w.scroll)
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .px(inset)
+            .pt(px(4.0))
+            .pb(px(20.0))
+            .scroll(ScrollSpec::default())
+            .child(panel_body(s, k, layer, i, width - 2.0 * inset)),
+    ));
+    if let Some(actions) = section_actions(s, k, i) {
+        p = p.child(hline(k)).child(row().w_full().h(px(if short { 48.0 } else { 60.0 })).pl(px(10.0)).pr(px(16.0)).center_y().child(actions));
+    }
+    p
+}
+
+fn tab_bar(s: &State, k: &Kit) -> El {
+    let l = look(k);
+    let cur = ws::index(s.panel_tab);
+    let mut bar = row().w_full().h(px(56.0)).px(px(12.0)).gap(px(2.0)).center_y().role("tablist").label("Page settings").equal_columns(ws::ALL.len());
+    for (i, w) in ws::ALL.iter().enumerate() {
+        let on = i == cur;
+        let tab = row()
+            .key(w.key)
+            .h(px(40.0))
+            .gap(px(5.0))
+            .center()
+            .radius(px(9.0))
+            .fill(if on { l.selected } else { rune::Color::TRANSPARENT })
+            .hover_fill(if on { l.selected } else { l.raised })
+            .focusable(true)
+            .role("tab")
+            .checked(on)
+            .label(w.name)
+            .on_press(move |s: &mut State| select_workspace(s, i))
+            .child(text(w.short).font(font(13.0, 500.0)).color(if on { k.c.text_base } else { k.c.text_muted }).a11y_hidden());
+        let tab = if changed(s, i) { tab.child(changed_dot(k, true)) } else { tab };
+        bar = bar.child(k.focus_ring(k.apply_interaction_motion(tab), 2.0, -2.0));
+    }
+    bar
+}
+
+fn icon_bar(s: &State, k: &Kit, width: f32) -> El {
+    let l = look(k);
+    let cur = ws::index(s.panel_tab);
+    let mut bar = col().w(width).h_full().py(px(10.0)).px(px(6.0)).gap(px(4.0)).fill(k.c.bg_base).role("tablist").label("Page settings");
+    for (i, w) in ws::ALL.iter().enumerate() {
+        let on = i == cur;
+        let ink = if on { k.c.text_base } else { k.c.text_muted };
+        let item = col()
+            .key(w.key)
+            .w_full()
+            .h(px(62.0))
+            .gap(px(5.0))
+            .center()
+            .radius(px(10.0))
+            .fill(if on { l.selected } else { rune::Color::TRANSPARENT })
+            .hover_fill(if on { l.selected } else { l.raised })
+            .focusable(true)
+            .role("tab")
+            .checked(on)
+            .label(w.name)
+            .help(w.name)
+            .on_press(move |s: &mut State| select_workspace(s, i))
+            .child(rune::icon(section_icon(i), px(19.0)).color(ink).a11y_hidden())
+            .child(text(w.short).font(font(12.0, 500.0)).color(ink).a11y_hidden())
+            .child(changed_dot(k, changed(s, i)).pin(None, Some(px(10.0)), Some(px(12.0)), None));
+        bar = bar.child(k.focus_ring(k.apply_interaction_motion(item), 2.0, -2.0));
+    }
+    bar
+}
+
+/// What a section is set to, in a few words, for the list.
+fn summary(p: &doc::Page, i: usize) -> String {
+    use shinscan_image::{OutputColor, SheetMode};
+    let o = p.effective_opts();
+    match i {
+        ws::IDENTIFY => p.kind.title().into(),
+        ws::CROP if p.crop.is_some() => "Cropped by hand".into(),
+        ws::CROP => match (o.crop, o.straighten) {
+            (true, true) => "Page edges, straight",
+            (true, false) => "Page edges",
+            (false, true) => "Straight",
+            _ => "Whole scan",
+        }
+        .into(),
+        ws::CLEAN => {
+            let color = if o.color == OutputColor::Color { "color" } else { "grayscale" };
+            if o.clean { format!("On, {color}") } else { format!("Off, {color}") }
+        }
+        ws::LIGHT => if section_changed(p, i) { "Adjusted" } else { "Unchanged" }.into(),
+        _ => match o.paper {
+            Some(mm) => {
+                let name = options::PAPERS[options::paper_index(Some(mm))];
+                format!("{name}, {}", if o.sheet_mode == SheetMode::Embed { "embedded" } else { "blended" })
+            }
+            None => "No frame".into(),
+        },
+    }
+}
+
+/// All sections in one list. Any number of them can be open.
+fn list_panel(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, short: bool) -> El {
+    let Some(p) = doc::shown(s) else {
+        return panel(k, width, "Adjustments").child(no_page(k));
+    };
+    let l = look(k);
+    let which = match doc::selected_index(s) {
+        Some(i) if p.kind == crate::identify::Kind::Raw => format!("Page {}", i + 1),
+        Some(i) => format!("Page {}, {}", i + 1, p.kind.title()),
+        None => "Preview".into(),
+    };
+    let inset = px(16.0);
+    let mut list = col().w_full().gap(px(8.0));
+    for (i, w) in ws::ALL.iter().enumerate() {
+        let open = s.accordion[i];
+        let head = row()
+            .key(w.key)
+            .w_full()
+            .h(px(48.0))
+            .px(px(14.0))
+            .gap(px(10.0))
+            .center_y()
+            .radius(px(10.0))
+            .fill(if open { l.selected } else { rune::Color::TRANSPARENT })
+            .border(1.0, l.edge)
+            .hover_fill(if open { l.selected } else { l.raised })
+            .hover_border(l.edge_strong)
             .focusable(true)
             .role("button")
-            .label("Scanner & capture")
-            .on_press(|s: &mut State| s.capture_open = !s.capture_open)
-            .child(text(cap_chev).font(k.ty.ui_medium).color(k.c.text_muted))
-            .child(text("Scanner & capture").font(k.ty.ui_medium).color(k.c.text_base).truncate().min_w(0.0))
-            .child(col().grow(1.0).min_w(0.0))
-            .child(text("Next scan").font(k.caption()).color(k.c.text_muted).truncate().min_w(0.0));
-        let mut cap_card = col().w_full().gap(10.0).child(cap_hdr);
-        if s.capture_open {
-            cap_card = cap_card.child(col().w_full().px(4.0).pb(6.0).child(scan_body(s, k, layer)));
+            .expanded(open)
+            .label(w.name)
+            .on_press(move |s: &mut State| {
+                s.accordion[i] = !s.accordion[i];
+                if s.accordion[i] {
+                    select_workspace(s, i);
+                }
+            })
+            .child(chevron(k, open))
+            .child(text(w.name).font(font(14.0, 500.0)).color(k.c.text_base).a11y_hidden())
+            .child(changed_dot(k, changed(s, i)))
+            .child(text(summary(p, i)).font(font(13.0, 400.0)).color(k.c.text_muted).align(rune::Align::End).truncate().w(0.0).grow(1.0).a11y_hidden());
+        let mut section = col().w_full().child(k.focus_ring(k.apply_interaction_motion(head), 2.0, 2.0));
+        if open {
+            let pad = px(6.0);
+            let mut body = col().w_full().px(pad).pt(px(12.0)).pb(px(10.0)).gap(px(14.0))
+                .child(panel_body(s, k, layer, i, width - 2.0 * (inset + pad)));
+            if let Some(a) = section_actions(s, k, i) {
+                body = body.child(a);
+            }
+            section = section.child(crate::ui::reveal_form(body));
         }
-        sections = sections
-            .child(col().w_full().h(1.0).fill(k.c.border_muted))
-            .child(cap_card);
+        list = list.child(section);
     }
-
-    col()
-        .key("recipe-panel")
-        .w(insp_w)
-        .h_full()
-        .min_h(0.0)
-        .fill(k.c.bg_base)
-        .child(
-            row()
-                .w_full()
-                .px(16.0)
-                .pt(12.0)
-                .pb(8.0)
-                .center_y()
-                .child(text("Inspector").font(rune::TextStyle::new(sz(15.5), 630.0)).color(k.c.text_base))
-                .child(col().grow(1.0))
-                .child(text("All sections").font(k.caption()).color(k.c.text_muted)),
-        )
-        .child(col().w_full().grow(1.0).min_h(0.0).px(14.0).pb(14.0).scroll(ScrollSpec::default()).child(sections))
+    panel(k, width, "Adjustments").child(heading(k, "Adjustments", &which, short)).child(
+        col().key("adjustments-scroll").w_full().grow(1.0).min_h(0.0).px(inset).pt(px(2.0)).pb(px(16.0)).scroll(ScrollSpec::default()).child(list),
+    )
 }
 
-fn tabs_inspector_panel(
-    s: &State,
-    k: &Kit,
-    layer: &mut Vec<El>,
-    right_w: f32,
-    short: bool,
-) -> El {
-    let cur = ws::index(s.panel_tab);
-    let tabs: [(usize, &str); 6] = [
-        (ws::SCAN, "Cap"),
-        (ws::IDENTIFY, "ID"),
-        (ws::CROP, "Crop"),
-        (ws::CLEAN, "Clean"),
-        (ws::LIGHT, "Color"),
-        (ws::LAYOUT, "Layout"),
-    ];
-    let mut tab_row = row().w_full().gap(2.0).padding(3.0).radius(9.0).fill(k.c.layer_01).border(1.0, k.c.border_muted);
-    for (idx, short_name) in tabs {
-        let on = cur == idx;
-        let active_fill = if k.dark { k.c.layer_02 } else { k.c.bg_base };
-        tab_row = tab_row.child(
-            row()
-                .key(ws::get(idx).key)
-                .w(0.0)
-                .grow(1.0)
-                .h(sz(28.0))
-                .center()
-                .radius(6.0)
-                .fill(if on { active_fill } else { rune::Color::TRANSPARENT })
-                .border(1.0, if on { k.c.border_strong } else { rune::Color::TRANSPARENT })
-                .hover_fill(if on { active_fill } else { k.c.hover })
-                .focusable(true)
-                .role("tab")
-                .checked(on)
-                .label(ws::get(idx).name)
-                .on_press(move |s: &mut State| select_workspace(s, idx))
-                .child(text(short_name).font(k.ty.text_xsmall_medium).color(if on { k.c.text_base } else { k.c.text_muted })),
-        );
-    }
-    let w_info = ws::get(cur);
-    col()
-        .key("recipe-panel")
-        .w(right_w)
-        .h_full()
-        .min_h(0.0)
-        .fill(k.c.bg_base)
-        .child(col().w_full().px(14.0).pt(12.0).gap(8.0).child(tab_row).child(text(w_info.name).font(rune::TextStyle::new(sz(15.5), 620.0)).color(k.c.text_base)))
-        .child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .px(16.0)
-                .py(12.0)
-                .scroll(ScrollSpec::default())
-                .child(col().key(format!("ws-body-{}", w_info.key)).w_full().child(panel_body(s, k, layer, cur, right_w, short))),
-        )
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn vertical_icon_rail(s: &State, k: &Kit, rail_w: f32) -> El {
-    let items: [(usize, &'static str, &'static rune::Icon); 6] = [
-        (ws::SCAN, "Scan", &icons::SCAN),
-        (ws::IDENTIFY, "Identify", &glyphs::FILE),
-        (ws::CROP, "Crop", &icons::CROP),
-        (ws::CLEAN, "Clean", &icons::BRUSH),
-        (ws::LIGHT, "Color", &icons::SUN),
-        (ws::LAYOUT, "Layout", &icons::RECTANGLE),
-    ];
-    let cur = ws::index(s.panel_tab);
-    let mut vrail = col()
-        .w(rail_w)
-        .h_full()
-        .py(10.0)
-        .px(6.0)
-        .gap(4.0)
-        .fill(k.c.bg_deep)
-        .role("tablist")
-        .label("Workspaces");
-    let active_fill = if k.dark { k.c.layer_02 } else { k.c.layer_01 };
-    for (idx, name, ic) in items {
-        let on = cur == idx;
-        vrail = vrail.child(
-            col()
-                .key(ws::get(idx).key)
-                .w_full()
-                .py(9.0)
-                .gap(4.0)
-                .center()
-                .radius(9.0)
-                .fill(if on { active_fill } else { rune::Color::TRANSPARENT })
-                .border(1.0, if on { k.c.border_strong } else { rune::Color::TRANSPARENT })
-                .hover_fill(if on { active_fill } else { k.c.hover })
-                .focusable(true)
-                .role("tab")
-                .checked(on)
-                .label(name)
-                .on_press(move |s: &mut State| select_workspace(s, idx))
-                .child(rune::icon(ic, sz(16.0)).color(if on { k.c.text_base } else { k.c.text_muted }))
-                .child(text(name).font(k.ty.text_xsmall_medium).color(if on { k.c.text_base } else { k.c.text_muted })),
-        );
+    #[test]
+    fn the_canvas_stays_usable_at_every_window_size() {
+        for unit in [0.9, 1.0, 1.15, 1.22] {
+            for width in [720.0, 800.0, 900.0, 1100.0, 1366.0, 1920.0, 3840.0] {
+                for wanted in [crate::RECIPE_W_RANGE.0, crate::RECIPE_W, crate::RECIPE_W_RANGE.1] {
+                    let c = columns(width, unit, wanted);
+                    let used = c.pages + c.canvas + c.panel + c.rail + 7.0;
+                    assert!((used - width).abs() < 0.01, "{width} x{unit}: {c:?}");
+                    assert!(c.panel >= 244.0 && c.canvas >= 236.0, "{width} x{unit}: {c:?}");
+                }
+            }
+        }
+        // The design's own sizes in a normal window.
+        let c = columns(1440.0, 1.0, crate::RECIPE_W);
+        assert_eq!((c.pages, c.panel, c.rail), (176.0, 328.0, 76.0));
     }
-    vrail
 }
