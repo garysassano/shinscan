@@ -1,4 +1,4 @@
-//! What the app remembers between runs (DESIGN §7c): appearance, purpose, panel widths, the last
+//! What the app remembers between runs (DESIGN §7c): appearance, panel widths, the last
 //! scanner and its measured speed, and every scan and page option as last left.
 //!
 //! Kept with `rune::prefs` as `prefs.json` in `%APPDATA%\ShinScan` (`RUNE_PREFS_DIR` moves it, for
@@ -41,13 +41,6 @@ pub enum Saved1 {
     Text(String),
 }
 
-/// A purpose of the user's own: a name and the settings it sets (choices by label).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct OwnPurpose {
-    pub name: String,
-    pub settings: BTreeMap<String, Saved1>,
-}
 
 /// Saved whole-app default recipe applied to newly scanned or opened pages,
 /// covering Crop & rotate, Clean up, Light & color, and Page layout together.
@@ -244,7 +237,6 @@ impl FromPrefsValue for Saved {
 pub struct Saved {
     /// "system", "light" or "dark".
     pub appearance: String,
-    pub purpose: String,
     pub recipe_w: Option<f32>,
     /// Width of the page list, if it was changed.
     pub pages_w: Option<f32>,
@@ -256,8 +248,7 @@ pub struct Saved {
     pub capture: BTreeMap<String, BTreeMap<String, String>>,
     /// Seconds per megapixel per scanner identity.
     pub scan_rate: BTreeMap<String, f32>,
-    /// The user's own purposes, in menu order.
-    pub own_purposes: Vec<OwnPurpose>,
+
     /// The main window's size and place at the last quit.
     pub window: Option<crate::window_frame::Frame>,
     /// Routes that failed, so the next run tries them last (DESIGN §5; kept two weeks).
@@ -387,34 +378,6 @@ fn saved_value(p: &SettingsPanel, st: &shinscan_settings::Setting) -> Option<Sav
     })
 }
 
-/// A capture preset only records scanner settings.
-pub fn purpose_settings(s: &State) -> BTreeMap<String, Saved1> {
-    let p = &s.panel;
-    // The Scan panel always describes the next capture, even with an edited page open.
-    p.schema()
-        .settings
-        .iter()
-        .filter(|st| st.id.starts_with("input."))
-        .filter_map(|st| {
-            Some((st.id.clone(), saved_value(p, st)?))
-        })
-        .collect()
-}
-
-/// Sets an own purpose's options: the source first (it decides what else is on offer).
-pub fn apply_purpose(s: &mut State, settings: &BTreeMap<String, Saved1>) {
-    let Some(caps) = s.caps.clone() else { return };
-    if let Some(Saved1::Text(src)) = settings.get(options::SOURCE) {
-        if s.panel.set_choice_label(options::SOURCE, src) {
-            options::apply_source(&mut s.panel, &caps);
-        }
-    }
-    for (id, v) in settings {
-        if id.starts_with("input.") && id != options::SOURCE {
-            set_one(&mut s.panel, id, v);
-        }
-    }
-}
 
 pub fn snapshot(s: &State) -> Saved {
     let p = &s.panel;
@@ -434,14 +397,14 @@ pub fn snapshot(s: &State) -> Saved {
     }
     Saved {
         appearance: scheme_name(s.appearance).into(),
-        purpose: crate::purposes::current_name(s),
+
         recipe_w: Some(s.recipe_w),
         pages_w: s.pages_w,
         device: s.last_device.clone(),
         settings,
         capture,
         scan_rate: s.scan_rate.iter().map(|(k, v)| (k.clone(), *v)).collect(),
-        own_purposes: s.own_purposes.clone(),
+
         window: s.window_frame,
         text_size: (s.text_size != 1.0).then_some(s.text_size),
         inspector_style: s.inspector_style.key().into(),
@@ -467,14 +430,12 @@ pub fn snapshot(s: &State) -> Saved {
 /// Applies the parts that need no scanner, before the first frame.
 pub fn apply_start(s: &mut State, saved: &Saved) {
     s.appearance = scheme(saved);
-    s.own_purposes = saved.own_purposes.clone();
+
     s.window_frame = saved.window;
     if let Some(f) = saved.text_size.filter(|f| crate::ui::TEXT_SIZES.iter().any(|(_, g)| (f - g).abs() < 0.01)) {
         s.text_size = f;
     }
-    if let Some(i) = crate::purposes::index_of(s, &saved.purpose) {
-        s.purpose = i;
-    }
+
     if let Some(w) = saved.recipe_w {
         s.recipe_w = w.clamp(crate::RECIPE_W_RANGE.0, crate::RECIPE_W_RANGE.1);
     }
@@ -623,17 +584,19 @@ mod tests {
     }
 
     #[test]
-    fn capture_presets_exclude_framing() {
+    fn saved_scan_settings_exclude_framing() {
         let mut s = crate::initial_state();
         let mut saved = Saved::default();
         saved.settings.insert("page.paper".into(), Saved1::Text("A4".into()));
         apply_start(&mut s, &saved);
         assert!(s.panel.value("page.paper").is_none());
-        for purpose in [0, 1] {
-            s.purpose = purpose;
-            assert!(!snapshot(&s).settings.keys().any(|k| k.starts_with("page.")));
-            assert!(purpose_settings(&s).keys().all(|k| k.starts_with("input.")));
-        }
+        assert!(!snapshot(&s).settings.keys().any(|k| k.starts_with("page.")));
+    }
+
+    #[test]
+    fn a_file_from_before_with_scan_presets_still_opens() {
+        let back: Saved = serde_json::from_str(r#"{"appearance":"dark","purpose":"Mine","own_purposes":[{"name":"Mine","settings":{"input.resolution":"600 dpi"}}],"pages_w":250.0}"#).unwrap();
+        assert_eq!(back, Saved { appearance: "dark".into(), pages_w: Some(250.0), ..Default::default() });
     }
 
     #[test]

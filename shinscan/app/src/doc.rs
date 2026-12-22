@@ -966,7 +966,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_scan_preset_does_not_change_the_selected_page() {
+    fn a_scan_setting_does_not_change_the_selected_page() {
         let mut s = crate::initial_state();
         let original = sheet(&mut s);
         let opts = original.opts;

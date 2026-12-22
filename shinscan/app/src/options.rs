@@ -60,8 +60,6 @@ pub const PAPERS: [&str; CUSTOM + 1] = {
     n
 };
 
-/// Scanner presets contain only acquisition settings.
-pub const PURPOSES: [&str; 1] = ["Manual"];
 
 fn choice(labels: &[&str]) -> Kind {
     Kind::Choice(labels.iter().map(|s| s.to_string()).collect())

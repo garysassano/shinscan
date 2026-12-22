@@ -34,7 +34,7 @@ mod area_hint;
 mod hidden;
 mod identify;
 mod levels;
-mod purposes;
+
 mod window_frame;
 mod crop;
 mod curves;
@@ -235,8 +235,7 @@ pub struct State {
     /// Original scan for Split / Side-by-side GPU comparison.
     pub(crate) before_image: Option<Arc<Image16>>,
     pub(crate) before_rev: u64,
-    /// Index into `options::PURPOSES` + `own_purposes`.
-    pub(crate) purpose: usize,
+
     /// Test hook (SHINSCAN_AUTO): export here once every page is ready.
     auto_export: Option<PathBuf>,
     /// What each opened PDF held besides its look (only those that held something).
@@ -271,8 +270,7 @@ pub struct State {
     /// Original-save lifecycle per `capture_id` so UI never falsely claims "originals kept".
     pub(crate) original_saves: std::collections::HashMap<u64, OriginalSaveState>,
     feeder: PaperSensor,
-    /// The user's own capture presets.
-    pub(crate) own_purposes: Vec<prefs::OwnPurpose>,
+
     /// The levels marker last dragged (arrows move it).
     pub(crate) levels_marker: levels::Marker,
     /// The listed redaction under the pointer (outlined on the page).
@@ -369,7 +367,7 @@ fn initial_state() -> State {
         embed_sheet: None,
         before_image: None,
         before_rev: 0,
-        purpose: 0,
+
         auto_export: None,
         pdf_hidden: std::collections::HashMap::new(),
         text_size: 1.0,
@@ -388,7 +386,7 @@ fn initial_state() -> State {
         allow_session_cache: false,
         original_saves: std::collections::HashMap::new(),
         feeder: PaperSensor::Pending,
-        own_purposes: Vec::new(),
+
         levels_marker: levels::Marker::Black,
         redaction_hover: None,
         area_hint: None,
@@ -625,7 +623,7 @@ fn feeder_chosen(s: &State) -> bool {
     matches!(current_source(s), Some(Source::Adf | Source::AdfDuplex))
 }
 
-/// A purpose sets capture defaults together. Preserve its resolution and the selected page.
+/// After a change in the scan settings: a feeder's paper sensor is watched while it is chosen.
 pub(crate) fn settle_settings(s: &mut State) {
     let changes = s.panel.take_changes();
     if changes.iter().any(|&i| s.panel.schema().settings[i].id == options::SOURCE) {
@@ -1029,9 +1027,8 @@ fn handle(s: &mut State, e: Event) {
                     options::apply_caps(&mut s.panel, &caps);
                     s.panel.take_changes();
                     s.caps = Some(caps);
-                    purposes::apply(s, s.purpose);
-                    // Then what was saved: the page options once (the purpose just reset them), and
-                    // this scanner's own source, colour, resolution and depth every time it opens.
+                    // What was saved: the options once, and this scanner's own source, colour,
+                    // resolution and depth every time it opens.
                     if let Some(r) = s.restore.take() {
                         prefs::apply_settings(&mut s.panel, &r);
                     }

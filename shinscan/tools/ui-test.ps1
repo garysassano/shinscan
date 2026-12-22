@@ -136,10 +136,10 @@ $results = 'rail', 'tabs', 'accordion' | ForEach-Object -ThrottleLimit 3 -Parall
       Check ($panel.label -eq $s.Name) "the panel is named $($s.Name) (got $($panel.label))"
     }
     Check ((Frame $s.Key) -eq $still) "nothing around the panel moves for $($s.Name)"
-    $scanner = @($e | Where-Object { $_.path -like '*/recipe-panel/*' -and $_.key -in 'device-trigger', 'refresh-scanners', 'save-scan-preset' })
+    $scanner = @($e | Where-Object { $_.path -like '*/recipe-panel/*' -and $_.key -in 'device-trigger', 'refresh-scanners', 'scan-menu-done' })
     Check ($scanner.Count -eq 0) "$($s.Name) has no scanner controls"
   }
-  Check ((Has 'scan' 'device-trigger') -and (Has 'scan' 'refresh-scanners') -and (Has 'scan' 'save-scan-preset')) 'the scanner button opens the scan settings'
+  Check ((Has 'scan' 'device-trigger') -and (Has 'scan' 'refresh-scanners') -and (Has 'scan' 'scan-menu-done')) 'the scanner button opens the scan settings'
 
   for ($n = 0; $n -lt 3; $n++) {
     $row = @($trees["size$n"] | Where-Object { $_.path -like '*/size-shortcuts/*' })

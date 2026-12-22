@@ -987,7 +987,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     crate::identify::gallery(s, &k, &mut layer, width, height);
     crate::export_ui::dialog(s, &k, &mut layer, width, height);
     crate::hidden::dialog(s, &k, &mut layer);
-    crate::purposes::dialog(s, &k, &mut layer);
+
     crate::settings_ui::dialog(s, &k, &mut layer, width, height);
     crate::earlier_ui::dialog(s, &k, &mut layer, width, height);
     root(body, layer)

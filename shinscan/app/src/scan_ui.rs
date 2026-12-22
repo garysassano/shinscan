@@ -57,7 +57,7 @@ fn find_scanners(s: &mut State) {
 }
 
 fn menu_open(s: &State) -> bool {
-    matches!(s.menu, OpenMenu::Scan | OpenMenu::Device | OpenMenu::Purpose)
+    matches!(s.menu, OpenMenu::Scan | OpenMenu::Device)
 }
 
 /// The scanner button: which scanner, how it will scan, and all of its settings when pressed.
@@ -148,16 +148,7 @@ fn menu_body(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     } else {
         body = body.child(hint(k, "Check the cable or the network, then look for scanners again. You can still open images and PDFs."));
     }
-    // The quiet button's own padding brings its words in line with the rows above.
-    let mut footer = row().w_full().h(px(60.0)).pl(px(8.0)).pr(px(18.0)).gap(px(8.0)).center_y();
-    if s.caps.is_some() {
-        footer = footer.child(
-            button(k, Button::new("Save as preset…").help("Keep this source and detail under a name")
-                .on_press(|s: &mut State| open_modal(s, ActiveModal::SavePreset(rune::TextEdit::new("")))), Style::Quiet, 34.0, 10.0)
-                .key("save-scan-preset"),
-        );
-    }
-    let footer = footer.child(col().grow(1.0)).child(
+    let footer = row().w_full().h(px(60.0)).px(px(18.0)).center_y().justify_end().child(
         button(k, Button::new("Done").on_press(|s: &mut State| s.menu = OpenMenu::None), Style::Bordered, 36.0, 16.0).key("scan-menu-done"),
     );
     col().w_full().min_h(0.0).shrink()
@@ -308,7 +299,7 @@ fn chosen_mp(s: &State) -> f32 {
     crate::chosen_dpi(s).and_then(|d| megapixels(s, d)).unwrap_or(0.0)
 }
 
-/// What only some scanners or scans need: bit depth, the feeder's switches, a preview, presets.
+/// What only some scanners or scans need: bit depth, the feeder's switches, a preview.
 fn more(s: &State, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
     let mut any = false;
     let mut body = col().w_full().gap(px(14.0));
@@ -329,22 +320,7 @@ fn more(s: &State, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
                 .child(switch_row(k, "Leave out blank pages", "Their originals are still kept", on(options::SKIP_BLANK), flip(options::SKIP_BLANK)).key(options::SKIP_BLANK)),
         );
     }
-    if !s.own_purposes.is_empty() {
-        any = true;
-        let names = crate::purposes::names(s);
-        let current = crate::purposes::current_name(s);
-        let mut presets = col().w_full().gap(px(6.0)).child(Select::new("purpose", &names)
-            .label("Saved presets").appearance(rune_kit::SelectAppearance::Field)
-            .current(Some(&current)).fill().open(s.menu == OpenMenu::Purpose)
-            .on_toggle(|s: &mut State| s.menu = if s.menu == OpenMenu::Purpose { OpenMenu::Scan } else { OpenMenu::Purpose })
-            .on_close(|s: &mut State| if s.menu == OpenMenu::Purpose { s.menu = OpenMenu::Scan })
-            .on_choose(|s: &mut State, picked: &str, _: &mut Tx| crate::purposes::choose(s, picked))
-            .build(k, layer));
-        if let Some(a) = crate::purposes::own_actions(s, k) {
-            presets = presets.child(a);
-        }
-        body = body.child(section(k, "Preset", presets));
-    }
+
     if crate::preview_pays(s) {
         any = true;
         body = body.child(preview_button(s, k).w_full());
@@ -477,7 +453,7 @@ mod tests {
     fn detail_shows_the_usual_choices_and_the_chosen_one() {
         let n = names(&[75, 100, 150, 200, 300, 600, 1200]);
         assert_eq!(detail_rows_of(&n, 4), [2, 4, 5, 6]);
-        // An unusual choice (from a preset or "All resolutions") still shows, in order.
+        // An unusual choice (from "All resolutions") still shows, in order.
         assert_eq!(detail_rows_of(&n, 3), [2, 3, 4, 5, 6]);
     }
 

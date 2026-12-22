@@ -116,7 +116,7 @@ pub(crate) enum ActiveModal {
     TypePicker(identify::Picker),
     SizeGallery { group: usize },
     CustomSize([rune::TextEdit; 2]),
-    SavePreset(rune::TextEdit),
+
     ExportDialog,
     ExportHidden(hidden::Check),
     Settings(SettingsPage),
@@ -149,7 +149,6 @@ pub(crate) enum OpenMenu {
     /// The scanner button's settings, and the lists that open from inside it.
     Scan,
     Device,
-    Purpose,
 }
 
 /// Typed identifier for every page-level setting that can override a document-type default.
