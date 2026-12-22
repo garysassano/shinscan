@@ -1,7 +1,7 @@
 //! shinscan-target pdf OUT.pdf
 //! shinscan-target feeder OUT.pdf
 //! shinscan-target analyse IMAGE.(png|jpg|bmp|tif) [DPI]
-//! shinscan-target receipt IMAGE DPI OUT   (crop, clean, specks, place on A4, auto levels → OUT.png + OUT.pdf)
+//! shinscan-target receipt IMAGE DPI OUT   (straighten, crop, clean, specks, place on A4, auto levels → OUT.png + OUT.pdf)
 //! shinscan-target scan [DPI] [--bits 8|16] [--save OUT.(png|tif)]   (first real scanner, flatbed)
 //! shinscan-target straighten IMAGE DPI [--save OUT.png]
 //! shinscan-target clean IMAGE DPI [--center] [--specks] [--stains] [--save OUT.png]
@@ -166,18 +166,19 @@ fn clean(path: &str, dpi: f32, center: bool, save: Option<&String>) -> Result<()
     report(&img, dpi)
 }
 
-/// The app's receipt flow: crop to edges, clean, despeckle, place on A4 at actual size, Auto
+/// The app's receipt flow: straighten by the printing, crop to edges, clean, despeckle, place on A4 at actual size, Auto
 /// levels; writes OUT.png and OUT.pdf.
 fn receipt(path: &str, dpi: f32, out: &str) -> Result<(), String> {
     let mut img = load(path)?;
     let t = std::time::Instant::now();
-    let opts = shinscan_image::PageOptions { straighten: false, crop: true, ..Default::default() };
-    let fit = shinscan_image::find_page_with(&img, opts);
+    let opts = shinscan_image::PageOptions { straighten: true, crop: true, profile: shinscan_image::ItemProfile::Receipt, ..Default::default() };
+    let (fit, outlined) = shinscan_image::fit_scan(&img, dpi, opts);
     if !fit.is_noop(&img) {
         img = shinscan_image::straighten(&img, &fit);
     }
     eprintln!("tilt {:.2}°, edges found {:?}", fit.measured_deg, fit.edges);
-    let item = shinscan_image::find_item(&img, dpi);
+    // Cut to its outline already, or still to be found.
+    let item = if outlined { None } else { shinscan_image::find_item(&img, dpi) };
     eprintln!("item {item:?} = {:?} mm", item.map(|i| ((i.rect[2] - i.rect[0]) as f32 / dpi * 25.4, (i.rect[3] - i.rect[1]) as f32 / dpi * 25.4)));
     let cleaned = shinscan_image::clean_document(&mut img);
     let specks = shinscan_image::remove_specks(&mut img, dpi);

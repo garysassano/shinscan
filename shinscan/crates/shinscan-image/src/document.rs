@@ -1368,7 +1368,9 @@ const STRIP: usize = 32;
 fn ridges(row: &(impl Fn(usize, &mut [f32]) + Sync), w: usize, h: usize) -> [Vec<u8>; 2] {
     let strips = h.div_ceil(STRIP);
     // Threshold from the noise: 5 × the median ridge response (≥ 3/255), of every 17th place
-    // along the lines. Holding the responses of a whole page would take longer than
+    // along the lines. Many scanners clip the lid and the paper to one even white: then most places
+    // answer nothing at all, those that do are the soft edges of the print, and there is no noise
+    // to stay above. Holding the responses of a whole page would take longer than
     // working them out twice.
     let samples: Vec<[Vec<f32>; 2]> = (0..strips)
         .into_par_iter()
@@ -1377,20 +1379,21 @@ fn ridges(row: &(impl Fn(usize, &mut [f32]) + Sync), w: usize, h: usize) -> [Vec
             let mut some = [Vec::new(), Vec::new()];
             for (y, (along, down)) in ys.zip(s.along.chunks_exact(w).zip(s.down.chunks_exact(w))) {
                 let first = (17 - y * w % 17) % 17;
-                some[0].extend(along.iter().skip(first).step_by(17).filter(|v| **v > 0.0));
+                some[0].extend(along.iter().skip(first).step_by(17));
                 let (first, step) = if h.is_multiple_of(17) {
                     (if y.is_multiple_of(17) { 0 } else { w }, 1)
                 } else {
                     ((0..17).find(|x| (x * h + y).is_multiple_of(17)).unwrap_or(w), 17)
                 };
-                some[1].extend(down.iter().skip(first).step_by(step).filter(|v| **v > 0.0));
+                some[1].extend(down.iter().skip(first).step_by(step));
             }
             some
         })
         .collect();
     let limit = |d: usize| {
-        let sample: Vec<f32> = samples.iter().flat_map(|s| &s[d]).copied().collect();
-        let med = if sample.is_empty() { 0.0 } else { nth(&sample, sample.len() / 2) };
+        let places: usize = samples.iter().map(|s| s[d].len()).sum();
+        let sample: Vec<f32> = samples.iter().flat_map(|s| &s[d]).copied().filter(|v| *v > 0.0).collect();
+        let med = if sample.len() * 4 <= places { 0.0 } else { nth(&sample, sample.len() / 2) };
         (med * 5.0).max(3.0 / 255.0)
     };
     let limits = [limit(0), limit(1)];
@@ -1548,21 +1551,25 @@ pub fn find_item(img: &Image16, dpi: f32) -> Option<ItemEdges> {
                     (a - dir * miss as i64) as usize
                 };
                 let (from, to) = (ext(-1), ext(1));
-                // How far the line itself strays to either side between its ends.
+                // How far the line itself strays to either side between its ends, but for the odd
+                // fibre: one bump in a tear must not cost a strip along the whole edge.
                 let start = cols.iter().copied().filter(|&a| hit(a, c)).min_by_key(|a| a.abs_diff((lo + hi) / 2)).unwrap_or(cols[0]);
-                let mut strays = [c, c];
+                let mut places = vec![c];
                 let mut follow = |along: &mut dyn Iterator<Item = usize>| {
                     let mut cur = c;
                     for a in along {
                         let near = cur.saturating_sub(band)..=(cur + band).min(limit - 1);
                         if let Some(cc) = near.filter(|&cc| hit(a, cc)).min_by_key(|&cc| cc.abs_diff(cur)) {
                             cur = cc;
-                            strays = [strays[0].min(cc), strays[1].max(cc)];
+                            places.push(cc);
                         }
                     }
                 };
                 follow(&mut (start..=to.max(start)).filter(|&a| a < along));
                 follow(&mut (from.min(start)..start).rev());
+                places.sort_unstable();
+                let odd = places.len() / 50;
+                let strays = [places[odd].min(c), places[places.len() - 1 - odd].max(c)];
                 return Some(Line { at: c, from, to, strays });
             }
         }
@@ -1604,7 +1611,7 @@ pub fn find_item(img: &Image16, dpi: f32) -> Option<ItemEdges> {
         }
     };
     // Just inside the line, past the soft side of its shadow.
-    let (soft, most) = ((0.3 * ppmm).ceil() as usize, (2.0 * ppmm) as usize);
+    let (soft, most) = ((0.15 * ppmm).ceil() as usize + 1, (2.0 * ppmm) as usize);
     let after = |l: Line, printing: usize| (l.strays[1] + 1 + soft).min(l.at + most).min(printing.saturating_sub(gap)).max(l.at);
     let before = |l: Line, printing: usize| l.strays[0].saturating_sub(soft).max(l.at.saturating_sub(most)).max(printing + gap).min(l.at + 1);
     let x0 = left.map(|l| after(l, lx0)).or_else(|| from_lines(|l| l.from, usize::min)).filter(|&x| x <= lx0).unwrap_or(lx0.saturating_sub(m));
@@ -1674,7 +1681,23 @@ fn lit_edge(row: &(impl Fn(usize, &mut [f32]) + Sync), (w, h): (usize, usize), p
     let on = |x: &usize| run.iter().any(|&y| lit(y, *x));
     let first = (a.saturating_sub(slack)..b).find(on)?;
     let last = (a..(b + slack).min(gw)).rev().find(on)?;
-    let strays = [(from + y0) * cell, (from + y1 + 1) * cell - 1];
+    // To the row: where the squares it lies in are brighter than the paper beyond them. Darker
+    // spots count as paper.
+    let rows = (from + y0 - 1) * cell..(from + y1 + 2) * cell;
+    let paper = {
+        let around: Vec<f32> = [y0 - 3, y1 + 3].iter().flat_map(|&y| &mean[y * gw + a..y * gw + b]).copied().collect();
+        nth(&around, b - a)
+    };
+    let mut line = vec![0f32; w];
+    let mut shine = |y: usize| {
+        row(y, &mut line);
+        line[a * cell..b * cell].iter().map(|v| (v - paper).max(0.0)).sum::<f32>()
+    };
+    let beyond = shine((from + if up { y1 + 3 } else { y0 - 3 }) * cell + cell / 2);
+    let lights: Vec<f32> = rows.clone().map(|y| shine(y) - beyond).collect();
+    let enough = lights.iter().copied().fold(0.0, f32::max) * 0.25;
+    let bright = |(_, l): &(usize, &f32)| **l > enough;
+    let strays = [rows.start + lights.iter().enumerate().find(bright)?.0, rows.start + lights.iter().enumerate().rev().find(bright)?.0];
     Some(Line { at: (strays[0] + strays[1]) / 2, from: first * cell, to: (last + 1) * cell - 1, strays })
 }
 
@@ -1830,6 +1853,53 @@ mod item_edge_tests {
             let e = find_item(&img, 100.0).unwrap();
             assert!(e.found[side] && (650..=660).contains(&e.rect[side]), "{e:?}");
         }
+    }
+
+    #[test]
+    fn a_clean_white_scan_shows_its_edges_as_well() {
+        // The scanner made lid and paper one even white; the print has soft edges.
+        let mut img = scan();
+        for p in img.data.chunks_exact_mut(4).filter(|p| p[0] > 50_000) {
+            p[..3].fill(PAPER as u16);
+        }
+        let hard = img.clone();
+        for i in (4..img.data.len() - 4).filter(|i| i % 4 != 3) {
+            img.data[i] = ((hard.data[i - 4] as u32 + 2 * hard.data[i] as u32 + hard.data[i + 4] as u32) / 4) as u16;
+        }
+        assert_eq!(find_item(&img, 100.0).unwrap().found, [false; 4]);
+        shadow(&mut img, 200..520, 660..661);
+        let e = find_item(&img, 100.0).unwrap();
+        assert!(e.found[3] && near(e.rect[3], 660) && near(e.rect[0], 200) && near(e.rect[2], 520), "{e:?}");
+    }
+
+    #[test]
+    fn a_tilted_receipt_is_straightened_before_it_is_measured() {
+        // 57 × 110 mm at 200 dpi, 3° askew, with print, a rule and two torn ends.
+        let (w, h, mm) = (1000usize, 1400usize, 200.0 / 25.4);
+        let (bw, bh) = (57.0 * mm, 110.0 * mm);
+        let (s, c) = 3f32.to_radians().sin_cos();
+        let mut data = vec![u16::MAX; w * h * 4];
+        for (i, p) in data.chunks_exact_mut(4).enumerate() {
+            let (dx, dy) = ((i % w) as f32 - 480.0, (i / w) as f32 - 690.0);
+            let (u, v) = (dx * c + dy * s + bw / 2.0, dy * c - dx * s + bh / 2.0);
+            let tear = (u % 12.0 - 6.0).abs() / 3.0;
+            let print = (6.0 * mm..bw - 6.0 * mm).contains(&u) && (12.0 * mm..bh - 12.0 * mm).contains(&v);
+            let on = (0.0..bw).contains(&u);
+            p[..3].fill(if print && (v % 32.0 < 14.0 && u % 16.0 < 10.0 || v % 160.0 < 3.0) {
+                9_000
+            } else if on && ((v - tear).abs() < 1.0 || (v - bh + tear).abs() < 1.0) {
+                62_000 - 10 * 257
+            } else {
+                62_000
+            });
+        }
+        let img = Image16 { width: w as u32, height: h as u32, data, srgb: true };
+        let opts = crate::PageOptions { straighten: true, crop: true, profile: crate::ItemProfile::Receipt, ..Default::default() };
+        let (fit, _) = crate::fit_scan(&img, 200.0, opts);
+        assert!((fit.angle_deg - 3.0).abs() < 0.1, "{fit:?}");
+        let e = find_item(&crate::straighten(&img, &crate::PageFit { crop: [0.0, 0.0, w as f32, h as f32], ..fit }), 200.0).unwrap();
+        let (ew, eh) = ((e.rect[2] - e.rect[0]) as f32 / mm, (e.rect[3] - e.rect[1]) as f32 / mm);
+        assert!((ew - 57.0).abs() < 1.0 && (108.0..=110.0).contains(&eh), "{ew} × {eh} mm, {e:?}");
     }
 
     #[test]
