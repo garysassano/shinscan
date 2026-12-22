@@ -20,6 +20,8 @@
     6. Narrow-window (900x600) before/after & minimum-window (720x500) sanity checks.
     7. ExportDialog end-to-end flow (scope toggle, format/DPI/encoding matrix, disabled states,
        Escape cleanup, real file export) and Light-theme visual check.
+    8. A real window with several pages comes to rest (no endless repainting, which snapshots
+       can't show because the pictures then stay outside the graphics card).
 
 .EXAMPLE
   pwsh -File shinscan\tools\preflight.ps1
@@ -432,6 +434,31 @@ if ($code -eq 0) {
   $lt = Get-Content -Raw $lightTree | ConvertFrom-Json -Depth 200
   Check-TreeWarnings $lt 'light-theme'
   Check ((Test-Path $lightPng) -and (Get-Item $lightPng).Length -gt 10000) '[light-theme] screenshot written'
+}
+
+Write-Host '=== 8. Idle Window Check ==='
+$idlePages = @(1..8 | ForEach-Object {
+  $file = Join-Path $tmp "idle$_.png"
+  $bmp = [Drawing.Bitmap]::new(674, 425)
+  $g = [Drawing.Graphics]::FromImage($bmp)
+  $g.Clear([Drawing.Color]::FromArgb(40 * ($_ % 5) + 40, 120, 170))
+  $g.Dispose(); $bmp.SetResolution(200, 200); $bmp.Save($file); $bmp.Dispose()
+  $file
+})
+$env:SHINSCAN_DEMO = $idlePages -join ';'
+$env:SHINSCAN_FOLDER = Join-Path $tmp 'folder'
+$env:RUNE_PREFS_DIR = Join-Path $tmp 'prefs-idle'
+New-Item -ItemType Directory -Force $env:RUNE_PREFS_DIR | Out-Null
+$window = Start-Process -FilePath $Exe -PassThru
+Remove-Item Env:SHINSCAN_DEMO, Env:SHINSCAN_FOLDER, Env:RUNE_PREFS_DIR -ErrorAction SilentlyContinue
+try {
+  Start-Sleep 7
+  $window.Refresh(); $before = $window.TotalProcessorTime.TotalSeconds
+  Start-Sleep 3
+  $window.Refresh(); $busy = $window.TotalProcessorTime.TotalSeconds - $before
+  Check (-not $window.HasExited -and $busy -lt 0.6) "[idle] a window with 8 pages comes to rest ($([math]::Round($busy, 2)) s of work in 3 s)"
+} finally {
+  if (-not $window.HasExited) { Stop-Process -Id $window.Id -Confirm:$false; $window.WaitForExit(3000) | Out-Null }
 }
 
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue

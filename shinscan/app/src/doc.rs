@@ -1102,8 +1102,7 @@ pub fn update_thumbs(s: &mut State) -> bool {
             break;
         }
         let Some(small) = &p.small else { continue };
-        let needs_reload = p.thumb.as_ref().is_some_and(|(_, px)| px.take_reload_requested());
-        if !needs_reload && p.thumb.as_ref().is_some_and(|(t, _)| *t == p.tone) {
+        if p.thumb.as_ref().is_some_and(|(t, _)| *t == p.tone) {
             continue;
         }
         let healed;
@@ -1126,11 +1125,10 @@ pub fn update_thumbs(s: &mut State) -> bool {
         let rgba = developed_rgba(small, &p.tone);
         if let Some((tone, px)) = &mut p.thumb {
             *tone = p.tone;
-            px.set_gpu_only(small.width, small.height, rgba);
+            px.set(small.width, small.height, rgba);
         } else {
-            let px = rune::Pixels::from_rgba_gpu_only(small.width, small.height, rgba);
-            px.on_reload(|_| crate::jobs::wake());
-            p.thumb = Some((p.tone, px));
+            // Not the GPU-only kind: with several on screen, Rune asks for those again forever.
+            p.thumb = Some((p.tone, rune::Pixels::from_rgba(small.width, small.height, rgba)));
         }
         built += 1;
     }

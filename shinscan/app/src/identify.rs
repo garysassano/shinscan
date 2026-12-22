@@ -797,9 +797,12 @@ fn partner(s: &State, k: &Kit, j: usize) -> El {
     let h = px(64.);
     let picture = match &p.thumb {
         Some((_, t)) => {
-            let (w, th) = t.size();
-            let f = (px(84.) / w as f32).min((h - px(12.)) / th as f32);
-            el().pixels(t).w(w as f32 * f).h(th as f32 * f)
+            let (w, th) = (t.size().0 as f32, t.size().1 as f32);
+            // Of a whole scan, only the card on it.
+            let [x0, y0, x1, y1] = sides::uncut_rect(p).unwrap_or([0., 0., 1., 1.]);
+            let (cw, ch) = ((x1 - x0) * w, (y1 - y0) * th);
+            let f = (px(84.) / cw).min((h - px(12.)) / ch);
+            el().w(cw * f).h(ch * f).clip_rounded(px(2.)).child(el().pixels(t).w(w * f).h(th * f).absolute(-x0 * w * f, -y0 * th * f))
         }
         None => symbol(k, p.kind, false),
     };
@@ -824,7 +827,7 @@ fn partner(s: &State, k: &Kit, j: usize) -> El {
 }
 
 /// Kinds that are scanned front and back.
-fn two_sided(kind: Kind) -> bool {
+pub(crate) fn two_sided(kind: Kind) -> bool {
     matches!(kind, Id | Business)
 }
 

@@ -6,9 +6,12 @@ use std::sync::Arc;
 
 use shinscan_image::{Image16, Item, PageOptions, SheetAlign, SheetMode, SheetOrientation};
 
+use crate::identify::Kind;
 use crate::{State, doc};
 
 const A4: (f32, f32) = (210.0, 297.0);
+/// Every ID and bank card.
+const ID_MM: (f32, f32) = (85.6, 53.98);
 /// Space between the two, less when they would not fit otherwise.
 const GAP_MM: f32 = 20.0;
 const LEAST_GAP_MM: f32 = 10.0;
@@ -35,8 +38,26 @@ fn gap(a: (f32, f32), b: (f32, f32), sheet: (f32, f32)) -> Option<f32> {
     (a.0.max(b.0) <= sheet.0 - 2.0 * MARGIN_MM && free >= LEAST_GAP_MM).then(|| free.min(GAP_MM))
 }
 
+/// The card a whole scan shows, still uncut: its type and size.
+fn uncut(p: &doc::Page) -> Option<(Kind, (f32, f32))> {
+    let kind = p.suggested_kind.filter(|k| crate::identify::two_sided(*k))?;
+    if p.pending || p.kind != Kind::Raw || p.opts.is_some() || p.region.is_some() || p.crop.is_some() {
+        return None;
+    }
+    let [l, t, r, b] = p.detected_rect?;
+    let ((w, h), (dx, dy)) = (p.rendered_size?, p.rendered_dpi());
+    let box_mm = ((r - l) * w as f32 * 25.4 / dx, (b - t) * h as f32 * 25.4 / dy);
+    // The box around a tilted card is larger than the card.
+    Some((kind, if kind == Kind::Id { ID_MM } else { box_mm }))
+}
+
+/// Where the card lies on a scan that is still uncut, in fractions of it.
+pub(crate) fn uncut_rect(p: &doc::Page) -> Option<[f32; 4]> {
+    uncut(p).and(p.detected_rect)
+}
+
 /// The pages that can share a sheet with the shown one, wherever they are in the document: the
-/// same size, and both fit.
+/// same size, and both fit. A card on a whole scan counts with its own size.
 pub(crate) fn partners(s: &State) -> Vec<usize> {
     let Some(i) = doc::selected_index(s).filter(|_| !doc::on_preview(s)) else { return Vec::new() };
     (0..s.pages.len()).filter(|&j| j != i && belong(&s.pages[i.min(j)], &s.pages[i.max(j)])).collect()
@@ -44,7 +65,8 @@ pub(crate) fn partners(s: &State) -> Vec<usize> {
 
 /// Same size, and both fit on the upper one's sheet.
 fn belong(p: &doc::Page, q: &doc::Page) -> bool {
-    let (Some(m), Some(n)) = (item_mm(p), item_mm(q)) else { return false };
+    let mm = |p| uncut(p).map(|(_, mm)| mm).or_else(|| item_mm(p));
+    let (Some(m), Some(n)) = (mm(p), mm(q)) else { return false };
     // A back may be turned the other way.
     let same = (m.0.max(m.1) - n.0.max(n.1)).abs() < 5.0 && (m.0.min(m.1) - n.0.min(n.1)).abs() < 5.0;
     same && p.original_srgb == q.original_srgb && gap(m, n, upright_sheet(p)).is_some()
@@ -87,7 +109,7 @@ pub(crate) fn settle(s: &mut State) -> bool {
     }
     s.other_side = None;
     if i == j || !belong(p, q) {
-        s.status = "The two sides don't match in size, so the new scan is its own page.".into();
+        s.status = "The two don't match in size, so they stay on their own pages.".into();
         return true;
     }
     let q = s.pages.remove(j);
@@ -183,6 +205,25 @@ pub(crate) fn stack(a: &Image16, b: &Image16, gap: u32, paper: u16) -> Image16 {
 pub(crate) fn combine(s: &mut State, j: usize) {
     let Some(i) = doc::selected_index(s).filter(|_| partners(s).contains(&j)) else { return };
     let (a, b) = (i.min(j), i.max(j));
+    let cut: Vec<_> = [a, b].into_iter().filter_map(|n| uncut(&s.pages[n]).map(|(kind, _)| (n, kind))).collect();
+    if !cut.is_empty() {
+        if s.busy != crate::Busy::Idle {
+            s.status = "Wait for the scan to finish, then try again.".into();
+            return;
+        }
+        for (n, kind) in cut {
+            let id = s.pages[n].id;
+            let paper = doc::binder_paper(s, id);
+            let p = &mut s.pages[n];
+            p.opts = kind.recipe_in(p, paper);
+            (p.kind, p.auto_detected) = (kind, true);
+            doc::render(s, id);
+        }
+        // `settle` joins them once they are cut.
+        s.other_side = Some(OtherSide { front: s.pages[a].id, back: Some(s.pages[b].id) });
+        s.status = "Cutting out the card…".into();
+        return;
+    }
     let lower = s.pages.remove(b);
     s.pages.insert(a + 1, lower);
     if join(s, a) {
@@ -470,6 +511,31 @@ mod tests {
         let (mut s, _) = waiting(CARD);
         s.other_side = None;
         assert!(!settle(&mut s) && s.pages.len() == 3);
+    }
+
+    #[test]
+    fn a_card_on_a_whole_scan_is_cut_out_and_joins() {
+        let mut s = crate::initial_state();
+        s.busy = crate::Busy::Idle;
+        let ids = [page(&mut s, (216.0, 297.0), 100, 60_000), page(&mut s, (125.0, 176.0), 100, 50_000), page(&mut s, CARD, 100, 30_000)];
+        let p = &mut s.pages[0];
+        (p.kind, p.opts, p.region) = (Kind::Raw, None, None);
+        doc::select(&mut s, 2);
+        assert!(partners(&s).is_empty(), "a page with nothing found on it");
+        // A tilted card, so its box is larger than the card.
+        (s.pages[0].suggested_kind, s.pages[0].detected_rect) = (Some(Kind::Id), Some([0.2, 0.2, 0.62, 0.41]));
+        assert_eq!(partners(&s), [0]);
+        combine(&mut s, 0);
+        assert_eq!((s.pages.len(), s.pages[0].kind), (3, Kind::Id), "it waits for the cut");
+        assert!(s.pages[0].opts.is_some_and(|o| o.crop && o.straighten) && s.pages[0].pending && !settle(&mut s));
+        // The cut arrives.
+        let cut = page(&mut s, CARD, 100, 60_000);
+        let cut = s.pages.iter().position(|p| p.id == cut).map(|n| s.pages.remove(n)).unwrap();
+        let p = &mut s.pages[0];
+        (p.rendered, p.rendered_size, p.pending) = (cut.rendered, cut.rendered_size, false);
+        assert!(settle(&mut s));
+        assert_eq!(s.pages[0].sides.iter().map(|p| p.id).collect::<Vec<_>>(), [ids[0], ids[2]]);
+        assert_eq!((s.pages.len(), s.pages[1].id), (2, ids[1]));
     }
 
     #[test]
