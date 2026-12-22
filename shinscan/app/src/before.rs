@@ -26,7 +26,7 @@ fn changed(p: &doc::Page) -> bool {
 }
 
 pub(crate) fn available(s: &State) -> bool {
-    s.live_size.is_none() && !doc::on_preview(s) && !crate::multi::reviewing(s)
+    s.live_size.is_none() && !crate::multi::reviewing(s)
         && doc::shown(s).is_some_and(|p| p.rendered_size.is_some() && !p.pending && changed(p))
 }
 

@@ -171,14 +171,6 @@ pub fn pages_panel(s: &State, k: &Kit, width: f32, height: f32) -> El {
         actions: px(38.0),
     };
     let mut list = col().w_full().gap(cards.gap);
-    if let Some(p) = &s.preview {
-        let selected = doc::on_preview(s);
-        let mut c = card(k, cards, p.thumb.as_ref().map(|t| &t.1), aspect(p), selected, "Preview".into(), "", "Preview, not part of the document".into());
-        if selected {
-            c = c.child(card_actions(k, cards, false));
-        }
-        list = list.child(k.focus_ring(c.key("page-preview").on_press(|s: &mut State| doc::show_preview(s)), 2.0, 2.0));
-    }
     let sel_index = doc::selected_index(s);
     for (i, p) in s.pages.iter().enumerate() {
         let selected = sel_index == Some(i);
@@ -222,7 +214,7 @@ pub fn pages_panel(s: &State, k: &Kit, width: f32, height: f32) -> El {
         }
         list = list.child(k.focus_ring(k.apply_interaction_motion(t), 2.0, 2.0));
     }
-    if s.pages.is_empty() && s.preview.is_none() {
+    if s.pages.is_empty() {
         // In line with the title above.
         list = col().w_full().pt(px(4.0)).px(px(4.0)).child(
             text("Scanned pages and opened files show up here.").font(font(13.0, 400.0)).color(k.c.text_muted).wrap().w_full(),
@@ -247,21 +239,13 @@ pub fn pages_panel(s: &State, k: &Kit, width: f32, height: f32) -> El {
         title = title.child(text(s.pages.len().to_string()).key("page-count").font(digits(13.0, 400.0)).color(k.c.text_muted));
     }
     let title = title.child(col().grow(1.0)).child(
-        icon_button(k, &glyphs::CLOCK, "Earlier scans", side, side)
-            .shortcut("Ctrl+Shift+O")
-            .help("Open an earlier scan again, with your edits")
+        icon_button(k, &glyphs::PLUS, "Open", side, side)
+            .shortcut("Ctrl+O")
+            .help("Add earlier scans, images or PDFs as pages")
             .on_press(crate::earlier::show)
             .build(k)
             .radius(px(8.0))
-            .key("pages-earlier"),
-    ).child(
-        icon_button(k, &glyphs::PLUS, "Open files", side, side)
-            .shortcut("Ctrl+O")
-            .help("Add images or PDFs as pages")
-            .on_press(|s: &mut State, tx: &mut Tx| doc::open_dialog(s, tx))
-            .build(k)
-            .radius(px(8.0))
-            .key("pages-open-files"),
+            .key("pages-open"),
     );
     col().w(width).h_full().min_h(0.0)
         .child(title)
@@ -971,19 +955,13 @@ fn is_film(s: &State) -> bool {
     doc::shown(s).map_or_else(|| current_source(s) == Some(Source::Film), |p| p.film())
 }
 
-/// Opens the crop tool, or on the preview the scan area, which is drawn the same way.
+/// Opens the crop tool.
 fn hand_crop(s: &State, k: &Kit) -> Option<El> {
     let open = matches!(s.tool, crate::page_state::CanvasTool::Crop(_));
-    let preview = doc::on_preview(s);
-    if !open && !preview && doc::shown(s).is_none_or(|p| p.rendered.is_none()) {
+    if !open && doc::shown(s).is_none_or(|p| p.rendered.is_none()) {
         return None;
     }
-    let (name, help) = if preview {
-        ("Draw the area to scan", "The next scan reads only this part of the glass")
-    } else {
-        ("Crop by hand", "Drag the edges on the page, or draw a new box")
-    };
-    let b = Button::new(name).icon(&icons::CROP).help(help).pressed(open).on_press(crate::crop::toggle);
+    let b = Button::new("Crop by hand").icon(&icons::CROP).help("Drag the edges on the page, or draw a new box").pressed(open).on_press(crate::crop::toggle);
     Some(row().w_full().pt(px(12.0)).child(button(k, b, Style::Bordered, 36.0, 14.0).key("tool-crop")))
 }
 

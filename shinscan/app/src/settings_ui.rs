@@ -14,7 +14,7 @@ use crate::{LENS, State, doc, icons, jobs, options};
 const PAGES: [(SettingsPage, &str, &str, &str); 6] = [
     (SettingsPage::Appearance, "Appearance", "How ShinScan looks on this computer.", "settings-appearance"),
     (SettingsPage::Saving, "Saving", "Where exported files go and what they are called.", "settings-saving"),
-    (SettingsPage::Originals, "Originals", "An untouched, lossless copy of every scan.", "settings-originals"),
+    (SettingsPage::Originals, "Originals", "An untouched copy of every scan and every file you open.", "settings-originals"),
     (SettingsPage::NewPages, "New pages", "What a page starts with when it is scanned or opened.", "settings-new-pages"),
     (SettingsPage::Shortcuts, "Shortcuts", "Everything you can do from the keyboard.", "settings-shortcuts"),
     (SettingsPage::About, "About", "This version of ShinScan and where it comes from.", "settings-about"),
@@ -23,9 +23,7 @@ const PAGES: [(SettingsPage, &str, &str, &str); 6] = [
 const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
     ("Scan and files", &[
         ("Scan a page", "Ctrl+Enter"),
-        ("Preview scan", "Ctrl+P"),
-        ("Open images or PDFs", "Ctrl+O"),
-        ("Open earlier scans", "Ctrl+Shift+O"),
+        ("Open a scan or file", "Ctrl+O"),
         ("Export", "Ctrl+E"),
         ("Export this page only", "Ctrl+Shift+E"),
     ]),
@@ -275,7 +273,7 @@ fn originals(s: &State, k: &Kit, _narrow: bool, layer: &mut Vec<El>) -> El {
     }).key(options::KEEP);
     let mut body = col().w_full().gap(px(22.0))
         .child(keep)
-        .child(block(k, "Folder", "Leave it empty for an Originals folder beside your scans. Pictures you put there show up under Earlier scans too.", folder_row(s, k, options::ORIGINALS_FOLDER, "Originals folder", layer)));
+        .child(block(k, "Folder", "Leave it empty for an Originals folder beside your scans. Pictures you put there show up under Open too.", folder_row(s, k, options::ORIGINALS_FOLDER, "Originals folder", layer)));
     let folder = options::resolved_originals_folder(&s.panel);
     let sum = OriginalsSummary::of(s);
     let exists = folder.exists();

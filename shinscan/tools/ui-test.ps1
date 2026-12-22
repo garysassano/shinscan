@@ -80,7 +80,7 @@ $results = 'rail', 'tabs', 'accordion' | ForEach-Object -ThrottleLimit 3 -Parall
   }
   Press 'scan-menu-trigger' 'scan'
   Escape
-  Press 'pages-earlier'
+  Press 'pages-open'
   Press 'earlier-page-0' 'earlier'
   Escape 'earlier-closed'
   Press 'settings-trigger' 'settings'
@@ -156,8 +156,8 @@ $results = 'rail', 'tabs', 'accordion' | ForEach-Object -ThrottleLimit 3 -Parall
   Check ((Has 'paper' 'type-receipt') -and (Has 'paper' 'type-invoice') -and !(Has 'paper' 'type-id')) 'its Paper filter shows paper'
   Check (!(Has 'closed' 'type-receipt')) 'Escape closes the gallery'
   $page = @($trees['earlier'] | Where-Object key -eq 'earlier-page-0')
-  Check ((Has 'earlier' 'earlier-folder-0') -and !(Has 'earlier' 'earlier-folder-1') -and $page.Count -eq 1) 'Earlier scans lists the kept original'
-  Check (!(Has 'earlier-closed' 'earlier-page-0')) 'Escape closes Earlier scans'
+  Check ((Has 'earlier' 'earlier-folder-0') -and !(Has 'earlier' 'earlier-folder-1') -and $page.Count -eq 1) 'Open lists the kept original'
+  Check (!(Has 'earlier-closed' 'earlier-page-0')) 'Escape closes Open'
   foreach ($p in $settings) { Check (Has "settings-$p" "settings-$p-body") "Settings has $p" }
   Check (!(Has 'end' 'settings-done') -and (Frame 'end') -eq $still) 'Done closes Settings and everything is where it was'
   $lines

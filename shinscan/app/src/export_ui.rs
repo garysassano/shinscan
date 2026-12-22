@@ -406,7 +406,6 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
     let mut body = col().w_full().gap(px(20.0))
         .child(text("Export").font(font(19.0, 600.0)).color(k.c.text_base).role("heading"));
     if s.pages.len() > 1 {
-        // With a preview on the canvas, the page is the first.
         let one = match s.selection {
             Selection::Page(id) => Some(id),
             _ => s.export_page_id,

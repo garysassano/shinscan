@@ -117,11 +117,14 @@ pub fn keys(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
             _ => {}
         }
     }
+    if matches!(s.modal, ActiveModal::Earlier) && (e.mods.ctrl || e.mods.cmd) && is_char(e, 'o') {
+        doc::open_dialog(s, tx);
+        return true;
+    }
     if !matches!(s.modal, ActiveModal::None) { return false; }
     let ctrl = e.mods.ctrl || e.mods.cmd;
     match (&e.key, ctrl) {
-        (Key::Command('p'), true) | (Key::Text(_), true) if is_char(e, 'p') => start_scan(s, true),
-        (Key::Enter, true) => start_scan(s, false),
+        (Key::Enter, true) => start_scan(s),
         (Key::Command('e'), true) | (Key::Text(_), true) if is_char(e, 'e') => {
             if e.mods.shift { doc::export_selected(s, tx) } else { doc::export(s, tx) }
         }
@@ -129,7 +132,7 @@ pub fn keys(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
             if e.mods.shift { doc::export_selected(s, tx) } else { doc::export(s, tx) }
         }
         (Key::Command('o'), true) | (Key::Text(_), true) if is_char(e, 'o') => {
-            if e.mods.shift { crate::earlier::show(s) } else { doc::open_dialog(s, tx) }
+            crate::earlier::show(s);
         }
         (Key::Command('r'), true) | (Key::Text(_), true) if is_char(e, 'r') => doc::rotate(s, if e.mods.shift { -1 } else { 1 }),
         (Key::Command('d'), true) | (Key::Text(_), true) if is_char(e, 'd') => doc::duplicate_selected(s),
@@ -313,7 +316,6 @@ fn detected_bounds_overlay(s: &State, k: &Kit) -> Option<El> {
         || crate::multi::reviewing(s)
         || !matches!(s.tool, CanvasTool::Move)
         || s.live_size.is_some()
-        || doc::on_preview(s)
         || s.embed_sheet.is_some()
     {
         return None;
@@ -696,7 +698,7 @@ pub(crate) fn canvas_stage(s: &State, k: &Kit, layer: &mut Vec<El>, dark: bool, 
                         Button::new("Try again")
                             .on_press(|s: &mut State| {
                                 s.error = None;
-                                start_scan(s, false);
+                                start_scan(s);
                             })
                             .build(k),
                     )
@@ -743,9 +745,6 @@ pub(crate) fn canvas_stage(s: &State, k: &Kit, layer: &mut Vec<El>, dark: bool, 
         area = area.child(b);
     }
     if let Some(o) = crate::multi::overlay(s, k) {
-        area = area.child(o);
-    }
-    if let Some(o) = crate::area_hint::overlay(s, k) {
         area = area.child(o);
     }
     if let Some(o) = crate::crop::overlay(s, k) {

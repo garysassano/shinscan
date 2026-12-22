@@ -9,7 +9,7 @@ use shinscan_settings as settings;
 use crate::chrome::{Style, button, caption, font, hline, look, px, switch_row};
 use crate::page_state::OpenMenu;
 use crate::ui::hint;
-use crate::{Busy, LENS, State, current_source, device, doc, icons, jobs, options, select_device, start_scan};
+use crate::{Busy, LENS, State, current_source, device, icons, jobs, options, select_device, start_scan};
 
 /// The detail choices people pick from, and what each is good for. Everything else the scanner
 /// offers is in "All resolutions".
@@ -201,18 +201,15 @@ fn source(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     col().w_full().gap(px(8.0)).child(short_switch(s, k, options::SOURCE, "Source", layer)).child(area_readout(s, k))
 }
 
-/// Capture extent comes from the scanner or preview, never from a detected page edge.
+/// Capture extent comes from the scanner, never from a detected page edge.
 pub(crate) fn scan_area(s: &State) -> Option<String> {
     let caps = s.caps.as_ref()?;
     let source = options::current_source(&s.panel, caps)?;
     if matches!(source.source, Source::Adf | Source::AdfDuplex) {
         return Some("Full sheet".into());
     }
-    let (label, w, h) = match crate::crop::area_for(s, source.source) {
-        Some(a) => ("Selected area", a.mm[2], a.mm[3]),
-        None => (if source.source == Source::Film { "Film holder" } else { "Full flatbed" },
-                 source.max_area_mm.0, source.max_area_mm.1),
-    };
+    let label = if source.source == Source::Film { "Film holder" } else { "Full flatbed" };
+    let (w, h) = source.max_area_mm;
     let mm = |v: f32| (v * 10.0).round() / 10.0;
     Some(format!("{label} · {} × {} mm", mm(w), mm(h)))
 }
@@ -297,7 +294,7 @@ fn chosen_mp(s: &State) -> f32 {
     crate::chosen_dpi(s).and_then(|d| megapixels(s, d)).unwrap_or(0.0)
 }
 
-/// What only some scanners or scans need: bit depth, the feeder's switches, a preview.
+/// What only some scanners or scans need: bit depth, the feeder's switches.
 fn more(s: &State, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
     let mut any = false;
     let mut body = col().w_full().gap(px(14.0));
@@ -318,20 +315,7 @@ fn more(s: &State, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
                 .child(switch_row(k, "Leave out blank pages", "Their originals are still kept", on(options::SKIP_BLANK), flip(options::SKIP_BLANK)).key(options::SKIP_BLANK)),
         );
     }
-
-    if crate::preview_pays(s) {
-        any = true;
-        body = body.child(preview_button(s, k).w_full());
-    }
     any.then_some(body)
-}
-
-fn preview_button(s: &State, k: &Kit) -> El {
-    let ready = s.caps.is_some() && s.busy == Busy::Idle;
-    button(k, Button::new("Preview first").shortcut("Ctrl+P")
-        .help("A quick low-resolution scan, to choose the part to scan before a long one")
-        .disabled(!ready)
-        .on_press(|s: &mut State| { s.menu = OpenMenu::None; start_scan(s, true); }), Style::Bordered, 36.0, 14.0)
 }
 
 /// The controls' outline while the scanner is being found, at the height they will have.
@@ -422,19 +406,13 @@ pub(crate) fn first_scan(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     } else {
         button(k, Button::new(if feeder { "Scan pages" } else { "Scan page" }).icon(&icons::SCAN).shortcut("Ctrl+Enter")
             .disabled(s.caps.is_none() || s.busy != Busy::Idle)
-            .on_press(|s: &mut State| start_scan(s, false)), Style::Primary, 48.0, 18.0).key("first-scan-start")
+            .on_press(|s: &mut State| start_scan(s)), Style::Primary, 48.0, 18.0).key("first-scan-start")
     };
-    let open = button(k, Button::new("Open files").icon(&glyphs::FOLDER_OPEN).shortcut("Ctrl+O")
-        .on_press(|s: &mut State, tx: &mut Tx| doc::open_dialog(s, tx)), Style::Bordered, 48.0, 18.0).key("first-scan-open");
-    let mut actions = row().w_full().gap(px(10.0)).child(first.w(0.0).grow(1.0)).child(open.w(0.0).grow(1.0));
-    if s.caps.is_some() && crate::preview_pays(s) {
-        actions = actions.child(preview_button(s, k).h(px(48.0)));
-    }
-    let earlier = button(k, Button::new("Open an earlier scan").icon(&glyphs::CLOCK).shortcut("Ctrl+Shift+O")
-        .on_press(crate::earlier::show), Style::Quiet, 36.0, 10.0).key("first-scan-earlier");
+    let open = button(k, Button::new("Open scan or file").icon(&glyphs::FOLDER_OPEN).shortcut("Ctrl+O")
+        .on_press(crate::earlier::show), Style::Bordered, 48.0, 18.0).key("first-scan-open");
+    let actions = row().w_full().gap(px(10.0)).child(first.w(0.0).grow(1.0)).child(open.w(0.0).grow(1.0));
     let body = body.child(col().w_full().gap(px(12.0)).child(actions)
-        .child(text("You can also drag images and PDFs anywhere on this window.").font(font(13.0, 400.0)).color(look(k).soft).wrap().w_full())
-        .child(row().child(earlier).offset(-px(10.0), 0.0)));
+        .child(text("You can also drag images and PDFs anywhere on this window.").font(font(13.0, 400.0)).color(look(k).soft).wrap().w_full()));
     col().w_full().grow(1.0).min_h(0.0).center().py(px(12.0))
         .child(col().w_full().max_w(px(448.0)).min_h(0.0).shrink().child(rune_kit::popover::fit_scroll(body)))
 }

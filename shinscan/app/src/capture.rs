@@ -331,7 +331,7 @@ impl CaptureStore {
         self.records.get(&capture_id).unwrap()
     }
 
-    /// Removes capture records no longer referenced by any page, preview, or skipped blank.
+    /// Removes capture records no longer referenced by any page or skipped blank.
     /// Permanent masters are NEVER deleted; only owned `SessionCache` files are removed.
     pub fn prune_unreferenced(&mut self, live_ids: &HashSet<u64>, scratch: &ScratchDiskBudget) {
         let dead: Vec<u64> = self

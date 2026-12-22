@@ -162,7 +162,7 @@ mod tests {
 
     #[test]
     fn only_scanning_and_exporting_keep_the_display_on() {
-        for busy in [Busy::Scanning { preview: false, fraction: None }, Busy::Scanning { preview: true, fraction: Some(0.5) }, Busy::Saving] {
+        for busy in [Busy::Scanning { fraction: None }, Busy::Scanning { fraction: Some(0.5) }, Busy::Saving] {
             assert_eq!(progress(&busy), TaskbarProgress::Busy);
         }
         // Waiting for paper can last all day, so it must not hold the display on.

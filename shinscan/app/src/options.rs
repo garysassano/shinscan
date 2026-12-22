@@ -215,8 +215,8 @@ pub fn paper_index(paper: Option<(f32, f32)>) -> usize {
     PAPER_SIZES.iter().position(|s| s.1 == a && s.2 == b).unwrap_or(CUSTOM)
 }
 
-/// A quick preview: the lowest resolution that still gives ~1,500 px on the long side, at lowest depth.
-pub fn preview_request(p: &SettingsPanel, caps: &Capabilities) -> Option<ScanRequest> {
+/// A quick scan for the demos: the lowest resolution that still gives ~1,500 px on the long side, at lowest depth.
+pub(crate) fn demo_request(p: &SettingsPanel, caps: &Capabilities) -> Option<ScanRequest> {
     let mut req = request(p, caps)?;
     let sc = current_source(p, caps)?;
     let avail_bits = sc.bit_depths_for(req.color_mode);
@@ -254,7 +254,7 @@ mod tests {
     }
 
     #[test]
-    fn bw_only_source_with_empty_bit_depths_handles_apply_and_preview() {
+    fn bw_only_source_with_empty_bit_depths_handles_apply_and_demo() {
         let caps = Capabilities {
             sources: vec![SourceCaps {
                 source: Source::Flatbed,
@@ -272,7 +272,7 @@ mod tests {
         assert_eq!(req.color_mode, ColorMode::BlackWhite);
         assert_eq!(req.bit_depth, 1);
         assert!(caps.allows(&req));
-        let pre = preview_request(&p, &caps).unwrap();
+        let pre = demo_request(&p, &caps).unwrap();
         assert_eq!(pre.color_mode, ColorMode::BlackWhite);
         assert_eq!(pre.bit_depth, 1);
         assert!(caps.allows(&pre));

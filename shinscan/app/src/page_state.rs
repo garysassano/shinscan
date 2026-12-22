@@ -57,7 +57,6 @@ pub(crate) fn pdf_sheet_for(page: &doc::Page) -> Option<PdfSheet> {
 pub(crate) enum Selection {
     #[default]
     None,
-    Preview,
     Page(u64),
 }
 
@@ -649,7 +648,6 @@ pub(crate) fn record(s: &State) {
     let pages: Vec<_> = s
         .pages
         .iter()
-        .chain(s.preview.iter())
         .map(|p| {
             json!({
                 "id": p.id, "capture": p.capture_id, "input_px": p.original_size, "dpi": p.req.resolution,
@@ -724,7 +722,6 @@ mod state_machine_tests {
     fn snap_all(s: &State) -> BTreeMap<u64, Snapshot> {
         s.pages
             .iter()
-            .chain(s.preview.iter())
             .map(|p| (p.id, (p.kind, p.opts, p.manual.clone(), p.tone, p.turns, p.crop)))
             .collect()
     }
@@ -733,12 +730,11 @@ mod state_machine_tests {
         // Selection is never dangling.
         match s.selection {
             Selection::None => assert!(doc::shown(s).is_none()),
-            Selection::Preview => assert!(s.preview.is_some()),
             Selection::Page(id) => assert!(s.pages.iter().any(|p| p.id == id), "dangling page selection {id}"),
         }
         // Every page has unique ID, immutable original, and valid tone bounds.
         let mut seen = std::collections::BTreeSet::new();
-        for p in s.pages.iter().chain(s.preview.iter()) {
+        for p in s.pages.iter() {
             assert!(seen.insert(p.id), "duplicate page id {}", p.id);
             if let Some(orig) = originals.get(&p.capture_id) {
                 let res = s.captures.get(p.capture_id).and_then(|c| c.resident.as_ref()).expect("capture resident");
@@ -821,14 +817,6 @@ mod state_machine_tests {
                     let id = p.id;
                     s.pages.push(p);
                     doc::select_id(&mut s, id);
-                }
-                // Add or replace preview.
-                1 => {
-                    let p = make_page(&mut s, (step as u16).wrapping_mul(131));
-                    let res = s.captures.get(p.capture_id).unwrap().resident.clone().unwrap();
-                    originals.insert(p.capture_id, res);
-                    s.preview = Some(p);
-                    doc::show_preview(&mut s);
                 }
                 // Select random page.
                 2 if !s.pages.is_empty() => {
@@ -920,7 +908,7 @@ mod state_machine_tests {
                     doc::move_selected(&mut s, if rng.range(2) == 0 { -1 } else { 1 });
                     assert_eq!(doc::shown(&s).map(|p| p.id), shown_before, "move_selected changed selected page");
                 }
-                // Delete selected page or preview.
+                // Delete selected page.
                 13 => {
                     doc::delete_selected(&mut s);
                     assert_eq!(s.tool, CanvasTool::Move);

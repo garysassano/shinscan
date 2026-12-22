@@ -4,15 +4,15 @@
 //! made from them, in what order, and each page's settings. It is written a moment after a
 //! change and when ShinScan closes. The originals themselves are only ever read.
 //!
-//! The Originals folder is also the place to put pictures from elsewhere: any image in it, or in
-//! a folder inside it, is offered here.
+//! Files opened from elsewhere are copied there too, so they stay as easy to find as a scan. Any
+//! image put in the Originals folder by hand, or in a folder inside it, is offered as well.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use rune::Tx;
 use serde::{Deserialize, Serialize};
@@ -420,7 +420,7 @@ pub(crate) struct Entry {
     pub removed: bool,
 }
 
-type Time = (i64, u32, u32, u32, u32, u32);
+pub(crate) type Time = (i64, u32, u32, u32, u32, u32);
 
 /// Every folder with images in `root`, the newest first.
 fn list(root: &Path, now: Time) -> Vec<Folder> {
@@ -496,6 +496,12 @@ fn describe(name: &str, newest: Option<Time>, now: Time) -> (String, Option<Stri
         return match clock(rest) {
             Some((h, m)) => (format!("{}, {h:02}:{m:02}", day(d, now)), None, name.into()),
             None if rest.is_empty() => (day(d, now), None, name.into()),
+            // Opened files: "2026-12-22 14.10.05 name".
+            None if rest.split_once(' ').is_some_and(|(t, _)| clock(t).is_some()) => {
+                let (t, title) = rest.split_once(' ').unwrap_or_default();
+                let (h, m) = clock(t).unwrap_or_default();
+                (title.into(), Some(format!("{}, {h:02}:{m:02}", day(d, now))), name.into())
+            }
             None => (rest.into(), Some(day(d, now)), name.into()),
         };
     }
@@ -921,107 +927,117 @@ pub(crate) fn opened_file(s: &mut State, path: &Path) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Importing
+// Files from elsewhere
 // ---------------------------------------------------------------------------------------------
 
-/// Asks for scans from anywhere: another person, another computer.
-pub(crate) fn import(s: &mut State, tx: &mut Tx) {
-    let _ = s;
-    let o = rune::FileDialogOptions { title: "Import scans".into(), ..Default::default() }.filter("Images and PDFs", &doc::OPENABLE);
-    tx.open_files(o, |s: &mut State, r, _: &mut Tx| match r {
-        Ok(Some(paths)) if !paths.is_empty() => import_files(s, paths),
-        Ok(_) => {}
-        Err(e) => s.status = format!("Couldn't open the file dialog: {e}"),
-    });
+/// The page's file from now on: the copy that was kept, or the opened file itself.
+pub(crate) fn note_kept(s: &mut State, path: PathBuf, kept: Option<PathBuf>) -> PathBuf {
+    let Some(kept) = kept else { return path };
+    s.opened_from.insert(kept.clone(), path);
+    kept
 }
 
-/// Copies `paths` into a folder of their own among the originals, and shows it.
-fn import_files(s: &mut State, paths: Vec<PathBuf>) {
-    let turn = TURN.fetch_add(1, Ordering::SeqCst) + 1;
-    let e = &mut s.earlier;
-    (e.list, e.at) = (None, 0);
-    e.picked.clear();
-    e.pictures.clear();
-    s.status = "Importing…".into();
-    let root = options::resolved_originals_folder(&s.panel);
-    std::thread::spawn(move || {
-        let now = jobs::local_now();
-        let (y, mo, d, h, mi, _) = now;
-        let name = format!("{y:04}-{mo:02}-{d:02} Imported {h:02}.{mi:02}");
-        let folder = free(&root, &name, "");
-        let (count, failed) = copy_in(&paths, &folder);
-        jobs::send(Event::EarlierImported { turn, folders: list(&root, now), folder, count, failed });
-    });
+/// Copies opened files into a folder of their own among the originals. Files that are there
+/// already, or were copied there before, are not copied again.
+pub(crate) struct Keeper {
+    root: PathBuf,
+    folder: PathBuf,
+    /// The pages made from them in ShinScan on another computer.
+    edits: Option<PathBuf>,
+    /// What the originals hold already, by name.
+    there: HashMap<String, Vec<(PathBuf, SystemTime)>>,
+    /// Why something could not be kept.
+    pub failed: Option<String>,
 }
 
-pub(crate) fn imported(s: &mut State, turn: u64, folders: Vec<Folder>, folder: &Path, count: usize, failed: &[String]) {
-    s.status = match (count, failed) {
-        (_, [first, ..]) => format!("Couldn't import {first}"),
-        (1, _) => "Imported 1 scan.".into(),
-        (n, _) => format!("Imported {n} scans."),
-    };
-    if turn == TURN.load(Ordering::SeqCst) {
-        let at = folders.iter().position(|f| f.path == folder).unwrap_or(0);
-        s.earlier.list = Some(folders);
-        show_folder(s, at);
+impl Keeper {
+    /// `None` when all of `paths` are originals already.
+    pub(crate) fn new(root: PathBuf, paths: &[PathBuf], now: Time) -> Option<Keeper> {
+        let new: Vec<&PathBuf> = paths.iter().filter(|p| !p.starts_with(&root)).collect();
+        let stem: String = new.first()?.file_stem()?.to_string_lossy().chars().take(60).collect();
+        let (y, mo, d, h, mi, sec) = now;
+        let more = if new.len() > 1 { format!(" and {} more", new.len() - 1) } else { String::new() };
+        let folder = free(&root, &format!("{y:04}-{mo:02}-{d:02} {h:02}.{mi:02}.{sec:02} {}{more}", stem.trim().trim_end_matches('.')), "");
+        let from = new[0].parent()?;
+        let together = new.iter().all(|p| p.parent() == Some(from) && !doc::is_pdf(p));
+        let edits = Some(from.join(FILE)).filter(|f| together && f.is_file());
+        let mut there: HashMap<String, Vec<_>> = HashMap::new();
+        let mut dirs = vec![(root.clone(), 0)];
+        while let Some((dir, depth)) = dirs.pop() {
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let Ok(meta) = e.metadata() else { continue };
+                if meta.is_dir() {
+                    if depth < 5 {
+                        dirs.push((e.path(), depth + 1));
+                    }
+                } else if let Ok(time) = meta.modified() {
+                    there.entry(e.file_name().to_string_lossy().into_owned()).or_default().push((e.path(), time));
+                }
+            }
+        }
+        Some(Keeper { root, folder, edits, there, failed: None })
+    }
+
+    /// Copies an image as it is.
+    pub(crate) fn image(&mut self, path: &Path) -> Option<PathBuf> {
+        if path.starts_with(&self.root) {
+            return None;
+        }
+        let meta = std::fs::metadata(path).ok()?;
+        let known = self.known(&file_name(path), meta.modified().ok()).filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() == meta.len()));
+        if known.is_some() {
+            return known;
+        }
+        let ext = path.extension().map_or(String::new(), |e| format!(".{}", e.to_string_lossy()));
+        self.keep(path, &path.file_stem()?.to_string_lossy(), &ext, |to| std::fs::copy(path, to).map(|_| ()).map_err(|e| e.to_string()))
+    }
+
+    /// Keeps a page of a PDF as a picture.
+    pub(crate) fn pdf_page(&mut self, path: &Path, index: usize, count: usize, img: &Image16, facts: &SourceFacts) -> Option<PathBuf> {
+        let stem = path.file_stem()?.to_string_lossy();
+        let stem = if count == 1 { stem.into_owned() } else { format!("{stem} {:03}", index + 1) };
+        let time = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        if let Some(known) = self.known(&format!("{stem}.png"), time) {
+            return Some(known);
+        }
+        self.keep(path, &stem, ".png", |to| {
+            let native = shinscan_image::NativeImage::from_rgba16_with_facts(img, facts);
+            shinscan_image::save_original_native(to, &native, facts.bits_per_sample, Some((facts.dpi_x, facts.dpi_y)), facts.color_model != SourceColorModel::Rgb)?;
+            // The PDF's own time tells next time that this page is here already.
+            if let Some(time) = time {
+                std::fs::File::options().write(true).open(to).and_then(|f| f.set_modified(time)).ok();
+            }
+            Ok(())
+        })
+    }
+
+    /// A file of this name and time among the originals. Some disks only keep every other second.
+    fn known(&self, name: &str, time: Option<SystemTime>) -> Option<PathBuf> {
+        let near = |t: SystemTime| time.is_some_and(|time| time.duration_since(t).unwrap_or_else(|e| e.duration()) <= Duration::from_secs(2));
+        self.there.get(name)?.iter().find(|(_, t)| near(*t)).map(|(p, _)| p.clone())
+    }
+
+    fn keep(&mut self, path: &Path, stem: &str, ext: &str, write: impl FnOnce(&Path) -> Result<(), String>) -> Option<PathBuf> {
+        let done = std::fs::create_dir_all(&self.folder).map_err(|e| e.to_string()).and_then(|()| {
+            if let Some(edits) = self.edits.take() {
+                std::fs::copy(edits, self.folder.join(FILE)).ok();
+            }
+            let to = free(&self.folder, stem, ext);
+            write(&to).map(|()| to)
+        });
+        match done {
+            Ok(to) => Some(to),
+            Err(e) => {
+                self.failed.get_or_insert(format!("{}: {e}", file_name(path)));
+                None
+            }
+        }
     }
 }
 
 /// `dir/name.ext`, numbered when that is taken.
 fn free(dir: &Path, name: &str, ext: &str) -> PathBuf {
     (1u32..).map(|n| dir.join(if n == 1 { format!("{name}{ext}") } else { format!("{name} {n}{ext}") })).find(|p| !p.exists()).unwrap_or_default()
-}
-
-/// Copies images as they are, and the pages of PDFs as pictures. Nothing is taken from where
-/// they were. Returns how many scans came in, and what didn't.
-fn copy_in(paths: &[PathBuf], folder: &Path) -> (usize, Vec<String>) {
-    if let Err(e) = std::fs::create_dir_all(folder) {
-        return (0, vec![format!("into {}: {e}", folder.display())]);
-    }
-    let (mut count, mut failed, mut renamed) = (0, Vec::new(), false);
-    for path in paths {
-        let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        let name = file_name(path);
-        if doc::is_pdf(path) {
-            let done = std::fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| {
-                crate::pdf::render_pages(bytes, |_| {}, |i, n, page| {
-                    let to = free(folder, &if n == 1 { stem.clone() } else { format!("{stem} {:03}", i + 1) }, ".png");
-                    let kept = page.and_then(|(img, f)| {
-                        let native = shinscan_image::NativeImage::from_rgba16_with_facts(&img, &f);
-                        shinscan_image::save_original_native(&to, &native, f.bits_per_sample, Some((f.dpi_x, f.dpi_y)), f.color_model != SourceColorModel::Rgb)
-                    });
-                    match kept {
-                        Ok(_) => count += 1,
-                        Err(e) => failed.push(format!("page {} of {name}: {e}", i + 1)),
-                    }
-                })
-            });
-            if let Err(e) = done {
-                failed.push(format!("{name}: {e}"));
-            }
-            continue;
-        }
-        let ext = path.extension().map_or(String::new(), |e| format!(".{}", e.to_string_lossy()));
-        let to = free(folder, &stem, &ext);
-        renamed |= to.file_name() != path.file_name();
-        match std::fs::copy(path, &to) {
-            Ok(_) => count += 1,
-            Err(e) => failed.push(format!("{name}: {e}")),
-        }
-    }
-    // Scans from ShinScan on another computer bring the pages made from them.
-    let mut from: Vec<_> = paths.iter().map(|p| p.parent()).collect();
-    from.dedup();
-    if let ([Some(from)], false) = (&from[..], renamed) {
-        if from.join(FILE).is_file() {
-            std::fs::copy(from.join(FILE), folder.join(FILE)).ok();
-        }
-    }
-    if count == 0 {
-        // Only goes when it is empty.
-        std::fs::remove_dir(folder).ok();
-    }
-    (count, failed)
 }
 
 #[cfg(test)]

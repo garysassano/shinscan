@@ -437,11 +437,11 @@ pub fn item_corners(it: &Item) -> [[f32; 2]; 4] {
     [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]].map(|[u, v]| [it.center[0] + u * c - v * sn, it.center[1] + u * sn + v * c])
 }
 
-/// A scan area to suggest after a preview, as fractions of the scan `[x0, y0, x1, y1]`: what
+/// The part of a scan worth keeping, as fractions of it `[x0, y0, x1, y1]`: what
 /// lies on the glass (the items [`find_items`] finds, or a sheet found by its edge shadows,
 /// [`crate::find_item`]) with a 3 mm margin, grown to hold every mark of ink on the glass so
 /// nothing is ever cut. `None` when nothing is found or it is nearly the whole glass (over 85%
-/// of it): then there is nothing to save by scanning less.
+/// of it): then there is nothing to cut.
 pub fn suggest_area(img: &Image16, dpi: f32) -> Option<[f32; 4]> {
     let (w, h) = (img.width as f32, img.height as f32);
     let items = find_items(img, dpi);

@@ -59,7 +59,7 @@ pub(crate) fn uncut_rect(p: &doc::Page) -> Option<[f32; 4]> {
 /// The pages that can share a sheet with the shown one, wherever they are in the document: the
 /// same size, and both fit. A card on a whole scan counts with its own size.
 pub(crate) fn partners(s: &State) -> Vec<usize> {
-    let Some(i) = doc::selected_index(s).filter(|_| !doc::on_preview(s)) else { return Vec::new() };
+    let Some(i) = doc::selected_index(s) else { return Vec::new() };
     (0..s.pages.len()).filter(|&j| j != i && belong(&s.pages[i.min(j)], &s.pages[i.max(j)])).collect()
 }
 
@@ -83,13 +83,13 @@ pub(crate) struct OtherSide {
 /// Whether the shown page can get its other side from the glass now.
 pub(crate) fn can_scan(s: &State) -> bool {
     let glass = crate::current_source(s) == Some(shinscan_devices::Source::Flatbed);
-    glass && s.busy == crate::Busy::Idle && !doc::on_preview(s) && doc::shown(s).is_some_and(|p| item_mm(p).is_some())
+    glass && s.busy == crate::Busy::Idle && doc::shown(s).is_some_and(|p| item_mm(p).is_some())
 }
 
 /// Scans the glass for the other side of the shown page.
 pub(crate) fn scan_other(s: &mut State) {
     let Some(front) = doc::shown(s).filter(|_| can_scan(s)).map(|p| p.id) else { return };
-    crate::start_scan(s, false);
+    crate::start_scan(s);
     if matches!(s.busy, crate::Busy::Scanning { .. }) {
         s.other_side = Some(OtherSide { front, back: None });
     }

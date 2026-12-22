@@ -157,7 +157,7 @@ fn scan_button(s: &State, k: &Kit) -> El {
             .shortcut("Ctrl+Enter")
             .help("Scan with the settings under the scanner's name")
             .disabled(s.caps.is_none() || s.busy != Busy::Idle)
-            .on_press(|s: &mut State| start_scan(s, false))
+            .on_press(|s: &mut State| start_scan(s))
     };
     button(k, b, if scanning || waiting { Style::Danger } else { Style::Primary }, 40.0, 18.0).w(px(98.0)).key("primary-scan")
 }
@@ -234,7 +234,7 @@ fn section_actions(s: &State, k: &Kit, i: usize) -> Option<El> {
         .help("Back to what this type of page starts with")
         .on_press(move |s: &mut State| reset_section(s, i));
     let copy = Button::new("Use on all pages")
-        .disabled(s.pages.len() < 2 || doc::on_preview(s))
+        .disabled(s.pages.len() < 2)
         .help("Give every page the settings of this section. Crops drawn by hand stay on their own page.")
         .on_press(move |s: &mut State| use_on_all_pages(s, i));
     Some(
@@ -393,7 +393,7 @@ fn list_panel(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, short: bool) 
     let which = match doc::selected_index(s) {
         Some(i) if p.kind == crate::identify::Kind::Raw => format!("Page {}", i + 1),
         Some(i) => format!("Page {}, {}", i + 1, p.kind.title()),
-        None => "Preview".into(),
+        None => String::new(),
     };
     let inset = px(16.0);
     let mut list = col().w_full().gap(px(8.0));

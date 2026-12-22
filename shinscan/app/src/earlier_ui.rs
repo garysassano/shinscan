@@ -1,5 +1,5 @@
-//! The Earlier scans dialog: the folders of originals on the left; on the right the raw scans of
-//! one, and below them the pages made from them.
+//! The Open dialog: files from anywhere, and the folders of originals on the left; on the right
+//! the raw scans of one, and below them the pages made from them.
 
 use rune::{El, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{Button, Dialog, Kit, Loader, glyphs};
@@ -19,24 +19,26 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
     let nav_w = px(if w < px(720.0) { 168.0 } else { 224.0 });
     let main_w = w - nav_w - 1.0;
 
-    let heading = text("Earlier scans").font(font(17.0, 600.0)).color(k.c.text_base).px(px(22.0)).pt(px(18.0)).pb(px(10.0)).role("heading");
+    let heading = text("Open").font(font(17.0, 600.0)).color(k.c.text_base).px(px(22.0)).pt(px(18.0)).pb(px(12.0)).role("heading");
+    let keep = s.panel.get::<bool>(options::KEEP).unwrap_or(false);
+    let files = button(k, Button::new("Choose files").icon(&glyphs::FOLDER_OPEN).shortcut("Ctrl+O")
+        .help(if keep { "Images and PDFs from anywhere. A copy stays here with your edits." } else { "Images and PDFs from anywhere" })
+        .on_press(|s: &mut State, tx: &mut Tx| crate::doc::open_dialog(s, tx)), Style::Bordered, 40.0, 12.0).w_full().key("open-choose-files");
     let mut folders = col().w_full().gap(px(2.0)).px(px(12.0)).pb(px(12.0));
     for (i, f) in s.earlier.list.iter().flatten().enumerate() {
         folders = folders.child(folder(k, f, i, i == s.earlier.at));
     }
     let nav = col().w(nav_w).h_full().min_h(0.0).fill(k.c.bg_base).child(heading)
-        .child(col().key("earlier-folders").w_full().grow(1.0).min_h(0.0).role("tablist").label("Earlier scans").scroll(ScrollSpec::default()).child(folders))
-        .child(hline(k))
-        .child(col().w_full().h(px(64.0)).px(px(12.0)).justify_center().child(
-            button(k, Button::new("Import scans").icon(&glyphs::PLUS).help("Copies images and PDFs from anywhere, also from another computer, to your earlier scans").on_press(earlier::import), Style::Bordered, 40.0, 12.0).w_full().key("earlier-import"),
-        ));
+        .child(col().w_full().px(px(12.0)).child(files))
+        .child(text("Earlier scans").font(font(12.0, 600.0)).color(k.c.text_muted).px(px(22.0)).pt(px(18.0)).pb(px(6.0)).role("heading"))
+        .child(col().key("earlier-folders").w_full().grow(1.0).min_h(0.0).role("tablist").label("Earlier scans").scroll(ScrollSpec::default()).child(folders));
 
     let shown = s.earlier.list.as_ref().and_then(|l| l.get(s.earlier.at));
     let (body, folder_path) = match (&s.earlier.list, shown) {
         (_, Some(f)) => (pages(s, k, f, main_w), f.path.clone()),
         (None, _) => (note(k, "Looking for earlier scans", "", true), options::resolved_originals_folder(&s.panel)),
         (Some(_), None) => (
-            note(k, "No earlier scans yet", "Every scan you make is kept and stays here as it was scanned, as long as \u{201c}Keep originals\u{201d} is on in Settings.", false),
+            note(k, "No earlier scans yet", "Every scan you make and every file you open is kept here as it was, as long as \u{201c}Keep originals\u{201d} is on in Settings.", false),
             options::resolved_originals_folder(&s.panel),
         ),
     };
@@ -56,7 +58,7 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
         footer = footer.child(button(k, Button::new(go).disabled(chosen.is_empty()).on_press(earlier::go), Style::Primary, 40.0, 20.0).key("earlier-open"));
     }
     let main = col().w(0.0).grow(1.0).h_full().min_h(0.0).child(body).child(hline(k)).child(footer);
-    Dialog::new("earlier-dialog", "Earlier scans")
+    Dialog::new("earlier-dialog", "Open")
         .open(true)
         .header(false)
         .body_padded(false)
@@ -133,9 +135,9 @@ fn pages(s: &State, k: &Kit, f: &Folder, width: f32) -> El {
     } else if f.entries[..raws].iter().all(|e| earlier::open_page(s, &f.path, e).is_some()) {
         if one { "This scan is already open." } else { "These scans are already open." }
     } else if one {
-        "The raw scan, as it came from the scanner."
+        "The raw scan, before any changes."
     } else {
-        "The raw scans, as they came from the scanner. Pick some to open only those."
+        "The raw scans, before any changes. Pick some to open only those."
     };
     let head = col().w_full().px(pad).pt(px(20.0)).pb(px(14.0)).gap(px(2.0))
         .child(text(f.title.clone()).font(font(20.0, 600.0)).color(k.c.text_base).truncate().w_full().role("heading"))

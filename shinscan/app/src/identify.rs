@@ -598,9 +598,6 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
     let Some(p) = doc::shown(s) else {
         return hint(k, "Scan a page or open a file to identify its contents.");
     };
-    if doc::on_preview(s) {
-        return hint(k, "Finish scanning to identify items on the page.");
-    }
     if p.film() {
         return hint(k, "Use Light and color to adjust the film scan.");
     }

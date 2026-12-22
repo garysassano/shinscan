@@ -477,8 +477,8 @@ fn the_raw_scan_stays_and_opens_first_whatever_was_made_from_it() {
 }
 
 #[test]
-fn imported_scans_are_copied_with_the_pages_made_from_them() {
-    let (dir, other) = (Dir::new("import"), Dir::new("import-from"));
+fn opened_files_are_kept_with_the_pages_made_from_them() {
+    let (dir, other) = (Dir::new("open"), Dir::new("open-from"));
     // From ShinScan on another computer, where a page was turned.
     let from = other.0.join("2026-11-02 10.00.00");
     let file = write_scan(&from, "scan0001-original.tif", &image(300, 200, 1));
@@ -486,16 +486,44 @@ fn imported_scans_are_copied_with_the_pages_made_from_them() {
     let id = scan(&mut s, &file);
     page(&mut s, id).turns = 1;
     close_app(&mut s);
-    let to = dir.0.join("2026-12-22 Imported 14.10");
-    assert_eq!(copy_in(&[file.clone()], &to), (1, Vec::new()));
+    let open = |paths: &[PathBuf], now| Keeper::new(dir.0.clone(), paths, now);
+    let mut k = open(&[file.clone()], NOW).unwrap();
+    let kept = k.image(&file).unwrap();
+    assert!(k.failed.is_none() && file.is_file(), "nothing is taken away");
+    assert_eq!(std::fs::read(&kept).unwrap(), std::fs::read(&file).unwrap());
     let l = list(&dir.0, NOW);
-    assert_eq!((l[0].title.as_str(), l[0].day.as_deref(), l[0].entries.len()), ("Imported 14.10", Some("Today"), 2));
+    assert_eq!((l.len(), l[0].title.as_str(), l[0].entries.len()), (1, "scan0001-original", 2));
+    assert!(l[0].day.as_deref().is_some_and(|d| d.starts_with("Today, ")), "{:?}", l[0].day);
 
-    // Two files of one name from different folders, and one that isn't there.
-    let twin = write_scan(&other.0.join("b"), "scan0001-original.tif", &image(100, 120, 2));
-    let to = dir.0.join("2026-12-22 Imported 14.11");
-    let (count, failed) = copy_in(&[file.clone(), twin.clone(), other.0.join("missing.png")], &to);
-    assert_eq!((count, failed.len()), (2, 1));
-    assert_eq!(list(&dir.0, NOW)[0].entries.len(), 2);
-    assert!(file.is_file() && twin.is_file(), "nothing is taken away");
+    // Opened again, or from there: the same copy, and no other.
+    assert_eq!(open(&[file.clone()], NOW).unwrap().image(&file), Some(kept.clone()));
+    assert!(open(&[kept], NOW).is_none());
+    // Two others of one name both stay, and what can't be copied is said.
+    let twins = [write_scan(&other.0.join("b"), "page.tif", &image(100, 120, 2)), write_scan(&other.0.join("c"), "page.tif", &image(110, 140, 3))];
+    let mut k = open(&twins, NOW).unwrap();
+    assert_ne!(k.image(&twins[0]).unwrap(), k.image(&twins[1]).unwrap());
+    let l = list(&dir.0, NOW);
+    assert!(l.iter().any(|f| f.title == "page and 1 more" && f.entries.len() == 2));
+
+    // A page of a PDF is kept once too.
+    let pdf = other.0.join("letter.pdf");
+    std::fs::write(&pdf, b"stands for a PDF").unwrap();
+    let (img, facts) = jobs::load_image(&file).unwrap();
+    let page = |k: &mut Keeper| k.pdf_page(&pdf, 0, 2, &img, &facts).unwrap();
+    let first = page(&mut open(&[pdf.clone()], NOW).unwrap());
+    assert!(first.ends_with("letter 001.png"));
+    assert_eq!(jobs::load_image(&first).unwrap().0.size(), img.size());
+    assert_eq!(page(&mut open(&[pdf.clone()], NOW).unwrap()), first);
+}
+
+/// An export must not write over the file a page was opened from, though the page now uses a copy.
+#[test]
+fn a_kept_copy_still_knows_the_file_it_came_from() {
+    let dir = Dir::new("open-source");
+    let mut s = state(&dir.0);
+    let (from, kept) = (PathBuf::from("C:/elsewhere/letter.png"), dir.0.join("letter.png"));
+    assert_eq!(note_kept(&mut s, from.clone(), None), from);
+    assert!(s.opened_from.is_empty());
+    assert_eq!(note_kept(&mut s, from.clone(), Some(kept.clone())), kept);
+    assert_eq!(s.opened_from.get(&kept), Some(&from));
 }

@@ -44,10 +44,9 @@ pub enum Event {
     ScanPage(usize),
     Live { image: Arc<Image16>, full: (u32, u32) },
     /// One completed page delivered incrementally during an active scan job.
-    ScanPageDelivered { preview: bool, req: ScanRequest, page: DeliveredCapture },
+    ScanPageDelivered { req: ScanRequest, page: DeliveredCapture },
     /// Scan job completion (or failure/cancellation after any partial deliveries).
     ScanFinished {
-        preview: bool,
         req: ScanRequest,
         result: Result<shinscan_devices::ScanCompletion, Error>,
         secs: f32,
@@ -66,23 +65,25 @@ pub enum Event {
     },
     Saved(Result<Vec<PathBuf>, String>),
     /// Page `index` of `count` of an opened PDF, rendered (image and its source facts), or why not.
-    PdfPage { path: PathBuf, index: usize, count: usize, result: Result<(Image16, shinscan_image::SourceFacts), String> },
+    /// `kept` is its picture among the originals.
+    PdfPage { path: PathBuf, kept: Option<PathBuf>, index: usize, count: usize, result: Result<(Image16, shinscan_image::SourceFacts), String> },
     /// What an opened PDF holds besides its pages' look (before its pages).
     PdfHidden { path: PathBuf, hidden: crate::pdf::Hidden },
     /// An opened PDF could not be read at all.
     PdfFailed { path: PathBuf, error: String },
     /// An ordinary image file (PNG, JPEG, BMP, TIFF) decoded off the UI thread in drop order.
-    FileOpened { path: PathBuf, name: String, result: Result<(Image16, shinscan_image::SourceFacts), String> },
+    /// `kept` is its copy among the originals.
+    FileOpened { path: PathBuf, kept: Option<PathBuf>, name: String, result: Result<(Image16, shinscan_image::SourceFacts), String> },
     /// The folders with originals, for the Earlier scans dialog.
     EarlierFound { turn: u64, folders: Vec<crate::earlier::Folder> },
-    /// Scans from elsewhere were copied to `folder`; the folders as they are now.
-    EarlierImported { turn: u64, folders: Vec<crate::earlier::Folder>, folder: PathBuf, count: usize, failed: Vec<String> },
     /// A small picture of one page in that dialog.
     EarlierPicture { turn: u64, index: usize, picture: Option<(u32, u32, Vec<u8>)> },
     /// An original opened again.
     EarlierLoaded { path: PathBuf, result: Result<(Image16, shinscan_image::SourceFacts), String> },
     /// The edits beside the originals could not be written.
     EditsNotKept(String),
+    /// An opened file could not be copied to the originals.
+    CopyNotKept(String),
     /// A queued background reload was superseded by a newer interactive page switch before decoding.
     CaptureReloadSuperseded { capture_id: u64, reload_gen: u64 },
 }
@@ -96,16 +97,21 @@ pub(crate) fn load_image(path: &Path) -> Result<(Image16, shinscan_image::Source
     shinscan_devices::decode_with_meta(&bytes).map_err(|e| format!("{}: {}", path.display(), e.message))
 }
 
-/// Decodes a mixed list of image files and PDFs off the UI thread in exact drop order.
-pub fn open_files_ordered(paths: Vec<PathBuf>) {
+/// Decodes a mixed list of image files and PDFs off the UI thread in exact drop order. With
+/// `originals`, a copy of each is kept in that folder.
+pub fn open_files_ordered(paths: Vec<PathBuf>, originals: Option<PathBuf>) {
     std::thread::spawn(move || {
+        let mut keeper = originals.and_then(|root| crate::earlier::Keeper::new(root, &paths, local_now()));
         for path in paths {
             if crate::doc::is_pdf(&path) {
                 let outcome = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| {
                     crate::pdf::render_pages(
                         bytes,
                         |hidden| send(Event::PdfHidden { path: path.clone(), hidden }),
-                        |index, count, result| send(Event::PdfPage { path: path.clone(), index, count, result }),
+                        |index, count, result| {
+                            let kept = result.as_ref().ok().zip(keeper.as_mut()).and_then(|((img, facts), k)| k.pdf_page(&path, index, count, img, facts));
+                            send(Event::PdfPage { path: path.clone(), kept, index, count, result });
+                        },
                     )
                 });
                 if let Err(error) = outcome {
@@ -113,21 +119,13 @@ pub fn open_files_ordered(paths: Vec<PathBuf>) {
                 }
             } else {
                 let result = load_image(&path);
+                let kept = keeper.as_mut().filter(|_| result.is_ok()).and_then(|k| k.image(&path));
                 let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                send(Event::FileOpened { path, name, result });
+                send(Event::FileOpened { path, kept, name, result });
             }
         }
-    });
-}
-
-/// Renders a PDF's pages on a worker; each arrives as `Event::PdfPage`.
-pub fn open_pdf(path: PathBuf) {
-    std::thread::spawn(move || {
-        let outcome = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| {
-            crate::pdf::render_pages(bytes, |hidden| send(Event::PdfHidden { path: path.clone(), hidden }), |index, count, result| send(Event::PdfPage { path: path.clone(), index, count, result }))
-        });
-        if let Err(error) = outcome {
-            send(Event::PdfFailed { path, error });
+        if let Some(e) = keeper.and_then(|k| k.failed) {
+            send(Event::CopyNotKept(e));
         }
     });
 }
@@ -164,7 +162,7 @@ pub fn wake() {
 pub(crate) fn send(e: Event) {
     let mut inbox = INBOX.lock().unwrap();
     if matches!(e, Event::Live { .. }) {
-        // A stalled UI only needs the most recent reduced preview.
+        // A stalled UI only needs the most recent reduced picture.
         inbox.retain(|queued| !matches!(queued, Event::Live { .. }));
     }
     inbox.push(e);
@@ -237,7 +235,6 @@ fn inbox_has_pending_page_or_save_events() -> bool {
 pub fn scan(
     device: Device,
     req: ScanRequest,
-    preview: bool,
     cancel: Arc<AtomicBool>,
     policy: crate::capture::CaptureSavePolicy,
     cpu: Arc<crate::memory::CpuBudget>,
@@ -247,7 +244,7 @@ pub fn scan(
     use std::sync::atomic::{AtomicUsize, Ordering};
     SCANNING.store(true, Ordering::SeqCst);
 
-    let keep_originals = !preview && policy.keep_originals;
+    let keep_originals = policy.keep_originals;
     let in_flight_saves = Arc::new(AtomicUsize::new(0));
     let (orig_tx, originals_handle) = if keep_originals {
         let (tx, rx) = std::sync::mpsc::sync_channel::<OriginalJob>(ORIGINAL_QUEUE_CAPACITY);
@@ -324,8 +321,7 @@ pub fn scan(
                         let saves_active = in_flight_saves.load(Ordering::Acquire) > 0;
                         let ui_pending = inbox_has_pending_page_or_save_events();
                         if !saves_active && !ui_pending {
-                            if !preview
-                                && !policy.keep_originals
+                            if !policy.keep_originals
                                 && !policy.allow_session_cache
                                 && delivered.sequence > 1
                             {
@@ -382,7 +378,6 @@ pub fn scan(
                     }
 
                     send(Event::ScanPageDelivered {
-                        preview,
                         req: req.clone(),
                         page: DeliveredCapture {
                             job_id: delivered.job_id,
@@ -407,7 +402,6 @@ pub fn scan(
         let _ = live.join();
         SCANNING.store(false, Ordering::SeqCst);
         send(Event::ScanFinished {
-            preview,
             req,
             result,
             secs: t.elapsed().as_secs_f32(),

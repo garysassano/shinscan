@@ -5,40 +5,14 @@
 //! In the tool the whole page shows with the crop as a box: drag an edge or corner to move it,
 //! inside to move the box, outside to draw a new one. Enter or Done keeps it; Esc or Cancel
 //! leaves the page as it was; Reset shows the whole page again.
-//!
-//! On the **preview** the same tool sets the **scan area** instead (DESIGN §3 preview and crop):
-//! the glass shows as scanned (before page fixes, so the box is in glass coordinates), and the
-//! box becomes the area the next scan asks the scanner for. The preview then shows that area.
 
 use crate::chrome::{Dress as _, Style};
 use rune::{Drag, El, Phase, el::el, row, text};
 use rune_kit::{Button, Kit};
-use shinscan_devices::Source;
 use shinscan_image::{CropRect, View, crop_pixels};
 
 use crate::page_state::CanvasTool;
 use crate::{State, doc};
-
-/// The part of the glass to scan, set on the preview.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct ScanArea {
-    /// Fractions of the preview as scanned.
-    pub(crate) frac: CropRect,
-    /// The same on the glass, in mm: x, y, width, height.
-    pub(crate) mm: [f32; 4],
-    /// The source it was drawn on (a film holder's area means nothing on the glass).
-    pub(crate) source: Source,
-}
-
-/// The scan area for a scan from `source` (none for feeders: they take whole sheets).
-pub(crate) fn area_for(s: &State, source: Source) -> Option<ScanArea> {
-    s.scan_area.filter(|a| a.source == source && matches!(source, Source::Flatbed | Source::Film))
-}
-
-/// Whether the tool is setting the scan area (open on the preview).
-pub(crate) fn on_area(s: &State) -> bool {
-    doc::on_preview(s)
-}
 
 const WHOLE: CropRect = [0.0, 0.0, 1.0, 1.0];
 /// Smallest crop, as a fraction of the page each way.
@@ -74,7 +48,7 @@ pub fn begin_with(s: &mut State, rect: CropRect) {
         return;
     }
     let Some(p) = doc::shown(s) else { return };
-    if !on_area(s) && p.rendered.is_none() {
+    if p.rendered.is_none() {
         return;
     }
     crate::page_state::set_tool(s, CanvasTool::Crop(CropEdit { rect, grab: Grab::None, start: rect, at: [0.0; 2], item: false }));
@@ -109,11 +83,7 @@ pub fn adjust_on_full_glass(s: &mut State) {
 /// Opens the tool on the shown page.
 pub fn begin(s: &mut State) {
     let Some(p) = doc::shown(s) else { return };
-    let rect = if on_area(s) {
-        area_for(s, p.req.source).map_or(WHOLE, |a| a.frac)
-    } else {
-        p.crop.unwrap_or(WHOLE)
-    };
+    let rect = p.crop.unwrap_or(WHOLE);
     begin_with(s, rect);
 }
 
@@ -123,14 +93,6 @@ pub fn finish(s: &mut State, keep: bool) {
     if e.item {
         if keep {
             crate::multi::add(s, e.rect);
-        }
-    } else if keep && on_area(s) {
-        let whole = e.rect.iter().zip(WHOLE).all(|(a, b)| (a - b).abs() < 1e-4);
-        if let Some(p) = doc::shown(s) {
-            let (gw, gh) = (p.original_size.0 as f32 / p.dpi() * 25.4, p.original_size.1 as f32 / p.dpi() * 25.4);
-            let r = e.rect;
-            let area = ScanArea { frac: r, mm: [r[0] * gw, r[1] * gh, (r[2] - r[0]) * gw, (r[3] - r[1]) * gh], source: p.req.source };
-            s.scan_area = (!whole).then_some(area);
         }
     } else if keep {
         let whole = e.rect.iter().zip(WHOLE).all(|(a, b)| (a - b).abs() < 1e-4);
@@ -275,19 +237,12 @@ pub fn overlay(s: &State, k: &Kit) -> Option<El> {
         .child(bar(a[0] + bw / 2.0 - mid / 2.0, b[1], mid, thick))
         .child(bar(a[0] - thick, a[1] + bh / 2.0 - mid / 2.0, thick, mid))
         .child(bar(b[0], a[1] + bh / 2.0 - mid / 2.0, thick, mid));
-    // The size it will have, in mm at the page's resolution, and in pixels (for a scan area:
-    // in pixels at the resolution chosen for the scan).
+    // The size it will have, in mm at the page's resolution, and in pixels.
     if let (Some(img), Some(p)) = (&s.image, doc::shown(s)) {
         let [x0, y0, x1, y1] = crop_pixels(e.rect, img.width, img.height);
         let (pw, ph) = (x1 - x0, y1 - y0);
         let mm = |n: u32| n as f32 / p.dpi() * 25.4;
-        let label = match crate::chosen_dpi(s).filter(|_| on_area(s)) {
-            Some(dpi) => {
-                let px = |n: u32| (mm(n) / 25.4 * dpi as f32).round() as u32;
-                format!("Scan area {:.0} × {:.0} mm · {} × {} px at {dpi} dpi", mm(pw), mm(ph), px(pw), px(ph))
-            }
-            None => format!("{:.0} × {:.0} mm · {pw} × {ph} px", mm(pw), mm(ph)),
-        };
+        let label = format!("{:.0} × {:.0} mm · {pw} × {ph} px", mm(pw), mm(ph));
         // In the box's lower corner: the bar with Done floats over the upper edge.
         let (lx, ly) = (a[0].max(0.0) + 8.0, (b[1].min(s.rect_px.1 / s.scale) - 34.0).max(a[1] + 6.0));
         o = o.child(
@@ -307,12 +262,9 @@ pub fn overlay(s: &State, k: &Kit) -> Option<El> {
 pub fn bar(s: &State, k: &Kit, available: f32) -> Option<El> {
     let narrow = available < crate::ui::sz(215.0);
     if !matches!(s.tool, CanvasTool::Crop(_)) { return None; }
-    let area = on_area(s);
     let item = matches!(s.tool, CanvasTool::Crop(e) if e.item);
     let (name, hint, reset, cancel, done) = if item {
         ("Add an item", "Drag a box around it", "The whole glass", "Add nothing (Esc)", "Add what is in the box (Enter)")
-    } else if area {
-        ("Scan area", "Draw the part of the glass to scan", "The whole glass", "Keep the area as it was (Esc)", "Scan only this area (Enter)")
     } else {
         ("Crop", "Drag the edges, or draw a new box", "Show the whole page", "Leave the page as it was (Esc)", "Keep this crop (Enter)")
     };

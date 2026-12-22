@@ -43,7 +43,7 @@ fn active_brush_mut(s: &mut State) -> Option<&mut Brush> {
 }
 
 pub fn available(s: &State) -> bool {
-    !doc::on_preview(s) && s.live_size.is_none() && !matches!(s.busy, crate::Busy::Scanning { .. })
+    s.live_size.is_none() && !matches!(s.busy, crate::Busy::Scanning { .. })
         && doc::shown(s).is_some_and(|p| p.rendered.is_some())
 }
 

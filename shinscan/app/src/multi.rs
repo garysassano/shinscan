@@ -26,8 +26,7 @@ impl Offer {
 }
 
 pub(crate) fn reviewing(s: &State) -> bool {
-    !doc::on_preview(s)
-        && s.panel_tab == crate::workspace::IDENTIFY
+    s.panel_tab == crate::workspace::IDENTIFY
         && doc::shown(s).is_some_and(|p| s.multi_items.as_ref().is_some_and(|(id, _)| *id == p.id))
 }
 
@@ -43,7 +42,7 @@ pub(crate) fn available(p: &doc::Page) -> bool {
 
 pub(crate) fn find(s: &mut State) {
     let Some((id, cap_id, dpi, kind, orig_size)) = doc::shown(s)
-        .filter(|p| !doc::on_preview(s) && available(p))
+        .filter(|p| available(p))
         .map(|p| (p.id, p.capture_id, p.dpi(), p.kind, p.original_size))
     else {
         return;
@@ -85,7 +84,7 @@ pub(crate) fn find(s: &mut State) {
 /// Shows what the shown page's scan holds: numbered, to be checked and then split. The first time
 /// it brings up its panel; later only where that is open.
 pub(crate) fn offer(s: &mut State) {
-    if s.live_size.is_some() || doc::on_preview(s) || reviewing(s) {
+    if s.live_size.is_some() || reviewing(s) {
         return;
     }
     let on_panel = s.panel_tab == crate::workspace::IDENTIFY;
@@ -207,7 +206,7 @@ pub(crate) fn split(s: &mut State) {
 
 /// The pages one scan was split into, when they can go back together without losing hand edits.
 fn parts(s: &State) -> Option<Vec<usize>> {
-    let p = doc::shown(s).filter(|p| p.region.is_some() && !doc::on_preview(s))?;
+    let p = doc::shown(s).filter(|p| p.region.is_some())?;
     let of: Vec<usize> = (0..s.pages.len()).filter(|&i| s.pages[i].capture_id == p.capture_id).collect();
     let clean = |p: &doc::Page| p.region.is_some() && p.sides.is_empty() && p.crop.is_none() && p.marks.is_empty() && p.redactions.is_empty();
     (of.len() >= 2 && of.iter().all(|&i| clean(&s.pages[i]))).then_some(of)
