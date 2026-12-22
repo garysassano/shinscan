@@ -407,8 +407,9 @@ fn radius(img: &Image16, mm: f32, it: &Item) -> f32 {
 }
 
 /// The card cut out straight, at its exact standard size, with white outside its round corners.
-/// A scanner's small size error is taken out. The outermost 0.2 mm repeats the color just inside
-/// it, so neither shadow nor the scanner's own sharpening leaves a line along the edge.
+/// A scanner's small size error is taken out. The outermost 0.3 mm mirrors the strip just inside
+/// it, so neither shadow nor the scanner's own sharpening leaves a line along the edge, and the
+/// grain of the card goes on to its rim (one repeated color would turn each speck into a dash).
 pub fn cut_card(img: &Image16, dpi: f32, card: &Card) -> Image16 {
     let mm = dpi / 25.4;
     let it = &card.item;
@@ -417,7 +418,8 @@ pub fn cut_card(img: &Image16, dpi: f32, card: &Card) -> Image16 {
     let (hw, hh) = (w as f32 / 2.0, h as f32 / 2.0);
     let scale = [it.size[0] / w as f32, it.size[1] / h as f32];
     let r = card.radius_mm * mm;
-    let inset = (0.2 * mm).max(1.0);
+    let inset = (0.3 * mm).max(1.0);
+    let mirror = |out: f32, edge: f32| out.min(2.0 * (edge - inset) - out);
     let (s, c) = it.angle_deg.to_radians().sin_cos();
     let mut data = vec![u16::MAX; w * h * 4];
     data.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
@@ -425,7 +427,7 @@ pub fn cut_card(img: &Image16, dpi: f32, card: &Card) -> Image16 {
             let (u, v) = (x as f32 + 0.5 - hw, y as f32 + 0.5 - hh);
             // Distance outside the arc's center, in a corner; elsewhere the edges just clamp.
             let (cx, cy) = (u.abs() - (hw - r), v.abs() - (hh - r));
-            let (mut pu, mut pv) = (u.abs().min(hw - inset), v.abs().min(hh - inset));
+            let (mut pu, mut pv) = (mirror(u.abs(), hw), mirror(v.abs(), hh));
             let mut cover = 1.0;
             if cx > 0.0 && cy > 0.0 {
                 let far = cx.hypot(cy);
@@ -433,7 +435,7 @@ pub fn cut_card(img: &Image16, dpi: f32, card: &Card) -> Image16 {
                 if cover == 0.0 {
                     continue;
                 }
-                let k = ((r - inset) / far).min(1.0);
+                let k = mirror(far, r) / far;
                 (pu, pv) = (hw - r + cx * k, hh - r + cy * k);
             }
             let (pu, pv) = (pu.copysign(u) * scale[0], pv.copysign(v) * scale[1]);
@@ -663,6 +665,69 @@ mod tests {
         }
         for y in (150..570).step_by(10) {
             assert!((215..=240).contains(&at(0, y)) && (215..=240).contains(&at(1010, y)), "side {y}: {} {}", at(0, y), at(1010, y));
+        }
+    }
+
+    /// A white card with grain and a fine dark line `line` millimetres inside its bottom edge.
+    fn grainy(turn: f32, line: f32) -> Image16 {
+        let mut img = glass(300.0, &[Laid { paper: 0.95, turn, ..CARD }]);
+        let (mm, w) = (300.0 / 25.4, img.width as usize);
+        let (s, c) = turn.to_radians().sin_cos();
+        let mut seed = 7u32;
+        for (i, p) in img.data.chunks_exact_mut(4).enumerate() {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let (dx, dy) = (((i % w) as f32 + 0.5) / mm - 75.0, ((i / w) as f32 + 0.5) / mm - 60.0);
+            let (a, b) = (dx * c + dy * s, -dx * s + dy * c);
+            if outside(a, b, CARD_MM, CARD_RADIUS_MM) > -0.1 {
+                continue;
+            }
+            let v = if (CARD_MM[1] / 2.0 - b - line).abs() < 0.12 && a.abs() < 30.0 { 60 } else { p[0] / 257 - 6 + (seed >> 16) as u16 % 13 };
+            p[..3].fill(v * 257);
+        }
+        img
+    }
+
+    #[test]
+    fn grain_goes_on_to_the_rim_instead_of_turning_into_dashes() {
+        for turn in [0.0, -4.0, 93.0] {
+            let img = grainy(turn, 5.0);
+            let cut = cut_card(&img, 300.0, &lone_card(&img, 300.0).unwrap());
+            let (w, h) = (cut.width as usize, cut.height as usize);
+            let at = |x: usize, y: usize| cut.data[(y * w + x) * 4] as f32 / 257.0;
+            // How much one row differs from the next: as much at the rim as further in.
+            let change = |y: usize| (60..w - 60).map(|x| (at(x, y) - at(x, y - 1)).abs()).sum::<f32>() / (w - 120) as f32;
+            let inside = (10..20).map(|k| change(h - k)).sum::<f32>() / 10.0;
+            for k in [1, 2] {
+                assert!(change(h - k) > inside * 0.5, "{turn}°, {k} from the edge: {} against {inside}", change(h - k));
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_rim_of_a_card_is_made_up() {
+        for turn in [0.0, -4.0] {
+            let img = grainy(turn, 0.8);
+            let card = lone_card(&img, 300.0).unwrap();
+            let cut = cut_card(&img, 300.0, &card);
+            let (mm, it) = (300.0 / 25.4, card.item);
+            let (w, h) = (cut.width as f32, cut.height as f32);
+            let (s, c) = it.angle_deg.to_radians().sin_cos();
+            let mut same = 0;
+            for (i, p) in cut.data.chunks_exact(4).enumerate() {
+                let (u, v) = ((i % cut.width as usize) as f32 + 0.5 - w / 2.0, (i / cut.width as usize) as f32 + 0.5 - h / 2.0);
+                if outside(u, v, [w, h], card.radius_mm * mm) > -0.31 * mm {
+                    continue;
+                }
+                let (u, v) = (u * it.size[0] / w, v * it.size[1] / h);
+                let scan = sharp(&img, it.center[0] + u * c - v * s, it.center[1] + u * s + v * c);
+                assert!((0..3).all(|ch| (p[ch] as f32 - scan[ch]).abs() < 26.0), "{turn}°, {u},{v}: {p:?} {scan:?}");
+                same += 1;
+            }
+            assert!(same as f32 > w * h * 0.97);
+            // Print 0.8 mm from the edge stays, and once only.
+            let x = cut.width as usize / 2;
+            let dark: Vec<usize> = (0..cut.height as usize).rev().take(20).filter(|y| cut.data[(y * cut.width as usize + x) * 4] < 40_000).collect();
+            assert!((1..=4).contains(&dark.len()) && dark[0] - dark[dark.len() - 1] == dark.len() - 1, "{turn}°: {dark:?}");
         }
     }
 
