@@ -120,6 +120,8 @@ pub(crate) enum ActiveModal {
     ExportDialog,
     ExportHidden(hidden::Check),
     Settings(SettingsPage),
+    /// Earlier scans, to open again.
+    Earlier,
 }
 
 /// A page of the Settings dialog.
@@ -150,21 +152,35 @@ pub(crate) enum OpenMenu {
 }
 
 /// Typed identifier for every page-level setting that can override a document-type default.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize)]
 pub(crate) enum PageField {
+    #[serde(rename = "page.paper")]
     Paper,
+    #[serde(rename = "page.sheet_mode")]
     SheetMode,
+    #[serde(rename = "page.upright")]
     Upright,
+    #[serde(rename = "page.crop")]
     Crop,
+    #[serde(rename = "page.straighten")]
     Straighten,
+    #[serde(rename = "page.center")]
     Center,
+    #[serde(rename = "page.clean")]
     Clean,
+    #[serde(rename = "page.stains")]
     Stains,
+    #[serde(rename = "page.specks")]
     Despeckle,
+    #[serde(rename = "page.strength")]
     Strength,
+    #[serde(rename = "page.color")]
     ColorMode,
+    #[serde(rename = "page.descreen")]
     Descreen,
+    #[serde(rename = "page.grain")]
     Grain,
+    #[serde(rename = "page.sharpen")]
     Sharpen,
 }
 

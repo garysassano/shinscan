@@ -17,7 +17,7 @@ use crate::wide::wide;
 
 /// One item: a rectangle in the scan's pixels, turned `angle_deg` clockwise.
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Item {
     pub center: [f32; 2],
     /// Width along the item's own x axis, height along its y axis.

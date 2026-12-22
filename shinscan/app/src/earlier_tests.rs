@@ -1,0 +1,359 @@
+use super::*;
+use crate::capture::BackingState;
+use shinscan_image::{Curve, SheetMode};
+
+const NOW: Time = (2026, 12, 22, 12, 0, 0);
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(name: &str) -> Dir {
+        let dir = std::env::temp_dir().join(format!("shinscan-earlier-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Dir(dir)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn state(root: &Path) -> State {
+    let mut s = crate::initial_state();
+    s.panel.set(options::ORIGINALS_FOLDER, shinscan_settings::Value::Text(root.display().to_string()));
+    s
+}
+
+/// A picture with writing-like bars, different for every `seed`.
+fn image(w: u32, h: u32, seed: u32) -> Image16 {
+    let mut data = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let ink = y % 40 < 12 && (x / 9 + seed) % 3 != 0 && x > w / 8 && x < w * 7 / 8 && y > h / 8 && y < h * 7 / 8;
+            let v: u16 = if ink { 20 * 257 } else { 240 * 257 };
+            data.extend([v, v, v.saturating_sub(257 * (seed as u16 % 5)), u16::MAX]);
+        }
+    }
+    Image16 { width: w, height: h, data, srgb: true }
+}
+
+fn write_scan(folder: &Path, name: &str, img: &Image16) -> PathBuf {
+    std::fs::create_dir_all(folder).unwrap();
+    let path = folder.join(name);
+    let rgb: Vec<u16> = img.data.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+    shinscan_image::save_tiff16_dpi(&path, img.width, img.height, &rgb, Some(200.0)).unwrap();
+    path
+}
+
+/// Opens every file as a plain page and renders it.
+fn scan(s: &mut State, path: &Path) -> u64 {
+    let (img, meta) = jobs::load_image(path).unwrap();
+    let (ids, changed) = add(s, img, meta, path, vec![None]);
+    assert!(!changed);
+    doc::render_now(s, ids[0]);
+    s.pages.iter_mut().find(|p| p.id == ids[0]).unwrap().pending = false;
+    ids[0]
+}
+
+fn page(s: &mut State, id: u64) -> &mut doc::Page {
+    s.pages.iter_mut().find(|p| p.id == id).unwrap()
+}
+
+/// Writes the edits, as when closing.
+fn close_app(s: &mut State) {
+    finish(s);
+}
+
+/// Opens `chosen` of folder `at` on this thread.
+fn reopen(s: &mut State, root: &Path, at: usize, chosen: Option<&[usize]>) {
+    save(s);
+    flush();
+    s.earlier.list = Some(list(root, NOW));
+    s.earlier.at = at;
+    let picks = chosen.map_or_else(|| super::chosen(s), <[usize]>::to_vec);
+    let folder = s.earlier.list.take().unwrap().swap_remove(at);
+    let mut files: Vec<PathBuf> = Vec::new();
+    // As `open`, with the loader's files handed over here.
+    open(s, folder, &picks);
+    if let Some(o) = &s.earlier.opening {
+        for f in o.entries.iter().flat_map(|e| &e.files) {
+            if !files.contains(f) {
+                files.push(f.clone());
+            }
+        }
+    }
+    for f in files {
+        let image = jobs::load_image(&f);
+        loaded(s, f, image);
+    }
+    assert!(s.earlier.opening.is_none());
+    let ready = |s: &mut State| {
+        for id in s.pages.iter().map(|p| p.id).collect::<Vec<_>>() {
+            doc::render_now(s, id);
+            page(s, id).pending = false;
+        }
+    };
+    ready(s);
+    while settle(s) {}
+    ready(s);
+}
+
+fn looks(s: &State) -> Vec<(u32, u32, u32)> {
+    s.pages
+        .iter()
+        .map(|p| {
+            let img = p.image().unwrap();
+            let rgba = doc::developed_rgba(&img, &p.tone);
+            let mut sum = 0u32;
+            for (i, v) in rgba.iter().enumerate() {
+                sum = sum.wrapping_mul(31).wrapping_add(u32::from(*v) ^ i as u32);
+            }
+            (img.width, img.height, sum)
+        })
+        .collect()
+}
+
+#[test]
+fn a_scan_opens_again_exactly_as_it_was_left() {
+    let dir = Dir::new("same");
+    let folder = dir.0.join("2026-12-21 20.49.31");
+    let file = write_scan(&folder, "scan0001-original.tif", &image(620, 860, 1));
+    let untouched = std::fs::read(&file).unwrap();
+
+    let mut s = state(&dir.0);
+    let id = scan(&mut s, &file);
+    let p = page(&mut s, id);
+    p.kind = Kind::Invoice(2100, 2970);
+    p.opts = Some(PageOptions { clean: true, paper: Some((210.0, 297.0)), sheet_mode: SheetMode::Embed, ..Default::default() });
+    p.manual = [PageField::Paper, PageField::Clean].into();
+    p.turns = 1;
+    p.crop = Some([0.1, 0.05, 0.93, 0.97]);
+    p.marks = vec![
+        Mark::Stroke { points: vec![[0.2, 0.3], [0.31, 0.37]], radius: 0.013, erase: true },
+        Mark::WhiteArea([[0.6, 0.6], [0.7, 0.6], [0.7, 0.7], [0.6, 0.7]]),
+    ];
+    p.redactions = vec![[0.3, 0.3, 0.5, 0.4]];
+    p.tone.exposure = 0.137;
+    p.tone.curve = Curve::new(&[[0.0, 0.0], [0.31, 0.22], [1.0, 1.0]]);
+    // Two items of one scan share its file.
+    let capture = page(&mut s, id).capture_id;
+    let req = page(&mut s, id).req.clone();
+    let mut item = doc::new_page_for_capture(&mut s, capture, req, String::new(), None);
+    item.original_file = Some(file.clone());
+    item.region = Some(Item { center: [300.0, 400.0], size: [250.0, 300.0], angle_deg: 3.7 });
+    s.pages.push(item);
+    for id in s.pages.iter().map(|p| p.id).collect::<Vec<_>>() {
+        doc::render_now(&mut s, id);
+    }
+    let before = looks(&s);
+    let edits: Vec<_> = s.pages.iter().map(|p| snapshot(&s, p, &folder).unwrap()).collect();
+    close_app(&mut s);
+
+    let mut s = state(&dir.0);
+    reopen(&mut s, &dir.0, 0, None);
+    assert_eq!(s.pages.iter().map(|p| snapshot(&s, p, &folder).unwrap()).collect::<Vec<_>>(), edits);
+    assert_eq!(looks(&s), before);
+    assert_eq!(s.captures.get(s.pages[0].capture_id).unwrap().size, (620, 860));
+    assert_eq!(s.pages[0].capture_id, s.pages[1].capture_id, "one copy of the scan in memory");
+    assert!(matches!(s.captures.get(s.pages[0].capture_id).unwrap().backing, BackingState::OpenedFile { .. }));
+    close_app(&mut s);
+    assert_eq!(std::fs::read(&file).unwrap(), untouched, "the original is never written");
+    let names: Vec<_> = std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    assert_eq!(names.len(), 2, "one original and its edits: {names:?}");
+}
+
+#[test]
+fn two_sides_on_one_sheet_come_back_together() {
+    let dir = Dir::new("sides");
+    let folder = dir.0.join("2026-12-20 10.00.00");
+    let mut s = state(&dir.0);
+    for n in 1..=2 {
+        let file = write_scan(&folder, &format!("scan000{n}-original.tif"), &image(674, 425, n));
+        let id = scan(&mut s, &file);
+        let p = page(&mut s, id);
+        p.opts = Some(PageOptions { paper: Some((210.0, 297.0)), sheet_mode: SheetMode::Embed, ..Default::default() });
+        p.kind = Kind::Id;
+        doc::render_now(&mut s, id);
+    }
+    s.pages[1].tone.black = 0.02;
+    assert!(sides::join(&mut s, 0));
+    s.pages[0].redactions = vec![[0.2, 0.1, 0.4, 0.2]];
+    s.pages[0].tone.gamma = 1.2;
+    let id = s.pages[0].id;
+    doc::render_now(&mut s, id);
+    let before = looks(&s);
+    close_app(&mut s);
+
+    let mut s = state(&dir.0);
+    reopen(&mut s, &dir.0, 0, None);
+    assert_eq!((s.pages.len(), s.pages[0].sides.len()), (1, 2));
+    assert_eq!(s.pages[0].redactions, [[0.2, 0.1, 0.4, 0.2]]);
+    assert_eq!(s.pages[0].sides[1].tone.black, 0.02);
+    assert_eq!(looks(&s), before);
+    // Only one half opened as a file: the other keeps its own settings.
+    close_app(&mut s);
+    let mut s = state(&dir.0);
+    let file = folder.join("scan0001-original.tif");
+    let (img, meta) = jobs::load_image(&file).unwrap();
+    assert!(opened_file(&mut s, &file, img, meta).is_none());
+    assert_eq!((s.pages.len(), s.pages[0].kind), (1, Kind::Id));
+    close_app(&mut s);
+    let kept = read(&folder).unwrap();
+    assert_eq!(kept.iter().map(|p| (p.file.as_str(), p.tone.black)).collect::<Vec<_>>(), [("scan0001-original.tif", 0.0), ("scan0002-original.tif", 0.02)]);
+}
+
+#[test]
+fn removed_pages_stay_closed_until_asked_for() {
+    let dir = Dir::new("removed");
+    let folder = dir.0.join("2026-12-19 08.00.00");
+    let mut s = state(&dir.0);
+    let ids: Vec<u64> = (1..=3).map(|n| write_scan(&folder, &format!("scan000{n}-original.tif"), &image(200 + n, 260, n))).map(|f| scan(&mut s, &f)).collect();
+    page(&mut s, ids[1]).tone.exposure = 0.5;
+    doc::remove_page(&mut s, ids[1]);
+    close_app(&mut s);
+
+    let mut s = state(&dir.0);
+    reopen(&mut s, &dir.0, 0, None);
+    assert_eq!(s.pages.iter().map(|p| p.original_size.0).collect::<Vec<_>>(), [201, 203]);
+    close_app(&mut s);
+    // Asked for, it comes back with its edits, and the open pages are not opened twice.
+    let l = list(&dir.0, NOW);
+    let removed = l[0].entries.iter().position(Entry::removed).unwrap();
+    assert_eq!(l[0].entries.iter().filter(|e| open_page(&s, &folder, e).is_some()).count(), 2);
+    reopen(&mut s, &dir.0, 0, Some(&[0, removed]));
+    assert_eq!(s.pages.iter().map(|p| (p.original_size.0, p.tone.exposure)).collect::<Vec<_>>(), [(201, 0.0), (203, 0.0), (202, 0.5)]);
+
+    // A finished document that was cleared opens whole.
+    for id in s.pages.iter().map(|p| p.id).collect::<Vec<_>>() {
+        doc::remove_page(&mut s, id);
+    }
+    close_app(&mut s);
+    let mut s = state(&dir.0);
+    reopen(&mut s, &dir.0, 0, None);
+    assert_eq!(s.pages.len(), 3);
+}
+
+#[test]
+fn opening_some_pages_keeps_the_edits_of_the_others() {
+    let dir = Dir::new("some");
+    let folder = dir.0.join("2026-12-18 08.00.00");
+    let mut s = state(&dir.0);
+    let file = write_scan(&folder, "scan0001-original.tif", &image(300, 260, 1));
+    let other = write_scan(&folder, "scan0002-original.tif", &image(280, 260, 2));
+    let id = scan(&mut s, &file);
+    let (capture, req) = (page(&mut s, id).capture_id, page(&mut s, id).req.clone());
+    let mut second = doc::new_page_for_capture(&mut s, capture, req, String::new(), None);
+    second.original_file = Some(file.clone());
+    second.redactions = vec![[0.0, 0.0, 0.5, 0.5]];
+    s.pages.push(second);
+    let third = scan(&mut s, &other);
+    page(&mut s, third).turns = 2;
+    close_app(&mut s);
+
+    let mut s = state(&dir.0);
+    reopen(&mut s, &dir.0, 0, Some(&[0]));
+    assert_eq!(s.pages.len(), 1);
+    s.pages[0].tone.exposure = 0.25;
+    close_app(&mut s);
+    let kept = read(&folder).unwrap();
+    assert_eq!(kept.len(), 3);
+    assert_eq!((kept[0].tone.exposure, kept[1].redactions.len(), kept[2].turns), (0.25, 1, 2));
+    assert!(kept.iter().all(|p| !p.removed));
+}
+
+#[test]
+fn damaged_edits_are_set_aside_and_said_so() {
+    let dir = Dir::new("damaged");
+    let folder = dir.0.join("2026-12-17 08.00.00");
+    write_scan(&folder, "scan0001-original.tif", &image(200, 260, 1));
+    // Without its redactions, a page must not pass for one that had none.
+    for bad in [&b"{\"version\":1,\"pages\":[{\"file\":\"scan0001-original.tif\"}]}"[..], b"{broken", b"{\"version\":99,\"pages\":[]}"] {
+        std::fs::write(folder.join(FILE), bad).unwrap();
+        let mut s = state(&dir.0);
+        let l = list(&dir.0, NOW);
+        assert!(l[0].unreadable && l[0].entries.len() == 1);
+        reopen(&mut s, &dir.0, 0, None);
+        assert_eq!(s.pages.len(), 1);
+        assert!(s.status.contains("blacked out"), "{}", s.status);
+        close_app(&mut s);
+        assert_eq!(read(&folder).unwrap().len(), 1);
+        let aside = std::fs::read_dir(&folder).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with("edits-unreadable")).unwrap().path();
+        assert_eq!(std::fs::read(&aside).unwrap(), bad);
+        std::fs::remove_file(aside).unwrap();
+    }
+}
+
+#[test]
+fn a_changed_original_opens_without_edits_made_on_another_picture() {
+    let dir = Dir::new("changed");
+    let folder = dir.0.join("2026-12-16 08.00.00");
+    let file = write_scan(&folder, "scan0001-original.tif", &image(200, 260, 1));
+    let mut s = state(&dir.0);
+    let id = scan(&mut s, &file);
+    page(&mut s, id).turns = 1;
+    close_app(&mut s);
+    write_scan(&folder, "scan0001-original.tif", &image(150, 160, 1));
+    let mut s = state(&dir.0);
+    reopen(&mut s, &dir.0, 0, None);
+    assert_eq!((s.pages[0].original_size, s.pages[0].turns), ((150, 160), 0));
+    assert!(s.toast.is_some() && s.status.contains("changed"));
+}
+
+#[test]
+fn finds_every_folder_and_loose_pictures_newest_first() {
+    let dir = Dir::new("find");
+    for f in ["2026-12-22 09.45.49", "2026-12-21 20.49.31", "2026-12-12 Receipt test", "2026-12-11", "2025-03-04 07.05.09", "2026/12/22/s1797928643-35752"] {
+        write_scan(&dir.0.join(f), "scan0001-original.tif", &image(20, 20, 1));
+    }
+    // Nothing to open in these.
+    std::fs::create_dir_all(dir.0.join("empty")).unwrap();
+    std::fs::write(dir.0.join("empty").join("scan0004-original.png"), b"").unwrap();
+    std::fs::write(dir.0.join("empty").join("notes.txt"), b"x").unwrap();
+    let l = list(&dir.0, NOW);
+    let of = |title: &str| l.iter().find(|f| f.title == title);
+    assert!(of("Today, 09:45").is_some() && of("Yesterday, 20:49").is_some() && of("11 December").is_some() && of("4 March 2025, 07:05").is_some());
+    assert_eq!(of("Receipt test").unwrap().day.as_deref(), Some("12 December"));
+    assert_eq!(l.len(), 6);
+    let named: Vec<&str> = l.iter().filter(|f| !f.path.to_string_lossy().contains("s1797928643")).map(|f| f.title.as_str()).collect();
+    assert_eq!(named, ["Today, 09:45", "Yesterday, 20:49", "Receipt test", "11 December", "4 March 2025, 07:05"]);
+    write_scan(&dir.0, "from-elsewhere.tif", &image(20, 20, 1));
+    assert!(list(&dir.0, NOW).iter().any(|f| f.title == "Loose files" && f.entries.len() == 1));
+    assert!(list(&dir.0.join("missing"), NOW).is_empty());
+}
+
+#[test]
+fn kept_names_stay_inside_the_originals() {
+    let root = Path::new(r"C:\Scans\Originals");
+    let folder = root.join("2026-12-21");
+    let other = root.join("2026-12-20").join("a.png");
+    let name = relative(&folder, &other).unwrap();
+    assert_eq!(name, "../2026-12-20/a.png");
+    assert_eq!(resolve(root, &folder, &name), Some(other));
+    assert_eq!(resolve(root, &folder, "a.png"), Some(folder.join("a.png")));
+    for bad in ["../../secret.png", r"C:\Windows\x.png", "/x.png"] {
+        assert_eq!(resolve(root, &folder, bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn pictures_show_the_edits_and_never_what_was_blacked_out() {
+    let dir = Dir::new("pictures");
+    let file = write_scan(&dir.0, "scan0001-original.tif", &image(600, 800, 1));
+    let mut s = state(&dir.0);
+    let id = scan(&mut s, &file);
+    let plain = picture(&Entry { files: vec![file.clone()], saved: None }).unwrap();
+    assert!(plain.0 < plain.1 && plain.1 <= 280);
+    let p = page(&mut s, id);
+    (p.turns, p.redactions) = (1, vec![[0.0, 0.0, 1.0, 1.0]]);
+    let saved = snapshot(&s, page_ref(&s, id), &dir.0);
+    let (w, h, rgba) = picture(&Entry { files: vec![file], saved }).unwrap();
+    assert!(w > h, "turned");
+    assert!(rgba.chunks_exact(4).all(|p| p[..3] == [0, 0, 0]), "blacked out");
+}
+
+fn page_ref(s: &State, id: u64) -> &doc::Page {
+    s.pages.iter().find(|p| p.id == id).unwrap()
+}

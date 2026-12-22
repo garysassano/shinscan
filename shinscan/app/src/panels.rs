@@ -231,13 +231,24 @@ pub fn pages_panel(s: &State, k: &Kit, width: f32, height: f32) -> El {
                     .on_press(|s: &mut State| { crate::restore_last_blank(s); }), Style::Bordered, 28.0, 10.0).key("restore-blank-page"))),
         );
     }
-    let mut title = row().w_full().h(px(48.0)).pl(pad + px(4.0)).pr(px(6.0)).gap(px(7.0)).center_y()
-        .child(text("Pages").font(font(14.0, 600.0)).color(k.c.text_base).role("heading"));
-    if !s.pages.is_empty() {
+    // A slim list has room for the name and both buttons; its cards are numbered anyway.
+    let slim = width < px(150.0);
+    let side = if slim { 28.0 } else { 36.0 };
+    let mut title = row().w_full().h(px(48.0)).pl(pad + px(4.0)).pr(px(6.0)).gap(px(if slim { 2.0 } else { 7.0 })).center_y()
+        .child(text("Pages").font(font(14.0, 600.0)).color(k.c.text_base).truncate().shrink().role("heading"));
+    if !s.pages.is_empty() && !slim {
         title = title.child(text(s.pages.len().to_string()).key("page-count").font(digits(13.0, 400.0)).color(k.c.text_muted));
     }
     let title = title.child(col().grow(1.0)).child(
-        icon_button(k, &glyphs::PLUS, "Open files", 36.0, 36.0)
+        icon_button(k, &glyphs::CLOCK, "Earlier scans", side, side)
+            .shortcut("Ctrl+Shift+O")
+            .help("Open an earlier scan again, with your edits")
+            .on_press(crate::earlier::show)
+            .build(k)
+            .radius(px(8.0))
+            .key("pages-earlier"),
+    ).child(
+        icon_button(k, &glyphs::PLUS, "Open files", side, side)
             .shortcut("Ctrl+O")
             .help("Add images or PDFs as pages")
             .on_press(|s: &mut State, tx: &mut Tx| doc::open_dialog(s, tx))

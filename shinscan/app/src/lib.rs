@@ -17,6 +17,8 @@ mod capture;
 mod chrome;
 mod desktop;
 mod doc;
+mod earlier;
+mod earlier_ui;
 mod export_ui;
 mod gpu;
 mod icons;
@@ -249,6 +251,8 @@ pub struct State {
     pub(crate) export_page_id: Option<u64>,
     /// What the Export dialog shows besides the options.
     pub(crate) export_flow: export_ui::Flow,
+    /// The edits kept beside the originals, and the dialog that opens them again.
+    pub(crate) earlier: earlier::Earlier,
     auto_started: bool,
     /// Index of the active workspace.
     pub(crate) panel_tab: usize,
@@ -371,6 +375,7 @@ fn initial_state() -> State {
         export_opts: shinscan_image::ExportOptions::default(),
         export_page_id: None,
         export_flow: export_ui::Flow::default(),
+        earlier: earlier::Earlier::default(),
         auto_started: false,
         panel_tab: 0,
         blanks_left_out: 0,
@@ -1459,11 +1464,17 @@ fn handle(s: &mut State, e: Event) {
         }
         Event::FileOpened { path, name, result } => match result {
             Ok((img, meta)) => {
-                doc::add_opened_with_meta(s, img, meta, &path, name, false);
+                if let Some((img, meta)) = earlier::opened_file(s, &path, img, meta) {
+                    doc::add_opened_with_meta(s, img, meta, &path, name, false);
+                }
                 s.evict_to_budget(0);
             }
             Err(e) => s.status = e,
         },
+        Event::EarlierFound { turn, folders } => earlier::found(s, turn, folders),
+        Event::EarlierPicture { turn, index, picture } => earlier::drawn(s, turn, index, picture),
+        Event::EarlierLoaded { path, result } => earlier::loaded(s, path, result),
+        Event::EditsNotKept(e) => s.status = format!("Couldn't keep your edits beside the original: {e}"),
         Event::PageCopied { number, seq, result } if seq == s.copy_seq => match result {
             Ok(image) => s.copy_ready = Some((number, image)),
             Err(e) => s.status = format!("Couldn't copy page {number}: {e}"),
@@ -1541,6 +1552,13 @@ fn finish_saves(s: &mut State) {
     for worker in [s.workers.originals.take(), s.workers.export.take()].into_iter().flatten() {
         let _ = worker.join();
     }
+    // The originals just written have a place for their edits now.
+    for event in jobs::drain() {
+        if matches!(event, Event::SavedOriginal { .. }) {
+            handle(s, event);
+        }
+    }
+    earlier::finish(s);
     s.captures.cleanup_session_cache(&s.budgets.scratch_disk);
 }
 
@@ -1582,7 +1600,8 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
-    changed |= sides::settle(s);
+    changed |= sides::settle(s) | earlier::settle(s);
+    earlier::track(s, t, tx);
     if s.auto_export.is_some() && s.busy == Busy::Idle && !s.pages.is_empty() && s.pages.iter().all(|p| !p.pending && p.rendered.is_some()) {
         let path = s.auto_export.take().unwrap();
         let mut opts = s.export_opts;

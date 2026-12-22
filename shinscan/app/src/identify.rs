@@ -11,7 +11,7 @@ use rune_kit::{Button, Dialog, Kit, TextInput};
 use shinscan_image::{ItemProfile, PageOptions, Strength};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) enum Kind {
     Raw,
     Document,

@@ -29,7 +29,7 @@ pub struct Cleanup {
 /// How hard clean-up works: how far paper is pushed to white and ink to black, and how large a
 /// mark counts as dust.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum Strength {
     /// Keeps paper texture, pencil and light greys: only near-white paper becomes white, ink is
     /// darkened halfway, and only tiny specks (0.2 mm²) are removed.

@@ -165,7 +165,7 @@ fn picture(p: &doc::Page, dpi: f32) -> Option<Image16> {
 }
 
 /// `a` above `b`, both centered, on white (or on `paper`, the sample that shows as white).
-fn stack(a: &Image16, b: &Image16, gap: u32, paper: u16) -> Image16 {
+pub(crate) fn stack(a: &Image16, b: &Image16, gap: u32, paper: u16) -> Image16 {
     let (w, h) = (a.width.max(b.width), a.height + gap + b.height);
     let mut data = vec![paper; w as usize * h as usize * 4];
     data.iter_mut().skip(3).step_by(4).for_each(|v| *v = u16::MAX);
@@ -190,7 +190,7 @@ pub(crate) fn combine(s: &mut State) {
 }
 
 /// Joins pages `i` and `i + 1`.
-fn join(s: &mut State, i: usize) -> bool {
+pub(crate) fn join(s: &mut State, i: usize) -> bool {
     let j = i + 1;
     for k in [i, j] {
         if s.pages[k].image().is_none() {

@@ -24,6 +24,7 @@ const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
         ("Scan a page", "Ctrl+Enter"),
         ("Preview scan", "Ctrl+P"),
         ("Open images or PDFs", "Ctrl+O"),
+        ("Open earlier scans", "Ctrl+Shift+O"),
         ("Export", "Ctrl+E"),
         ("Export this page only", "Ctrl+Shift+E"),
     ]),
@@ -246,13 +247,13 @@ fn saving(s: &State, k: &Kit, narrow: bool, layer: &mut Vec<El>) -> El {
 
 fn originals(s: &State, k: &Kit, _narrow: bool, layer: &mut Vec<El>) -> El {
     let on = s.panel.get::<bool>(options::KEEP).unwrap_or(false);
-    let keep = switch_row(k, "Keep originals", "Saved before any clean-up, so a page can always be redone. They are not redacted.", on, |s: &mut State| {
+    let keep = switch_row(k, "Keep originals", "Saved before any clean-up, with your edits kept beside them, so you can open a scan again later. They are not redacted.", on, |s: &mut State| {
         let on = s.panel.get::<bool>(options::KEEP).unwrap_or(false);
         s.panel.set(options::KEEP, settings::Value::Bool(!on));
     }).key(options::KEEP);
     let mut body = col().w_full().gap(px(22.0))
         .child(keep)
-        .child(block(k, "Folder", "Leave it empty for an Originals folder beside your scans.", folder_row(s, k, options::ORIGINALS_FOLDER, "Originals folder", layer)));
+        .child(block(k, "Folder", "Leave it empty for an Originals folder beside your scans. Pictures you put there show up under Earlier scans too.", folder_row(s, k, options::ORIGINALS_FOLDER, "Originals folder", layer)));
     let folder = options::resolved_originals_folder(&s.panel);
     let sum = OriginalsSummary::of(s);
     let exists = folder.exists();

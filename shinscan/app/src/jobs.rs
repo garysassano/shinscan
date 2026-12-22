@@ -71,8 +71,25 @@ pub enum Event {
     PdfFailed { path: PathBuf, error: String },
     /// An ordinary image file (PNG, JPEG, BMP, TIFF) decoded off the UI thread in drop order.
     FileOpened { path: PathBuf, name: String, result: Result<(Image16, shinscan_image::SourceFacts), String> },
+    /// The folders with originals, for the Earlier scans dialog.
+    EarlierFound { turn: u64, folders: Vec<crate::earlier::Folder> },
+    /// A small picture of one page in that dialog.
+    EarlierPicture { turn: u64, index: usize, picture: Option<(u32, u32, Vec<u8>)> },
+    /// An original opened again.
+    EarlierLoaded { path: PathBuf, result: Result<(Image16, shinscan_image::SourceFacts), String> },
+    /// The edits beside the originals could not be written.
+    EditsNotKept(String),
     /// A queued background reload was superseded by a newer interactive page switch before decoding.
     CaptureReloadSuperseded { capture_id: u64, reload_gen: u64 },
+}
+
+/// Decodes one image file.
+pub(crate) fn load_image(path: &Path) -> Result<(Image16, shinscan_image::SourceFacts), String> {
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff")) {
+        return shinscan_image::load_tiff_with_meta(path);
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    shinscan_devices::decode_with_meta(&bytes).map_err(|e| format!("{}: {}", path.display(), e.message))
 }
 
 /// Decodes a mixed list of image files and PDFs off the UI thread in exact drop order.
@@ -91,19 +108,7 @@ pub fn open_files_ordered(paths: Vec<PathBuf>) {
                     send(Event::PdfFailed { path, error });
                 }
             } else {
-                let is_tiff = path
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff"));
-                let result = if is_tiff {
-                    shinscan_image::load_tiff_with_meta(&path)
-                } else {
-                    std::fs::read(&path)
-                        .map_err(|e| format!("{}: {e}", path.display()))
-                        .and_then(|bytes| {
-                            shinscan_devices::decode_with_meta(&bytes)
-                                .map_err(|e| format!("{}: {}", path.display(), e.message))
-                        })
-                };
+                let result = load_image(&path);
                 let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 send(Event::FileOpened { path, name, result });
             }
@@ -989,22 +994,45 @@ pub fn new_session_id() -> String {
 }
 
 #[cfg(windows)]
-fn local_now() -> (i64, u32, u32, u32, u32, u32) {
+pub(crate) fn local_now() -> (i64, u32, u32, u32, u32, u32) {
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
     (t.wYear.into(), t.wMonth.into(), t.wDay.into(), t.wHour.into(), t.wMinute.into(), t.wSecond.into())
 }
 
 /// UTC: the standard library knows no time zones.
 #[cfg(not(windows))]
-fn local_now() -> (i64, u32, u32, u32, u32, u32) {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let (y, m, d) = civil_from_days((secs / 86_400) as i64);
-    let day = (secs % 86_400) as u32;
-    (y, m, d, day / 3600, day / 60 % 60, day % 60)
+pub(crate) fn local_now() -> (i64, u32, u32, u32, u32, u32) {
+    clock(unix_seconds(std::time::SystemTime::now()))
+}
+
+/// `at` in the computer's own time, as far from universal time as now.
+pub(crate) fn local_time(at: std::time::SystemTime) -> (i64, u32, u32, u32, u32, u32) {
+    let (y, mo, d, h, mi, s) = local_now();
+    let here = day_number(y, mo, d) * 86_400 + i64::from(h * 3600 + mi * 60 + s);
+    let quarters = ((here - unix_seconds(std::time::SystemTime::now())) as f64 / 900.0).round() as i64;
+    clock(unix_seconds(at) + quarters * 900)
+}
+
+fn unix_seconds(t: std::time::SystemTime) -> i64 {
+    t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+fn clock(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
+    let s = secs.rem_euclid(86_400) as u32;
+    (y, m, d, s / 3600, s / 60 % 60, s % 60)
+}
+
+/// Days since 1970-01-01 (Howard Hinnant's days-from-civil).
+pub(crate) fn day_number(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * i64::from(if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(d) - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
 }
 
 /// Howard Hinnant's civil-from-days algorithm (UTC calendar date from Unix day count).
-#[cfg(not(windows))]
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;

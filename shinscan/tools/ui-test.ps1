@@ -9,7 +9,8 @@
     - nothing above, beside or below the panel moves when a section opens;
     - the scanner's controls are under the scanner button and nowhere in the panel;
     - A4, A5 and No frame are highlighted exactly where their words are;
-    - the type and size galleries, and every page of Settings, open and close.
+    - the type and size galleries, and every page of Settings, open and close;
+    - Earlier scans lists a kept original, lets it be picked, and closes.
   Build first: cargo build --release -j 6 (in shinscan/; dxcompiler.dll beside the exe).
   Exit code 0 when every check passes, 1 otherwise.
 
@@ -28,6 +29,7 @@ $ErrorActionPreference = 'Stop'
 $Exe = (Resolve-Path $Exe).Path
 New-Item -ItemType Directory -Force $Out | Out-Null
 $Out = (Resolve-Path $Out).Path
+$Picture = (Get-ChildItem (Join-Path $PSScriptRoot '..\..\docs\images') -Filter *.png | Select-Object -First 1).FullName
 
 $results = 'rail', 'tabs', 'accordion' | ForEach-Object -ThrottleLimit 3 -Parallel {
   $style = $_
@@ -78,13 +80,18 @@ $results = 'rail', 'tabs', 'accordion' | ForEach-Object -ThrottleLimit 3 -Parall
   }
   Press 'scan-menu-trigger' 'scan'
   Escape
+  Press 'pages-earlier'
+  Press 'earlier-page-0' 'earlier'
+  Escape 'earlier-closed'
   Press 'settings-trigger' 'settings'
   foreach ($p in $settings) { Press "settings-$p" "settings-$p" }
   Press 'settings-done' 'end'
 
   $dir = Join-Path $Out $style
   if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
-  New-Item -ItemType Directory -Force "$dir/prefs", "$dir/folder" | Out-Null
+  $kept = "$dir/folder/Originals/2026-01-02 03.04.05"
+  New-Item -ItemType Directory -Force "$dir/prefs", $kept | Out-Null
+  Copy-Item $using:Picture "$kept/scan0001-original.png"
   ConvertTo-Json -InputObject $events -Depth 4 | Set-Content -Encoding utf8 "$dir/script.json"
   $inv = [Globalization.CultureInfo]::InvariantCulture
   $start = [Diagnostics.ProcessStartInfo]::new($Exe)
@@ -148,6 +155,9 @@ $results = 'rail', 'tabs', 'accordion' | ForEach-Object -ThrottleLimit 3 -Parall
   Check ($types -eq 14) "the type gallery has all 14 types ($types)"
   Check ((Has 'receipts' 'type-terminal') -and (Has 'receipts' 'type-store') -and !(Has 'receipts' 'type-invoice')) 'its Receipts filter shows receipts'
   Check (!(Has 'closed' 'type-terminal')) 'Escape closes the gallery'
+  $page = @($trees['earlier'] | Where-Object key -eq 'earlier-page-0')
+  Check ((Has 'earlier' 'earlier-folder-0') -and !(Has 'earlier' 'earlier-folder-1') -and $page.Count -eq 1) 'Earlier scans lists the kept original'
+  Check (!(Has 'earlier-closed' 'earlier-page-0')) 'Escape closes Earlier scans'
   foreach ($p in $settings) { Check (Has "settings-$p" "settings-$p-body") "Settings has $p" }
   Check (!(Has 'end' 'settings-done') -and (Frame 'end') -eq $still) 'Done closes Settings and everything is where it was'
   $lines

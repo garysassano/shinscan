@@ -456,8 +456,11 @@ pub(crate) fn first_scan(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     if s.caps.is_some() && crate::preview_pays(s) {
         actions = actions.child(preview_button(s, k).h(px(48.0)));
     }
+    let earlier = button(k, Button::new("Open an earlier scan").icon(&glyphs::CLOCK).shortcut("Ctrl+Shift+O")
+        .on_press(crate::earlier::show), Style::Quiet, 36.0, 10.0).key("first-scan-earlier");
     let body = body.child(col().w_full().gap(px(12.0)).child(actions)
-        .child(text("You can also drag images and PDFs anywhere on this window.").font(font(13.0, 400.0)).color(look(k).soft).wrap().w_full()));
+        .child(text("You can also drag images and PDFs anywhere on this window.").font(font(13.0, 400.0)).color(look(k).soft).wrap().w_full())
+        .child(row().child(earlier).offset(-px(10.0), 0.0)));
     col().w_full().grow(1.0).min_h(0.0).center().py(px(12.0))
         .child(col().w_full().max_w(px(448.0)).min_h(0.0).shrink().child(rune_kit::popover::fit_scroll(body)))
 }

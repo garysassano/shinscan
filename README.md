@@ -20,7 +20,8 @@
 - **Tidies up each page.** It straightens, crops, turns text upright, whitens the paper, darkens the ink and removes dust.
 - **Knows what you scanned.** Letters, receipts, cards and photos each get settings that suit them. A bank card or ID is cut out along its rounded corners, at its exact size.
 - **Puts front and back on one sheet.** Scan a card, turn it over, scan again. Both sides go on one A4 page at real size.
-- **Never touches the original.** Every change can be adjusted or reset later. If you like, ShinScan also keeps the untouched scans in a folder of their own.
+- **Never touches the original.** Every change can be adjusted or reset later. ShinScan can also keep the untouched scans in a folder of their own.
+- **Opens earlier scans again.** Kept scans remember your edits. Open one next month, change something and export it again, without scanning it twice.
 - **Exports what you need.** PDF, TIFF, PNG or JPEG, one page or all of them, at the resolution you choose.
 - **Stays on your computer.** No account, no cloud, no upload.
 
@@ -42,7 +43,7 @@ To remove ShinScan, delete the folder. Your settings are in `%APPDATA%\ShinScan`
 
 ## Use
 
-1. **Scan.** Place the page and press **Scan**. The button beside it shows your scanner. Click it to choose the feeder, the resolution or a saved preset. You can also open images and PDFs, or drop them on the window.
+1. **Scan.** Place the page and press **Scan**. The button beside it shows your scanner. Click it to choose the feeder, the resolution or a saved preset. You can also open images and PDFs, or drop them on the window. The clock beside **Pages** opens an earlier scan as you left it.
 2. **Adjust.** Pages are listed on the left, their settings are on the right. A dot marks a section you changed. **Reset** takes the changes back, **Use on all pages** copies them to every page.
 3. **Fix by hand if needed.** Below the page are the tools to crop, heal marks, black out private text and compare with the original.
 4. **Export.** Choose the pages, the file type and the quality. The file goes to your scans folder, or anywhere else with **Change…**.
@@ -51,6 +52,7 @@ To remove ShinScan, delete the folder. Your settings are in `%APPDATA%\ShinScan`
 |---|---|
 | `Ctrl+Enter` | Scan |
 | `Ctrl+O` | Open files |
+| `Ctrl+Shift+O` | Open an earlier scan |
 | `Ctrl+E` | Export |
 | `Ctrl+Shift+E` | Export this page |
 | `Ctrl+R` | Turn the page right |

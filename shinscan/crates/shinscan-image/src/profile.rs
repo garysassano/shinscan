@@ -27,7 +27,7 @@ pub fn deepen_receipt(img: &mut Image16, strength: Strength) {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum ItemProfile {
     #[default]
     Automatic,

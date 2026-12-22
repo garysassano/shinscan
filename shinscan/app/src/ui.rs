@@ -113,6 +113,7 @@ pub fn keys(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
         match s.modal {
             ActiveModal::ExportDialog => { crate::export_ui::proceed(s); return true; }
             ActiveModal::ExportHidden(_) => { crate::hidden::go(s); return true; }
+            ActiveModal::Earlier => { crate::earlier::go(s); return true; }
             _ => {}
         }
     }
@@ -127,7 +128,9 @@ pub fn keys(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
         (Key::Command('s'), true) | (Key::Text(_), true) if is_char(e, 's') => {
             if e.mods.shift { doc::export_selected(s, tx) } else { doc::export(s, tx) }
         }
-        (Key::Command('o'), true) | (Key::Text(_), true) if is_char(e, 'o') => doc::open_dialog(s, tx),
+        (Key::Command('o'), true) | (Key::Text(_), true) if is_char(e, 'o') => {
+            if e.mods.shift { crate::earlier::show(s) } else { doc::open_dialog(s, tx) }
+        }
         (Key::Command('r'), true) | (Key::Text(_), true) if is_char(e, 'r') => doc::rotate(s, if e.mods.shift { -1 } else { 1 }),
         (Key::Command('d'), true) | (Key::Text(_), true) if is_char(e, 'd') => doc::duplicate_selected(s),
         (Key::PageUp, _) => step_page(s, -1),
@@ -989,6 +992,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     crate::hidden::dialog(s, &k, &mut layer);
     crate::purposes::dialog(s, &k, &mut layer);
     crate::settings_ui::dialog(s, &k, &mut layer, width, height);
+    crate::earlier_ui::dialog(s, &k, &mut layer, width, height);
     root(body, layer)
 }
 

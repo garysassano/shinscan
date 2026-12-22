@@ -34,5 +34,6 @@ Rule: **Every setting or action has ONE canonical UI home and ONE state mutation
 | Keep originals, Originals folder / Reveal / Retry / Save elsewhere | `State.panel` (`output.*`), `State.original_saves` | **Settings** → Originals | Verified into a dedicated archive; failed saves stay pinned and also show in the bottom bar |
 | Default recipe for new pages | `prefs.rs` | **Settings** → New pages | — |
 | Restore a skipped blank page | `State.skipped_blanks` | **Pages panel**, under the list | Shown only when there is one |
+| Earlier scans: folders of originals, their pages, Open, Show in folder | `State.earlier`, `earlier.rs` | **Pages panel** (clock) → `ActiveModal::Earlier` | `Ctrl+Shift+O`, `Enter` (open, in the dialog); also in the first-scan block |
 | Open files | `jobs` | **Pages panel** (+) | `Ctrl+O`; also in the first-scan block, or drop files on the window |
 | Zoom (− / % / + / Fit) | `State.view` | **Canvas tool bar** | `Ctrl+0`, `Ctrl+1`, `Ctrl+=`, `Ctrl+-`; in a narrow canvas % and Fit give way |

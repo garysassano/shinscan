@@ -317,7 +317,8 @@ pub fn synthetic_negative(width: u32, height: u32) -> Image16 {
 
 /// Tone controls the user changes.
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Tone {
     pub invert: bool,
     pub base: [f32; 3],
@@ -341,7 +342,8 @@ pub struct Tone {
 /// Per-channel black point, white point and gamma, on display-encoded values (like
 /// Photoshop's Curves/Levels per channel). See [`sampler`].
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Levels {
     pub black: [f32; 3],
     pub white: [f32; 3],

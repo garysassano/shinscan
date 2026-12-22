@@ -747,7 +747,8 @@ pub fn delete_selected(s: &mut State) {
         }
         Selection::Page(id) => {
             if let Some(i) = s.pages.iter().position(|p| p.id == id) {
-                s.pages.remove(i);
+                let page = s.pages.remove(i);
+                crate::earlier::put_aside(s, &page);
                 s.selection = Selection::None;
                 s.pages.len().checked_sub(1).map(|last| i.min(last))
             } else {
@@ -770,7 +771,8 @@ pub fn delete_selected(s: &mut State) {
 pub fn remove_page(s: &mut State, id: u64) {
     let Some(i) = s.pages.iter().position(|p| p.id == id) else { return };
     let was_shown = s.selection == Selection::Page(id);
-    s.pages.remove(i);
+    let page = s.pages.remove(i);
+    crate::earlier::put_aside(s, &page);
     if was_shown {
         s.selection = Selection::None;
         match ((!s.pages.is_empty()).then_some(i.min(s.pages.len().saturating_sub(1))), s.preview.is_some()) {
@@ -1124,7 +1126,7 @@ pub fn update_thumbs(s: &mut State) -> bool {
     built > 0
 }
 
-fn developed_rgba(img: &Image16, tone: &Tone) -> Vec<u8> {
+pub(crate) fn developed_rgba(img: &Image16, tone: &Tone) -> Vec<u8> {
     let rgb = shinscan_image::develop_rgb16(img, tone);
     rgb.chunks_exact(3).flat_map(|c| [(c[0] >> 8) as u8, (c[1] >> 8) as u8, (c[2] >> 8) as u8, 255]).collect()
 }
