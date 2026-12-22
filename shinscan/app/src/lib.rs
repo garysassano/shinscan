@@ -1250,6 +1250,10 @@ fn handle(s: &mut State, e: Event) {
             if p.rev != rev {
                 return;
             }
+            if p.keep_turn(result.upright) {
+                doc::render(s, id);
+                return;
+            }
             let first = p.rendered_size.is_none();
             let render_bytes = (image.data.capacity() as u64).saturating_mul(2);
             let lease = cpu.account_existing(memory::MemoryOwner::Render, render_bytes);

@@ -66,6 +66,8 @@ pub struct Page {
     pub(crate) note: String,
     /// Quarter turns the last render added to make the text upright (0 when none).
     pub(crate) auto_turns: u8,
+    /// The automatic turn a reopened page had. The first render makes up for a different one.
+    pub(crate) kept_turn: Option<u8>,
     /// Measurements belong to the displayed render until its replacement arrives.
     pub(crate) placement: Option<((f32, f32), shinscan_image::Placement)>,
     pub(crate) angle: Option<f32>,
@@ -105,6 +107,15 @@ impl Page {
         self.outline_uncertain = result.matched_profile == Some(false);
         self.note = crate::fit_note(result).unwrap_or_default();
         self.auto_turns = result.upright;
+    }
+
+    /// A reopened page stays the way up it was left in, with its crop, marks and black boxes on
+    /// the same spots, even if the text would turn it otherwise now. True when it needs another
+    /// render for that.
+    pub(crate) fn keep_turn(&mut self, found: u8) -> bool {
+        let Some(was) = self.kept_turn.take().filter(|&was| was % 4 != found % 4) else { return false };
+        self.turns = (self.turns + was + 4 - found % 4) % 4;
+        true
     }
 
     pub fn film(&self) -> bool {
@@ -364,6 +375,7 @@ pub fn new_page_for_capture(
         thumb: None,
         note: String::new(),
         auto_turns: 0,
+        kept_turn: None,
         placement: None,
         angle: None,
         detected_rect: None,
@@ -512,6 +524,9 @@ pub fn render_now(s: &mut State, id: u64) {
     };
     let (img, result) = jobs::render_page_axes(&original, region, opts, turns, dpi, axes);
     drop(original);
+    if find_mut(s, id).is_some_and(|p| p.keep_turn(result.upright)) {
+        return render_now(s, id);
+    }
     let small = Arc::new(shinscan_image::reduce(&img, jobs::THUMB_MAX));
     let render_bytes = (img.data.capacity() as u64).saturating_mul(2);
     let rendered_arc = Arc::new(img);
@@ -837,6 +852,7 @@ pub fn duplicate_selected(s: &mut State) {
         thumb: None,
         note: p.note.clone(),
         auto_turns: p.auto_turns,
+        kept_turn: p.kept_turn,
         placement: p.placement,
         angle: p.angle,
         detected_rect: p.detected_rect,

@@ -357,3 +357,27 @@ fn pictures_show_the_edits_and_never_what_was_blacked_out() {
 fn page_ref(s: &State, id: u64) -> &doc::Page {
     s.pages.iter().find(|p| p.id == id).unwrap()
 }
+
+#[test]
+fn a_page_keeps_its_way_up_when_another_one_is_found_now() {
+    let dir = Dir::new("way-up");
+    let folder = dir.0.join("2026-12-22 10.00.00");
+    let path = write_scan(&folder, "scan0001-original.tif", &image(160, 120, 1));
+    let mut s = state(&dir.0);
+    let id = scan(&mut s, &path);
+    // An older version turned it by itself, and the user turned it on from there.
+    let p = page(&mut s, id);
+    (p.auto_turns, p.turns, p.redactions) = (1, 2, vec![[0.0, 0.0, 0.5, 0.25]]);
+    close_app(&mut s);
+
+    let mut s = state(&dir.0);
+    reopen(&mut s, &dir.0, 0, None);
+    let p = &s.pages[0];
+    assert_eq!((p.auto_turns, p.turns, p.kept_turn), (0, 3, None), "three quarters in all, as before");
+    assert_eq!(p.output_pixels(), Some((120, 160)));
+    assert_eq!(p.redactions, [[0.0, 0.0, 0.5, 0.25]], "still on the same spot");
+    // Kept again without moving on.
+    close_app(&mut s);
+    let kept = read(&folder).unwrap();
+    assert_eq!((kept[0].turns, kept[0].upright), (3, Some(0)));
+}

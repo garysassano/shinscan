@@ -57,6 +57,9 @@ pub(crate) struct SavedPage {
     region: Option<Item>,
     opts: Option<PageOptions>,
     turns: u8,
+    /// The turn that was found automatically, below the page's own `turns`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    upright: Option<u8>,
     crop: Option<CropRect>,
     #[serde(default)]
     marks: Vec<Mark>,
@@ -82,6 +85,7 @@ impl SavedPage {
         p.manual = self.manual.clone();
         p.opts = self.opts;
         p.turns = self.turns % 4;
+        p.kept_turn = self.upright;
         p.crop = self.crop;
         p.marks = self.marks.clone();
         p.redactions = self.redactions.clone();
@@ -200,6 +204,7 @@ fn snapshot(s: &State, p: &doc::Page, folder: &Path) -> Option<SavedPage> {
         region: p.region,
         opts: p.opts,
         turns: p.turns,
+        upright: p.kept_turn.or(p.rendered_size.map(|_| p.auto_turns)),
         crop: p.crop,
         marks: p.marks.clone(),
         redactions: p.redactions.clone(),
@@ -532,8 +537,9 @@ fn picture(entry: &Entry) -> Option<(u32, u32, Vec<u8>)> {
         let f = small.width as f32 / img.width as f32;
         let small = Image16 { srgb: p.srgb, ..small };
         let region = p.region.map(|r| Item { center: r.center.map(|v| v * f), size: r.size.map(|v| v * f), angle_deg: r.angle_deg });
-        let opts = p.opts.map(|o| PageOptions { filters: Default::default(), ..o });
-        let (img, _) = jobs::render_page_axes(&small, region, opts, p.turns % 4, p.facts.dpi() * f, (p.facts.dpi_x * f, p.facts.dpi_y * f));
+        // The way up is known; it could be read wrong on the small picture.
+        let opts = p.opts.map(|o| PageOptions { filters: Default::default(), upright: o.upright && p.upright.is_none(), ..o });
+        let (img, _) = jobs::render_page_axes(&small, region, opts, (p.turns + p.upright.unwrap_or(0)) % 4, p.facts.dpi() * f, (p.facts.dpi_x * f, p.facts.dpi_y * f));
         Some(edited(img, p))
     };
     let edits = entry.saved.as_ref();
