@@ -37,11 +37,8 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
     };
     let chosen = earlier::chosen(s);
     let total = shown.map_or(0, |f| f.entries.len());
-    let go = match chosen.len() {
-        0 | 1 => "Open page".to_owned(),
-        n if n == total => format!("Open all {n} pages"),
-        n => format!("Open {n} pages"),
-    };
+    let here = shown.map_or(0, |f| chosen.iter().filter(|&&i| earlier::open_page(s, &f.path, &f.entries[i]).is_some()).count());
+    let go = go_label(chosen.len(), here, total);
     let exists = folder_path.exists();
     let mut footer = row().w_full().h(px(64.0)).pl(px(12.0)).pr(px(20.0)).gap(px(8.0)).center_y()
         .child(button(k, Button::new("Show in folder").help("Pictures you put in the Originals folder show up here too").disabled(!exists).on_press(move |_: &mut State, tx: &mut Tx| {
@@ -63,6 +60,17 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
         .child(row().w_full().h(h).min_h(0.0).clip_corners([15.0; 4]).fill(l.popover).child(nav).child(vline(k)).child(main))
         .on_close(earlier::close)
         .build(k, layer);
+}
+
+/// The main button: pages that are open already are shown, not opened again.
+pub(crate) fn go_label(chosen: usize, here: usize, total: usize) -> String {
+    match chosen - here {
+        0 if here == 1 => "Show page".into(),
+        0 if here > 1 => "Show pages".into(),
+        0 | 1 => "Open page".into(),
+        n if n == total => format!("Open all {n} pages"),
+        n => format!("Open {n} pages"),
+    }
 }
 
 fn count(n: usize) -> String {
@@ -110,6 +118,8 @@ fn pages(s: &State, k: &Kit, f: &Folder, width: f32) -> El {
     let (pad, gap) = (px(24.0), px(12.0));
     let about = if f.unreadable {
         "The edits of these scans can't be read. They will open as they were scanned."
+    } else if f.entries.iter().all(|e| earlier::open_page(s, &f.path, e).is_some()) {
+        if f.entries.len() == 1 { "This page is already open." } else { "These pages are already open." }
     } else if f.entries.len() == 1 {
         "It opens as you left it."
     } else {
@@ -140,7 +150,7 @@ fn page(s: &State, k: &Kit, f: &Folder, e: &Entry, i: usize, w: f32) -> El {
     let state = if e.removed() {
         Some("Removed")
     } else if earlier::open_page(s, &f.path, e).is_some() {
-        Some("Open now")
+        Some("Already open")
     } else {
         None
     };
