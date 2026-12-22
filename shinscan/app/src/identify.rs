@@ -89,6 +89,7 @@ impl Kind {
             Business => ItemProfile::Fixed(850, 550),
             Postcard => ItemProfile::Fixed(1000, 1500),
             Invoice(x, y) => ItemProfile::Fixed(x, y),
+            Photo => ItemProfile::Photo,
             _ => ItemProfile::Automatic,
         }
     }

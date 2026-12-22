@@ -901,7 +901,12 @@ fn fix_item(img: &mut Cow<Image16>, opts: PageOptions, dpi: f32, separate_item: 
         Some(card) => (card.fit(img.size()), true),
         None => shinscan_image::fit_scan(img, dpi, opts),
     };
-    let guided = opts.crop && !opts.fed && opts.profile != shinscan_image::ItemProfile::Automatic;
+    // A photo has no size of its own to miss.
+    let guided = opts.crop && !opts.fed && match opts.profile {
+        shinscan_image::ItemProfile::Automatic => false,
+        shinscan_image::ItemProfile::Photo => outlined,
+        _ => true,
+    };
     r.matched_profile = guided.then_some(outlined);
     if let Some(card) = card {
         *img = Cow::Owned(shinscan_image::cut_card(img, dpi, &card));
@@ -2099,6 +2104,42 @@ mod tests {
         let print = shinscan_image::synthetic_print(1700, 2338);
         let seen = super::render_page(&print, None, None, 0, dpi).1;
         assert!(seen.suggested_kind != Some(Kind::Id) && seen.cards.is_empty());
+    }
+
+    #[test]
+    fn a_lone_photo_is_cropped_and_a_page_typed_as_photo_is_not() {
+        use shinscan_image::{ItemProfile, PageOptions};
+        let mm = 200.0 / 25.4;
+        // 150 × 100 mm, turned 3°, on a light lid.
+        let mut glass = Image16 { width: 1700, height: 2338, data: vec![60_000; 1700 * 2338 * 4], srgb: true };
+        let (s, c) = 3f32.to_radians().sin_cos();
+        for (i, p) in glass.data.chunks_exact_mut(4).enumerate() {
+            let (x, y) = ((i % 1700) as f32 + 0.5 - 800.0, (i / 1700) as f32 + 0.5 - 900.0);
+            let (u, v) = (x * c + y * s, y * c - x * s);
+            if u.abs() < 75.0 * mm && v.abs() < 50.0 * mm {
+                p[..3].copy_from_slice(&[50_000 - (v + 400.0) as u16 * 30, 30_000, 20_000 + (u + 600.0) as u16 * 10]);
+            }
+        }
+        let photo = |straighten| PageOptions { profile: ItemProfile::Photo, crop: true, straighten, ..Default::default() };
+        let near = |(w, h): (u32, u32), want: (f32, f32)| (w as f32 / mm - want.0).abs() < 1.0 && (h as f32 / mm - want.1).abs() < 1.0;
+        let (page, result) = super::render_page(&glass, None, Some(photo(true)), 0, 200.0);
+        assert!(near(page.size(), (150.0, 100.0)) && result.matched_profile == Some(true), "{:?}", page.size());
+        // No lid along any side.
+        let lid = |x: u32, y: u32| page.data[((y * page.width + x) * 4 + 1) as usize] > 45_000;
+        let (w, h) = page.size();
+        assert!((0..w).all(|x| !lid(x, 1) && !lid(x, h - 2)) && (0..h).all(|y| !lid(1, y) && !lid(w - 2, y)));
+        // Left as it lies, it is cut around its corners.
+        let (page, _) = super::render_page(&glass, None, Some(photo(false)), 0, 200.0);
+        assert!(near(page.size(), (155.0, 107.7)), "{:?}", page.size());
+        // As a postcard, which has a size.
+        let (page, _) = super::render_page(&glass, None, Some(PageOptions { profile: ItemProfile::Fixed(1000, 1500), ..photo(true) }), 0, 200.0);
+        assert!(near(page.size(), (150.0, 100.0)), "{:?}", page.size());
+
+        // A page of print keeps everything, whichever of the two types it has.
+        let print = shinscan_image::synthetic_print(1700, 2338);
+        let (page, result) = super::render_page(&print, None, Some(photo(true)), 0, 200.0);
+        let (plain, _) = super::render_page(&print, None, Some(PageOptions { profile: ItemProfile::Automatic, ..photo(true) }), 0, 200.0);
+        assert_eq!((page.size(), page.data == plain.data, result.matched_profile), (plain.size(), true, None));
     }
 
     /// Optional local regression with a single 300 dpi flatbed receipt. No copies written.

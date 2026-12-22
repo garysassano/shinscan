@@ -37,6 +37,9 @@ pub enum ItemProfile {
     WideReceipt,
     /// Dimensions in tenths of a millimetre. Either orientation is valid.
     Fixed(u16, u16),
+    /// A photo print of any size. Alone on the glass it is cut at its edges; otherwise it is
+    /// found like any page.
+    Photo,
 }
 
 impl ItemProfile {
@@ -339,8 +342,21 @@ fn trace_step(
 /// Fit one page, returning whether a physical outline was found. A missed
 /// outline must not discard the angle of the print in favour of the glass.
 pub fn fit_scan(img: &Image16, dpi: f32, opts: page::PageOptions) -> (PageFit, bool) {
+    if opts.crop && !opts.fed && (50.0..=4800.0).contains(&dpi)
+        && let Some(it) = lone_photo_like(img, dpi, opts.profile)
+    {
+        let mut fit = it.fit(img.size());
+        if !opts.straighten || fit.angle_deg == 0.0 {
+            // As it lies, whole pixels are copied, and only ones the scan has.
+            let corners = crate::item_corners(&it);
+            let bound = |k: usize, end: u32| corners.iter().map(|p| p[k].clamp(0.0, end as f32)).fold((f32::MAX, f32::MIN), |(a, b), v| (a.min(v), b.max(v)));
+            let ((x0, x1), (y0, y1)) = (bound(0, img.width), bound(1, img.height));
+            fit = PageFit { angle_deg: 0.0, crop: [x0, y0, x1, y1], ..fit };
+        }
+        return (fit, true);
+    }
     let mut local_angle = None;
-    let guided = opts.profile != ItemProfile::Automatic;
+    let guided = !matches!(opts.profile, ItemProfile::Automatic | ItemProfile::Photo);
     if !opts.fed && (opts.straighten || opts.crop) && (50.0..=4800.0).contains(&dpi)
         && let Some(ink @ [l, t, r, b]) = content_bounds(img, dpi)
     {
@@ -364,6 +380,21 @@ pub fn fit_scan(img: &Image16, dpi: f32, opts: page::PageOptions) -> (PageFit, b
     let mut fit = page::find_page_at(img, opts, local_angle);
     crate::keep_printing(&mut fit, img, dpi);
     (fit, false)
+}
+
+/// The photo that lies alone on the glass, when that is what the type is about and it has the
+/// type's size.
+fn lone_photo_like(img: &Image16, dpi: f32, profile: ItemProfile) -> Option<crate::Item> {
+    let size = match profile {
+        ItemProfile::Photo => None,
+        ItemProfile::Fixed(a, b) => Some((a.min(b) as f32 / 10.0, a.max(b) as f32 / 10.0)),
+        _ => return None,
+    };
+    crate::items::lone_photo(img, dpi).filter(|it| {
+        let mm = |v: f32| v * 25.4 / dpi;
+        let (short, long) = (mm(it.size[0].min(it.size[1])), mm(it.size[0].max(it.size[1])));
+        size.is_none_or(|(a, b)| (short - a).abs() <= 3.0 && (long - b).abs() <= 3.0)
+    })
 }
 
 pub fn fit_profile(img: &Image16, dpi: f32, profile: ItemProfile, straighten: bool) -> Option<PageFit> {

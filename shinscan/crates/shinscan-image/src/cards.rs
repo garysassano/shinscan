@@ -124,13 +124,7 @@ pub fn only_cards(img: &Image16, dpi: f32) -> Vec<Card> {
 impl Card {
     /// The cut as a turn about the scan's center and a crop, as pages are described.
     pub fn fit(&self, size: (u32, u32)) -> crate::PageFit {
-        let it = &self.item;
-        let (cx, cy) = (size.0 as f32 / 2.0, size.1 as f32 / 2.0);
-        let (s, c) = it.angle_deg.to_radians().sin_cos();
-        let (dx, dy) = (it.center[0] - cx, it.center[1] - cy);
-        let (u, v) = (cx + dx * c + dy * s, cy - dx * s + dy * c);
-        let (hw, hh) = (it.size[0] / 2.0, it.size[1] / 2.0);
-        crate::PageFit { measured_deg: it.angle_deg, angle_deg: it.angle_deg, crop: [u - hw, v - hh, u + hw, v + hh], edges: [true; 4] }
+        self.item.fit(size)
     }
 }
 
