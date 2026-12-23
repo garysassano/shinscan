@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use shinscan_image::{Image16, View, crc32_bytes, upload_rows, zlib_compress_fast, zlib_decompress};
+use shinscan_image::{Pixels, View, crc32_bytes, upload_rows, zlib_compress_fast, zlib_decompress};
 
 /// Default tile edge in pixels (benchmarked against 256 px).
 pub const DEFAULT_TILE_SIZE: u32 = 512;
@@ -222,8 +222,9 @@ impl TilePixels {
         }
     }
 
-    /// Extracts tile `(tx, ty)` from a resident `Image16`, omitting exact-white tiles.
-    pub fn extract_from_image(img: &Image16, tile_size: u32, tx: u32, ty: u32) -> Self {
+    /// Extracts tile `(tx, ty)` from a resident image, omitting exact-white tiles.
+    pub fn extract_from_image<'a>(img: impl Into<Pixels<'a>>, tile_size: u32, tx: u32, ty: u32) -> Self {
+        let img = img.into();
         let x0 = tx.saturating_mul(tile_size).min(img.width);
         let y0 = ty.saturating_mul(tile_size).min(img.height);
         let tw = tile_size.min(img.width.saturating_sub(x0));
@@ -231,14 +232,14 @@ impl TilePixels {
         if tw == 0 || th == 0 {
             return TilePixels::White { width: tw, height: th };
         }
-        let img_w = img.width as usize;
+        let (left, top) = (x0 as usize, y0 as usize);
+        let mut room = Vec::new();
         let tw_us = tw as usize;
         let th_us = th as usize;
         // Fast check for exact white before allocating (common on document margins & blanks).
         let mut all_white = true;
         'white: for row in 0..th_us {
-            let off = ((y0 as usize + row) * img_w + x0 as usize) * 4;
-            let slice = &img.data[off..off + tw_us * 4];
+            let slice = img.row(top + row, left, left + tw_us, &mut room);
             for px in slice.chunks_exact(4) {
                 if px[0] != 65_535 || px[1] != 65_535 || px[2] != 65_535 {
                     all_white = false;
@@ -251,9 +252,8 @@ impl TilePixels {
         }
         let mut buf = vec![0u16; tw_us * th_us * 4];
         for row in 0..th_us {
-            let src_off = ((y0 as usize + row) * img_w + x0 as usize) * 4;
             let dst_off = row * tw_us * 4;
-            buf[dst_off..dst_off + tw_us * 4].copy_from_slice(&img.data[src_off..src_off + tw_us * 4]);
+            buf[dst_off..dst_off + tw_us * 4].copy_from_slice(img.row(top + row, left, left + tw_us, &mut room));
         }
         TilePixels::Rgba16 { width: tw, height: th, data: Arc::from(buf) }
     }
@@ -386,7 +386,7 @@ impl TileCache {
     /// Gets a tile from cache or extracts it from `img` on miss.
     pub fn get_or_extract(
         &mut self,
-        img: &Image16,
+        img: Pixels,
         source_rev: u64,
         tile_size: u32,
         tx: u32,
@@ -407,12 +407,13 @@ impl TileCache {
 
     /// Assembles the full-resolution RGBA16 pixel buffer for `region` from cached tiles,
     /// extracting only missing tiles from `img`. Returns `region.width * region.height * 4` u16s.
-    pub fn assemble_region(
+    pub fn assemble_region<'a>(
         &mut self,
-        img: &Image16,
+        img: impl Into<Pixels<'a>>,
         source_rev: u64,
         region: &DetailRegion,
     ) -> Vec<u16> {
+        let img = img.into();
         let rw = region.width as usize;
         let rh = region.height as usize;
         let mut out = vec![65_535u16; rw * rh * 4];
@@ -584,14 +585,15 @@ pub struct DiskTileCache {
 
 impl DiskTileCache {
     /// Builds a disposable indexed tile file for `img`, respecting `max_disk_bytes`.
-    pub fn create(
+    pub fn create<'a>(
         path: impl AsRef<Path>,
-        img: &Image16,
+        img: impl Into<Pixels<'a>>,
         source_rev: u64,
         tile_size: u32,
         codec: TileDiskCodec,
         max_disk_bytes: u64,
     ) -> Result<Self, String> {
+        let img = img.into();
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
@@ -763,7 +765,7 @@ impl DiskTileCache {
 
     /// Reads tile `(tx, ty)` from disk, falling back to `master` on any corruption or
     /// invalidation and returning `(pixels, recovered_from_master)`.
-    pub fn read_or_recover(&mut self, expected_rev: u64, tx: u32, ty: u32, master: &Image16) -> (TilePixels, bool) {
+    pub fn read_or_recover<'a>(&mut self, expected_rev: u64, tx: u32, ty: u32, master: impl Into<Pixels<'a>>) -> (TilePixels, bool) {
         match self.read_tile(expected_rev, tx, ty) {
             Ok(tile) => (tile, false),
             Err(_) => (TilePixels::extract_from_image(master, self.tile_size, tx, ty), true),
@@ -780,6 +782,7 @@ impl Drop for DiskTileCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shinscan_image::Image16;
 
     fn synthetic_pattern_image(w: u32, h: u32) -> Image16 {
         let mut data = vec![65_535u16; w as usize * h as usize * 4];
@@ -866,14 +869,14 @@ mod tests {
         let epoch = TileGeneration::new();
 
         // Top-right tile (tx=2, ty=0) is exact white -> 0 resident bytes!
-        let white_tile = cache.get_or_extract(&img, 1, 256, 2, 0);
+        let white_tile = cache.get_or_extract((&img).into(), 1, 256, 2, 0);
         assert!(matches!(white_tile, TilePixels::White { .. }));
         assert_eq!(cache.stats().resident_bytes, 0);
         assert_eq!(cache.stats().white_omitted, 1);
 
         // Load 4 non-white tiles -> resident_bytes must never exceed 2 tiles and evictions >= 2.
         for (tx, ty) in [(0, 0), (1, 0), (0, 2), (1, 2)] {
-            let _ = cache.get_or_extract(&img, 1, 256, tx, ty);
+            let _ = cache.get_or_extract((&img).into(), 1, 256, tx, ty);
             assert!(cache.stats().resident_bytes <= tile_bytes * 2);
         }
         assert!(cache.stats().evictions >= 2);

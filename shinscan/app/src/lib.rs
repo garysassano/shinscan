@@ -57,7 +57,7 @@ use shinscan_devices::escl::EsclBackend;
 use shinscan_devices::synthetic::SyntheticBackend;
 use shinscan_devices::{Capabilities, Device, Registry, Source};
 use shinscan_gpu::{self as gw, GpuHost, Ready};
-use shinscan_image::{Image16, SYNTH_BASE, SYNTH_DMAX, Tone, View};
+use shinscan_image::{Image16, NativeImage, Pixels, SYNTH_BASE, SYNTH_DMAX, Tone, View};
 use shinscan_settings::{Lens, SettingsPanel};
 
 use jobs::Event;
@@ -200,7 +200,7 @@ pub struct State {
     /// The canvas shows the page before its changes (see `before.rs`), and that picture.
     pub(crate) compare: before::Look,
     /// Left of the divider in Split: the page before its changes, and the revision to upload it by.
-    pub(crate) split: Option<(u64, Arc<Image16>)>,
+    pub(crate) split: Option<(u64, Arc<NativeImage>)>,
     /// Where the divider stands, as a part of the canvas width.
     pub(crate) divider: f32,
     pub(crate) before: Option<before::Before>,
@@ -289,7 +289,7 @@ pub struct State {
     status: String,
     cancel: Arc<AtomicBool>,
     /// The scan on screen, and a counter bumped whenever it changes (the GPU re-uploads).
-    image: Option<Arc<Image16>>,
+    image: Option<Arc<NativeImage>>,
     image_rev: u64,
     /// While scanning: the whole page's size in the live view.
     pub(crate) live_size: Option<(u32, u32)>,
@@ -472,10 +472,21 @@ fn init() -> State {
     s
 }
 
+/// A drawn picture as pages hold it, and back.
+#[cfg(test)]
+pub(crate) fn packed(img: &Image16) -> Arc<NativeImage> {
+    Arc::new(NativeImage::compact(img))
+}
+
+#[cfg(test)]
+pub(crate) fn wide(img: &NativeImage) -> Image16 {
+    img.to_rgba16().unwrap()
+}
+
 /// Freezes the demo page 60% read, as the live view shows it during a scan.
 fn demo_live(s: &mut State) {
     let Some(cap_id) = doc::shown(s).map(|p| p.capture_id) else { return };
-    let Some(page) = s.captures.get(cap_id).and_then(|r| r.expand_rgba16().ok().flatten()) else { return };
+    let Some(page) = s.captures.get(cap_id).and_then(|r| r.resident.as_ref()?.native.to_rgba16().ok()) else { return };
     let mut v = jobs::LiveView::new(page.width, page.height, page.srgb);
     let rows = page.height * 6 / 10;
     let strip = Image16 { width: page.width, height: rows, data: page.data[..(page.width * rows * 4) as usize].to_vec(), srgb: page.srgb };
@@ -484,7 +495,7 @@ fn demo_live(s: &mut State) {
     s.live_tone = s.shown_tone();
     s.live_size = Some(v.size());
     s.embed_sheet = None;
-    s.image = Some(Arc::new(v.snapshot()));
+    s.image = Some(Arc::new(NativeImage::compact(&v.snapshot())));
     s.image_rev += 1;
     s.view = View::default();
     s.status = "Scanning…".into();
@@ -527,7 +538,7 @@ fn demo(s: &mut State, real: bool, glass: bool) {
             let meta = out.page_meta.into_iter().next().unwrap_or_else(|| {
                 shinscan_image::SourceFacts::from_request(req.resolution, req.bit_depth, shinscan_image::SourceColorModel::Rgb, out.route.transport.label())
             });
-            let page = doc::new_page_with_meta(s, original, req, meta, String::new());
+            let page = doc::new_page_of(s, original, req, Arc::new(meta), String::new());
             let id = page.id;
             s.pages.push(page);
             doc::render_now(s, id);
@@ -686,10 +697,10 @@ pub(crate) const PAGES_W: f32 = 216.0;
 pub(crate) const PAGES_W_RANGE: (f32, f32) = (132.0, 400.0);
 
 /// How long the current scanner takes for a page of `mp` megapixels, from its own scans: between
-/// two sizes it has scanned in proportion, above the largest as that one grown, and below the
-/// smallest only an upper limit, since scanners are slower at coarse detail than their other
-/// times suggest (an HP OfficeJet 5200 needs 13 s at 150 dpi and 19 s at 300). `None` until it has
-/// scanned once: speeds differ too much between scanners and connections to guess.
+/// two sizes it has scanned in proportion, and above the largest as that one grown. `None` below
+/// the smallest, since scanners are slower at coarse detail than their other times suggest (an HP
+/// OfficeJet 5200 needs 13 s at 150 dpi and 22 s at 300), and until it has scanned once: speeds
+/// differ too much between scanners and connections to guess.
 pub(crate) fn scan_time(s: &State, mp: f32) -> Option<String> {
     device(s).and_then(|d| s.scan_times.get(&d.identity)).and_then(|known| scan_time_of(known, mp))
 }
@@ -701,8 +712,7 @@ fn scan_time_of(known: &[[f32; 2]], mp: f32) -> Option<String> {
         (_, Some(k)) if k[0] <= mp * 1.25 => Some(words(k[1])),
         (Some(a), Some(b)) => Some(words(a[1] + (b[1] - a[1]) * (mp - a[0]) / (b[0] - a[0]))),
         (Some(a), None) => Some(words(a[1] * mp / a[0])),
-        (None, Some(b)) => Some(format!("< {}", words(b[1]))),
-        (None, None) => None,
+        (None, _) => None,
     }
 }
 
@@ -743,7 +753,7 @@ pub(crate) fn sample_at(s: &mut State, p: [f32; 2]) {
             format!("Black set from {} — click another spot to refine, or press Esc when done.", rgb(c))
         }
         Sampler::FilmBase => {
-            page.tone.base = img.sample(x as i64, y as i64, 4);
+            page.tone.base = Pixels::from(&img).sample(x as i64, y as i64, 4);
             "Film base set — click another spot to refine, or press Esc when done.".into()
         }
     };
@@ -1083,7 +1093,7 @@ fn handle(s: &mut State, e: Event) {
                 s.embed_sheet = None;
                 s.view = View::default(); // fit the whole page, not the rows so far
             }
-            s.image = Some(image);
+            s.image = Some(Arc::new(NativeImage::compact(&image)));
             s.image_rev += 1;
         }
         Event::ScanPageDelivered { req, page: delivered } => {
@@ -1203,6 +1213,7 @@ fn handle(s: &mut State, e: Event) {
             let binder_paper = doc::binder_paper(s, id);
             let cpu = s.budgets.cpu.clone();
             let tick = s.captures.next_tick();
+            let render_bytes = doc::find(s, id).map_or(0, |p| doc::own_bytes(s, p.capture_id, &image));
             let Some(p) = doc::find_mut(s, id) else { return };
             if p.rev != rev {
                 return;
@@ -1212,7 +1223,6 @@ fn handle(s: &mut State, e: Event) {
                 return;
             }
             let first = p.rendered_size.is_none();
-            let render_bytes = (image.data.capacity() as u64).saturating_mul(2);
             let lease = cpu.account_existing(memory::MemoryOwner::Render, render_bytes);
             p.rendered_size = Some(image.size());
             p.rendered_lease = Some(capture::ResidentImage::new(image.clone(), lease));
@@ -1859,8 +1869,8 @@ pub mod bench_api {
     }
 
     /// One page rendered from its scan as the app's worker does it, and what was found.
-    pub fn render_page(img: &shinscan_image::Image16, opts: Option<shinscan_image::PageOptions>, dpi: f32) -> (shinscan_image::Image16, String) {
-        let (out, result) = crate::jobs::render_page(img, None, opts, 0, dpi);
+    pub fn render_page(scan: &Arc<shinscan_image::NativeImage>, opts: Option<shinscan_image::PageOptions>, dpi: f32) -> (Arc<shinscan_image::NativeImage>, String) {
+        let (out, result) = crate::jobs::render_page_axes(scan, None, opts, 0, dpi, (dpi, dpi));
         (out, format!("{result:?}"))
     }
 
@@ -1877,7 +1887,7 @@ pub mod bench_api {
 
     /// Exports one finished picture as the export worker does it.
     pub fn export_image(
-        img: Arc<shinscan_image::Image16>,
+        img: Arc<shinscan_image::NativeImage>,
         dpi: f32,
         tone: shinscan_image::Tone,
         dest: &Path,
@@ -1888,7 +1898,7 @@ pub mod bench_api {
 
     /// Exports finished pictures, one a page, as the export worker does it.
     pub fn export_images(
-        imgs: &[Arc<shinscan_image::Image16>],
+        imgs: &[Arc<shinscan_image::NativeImage>],
         dpi: f32,
         tone: shinscan_image::Tone,
         dest: &Path,
@@ -2025,7 +2035,11 @@ pub fn run() {
         app = app.maximized(f.maximized);
     }
     #[allow(unused_mut)]
-    let mut backends: Vec<Arc<dyn shinscan_devices::Backend>> = vec![Arc::new(EsclBackend::default()), Arc::new(SyntheticBackend::default())];
+    let mut backends: Vec<Arc<dyn shinscan_devices::Backend>> = vec![Arc::new(EsclBackend::default())];
+    // The test scanner is for the demos and tests: nobody choosing a scanner should see it.
+    if std::env::var_os("SHINSCAN_DEMO").is_some() {
+        backends.push(Arc::new(SyntheticBackend::default()));
+    }
     #[cfg(windows)]
     {
         backends.push(Arc::new(shinscan_devices::twain::TwainBackend));
@@ -2106,7 +2120,7 @@ mod tests {
         // As measured on an HP OfficeJet 5200: far from in proportion to the pixels.
         let mut known = Vec::new();
         learn_scan_time(&mut known, 8.9, 18.8);
-        assert_eq!(scan_time_of(&known, 2.2).unwrap(), "< 19 s");
+        assert_eq!(scan_time_of(&known, 2.2), None);
         assert_eq!(scan_time_of(&known, 35.6).unwrap(), "75 s");
         learn_scan_time(&mut known, 35.6, 71.0);
         learn_scan_time(&mut known, 2.2, 13.4);
@@ -2129,11 +2143,11 @@ mod tests {
         p.opts = Some(shinscan_image::PageOptions {
             paper: Some((50.8, 76.2)), sheet_mode: shinscan_image::SheetMode::Embed, ..Default::default()
         });
-        let orig = s.captures.get(p.capture_id).unwrap().expand_rgba16().unwrap().unwrap();
+        let orig = s.captures.get(p.capture_id).unwrap().resident.as_ref().unwrap().native.clone();
         for (manual, auto) in [(0, 0), (1, 0), (0, 3), (1, 1)] {
             p.turns = manual;
             p.auto_turns = auto;
-            let rot = Arc::new(shinscan_image::rotate_quarters(&orig, manual + auto));
+            let rot = Arc::new(orig.rotate_quarters(manual + auto));
             p.rendered_size = Some(rot.size());
             p.rendered = Some(rot);
             let (dx, dy) = p.rendered_dpi();
@@ -2192,7 +2206,8 @@ mod tests {
         assert_eq!(s.embed_sheet, None, "live scan must clear previous page's Embed-on-sheet layout");
         assert_eq!(s.active_embed_sheet(), None);
         assert_eq!(s.view, View::default(), "live scan must reset view to fit the full streaming page");
-        assert!(s.image.as_ref().is_some_and(|img| Arc::ptr_eq(img, &live_strip)));
+        let shown = s.image.clone().unwrap();
+        assert!(wide(&shown).data == live_strip.data);
 
         // A background render completing for Page 1 mid-scan must not clobber the live stream.
         handle(
@@ -2200,14 +2215,14 @@ mod tests {
             Event::Processed {
                 id,
                 rev,
-                image: Arc::new(receipt.clone()),
+                image: packed(&receipt),
                 small: Arc::new(receipt),
                 result: jobs::PageResult::default(),
             },
         );
         assert_eq!(s.live_size, Some((1455, 2000)));
         assert_eq!(s.embed_sheet, None);
-        assert!(s.image.as_ref().is_some_and(|img| Arc::ptr_eq(img, &live_strip)));
+        assert!(s.image.as_ref().is_some_and(|img| Arc::ptr_eq(img, &shown)));
 
         // Cancelling the scan restores Page 1 and its Embed-on-sheet layout cleanly.
         let req = s.pages[0].req.clone();
@@ -2251,7 +2266,7 @@ mod tests {
             Event::Processed {
                 id,
                 rev,
-                image: Arc::new(blank_img.clone()),
+                image: packed(&blank_img),
                 small: Arc::new(blank_img),
                 result: jobs::PageResult { ink: shinscan_image::Ink::Blank, ..Default::default() },
             },
@@ -2352,7 +2367,7 @@ mod tests {
             Event::Processed {
                 id: bid,
                 rev: brev,
-                image: Arc::new(blank_img.clone()),
+                image: packed(&blank_img),
                 small: Arc::new(blank_img),
                 result: jobs::PageResult { ink: shinscan_image::Ink::Blank, ..Default::default() },
             },
@@ -2714,7 +2729,7 @@ mod tests {
         let blank_white = Image16 { width: 200, height: 150, data: vec![65_535u16; 200 * 150 * 4], srgb: true };
 
         let build_page = |img: Image16, redactions: Vec<[f32; 4]>| jobs::ExportPage {
-            source: jobs::ExportSource::Ready(Arc::new(img)),
+            source: jobs::ExportSource::Ready(packed(&img)),
             crop: None,
             tone: Tone { invert: false, ..Tone::default() },
             dpi_x: 300.0,
@@ -2774,7 +2789,7 @@ mod tests {
         let mut hayro_pages = Vec::new();
         pdf::render_pages(pdf_bytes, |_| {}, |idx, count, res| {
             let (img, meta) = res.expect("hayro must render Stage 5 PDF cleanly");
-            hayro_pages.push((idx, count, img, meta));
+            hayro_pages.push((idx, count, wide(&img), meta));
         })
         .unwrap();
         assert_eq!(hayro_pages.len(), 3);
@@ -2906,7 +2921,7 @@ mod tests {
         // 2. Existing destination no-clobber & protected original source overwrite refusal.
         let img = Image16 { width: 64, height: 64, data: vec![32_000u16; 64 * 64 * 4], srgb: true };
         let page = jobs::ExportPage {
-            source: jobs::ExportSource::Ready(Arc::new(img)),
+            source: jobs::ExportSource::Ready(packed(&img)),
             crop: None,
             tone: Tone::default(),
             dpi_x: 300.0,

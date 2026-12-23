@@ -48,14 +48,12 @@ pub(crate) fn find(s: &mut State) {
     let Ok(res) = doc::ensure_resident_sync(s, cap_id) else {
         return;
     };
-    let Ok(orig) = res.native.to_rgba16() else {
-        return;
-    };
-    let things = shinscan_image::things(&orig, dpi, &shinscan_image::find_cards(&orig, dpi));
+    let orig = &res.native;
+    let things = shinscan_image::things(orig, dpi, &shinscan_image::find_cards(orig, dpi));
     let mut items: Vec<Candidate> = things
         .iter()
         .filter(|t| t.sure)
-        .map(|t| Candidate { region: t.item, kind: crate::jobs::thing_kind(&orig, dpi, t).unwrap_or(kind), sure: true })
+        .map(|t| Candidate { region: t.item, kind: crate::jobs::thing_kind(orig, dpi, t).unwrap_or(kind), sure: true })
         .collect();
     // And, unless that is everything, what only stands out from the lid: none of these, nor around them.
     let all = items.len() >= 2 && items.len() == things.len();
@@ -64,7 +62,7 @@ pub(crate) fn find(s: &mut State) {
         let (dx, dy) = (c[0] - it.center[0], c[1] - it.center[1]);
         (dx * k + dy * s).abs() < it.size[0] / 2.0 && (dy * k - dx * s).abs() < it.size[1] / 2.0
     };
-    let others: Vec<Candidate> = shinscan_image::find_items(&orig, dpi)
+    let others: Vec<Candidate> = shinscan_image::find_items(orig, dpi)
         .into_iter()
         .filter(|_| !all)
         .filter(|it| it.size[0] * it.size[1] < orig_size.0 as f32 * orig_size.1 as f32 * 0.9)
@@ -130,10 +128,10 @@ pub(crate) fn keep_whole(s: &mut State) {
 pub(crate) fn add(s: &mut State, [l, t, r, b]: shinscan_image::CropRect) {
     let Some((cap_id, dpi, kind)) = doc::shown(s).filter(|_| reviewing(s)).map(|p| (p.capture_id, p.dpi(), p.kind)) else { return };
     let Ok(res) = doc::ensure_resident_sync(s, cap_id) else { return };
-    let Ok(orig) = res.native.to_rgba16() else { return };
+    let orig = &res.native;
     let (w, h) = (orig.width as f32, orig.height as f32);
-    let thing = shinscan_image::thing_in(&orig, dpi, [l * w, t * h, r * w, b * h]);
-    let kind = crate::jobs::thing_kind(&orig, dpi, &thing).unwrap_or(kind);
+    let thing = shinscan_image::thing_in(orig, dpi, [l * w, t * h, r * w, b * h]);
+    let kind = crate::jobs::thing_kind(orig, dpi, &thing).unwrap_or(kind);
     if let Some((_, items)) = &mut s.multi_items {
         items.push(Candidate { region: thing.item, kind, sure: thing.sure });
         s.status = if thing.sure { "Added, cut at its own edges." } else { "Added as you drew it. Its edges can't be told from the lid." }.into();
@@ -150,8 +148,8 @@ pub(crate) fn set_kind(s: &mut State, n: usize, kind: crate::identify::Kind) {
         return;
     }
     let Ok(res) = doc::ensure_resident_sync(s, cap_id) else { return };
-    let Ok(orig) = res.native.to_rgba16() else { return };
-    let Some(region) = shinscan_image::thing_like(&orig, dpi, &at, kind.profile()) else { return };
+    let orig = &res.native;
+    let Some(region) = shinscan_image::thing_like(orig, dpi, &at, kind.profile()) else { return };
     if let Some(c) = s.multi_items.as_mut().and_then(|(_, items)| items.get_mut(n)) {
         (c.region, c.sure) = (region, true);
         s.status = format!("Item {} now follows the edges of its type.", n + 1);
@@ -165,8 +163,8 @@ pub(crate) fn refit(s: &mut State) {
     let (id, cap_id, dpi, kind) = (p.id, p.capture_id, p.dpi(), p.kind.profile());
     let Some(at) = p.region.filter(|_| sized(kind)) else { return };
     let Ok(res) = doc::ensure_resident_sync(s, cap_id) else { return };
-    let Ok(orig) = res.native.to_rgba16() else { return };
-    if let Some(region) = shinscan_image::thing_like(&orig, dpi, &at, kind) {
+    let orig = &res.native;
+    if let Some(region) = shinscan_image::thing_like(orig, dpi, &at, kind) {
         if let Some(p) = doc::shown_mut(s) {
             p.region = Some(region);
         }

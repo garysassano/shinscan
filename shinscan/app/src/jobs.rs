@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use rune::AppHandle;
 use shinscan_devices::{Capabilities, Device, Error, Progress, Registry, ScanRequest};
-use shinscan_image::{Image16, PageFit, PageOptions, Tone};
+use shinscan_image::{Image16, NativeImage, PageFit, PageOptions, Pixels, Tone};
 
 use crate::State;
 
@@ -32,7 +32,7 @@ pub enum Event {
     /// A page's picture for the clipboard; `seq` is the request's number.
     PageCopied { number: usize, seq: u64, result: Result<rune::ClipboardImage, String> },
     /// A page before its changes (`None`: it couldn't be made).
-    Before { id: u64, rev: u64, image: Option<Arc<Image16>> },
+    Before { id: u64, rev: u64, image: Option<Arc<NativeImage>> },
     Devices(Vec<Device>),
     Caps { identity: String, result: Result<Capabilities, Error> },
     /// The feeder's paper sensor changed (`None`: the device can't tell).
@@ -54,7 +54,7 @@ pub enum Event {
     },
     /// Page `id` re-rendered from its original; `rev` tells a stale result from the latest.
     /// `small` is a reduced copy for its thumbnail.
-    Processed { id: u64, rev: u64, image: Arc<Image16>, small: Arc<Image16>, result: PageResult },
+    Processed { id: u64, rev: u64, image: Arc<NativeImage>, small: Arc<Image16>, result: PageResult },
     /// Completion belongs to the capture, even if its page was removed.
     SavedOriginal { capture_id: u64, result: Result<OriginalReceipt, String> },
     /// An evicted capture finished reloading from its verified backing file.
@@ -66,20 +66,20 @@ pub enum Event {
     Saved(Result<Vec<PathBuf>, String>),
     /// Page `index` of `count` of an opened PDF, rendered (image and its source facts), or why not.
     /// `kept` is its picture among the originals.
-    PdfPage { path: PathBuf, kept: Option<PathBuf>, index: usize, count: usize, result: Result<(Image16, shinscan_image::SourceFacts), String> },
+    PdfPage { path: PathBuf, kept: Option<PathBuf>, index: usize, count: usize, result: Result<(NativeImage, shinscan_image::SourceFacts), String> },
     /// What an opened PDF holds besides its pages' look (before its pages).
     PdfHidden { path: PathBuf, hidden: crate::pdf::Hidden },
     /// An opened PDF could not be read at all.
     PdfFailed { path: PathBuf, error: String },
     /// An ordinary image file (PNG, JPEG, BMP, TIFF) decoded off the UI thread in drop order.
     /// `kept` is its copy among the originals.
-    FileOpened { path: PathBuf, kept: Option<PathBuf>, name: String, result: Result<(Image16, shinscan_image::SourceFacts), String> },
+    FileOpened { path: PathBuf, kept: Option<PathBuf>, name: String, result: Result<(NativeImage, shinscan_image::SourceFacts), String> },
     /// The folders with originals, for the Earlier scans dialog.
     EarlierFound { turn: u64, folders: Vec<crate::earlier::Folder> },
     /// A small picture of one page in that dialog.
     EarlierPicture { turn: u64, index: usize, picture: Option<(u32, u32, Vec<u8>)> },
     /// An original opened again.
-    EarlierLoaded { path: PathBuf, result: Result<(Image16, shinscan_image::SourceFacts), String> },
+    EarlierLoaded { path: PathBuf, result: Result<(NativeImage, shinscan_image::SourceFacts), String> },
     /// The edits beside the originals could not be written.
     EditsNotKept(String),
     /// An opened file could not be copied to the originals.
@@ -89,12 +89,15 @@ pub enum Event {
 }
 
 /// Decodes one image file.
-pub(crate) fn load_image(path: &Path) -> Result<(Image16, shinscan_image::SourceFacts), String> {
+pub(crate) fn load_image(path: &Path) -> Result<(NativeImage, shinscan_image::SourceFacts), String> {
     if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff")) {
-        return shinscan_image::load_tiff_with_meta(path);
+        return shinscan_image::load_tiff_native(path);
+    }
+    if let Some(ours) = shinscan_image::load_packed(path) {
+        return Ok(ours);
     }
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    shinscan_devices::decode_with_meta(&bytes).map_err(|e| format!("{}: {}", path.display(), e.message))
+    shinscan_devices::decode_native(&bytes).map_err(|e| format!("{}: {}", path.display(), e.message))
 }
 
 /// Decodes a mixed list of image files and PDFs off the UI thread in exact drop order. With
@@ -301,13 +304,8 @@ pub fn scan(
                     if cancel.load(Ordering::Relaxed) {
                         return Err(Error::new(shinscan_devices::ErrorKind::Cancelled, "cancelled"));
                     }
-                    total_mp += delivered.image.megapixels() as f32;
-                    // Compact to native layout immediately on the scan worker and drop RGBA16.
-                    let native = shinscan_image::NativeImage::from_rgba16_with_facts(
-                        &delivered.image,
-                        &delivered.meta,
-                    );
-                    drop(delivered.image);
+                    total_mp += delivered.image.width as f32 * delivered.image.height as f32 / 1e6;
+                    let native = delivered.image;
                     let overview = Arc::new(native.reduce(THUMB_MAX));
                     let native_bytes = native.capacity_bytes() as u64;
 
@@ -537,20 +535,18 @@ pub struct BeforePart {
 }
 
 impl BeforePart {
-    fn picture(&self) -> Option<Image16> {
-        let original = self.capture.native.to_rgba16().ok()?;
-        Some(render_before(&original, self.region, self.opts, self.turns, self.dpi, self.axes))
+    fn picture(&self) -> Arc<NativeImage> {
+        render_before(&self.capture.native, self.region, self.opts, self.turns, self.dpi, self.axes)
     }
 }
 
 /// The page `part` describes before its changes. For a joined page `sides` are its two items and
 /// the color and height of the picture they were laid on.
-pub fn before_picture(part: &BeforePart, sides: Option<&([BeforePart; 2], u16, u32)>) -> Option<Image16> {
-    let Some(([a, b], paper, height)) = sides else { return part.picture() };
-    let [a, b] = [a, b].map(|p| Some(crate::sides::sized(p.picture()?, p.crop, p.size)));
-    let (a, b) = (a?, b?);
+pub fn before_picture(part: &BeforePart, sides: Option<&([BeforePart; 2], u16, u32)>) -> Option<Arc<NativeImage>> {
+    let Some(([a, b], paper, height)) = sides else { return Some(part.picture()) };
+    let [a, b] = [a, b].map(|p| crate::sides::sized(&*p.picture(), p.crop, p.size));
     let gap = height.checked_sub(a.height + b.height)?;
-    let joined = crate::sides::stack(&a, &b, gap, *paper);
+    let joined = Arc::new(NativeImage::compact(&crate::sides::stack(&a, &b, gap, *paper)));
     Some(render_before(&joined, part.region, part.opts, part.turns, part.dpi, part.axes))
 }
 
@@ -558,7 +554,7 @@ pub fn before_picture(part: &BeforePart, sides: Option<&([BeforePart; 2], u16, u
 pub fn before(id: u64, rev: u64, part: BeforePart, sides: Option<([BeforePart; 2], u16, u32)>) {
     std::thread::spawn(move || {
         let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| before_picture(&part, sides.as_ref())));
-        send(Event::Before { id, rev, image: made.ok().flatten().map(Arc::new) });
+        send(Event::Before { id, rev, image: made.ok().flatten() });
     });
 }
 
@@ -591,19 +587,18 @@ pub fn reload_backing_sync(
                 Ok(native)
             } else {
                 let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-                let (img, meta) = shinscan_devices::decode_with_meta(&bytes)
+                let (mut native, _) = shinscan_devices::decode_native(&bytes)
                     .map_err(|e| format!("{}: {}", path.display(), e.message))?;
-                if img.size() != expected_size {
+                if native.size() != expected_size {
                     return Err(format!(
                         "Opened file {} dimensions {}×{} differ from expected {}×{}",
                         path.display(),
-                        img.width,
-                        img.height,
+                        native.width,
+                        native.height,
                         expected_size.0,
                         expected_size.1
                     ));
                 }
-                let mut native = shinscan_image::NativeImage::from_rgba16_with_facts(&img, &meta);
                 native.srgb = srgb;
                 Ok(native)
             }
@@ -696,18 +691,16 @@ pub fn process(job: RenderJob) {
                         if q.is_empty() { None } else { Some(q.remove(0)) }
                     };
                     let Some(j) = next else { break };
-                    let Ok(original) = j.capture.native.to_rgba16() else { continue };
-                    // A newly acquired page can share the expanded buffer when no fixes apply.
+                    let scan = &j.capture.native;
+                    // A newly acquired page is its scan while no fixes apply.
                     let (img, result) = if j.opts.is_none() && j.region.is_none() && j.turns == 0 {
-                        let ink = shinscan_image::ink(&original);
-                        let (detected_rect, suggested_kind, apart) = recognize(&original, j.dpi, ink);
-                        (Arc::new(original), PageResult { ink, detected_rect, suggested_kind, apart, ..Default::default() })
+                        let ink = shinscan_image::ink(scan);
+                        let (detected_rect, suggested_kind, apart) = recognize(scan.into(), j.dpi, ink);
+                        (scan.clone(), PageResult { ink, detected_rect, suggested_kind, apart, ..Default::default() })
                     } else {
-                        let (img, result) = render_page_axes(&original, j.region, j.opts, j.turns, j.dpi, j.axes);
-                        drop(original);
-                        (Arc::new(img), result)
+                        render_page_axes(scan, j.region, j.opts, j.turns, j.dpi, j.axes)
                     };
-                    let small = Arc::new(shinscan_image::reduce(&img, THUMB_MAX));
+                    let small = Arc::new(img.reduce(THUMB_MAX));
                     send(Event::Processed { id: j.id, rev: j.rev, image: img, small, result });
                 }
             }
@@ -767,7 +760,7 @@ fn item_rect(item: &shinscan_image::Item, size: (u32, u32)) -> Option<[f32; 4]> 
 
 /// What a scan without settings of its own shows: where the item lies, its likely type, and
 /// each thing with its type when there are several and every one of them is known.
-fn recognize(img: &Image16, dpi: f32, ink: shinscan_image::Ink) -> (Option<[f32; 4]>, Option<crate::identify::Kind>, Vec<(shinscan_image::Item, crate::identify::Kind)>) {
+fn recognize(img: Pixels, dpi: f32, ink: shinscan_image::Ink) -> (Option<[f32; 4]>, Option<crate::identify::Kind>, Vec<(shinscan_image::Item, crate::identify::Kind)>) {
     use crate::identify::Kind;
     let cards = shinscan_image::find_cards(img, dpi);
     let alone = cards.iter().all(|c| c.radius_mm > 0.0) && shinscan_image::nothing_else(img, dpi, &cards);
@@ -797,8 +790,9 @@ fn recognize(img: &Image16, dpi: f32, ink: shinscan_image::Ink) -> (Option<[f32;
 }
 
 /// The type of one thing among others, when its own edges leave no doubt.
-pub(crate) fn thing_kind(img: &Image16, dpi: f32, t: &shinscan_image::Thing) -> Option<crate::identify::Kind> {
+pub(crate) fn thing_kind<'a>(img: impl Into<Pixels<'a>>, dpi: f32, t: &shinscan_image::Thing) -> Option<crate::identify::Kind> {
     use crate::identify::Kind;
+    let img = img.into();
     let mm = |v: f32| v * 25.4 / dpi;
     let (short, long) = (mm(t.item.size[0].min(t.item.size[1])), mm(t.item.size[0].max(t.item.size[1])));
     if !t.sure {
@@ -818,7 +812,7 @@ pub(crate) fn thing_kind(img: &Image16, dpi: f32, t: &shinscan_image::Thing) -> 
 /// A passport by its size: 125 × 88 mm closed (a cover is up to 1.5 mm longer), where a 9 × 13 cm
 /// photo is 89 × 127 mm. Open it is as large as a B6 page and a 13 × 18 cm photo hardly larger,
 /// so it must also have light pages and the fold between them.
-fn is_passport(img: &Image16, dpi: f32, it: &shinscan_image::Item) -> bool {
+fn is_passport(img: Pixels, dpi: f32, it: &shinscan_image::Item) -> bool {
     let mm = |v: f32| v * 25.4 / dpi;
     let (short, long) = (mm(it.size[0].min(it.size[1])), mm(it.size[0].max(it.size[1])));
     if (85.5..=88.2).contains(&short) && (123.5..=127.2).contains(&long) {
@@ -832,13 +826,13 @@ fn is_passport(img: &Image16, dpi: f32, it: &shinscan_image::Item) -> bool {
         let (u, v) = (((i % 50) as f32 / 49.0 - 0.5) * 0.9 * it.size[0], ((i / 50) as f32 / 49.0 - 0.5) * 0.9 * it.size[1]);
         let (x, y) = (it.center[0] + u * c - v * s, it.center[1] + u * s + v * c);
         let (x, y) = (x.clamp(0.0, img.width as f32 - 1.0) as usize, y.clamp(0.0, img.height as f32 - 1.0) as usize);
-        let p = &img.data[(y * img.width as usize + x) * 4..];
+        let p = img.at(x, y);
         p[0] as u32 + 2 * p[1] as u32 + p[2] as u32 > 4 * 165 * 257
     }).count();
     light >= 1500 && shinscan_image::fold(img, dpi, it) >= 8.0
 }
 
-fn detect_glass_rect(img: &Image16, dpi: f32, profile: shinscan_image::ItemProfile) -> Option<[f32; 4]> {
+fn detect_glass_rect(img: Pixels, dpi: f32, profile: shinscan_image::ItemProfile) -> Option<[f32; 4]> {
     let probe = PageOptions { crop: true, straighten: true, profile, ..Default::default() };
     let (fit, outlined) = shinscan_image::fit_scan(img, dpi, probe);
     if outlined || fit.edges.iter().any(|&e| e) {
@@ -865,41 +859,105 @@ fn rotate_frac_rect([l, t, r, b]: [f32; 4], quarters: u8) -> [f32; 4] {
 /// (lossless quarter turns), then the user's own turns.
 /// Straightens, crops, cleans, filters, turns upright, and optionally places onto a sheet.
 /// Turning happens BEFORE sheet placement so a rotated receipt lands upright on a portrait sheet.
-pub fn render_page(original: &Image16, region: Option<shinscan_image::Item>, opts: Option<PageOptions>, turns: u8, dpi: f32) -> (Image16, PageResult) {
-    render_page_axes(original, region, opts, turns, dpi, (dpi, dpi))
+pub fn render_page_axes(
+    original: &Arc<NativeImage>, region: Option<shinscan_image::Item>, opts: Option<PageOptions>,
+    turns: u8, dpi: f32, axes: (f32, f32),
+) -> (Arc<NativeImage>, PageResult) {
+    render_with(original, region, opts, turns, dpi, axes, &mut None)
 }
 
-pub fn render_page_axes(
-    original: &Image16, region: Option<shinscan_image::Item>, opts: Option<PageOptions>,
-    turns: u8, dpi: f32, axes: (f32, f32),
-) -> (Image16, PageResult) {
-    render_with(original, region, opts, turns, dpi, axes, &mut None)
+/// [`render_page_axes`] on a picture at full depth.
+#[cfg(test)]
+pub fn render_page(original: &Image16, region: Option<shinscan_image::Item>, opts: Option<PageOptions>, turns: u8, dpi: f32) -> (Image16, PageResult) {
+    let (out, result) = render_page_axes(&Arc::new(NativeImage::compact(original)), region, opts, turns, dpi, (dpi, dpi));
+    (out.to_rgba16().unwrap(), result)
 }
 
 /// The page before cleaning, filters and color changes: cut, straightened, turned and placed
 /// exactly as [`render_page_axes`] does it, so the two lie on each other pixel for pixel.
 pub fn render_before(
-    original: &Image16, region: Option<shinscan_image::Item>, opts: Option<PageOptions>,
+    original: &Arc<NativeImage>, region: Option<shinscan_image::Item>, opts: Option<PageOptions>,
     turns: u8, dpi: f32, axes: (f32, f32),
-) -> Image16 {
+) -> Arc<NativeImage> {
     let mut before = Some(None);
     let (img, _) = render_with(original, region, opts, turns, dpi, axes, &mut before);
-    before.flatten().unwrap_or(img)
+    before.flatten().map_or(img, Working::finish)
+}
+
+/// A page on its way through the steps. What only looks at it reads it in the few bytes a pixel
+/// it was scanned with, without a copy; the first step that writes to it gets one at full depth.
+#[derive(Clone)]
+enum Working {
+    Scan(Arc<NativeImage>),
+    Full(Image16),
+}
+
+impl Working {
+    fn px(&self) -> Pixels<'_> {
+        match self {
+            Self::Scan(n) => n.into(),
+            Self::Full(i) => i.into(),
+        }
+    }
+
+    fn full(&self) -> Cow<'_, Image16> {
+        match self {
+            Self::Scan(n) => Cow::Owned(n.to_rgba16().expect("a page's pixels are all there")),
+            Self::Full(i) => Cow::Borrowed(i),
+        }
+    }
+
+    fn to_mut(&mut self) -> &mut Image16 {
+        if let Self::Scan(_) = self {
+            *self = Self::Full(self.full().into_owned());
+        }
+        match self {
+            Self::Full(i) => i,
+            Self::Scan(_) => unreachable!(),
+        }
+    }
+
+    fn turned(&self, quarters: u8) -> Self {
+        match self {
+            Self::Scan(n) => Self::Scan(Arc::new(n.rotate_quarters(quarters))),
+            Self::Full(i) => Self::Full(shinscan_image::rotate_quarters(i, quarters)),
+        }
+    }
+
+    fn cropped(&self, to: shinscan_image::CropRect) -> Self {
+        match self {
+            Self::Scan(n) => Self::Scan(Arc::new(n.crop_fraction(to))),
+            Self::Full(i) => Self::Full(shinscan_image::crop_fraction(i, to)),
+        }
+    }
+
+    fn to_gray(&mut self) {
+        match self {
+            Self::Scan(n) if let Some(gray) = n.gray() => *n = Arc::new(gray),
+            _ => shinscan_image::to_gray(self.to_mut()),
+        }
+    }
+
+    fn finish(self) -> Arc<NativeImage> {
+        match self {
+            Self::Scan(n) => n,
+            Self::Full(i) => Arc::new(NativeImage::compact(&i)),
+        }
+    }
 }
 
 /// `before` is `Some` when the page without its changes is wanted as well.
 fn render_with(
-    original: &Image16, region: Option<shinscan_image::Item>, opts: Option<PageOptions>,
-    turns: u8, dpi: f32, axes: (f32, f32), before: &mut Option<Option<Image16>>,
-) -> (Image16, PageResult) {
+    original: &Arc<NativeImage>, region: Option<shinscan_image::Item>, opts: Option<PageOptions>,
+    turns: u8, dpi: f32, axes: (f32, f32), before: &mut Option<Option<Working>>,
+) -> (Arc<NativeImage>, PageResult) {
     let is_card = opts.is_some_and(|o| o.profile == shinscan_image::ItemProfile::Card);
-    // Copied when it is first written to: a straightened page needs no copy before.
     let mut img = match region {
-        Some(it) => Cow::Owned(match shinscan_image::card_at(original, dpi, &it).filter(|_| is_card) {
+        Some(it) => Working::Full(match shinscan_image::card_at(original, dpi, &it).filter(|_| is_card) {
             Some(card) => shinscan_image::cut_card(original, dpi, &card),
             None => shinscan_image::cut_item(original, &it),
         }),
-        None => Cow::Borrowed(original),
+        None => Working::Scan(original.clone()),
     };
     let mut fitted = region.is_some();
     let mut item_hint: Option<[usize; 4]> = None;
@@ -912,20 +970,20 @@ fn render_with(
         }
         None => {
             if let Some(b) = before {
-                *b = Some(img.clone().into_owned());
+                *b = Some(img.clone());
             }
             PageResult::default()
         }
     };
     let mut before = before.as_mut().and_then(|b| b.as_mut());
-    let plain = (region.is_none() && opts.is_none()).then(|| recognize(original, dpi, result.ink));
+    let plain = (region.is_none() && opts.is_none()).then(|| recognize(original.into(), dpi, result.ink));
     let mut detected_rect = if let Some((rect, ..)) = plain {
         rect
     } else if region.is_none() && !opts.is_some_and(|o| o.fed) {
         if opts.is_some_and(|o| o.crop) {
             result.fit.and_then(|f| normalize_fit_rect(f.crop, original.size()))
         } else {
-            detect_glass_rect(&img, dpi, opts.map_or(shinscan_image::ItemProfile::Automatic, |o| o.profile))
+            detect_glass_rect(img.px(), dpi, opts.map_or(shinscan_image::ItemProfile::Automatic, |o| o.profile))
         }
     } else {
         None
@@ -935,19 +993,19 @@ fn render_with(
     }
     if opts.is_some_and(|o| o.upright) {
         result.upright = if is_card {
-            crate::ocr::card_turns(&img, dpi).unwrap_or(0)
-        } else if let Some(turns) = opts.filter(|o| o.profile == shinscan_image::ItemProfile::Passport).and_then(|_| crate::ocr::passport_turns(&img, dpi)) {
+            crate::ocr::card_turns(&img.full(), dpi).unwrap_or(0)
+        } else if let Some(turns) = opts.filter(|o| o.profile == shinscan_image::ItemProfile::Passport).and_then(|_| crate::ocr::passport_turns(&img.full(), dpi)) {
             turns
         } else {
-            shinscan_image::upright(&img, dpi).map_or(0, |u| u.turns)
+            shinscan_image::upright(img.px(), dpi).map_or(0, |u| u.turns)
         };
     }
     let total_turns = (result.upright + turns) % 4;
     if total_turns != 0 {
-        let (ow, oh) = (img.width as usize, img.height as usize);
-        img = Cow::Owned(shinscan_image::rotate_quarters(&img, total_turns));
+        let (ow, oh) = (img.px().width as usize, img.px().height as usize);
+        img = img.turned(total_turns);
         if let Some(b) = &mut before {
-            **b = shinscan_image::rotate_quarters(b, total_turns);
+            **b = b.turned(total_turns);
         }
         item_hint = item_hint.map(|r| rotate_rect(r, ow, oh, total_turns));
         detected_rect = detected_rect.map(|r| rotate_frac_rect(r, total_turns));
@@ -958,50 +1016,53 @@ fn render_with(
         kind
     } else if is_card && (region.is_some() || result.matched_profile == Some(true)) {
         Some(crate::identify::Kind::Id)
-    } else if region.is_some_and(|it| is_passport(original, dpi, &it)) || (opts.is_some_and(|o| o.profile == shinscan_image::ItemProfile::Passport) && result.matched_profile == Some(true)) {
+    } else if region.is_some_and(|it| is_passport(original.into(), dpi, &it)) || (opts.is_some_and(|o| o.profile == shinscan_image::ItemProfile::Passport) && result.matched_profile == Some(true)) {
         Some(crate::identify::Kind::Passport)
     } else {
         // A part of the scan is judged by itself.
         crate::identify::classify(original, dpi, region.and_then(|it| item_rect(&it, original.size())).or(detected_rect), result.ink)
     };
     if let Some(o) = opts {
+        let mut lay = None;
         if let Some(paper) = o.paper {
             let (dx, dy) = if total_turns % 2 == 1 { (axes.1, axes.0) } else { axes };
             // For an unfitted flatbed scan in Embed mode, trim to the detected item before embedding.
             if !fitted && !o.fed && o.sheet_mode == shinscan_image::SheetMode::Embed {
                 if let Some([x0, y0, x1, y1]) = item_hint.filter(|r| r[2] > r[0] && r[3] > r[1]) {
-                    let (w, h) = (img.width as f32, img.height as f32);
+                    let (w, h) = (img.px().width as f32, img.px().height as f32);
                     let part = [x0 as f32 / w, y0 as f32 / h, x1 as f32 / w, y1 as f32 / h];
-                    img = Cow::Owned(shinscan_image::crop_fraction(&img, part));
+                    img = img.cropped(part);
                     if let Some(b) = &mut before {
-                        **b = shinscan_image::crop_fraction(b, part);
+                        **b = b.cropped(part);
                     }
                     fitted = true;
                 }
             }
-            let item_mm = (img.width as f32 * 25.4 / dx, img.height as f32 * 25.4 / dy);
+            let item_mm = (img.px().width as f32 * 25.4 / dx, img.px().height as f32 * 25.4 / dy);
             let sheet_mm = shinscan_image::resolve_sheet_mm(paper, o.sheet_orientation, item_mm);
-            result.placed = Some(match o.sheet_mode {
+            let (placed, on) = match o.sheet_mode {
                 shinscan_image::SheetMode::Embed => {
                     if item_mm.0 <= sheet_mm.0 + 0.5 && item_mm.1 <= sheet_mm.1 + 0.5 {
-                        shinscan_image::Placement::Placed { item_mm }
+                        (shinscan_image::Placement::Placed { item_mm }, None)
                     } else {
-                        shinscan_image::Placement::TooLarge { item_mm }
+                        (shinscan_image::Placement::TooLarge { item_mm }, None)
                     }
                 }
-                shinscan_image::SheetMode::Blend => {
-                    if fitted {
-                        shinscan_image::place_on_sheet_axes(img.to_mut(), (dx, dy), sheet_mm, o.sheet_align, before)
-                    } else {
-                        shinscan_image::place_on_paper_axes(img.to_mut(), (dx, dy), sheet_mm, item_hint, o.fed, before)
-                    }
-                }
-            });
+                shinscan_image::SheetMode::Blend if fitted => shinscan_image::place_on_sheet_axes(img.px(), (dx, dy), sheet_mm, o.sheet_align),
+                shinscan_image::SheetMode::Blend => shinscan_image::place_on_paper_axes(img.px(), (dx, dy), sheet_mm, item_hint, o.fed),
+            };
+            result.placed = Some(placed);
+            lay = on;
         } else if o.center {
-            result.moved = shinscan_image::center_content_with(img.to_mut(), dpi, before);
+            (result.moved, lay) = shinscan_image::centered(img.px(), dpi).unzip();
+        }
+        if let Some(lay) = lay {
+            for img in [Some(&mut img), before].into_iter().flatten() {
+                *img = Working::Scan(Arc::new(lay.of(img.px())));
+            }
         }
     }
-    (img.into_owned(), result)
+    (img.finish(), result)
 }
 
 fn rotate_rect([l, t, r, b]: [usize; 4], w: usize, h: usize, quarters: u8) -> [usize; 4] {
@@ -1027,25 +1088,25 @@ fn fix_pages(pages: &mut [Image16], opts: PageOptions, dpi: f32) -> Vec<PageResu
 }
 
 fn fix_item(
-    img: &mut Cow<Image16>, opts: PageOptions, dpi: f32, separate_item: bool, before: &mut Option<Option<Image16>>,
+    img: &mut Working, opts: PageOptions, dpi: f32, separate_item: bool, before: &mut Option<Option<Working>>,
 ) -> (PageResult, bool, Option<[usize; 4]>) {
     let mut r = PageResult::default();
-    r.ink = shinscan_image::ink(img);
+    r.ink = shinscan_image::ink(img.px());
     if let Some((_, h_mm)) = opts.paper.filter(|_| opts.fed) {
         trim_padding(img, (h_mm / 25.4 * dpi).round() as u32);
     }
     let card = (opts.profile == shinscan_image::ItemProfile::Card && opts.crop && !separate_item)
-        .then(|| shinscan_image::find_cards(img, dpi))
+        .then(|| shinscan_image::find_cards(img.px(), dpi))
         .and_then(|cards| if let [card] = cards[..] { Some(card) } else { None });
     let (fit, outlined) = match card {
-        Some(card) if opts.straighten => (card.fit(img.size()), true),
+        Some(card) if opts.straighten => (card.fit(img.px().size()), true),
         // As it lies: the box around it.
         Some(card) => {
-            let (w, h) = (img.width as f32, img.height as f32);
-            let [l, t, r, b] = item_rect(&card.item, img.size()).unwrap_or([0.0, 0.0, 1.0, 1.0]);
-            (shinscan_image::PageFit { angle_deg: 0.0, crop: [l * w, t * h, r * w, b * h], ..card.fit(img.size()) }, true)
+            let (w, h) = (img.px().width as f32, img.px().height as f32);
+            let [l, t, r, b] = item_rect(&card.item, img.px().size()).unwrap_or([0.0, 0.0, 1.0, 1.0]);
+            (shinscan_image::PageFit { angle_deg: 0.0, crop: [l * w, t * h, r * w, b * h], ..card.fit(img.px().size()) }, true)
         }
-        None => shinscan_image::fit_scan(img, dpi, opts),
+        None => shinscan_image::fit_scan(img.px(), dpi, opts),
     };
     // A photo has no size of its own to miss.
     let guided = opts.crop && !opts.fed && match opts.profile {
@@ -1055,17 +1116,17 @@ fn fix_item(
     };
     r.matched_profile = guided.then_some(outlined);
     if let Some(card) = card.filter(|_| opts.straighten) {
-        *img = Cow::Owned(shinscan_image::cut_card(img, dpi, &card));
-    } else if !fit.is_noop(img) {
-        *img = Cow::Owned(shinscan_image::straighten(img, &fit));
+        *img = Working::Full(shinscan_image::cut_card(img.px(), dpi, &card));
+    } else if !fit.is_noop(img.px()) {
+        *img = Working::Full(shinscan_image::straighten(img.px(), &fit));
     }
     r.fit = Some(fit);
     if let Some(b) = before {
-        *b = Some(img.clone().into_owned());
+        *b = Some(img.clone());
     }
     // A small item's edges are measured before cleaning whitens their faint shadows.
     let fitted = separate_item || outlined;
-    let item = opts.paper.filter(|_| !fitted).and_then(|_| shinscan_image::find_item(img, dpi)).map(|i| i.rect);
+    let item = opts.paper.filter(|_| !fitted).and_then(|_| shinscan_image::find_item(img.px(), dpi)).map(|i| i.rect);
     if opts.stains {
         r.stains = shinscan_image::remove_stains(img.to_mut(), dpi);
     }
@@ -1083,7 +1144,7 @@ fn fix_item(
     }
     match opts.color {
         shinscan_image::OutputColor::Color => {}
-        shinscan_image::OutputColor::Gray => shinscan_image::to_gray(img.to_mut()),
+        shinscan_image::OutputColor::Gray => img.to_gray(),
         shinscan_image::OutputColor::BlackAndWhite => {
             shinscan_image::to_black_and_white(img.to_mut(), dpi);
         }
@@ -1192,13 +1253,15 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 /// Feeders pad each sheet to their longest page (14 in on the HP): rows past the paper's
 /// length that hold nothing (near-white across the whole row) are dropped. Content is never cut.
-fn trim_padding(img: &mut Cow<Image16>, paper_h: u32) {
-    let (w, h) = (img.width as usize, img.height as usize);
+fn trim_padding(img: &mut Working, paper_h: u32) {
+    let px = img.px();
+    let (w, h) = (px.width as usize, px.height as usize);
     let keep = paper_h as usize + paper_h as usize / 100; // 1% for feed slack
     if h <= keep {
         return;
     }
-    let blank = |y: usize| img.data[y * w * 4..(y + 1) * w * 4].chunks_exact(4).all(|p| p[..3].iter().all(|&v| v >= 60_000));
+    let mut room = Vec::new();
+    let mut blank = |y: usize| px.row(y, 0, w, &mut room).chunks_exact(4).all(|p| p[..3].iter().all(|&v| v >= 60_000));
     // The last row with anything on it, if any lies past the paper.
     let last = (keep..h).rev().find(|&y| !blank(y));
     let cut = match last {
@@ -1206,9 +1269,13 @@ fn trim_padding(img: &mut Cow<Image16>, paper_h: u32) {
         None => paper_h as usize,
     };
     if cut < h {
-        let img = img.to_mut();
-        img.height = cut as u32;
-        img.data.truncate(cut * w * 4);
+        match img {
+            Working::Scan(n) => *n = Arc::new(n.window(0, 0, w, cut)),
+            Working::Full(img) => {
+                img.height = cut as u32;
+                img.data.truncate(cut * w * 4);
+            }
+        }
     }
 }
 
@@ -1388,7 +1455,7 @@ pub fn write_original_verified_native(
 /// export worker one page at a time.
 #[derive(Clone)]
 pub enum ExportSource {
-    Ready(Arc<Image16>),
+    Ready(Arc<NativeImage>),
     Deferred {
         resident: Option<Arc<crate::capture::ResidentCapture>>,
         backing: crate::capture::BackingState,
@@ -1524,23 +1591,9 @@ fn same_file_target(a: &Path, b: &Path) -> bool {
     }
 }
 
-enum ResolvedExportBase<'a> {
-    Borrowed(&'a Image16),
-    Owned(Image16),
-}
-
-impl<'a> ResolvedExportBase<'a> {
-    fn as_ref(&self) -> &Image16 {
-        match self {
-            Self::Borrowed(img) => img,
-            Self::Owned(img) => img,
-        }
-    }
-}
-
-fn resolve_export_base<'a>(p: &'a ExportPage) -> Result<ResolvedExportBase<'a>, String> {
+fn resolve_export_base(p: &ExportPage) -> Result<Arc<NativeImage>, String> {
     match &p.source {
-        ExportSource::Ready(img) => Ok(ResolvedExportBase::Borrowed(img.as_ref())),
+        ExportSource::Ready(img) => Ok(img.clone()),
         ExportSource::Deferred {
             resident,
             backing,
@@ -1555,23 +1608,20 @@ fn resolve_export_base<'a>(p: &'a ExportPage) -> Result<ResolvedExportBase<'a>, 
             invert,
         } => {
             let raw = match resident {
-                Some(cap) => cap.native.to_rgba16()?,
-                None => reload_backing_sync(backing, *size, *srgb)?.to_rgba16()?,
+                Some(cap) => cap.native.clone(),
+                None => Arc::new(reload_backing_sync(backing, *size, *srgb)?),
             };
             let mut rendered = if page_opts.is_none() && region.is_none() && *turns == 0 {
                 raw
             } else {
-                let (out, _) = render_page_axes(&raw, *region, *page_opts, *turns, *dpi, *axes);
-                drop(raw);
-                out
+                render_page_axes(&raw, *region, *page_opts, *turns, *dpi, *axes).0
             };
-            if !marks.is_empty() {
-                shinscan_image::apply_marks(&mut rendered, marks);
+            if !marks.is_empty() || !p.redactions.is_empty() {
+                let rendered = Arc::make_mut(&mut rendered);
+                shinscan_image::apply_marks(rendered, marks);
+                shinscan_image::burn_boxes(rendered, &p.redactions, if *invert { u16::MAX } else { 0 });
             }
-            if !p.redactions.is_empty() {
-                shinscan_image::burn_boxes(&mut rendered, &p.redactions, if *invert { u16::MAX } else { 0 });
-            }
-            Ok(ResolvedExportBase::Owned(rendered))
+            Ok(rendered)
         }
     }
 }
@@ -1582,13 +1632,13 @@ struct Ahead<'scope, 'env, 'a> {
     scope: &'scope std::thread::Scope<'scope, 'env>,
     pages: std::slice::Iter<'a, ExportPage>,
     memory: Option<&'a Arc<crate::memory::CpuBudget>>,
-    coming: Option<std::thread::ScopedJoinHandle<'scope, Result<HeldBase<'a>, String>>>,
+    coming: Option<std::thread::ScopedJoinHandle<'scope, Result<HeldBase, String>>>,
 }
 
-type HeldBase<'a> = (ResolvedExportBase<'a>, Option<crate::memory::ByteLease>);
+type HeldBase = (Arc<NativeImage>, Option<crate::memory::ByteLease>);
 
 impl<'scope, 'a: 'scope> Ahead<'scope, '_, 'a> {
-    fn next(&mut self) -> Result<HeldBase<'a>, String> {
+    fn next(&mut self) -> Result<HeldBase, String> {
         let page = self.pages.next().ok_or("no pages left")?;
         let base = match self.coming.take() {
             Some(made) => made.join().unwrap_or_else(|_| Err("Export worker stopped unexpectedly".into()))?,
@@ -1608,7 +1658,7 @@ impl<'scope, 'a: 'scope> Ahead<'scope, '_, 'a> {
 
 /// The pixels of a page's items, when each can be an image of its own: only if all the rest of
 /// the page is white, so that leaving it out changes nothing. Items that are all white are left out.
-fn separate_parts(base: &Image16, p: &ExportPage) -> Option<Vec<[u32; 4]>> {
+fn separate_parts(base: &NativeImage, p: &ExportPage) -> Option<Vec<[u32; 4]>> {
     if p.parts.len() < 2 || p.crop.is_some() || p.blended_sheet_mm.is_some() {
         return None;
     }
@@ -1637,7 +1687,7 @@ fn separate_parts(base: &Image16, p: &ExportPage) -> Option<Vec<[u32; 4]>> {
 /// Writes a page whose items are images of their own, each where the whole picture has it.
 fn write_pdf_parts(
     writer: &mut shinscan_image::PdfStreamWriter,
-    base: &Image16,
+    base: &NativeImage,
     p: &ExportPage,
     parts: &[[u32; 4]],
     opts: shinscan_image::ExportOptions,
@@ -1711,7 +1761,7 @@ fn write_pdf_parts(
 }
 
 fn prepare_export_page_materialized(
-    base: &Image16,
+    base: &NativeImage,
     p: &ExportPage,
     opts: shinscan_image::ExportOptions,
     cancel: &AtomicBool,
@@ -2104,7 +2154,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let image = Arc::new(Image16 { width: 3, height: 2, data: vec![12336; 24], srgb: true });
         let page = || ExportPage {
-            source: super::ExportSource::Ready(image.clone()), crop: None, tone: Default::default(), dpi_x: 300., dpi_y: 300.,
+            source: super::ExportSource::Ready(crate::packed(&image)), crop: None, tone: Default::default(), dpi_x: 300., dpi_y: 300.,
             blended_sheet_mm: None, sheet: None, redactions: Vec::new(), parts: Vec::new(), source_path: None,
         };
         let opts = shinscan_image::ExportOptions { format: shinscan_image::ExportFormat::Png, ..Default::default() };
@@ -2143,7 +2193,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         // Three pages of different widths, so that each can be told by its size.
         let pages: Vec<ExportPage> = [30u32, 60, 90].iter().map(|&w| ExportPage {
-            source: super::ExportSource::Ready(Arc::new(Image16 { width: w, height: 20, data: vec![12336; w as usize * 80], srgb: true })),
+            source: super::ExportSource::Ready(crate::packed(&Image16 { width: w, height: 20, data: vec![12336; w as usize * 80], srgb: true })),
             crop: None, tone: Default::default(), dpi_x: 72., dpi_y: 72.,
             blended_sheet_mm: None, sheet: None, redactions: Vec::new(), parts: Vec::new(), source_path: None,
         }).collect();
@@ -2169,7 +2219,7 @@ mod tests {
             (seed >> 16) as u16
         }).collect() };
         let noisy = [ExportPage {
-            source: super::ExportSource::Ready(Arc::new(noise)),
+            source: super::ExportSource::Ready(crate::packed(&noise)),
             crop: None, tone: Default::default(), dpi_x: 72., dpi_y: 72.,
             blended_sheet_mm: None, sheet: None, redactions: Vec::new(), parts: Vec::new(), source_path: None,
         }];
@@ -2237,7 +2287,7 @@ mod tests {
         let img = Arc::new(Image16 { width: 200, height: 100, data: vec![40_000; 200 * 100 * 4], srgb: false });
         let dir = std::env::temp_dir().join(format!("shinscan-crop-{}", std::process::id()));
         let page = super::ExportPage {
-            source: super::ExportSource::Ready(img.clone()),
+            source: super::ExportSource::Ready(crate::packed(&img)),
             crop: Some([0.25, 0.1, 0.75, 0.9]),
             tone: shinscan_image::Tone::default(),
             dpi_x: 300.0,
@@ -2265,7 +2315,7 @@ mod tests {
         let req = ScanRequest { source: Source::Flatbed, resolution: 150, color_mode: ColorMode::Color, bit_depth: 8, area_mm: None };
         let mut out = reg.scan(dev, &req, &std::sync::atomic::AtomicBool::new(false), &mut |_| {}).unwrap();
         // An 8-bit scanner page, as WIA delivers it (samples are v·257).
-        let page = out.pages.remove(0);
+        let page = crate::wide(&out.pages.remove(0));
         let data = page.data.iter().map(|&v| (v / 257) * 257).collect();
         let original = shinscan_image::Image16 { data, srgb: true, ..page };
         let dir = std::env::temp_dir().join(format!("shinscan-save-{}", std::process::id()));
@@ -2292,8 +2342,8 @@ mod tests {
         let mut copy = original.clone();
         shinscan_image::clean_document(&mut copy);
         let pages = || vec![
-            super::ExportPage { source: super::ExportSource::Ready(Arc::new(copy.clone())), crop: None, tone, dpi_x: 150.0, dpi_y: 150.0, blended_sheet_mm: None, sheet: None, redactions: Vec::new(), parts: Vec::new(), source_path: Some(path.clone()) },
-            super::ExportPage { source: super::ExportSource::Ready(Arc::new(original.clone())), crop: None, tone, dpi_x: 150.0, dpi_y: 150.0, blended_sheet_mm: None, sheet: None, redactions: Vec::new(), parts: Vec::new(), source_path: Some(path.clone()) },
+            super::ExportPage { source: super::ExportSource::Ready(crate::packed(&copy)), crop: None, tone, dpi_x: 150.0, dpi_y: 150.0, blended_sheet_mm: None, sheet: None, redactions: Vec::new(), parts: Vec::new(), source_path: Some(path.clone()) },
+            super::ExportPage { source: super::ExportSource::Ready(crate::packed(&original)), crop: None, tone, dpi_x: 150.0, dpi_y: 150.0, blended_sheet_mm: None, sheet: None, redactions: Vec::new(), parts: Vec::new(), source_path: Some(path.clone()) },
         ];
         let stem = super::next_stem(&dir, "doc##");
         let pdf = super::write_export(&pages(), &dir.join(format!("{stem}.pdf")), 0, &[]).unwrap();
@@ -2316,7 +2366,7 @@ mod tests {
         std::fs::write(&pdf_path, b"PREVIOUS-VALID-PDF").unwrap();
 
         let img = Arc::new(Image16 { width: 16, height: 16, data: vec![50_000; 16 * 16 * 4], srgb: true });
-        let page = super::ExportPage { source: super::ExportSource::Ready(img), crop: None, tone: shinscan_image::Tone { invert: false, ..Default::default() }, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: Vec::new(), parts: Vec::new(), source_path: None };
+        let page = super::ExportPage { source: super::ExportSource::Ready(crate::packed(&img)), crop: None, tone: shinscan_image::Tone { invert: false, ..Default::default() }, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: Vec::new(), parts: Vec::new(), source_path: None };
         let cancel = std::sync::atomic::AtomicBool::new(true);
         let err = super::write_export_with_options(&[page], &pdf_path, shinscan_image::ExportOptions::default(), &[], &cancel).unwrap_err();
         assert!(err.contains("cancelled"));
@@ -2572,8 +2622,9 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         let img = shinscan_devices::decode(&bytes).unwrap();
         let opts = shinscan_image::PageOptions { straighten: false, crop: true, paper: Some((210.0, 297.0)), stains: false, despeckle: true, clean: true, center: false, fed: true, upright: true, ..Default::default() };
-        let mut trimmed = std::borrow::Cow::Borrowed(&img);
+        let mut trimmed = super::Working::Scan(crate::packed(&img));
         super::trim_padding(&mut trimmed, 3508);
+        let trimmed = trimmed.finish();
         eprintln!("size {}x{} trimmed to {}", img.width, img.height, trimmed.height);
         let mut fit = shinscan_image::find_page_with(&trimmed, opts);
         shinscan_image::keep_printing(&mut fit, &trimmed, 300.0);
@@ -2608,7 +2659,7 @@ mod tests {
                 let want: Vec<Option<u8>> = (1..4u8).map(|q| Some((b.turns + 4 - q) % 4)).collect();
                 eprintln!("    turned 1..3: got {got:?} want {want:?} {}", if got == want { "OK" } else { "MISMATCH" });
             }
-            pages.push(super::ExportPage { source: super::ExportSource::Ready(std::sync::Arc::new(img.pop().unwrap())), crop: None, tone: shinscan_image::Tone { invert: false, ..Default::default() }, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: Vec::new(), parts: Vec::new(), source_path: None });
+            pages.push(super::ExportPage { source: super::ExportSource::Ready(crate::packed(&img.pop().unwrap())), crop: None, tone: shinscan_image::Tone { invert: false, ..Default::default() }, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: Vec::new(), parts: Vec::new(), source_path: None });
         }
         let out = super::write_export(&pages, &dir.join("rerender.pdf"), 0, &[]).unwrap();
         eprintln!("wrote {out:?}");
@@ -2623,15 +2674,17 @@ mod tests {
             }
             img
         };
-        let mut blank = std::borrow::Cow::Owned(page(140, Some(10)));
-        super::trim_padding(&mut blank, 100);
-        assert_eq!(blank.height, 100, "blank rows past the paper go");
-        let mut long = std::borrow::Cow::Owned(page(140, Some(120)));
-        super::trim_padding(&mut long, 100);
-        assert_eq!(long.height, 121, "a mark past the paper stays");
-        let mut short = std::borrow::Cow::Owned(page(90, None));
-        super::trim_padding(&mut short, 100);
-        assert_eq!(short.height, 90);
+        let height = |page: Image16| {
+            let [scan, full] = [super::Working::Scan(crate::packed(&page)), super::Working::Full(page)].map(|mut p| {
+                super::trim_padding(&mut p, 100);
+                p.px().height
+            });
+            assert_eq!(scan, full);
+            full
+        };
+        assert_eq!(height(page(140, Some(10))), 100, "blank rows past the paper go");
+        assert_eq!(height(page(140, Some(120))), 121, "a mark past the paper stays");
+        assert_eq!(height(page(90, None)), 90);
     }
 
     #[test]
@@ -2839,7 +2892,7 @@ mod tests {
         let original_snapshot = original.data.clone();
         let tone = shinscan_image::Tone { invert: false, ..Default::default() };
         let make_page = || super::ExportPage {
-            source: super::ExportSource::Ready(original.clone()),
+            source: super::ExportSource::Ready(crate::packed(&original)),
             crop: None,
             tone,
             dpi_x: 600.0,
@@ -2915,7 +2968,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let tone = shinscan_image::Tone { invert: false, ..Default::default() };
         let make = |w: u32, h: u32, dpi: f32| super::ExportPage {
-            source: super::ExportSource::Ready(Arc::new(Image16 { width: w, height: h, data: vec![50_000; (w * h * 4) as usize], srgb: true })),
+            source: super::ExportSource::Ready(crate::packed(&Image16 { width: w, height: h, data: vec![50_000; (w * h * 4) as usize], srgb: true })),
             crop: None,
             tone,
             dpi_x: dpi,
@@ -2955,7 +3008,7 @@ mod tests {
         let sheet_mm = (210.0f32, 297.0f32);
         let offset_mm = ((sheet_mm.0 - item_mm.0) / 2.0, (sheet_mm.1 - item_mm.1) / 2.0);
         let page = super::ExportPage {
-            source: super::ExportSource::Ready(Arc::new(Image16 { width: 1200, height: 1800, data: vec![55_000; 1200 * 1800 * 4], srgb: true })),
+            source: super::ExportSource::Ready(crate::packed(&Image16 { width: 1200, height: 1800, data: vec![55_000; 1200 * 1800 * 4], srgb: true })),
             crop: None,
             tone: shinscan_image::Tone { invert: false, ..Default::default() },
             dpi_x: 600.0,
@@ -3004,7 +3057,7 @@ mod tests {
         std::fs::write(&orig_file, b"KEEP-ORIGINAL").unwrap();
 
         let make = |img: Image16| super::ExportPage {
-            source: super::ExportSource::Ready(Arc::new(img)),
+            source: super::ExportSource::Ready(crate::packed(&img)),
             crop: None,
             tone,
             dpi_x: 600.0,
@@ -3078,7 +3131,7 @@ mod tests {
         // Gray 16 PNG & TIFF preserve 16-bit depth and low bytes.
         let g16_png = dir.join("g16.png");
         super::write_export_with_options(
-            &[super::ExportPage { source: super::ExportSource::Ready(ramp_img.clone()), crop: None, tone, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: vec![], parts: Vec::new(), source_path: None }],
+            &[super::ExportPage { source: super::ExportSource::Ready(crate::packed(&ramp_img)), crop: None, tone, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: vec![], parts: Vec::new(), source_path: None }],
             &g16_png,
             ExportOptions { format: ExportFormat::Png, dpi: ExportDpi::Original, encoding: ExportEncoding::Gray16, ..Default::default() },
             &[],
@@ -3092,7 +3145,7 @@ mod tests {
 
         let g16_tif = dir.join("g16.tif");
         super::write_export_with_options(
-            &[super::ExportPage { source: super::ExportSource::Ready(ramp_img.clone()), crop: None, tone, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: vec![], parts: Vec::new(), source_path: None }],
+            &[super::ExportPage { source: super::ExportSource::Ready(crate::packed(&ramp_img)), crop: None, tone, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: vec![], parts: Vec::new(), source_path: None }],
             &g16_tif,
             ExportOptions { format: ExportFormat::Tiff, dpi: ExportDpi::Original, encoding: ExportEncoding::Gray16, ..Default::default() },
             &[],
@@ -3107,7 +3160,7 @@ mod tests {
         // Gray 8 JPEG writes single-channel Luma.
         let g8_jpg = dir.join("g8.jpg");
         super::write_export_with_options(
-            &[super::ExportPage { source: super::ExportSource::Ready(ramp_img.clone()), crop: None, tone, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: vec![], parts: Vec::new(), source_path: None }],
+            &[super::ExportPage { source: super::ExportSource::Ready(crate::packed(&ramp_img)), crop: None, tone, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: vec![], parts: Vec::new(), source_path: None }],
             &g8_jpg,
             ExportOptions { format: ExportFormat::Jpeg, dpi: ExportDpi::Original, encoding: ExportEncoding::Gray8, ..Default::default() },
             &[],
@@ -3127,7 +3180,7 @@ mod tests {
             let p_img = Arc::new(Image16 { width: w, height: h, data: d, srgb: true });
             let png_bw = dir.join(format!("bw-{w}.png"));
             super::write_export_with_options(
-                &[super::ExportPage { source: super::ExportSource::Ready(p_img.clone()), crop: None, tone, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: vec![], parts: Vec::new(), source_path: None }],
+                &[super::ExportPage { source: super::ExportSource::Ready(crate::packed(&p_img)), crop: None, tone, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: vec![], parts: Vec::new(), source_path: None }],
                 &png_bw,
                 ExportOptions { format: ExportFormat::Png, dpi: ExportDpi::Original, encoding: ExportEncoding::Bw1, ..Default::default() },
                 &[],
@@ -3144,7 +3197,7 @@ mod tests {
 
             let pdf_bw = dir.join(format!("bw-{w}.pdf"));
             super::write_export_with_options(
-                &[super::ExportPage { source: super::ExportSource::Ready(p_img), crop: None, tone, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: vec![], parts: Vec::new(), source_path: None }],
+                &[super::ExportPage { source: super::ExportSource::Ready(crate::packed(&p_img)), crop: None, tone, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: vec![], parts: Vec::new(), source_path: None }],
                 &pdf_bw,
                 ExportOptions { format: ExportFormat::Pdf, dpi: ExportDpi::Original, encoding: ExportEncoding::Bw1, ..Default::default() },
                 &[],
@@ -3164,7 +3217,7 @@ mod tests {
             (ExportFormat::Jpeg, ExportEncoding::Rgb16),
         ] {
             let err = super::write_export_with_options(
-                &[super::ExportPage { source: super::ExportSource::Ready(ramp_img.clone()), crop: None, tone, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: vec![], parts: Vec::new(), source_path: None }],
+                &[super::ExportPage { source: super::ExportSource::Ready(crate::packed(&ramp_img)), crop: None, tone, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None, redactions: vec![], parts: Vec::new(), source_path: None }],
                 &dir.join("bad.out"),
                 ExportOptions { format: fmt, dpi: ExportDpi::Original, encoding: enc, ..Default::default() },
                 &[],
@@ -3190,7 +3243,7 @@ mod tests {
             let redaction = [0.25, 0.25, 0.5, 0.5];
             shinscan_image::burn_boxes(&mut img, &[redaction], 0);
             let page = || super::ExportPage {
-                source: super::ExportSource::Ready(std::sync::Arc::new(img.clone())),
+                source: super::ExportSource::Ready(crate::packed(&img)),
                 crop: Some([0.1, 0.1, 0.9, 0.9]),
                 tone: Default::default(), dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None,
                 redactions: vec![redaction], parts: Vec::new(), source_path: None,
@@ -3212,7 +3265,7 @@ mod tests {
     #[test]
     fn copied_page_is_reduced_only_when_too_large_for_the_clipboard() {
         let page = |w: u32, h: u32, dpi: f32| super::ExportPage {
-            source: super::ExportSource::Ready(std::sync::Arc::new(shinscan_image::Image16 {
+            source: super::ExportSource::Ready(crate::packed(&shinscan_image::Image16 {
                 width: w, height: h, data: vec![50_000; (w * h * 4) as usize], srgb: true,
             })),
             crop: None, tone: Default::default(), dpi_x: dpi, dpi_y: dpi, blended_sheet_mm: None, sheet: None,
@@ -3240,7 +3293,7 @@ mod tests {
         let covered = [0.25, 0.25, 0.5, 0.5];
         let pdf = |encoding, pdf_jpeg| {
             let page = super::ExportPage {
-                source: super::ExportSource::Ready(img.clone()), crop: None,
+                source: super::ExportSource::Ready(crate::packed(&img)), crop: None,
                 tone: shinscan_image::Tone { invert: false, srgb_input: true, ..Default::default() }, dpi_x: 300.0, dpi_y: 300.0, blended_sheet_mm: None, sheet: None,
                 redactions: vec![covered], parts: Vec::new(), source_path: None,
             };
@@ -3253,7 +3306,7 @@ mod tests {
         let look = |bytes| {
             let mut look = None;
             crate::pdf::render_pages(bytes, |_| {}, |_, _, r| look = Some(r.unwrap().0)).unwrap();
-            look.unwrap()
+            crate::wide(&look.unwrap())
         };
         for encoding in [ExportEncoding::MatchPage, ExportEncoding::Gray8] {
             let (plain, small) = (pdf(encoding, false), pdf(encoding, true));

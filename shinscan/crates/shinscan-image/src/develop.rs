@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use rayon::prelude::*;
 
-use crate::{HIST_BINS, HIST_STRIDE, Image16, Tone};
+use crate::{HIST_BINS, HIST_STRIDE, Pixels, Tone};
 
 /// What [`develop_px`] makes of every possible sample. It treats each channel by itself, so
 /// looking a sample up gives exactly the same value as working it out, only much sooner.
@@ -20,7 +20,7 @@ struct Developed {
 
 impl Developed {
     /// The table for an image. The last few are kept, since a page is developed in many bands.
-    fn of(img: &Image16, t: &Tone) -> Arc<Self> {
+    fn of(img: Pixels, t: &Tone) -> Arc<Self> {
         static KEPT: Mutex<Vec<(Tone, Arc<Developed>)>> = Mutex::new(Vec::new());
         const KEEP: usize = 4;
         let t = Tone { srgb_input: img.srgb, ..*t };
@@ -92,7 +92,8 @@ pub fn develop_pre_levels(raw: [f32; 3], t: &Tone) -> [f32; 3] {
 }
 
 /// Develops the whole image to display-encoded 16-bit RGB (3 samples per pixel).
-pub fn develop_rgb16(img: &Image16, t: &Tone) -> Vec<u16> {
+pub fn develop_rgb16<'a>(img: impl Into<Pixels<'a>>, t: &Tone) -> Vec<u16> {
+    let img = img.into();
     let mut out = Vec::new();
     develop_crop_rows_rgb16(img, [0, 0, img.width, img.height], 0, img.height as usize, t, &mut out);
     out
@@ -100,14 +101,15 @@ pub fn develop_rgb16(img: &Image16, t: &Tone) -> Vec<u16> {
 
 /// Develops rows `row_start..row_end` inside `crop_px = [x0, y0, x1, y1]` directly into `out`
 /// (`3 * crop_w * (row_end - row_start)` samples), avoiding any full-page crop or develop copy.
-pub fn develop_crop_rows_rgb16(
-    img: &Image16,
+pub fn develop_crop_rows_rgb16<'a>(
+    img: impl Into<Pixels<'a>>,
     crop_px: [u32; 4],
     row_start: usize,
     row_end: usize,
     t: &Tone,
     out: &mut Vec<u16>,
 ) {
+    let img = img.into();
     let [cx0, cy0, cx1, cy1] = crop_px;
     let cw = (cx1 - cx0) as usize;
     let ch = (cy1 - cy0) as usize;
@@ -119,11 +121,9 @@ pub fn develop_crop_rows_rgb16(
         return;
     }
     let table = Developed::of(img, t);
-    let stride = img.width as usize * 4;
-    let x_off = cx0 as usize * 4;
     let y_base = cy0 as usize + r0;
-    out.par_chunks_mut(cw * 3).with_min_len(4).enumerate().for_each(|(dy, dst_row)| {
-        let src_row = &img.data[(y_base + dy) * stride + x_off..][..cw * 4];
+    out.par_chunks_mut(cw * 3).with_min_len(4).enumerate().for_each_init(Vec::new, |room, (dy, dst_row)| {
+        let src_row = img.row(y_base + dy, cx0 as usize, cx1 as usize, room);
         let pixels = dst_row.as_chunks_mut::<3>().0.iter_mut().zip(src_row.as_chunks::<4>().0);
         if table.unchanged {
             pixels.for_each(|(o, px)| *o = [px[0], px[1], px[2]]);
@@ -135,7 +135,8 @@ pub fn develop_crop_rows_rgb16(
 
 /// Allocation-free prepass checking whether every developed pixel in `crop_px` rounds to an
 /// exact 8-bit grayscale value (`R8 == G8 == B8`).
-pub fn is_developed_crop_gray8(img: &Image16, crop_px: [u32; 4], t: &Tone) -> bool {
+pub fn is_developed_crop_gray8<'a>(img: impl Into<Pixels<'a>>, crop_px: [u32; 4], t: &Tone) -> bool {
+    let img = img.into();
     let [cx0, cy0, cx1, cy1] = crop_px;
     let cw = (cx1 - cx0) as usize;
     let ch = (cy1 - cy0) as usize;
@@ -143,15 +144,13 @@ pub fn is_developed_crop_gray8(img: &Image16, crop_px: [u32; 4], t: &Tone) -> bo
         return true;
     }
     let table = Developed::of(img, t);
-    let stride = img.width as usize * 4;
-    let x_off = cx0 as usize * 4;
-    (0..ch).into_par_iter().all(|dy| {
-        let src_row = &img.data[(cy0 as usize + dy) * stride + x_off..][..cw * 4];
+    (0..ch).into_par_iter().map_init(Vec::new, |room, dy| {
+        let src_row = img.row(cy0 as usize + dy, cx0 as usize, cx1 as usize, room);
         src_row.chunks_exact(4).all(|px| {
             let [r, g, b] = table.px8(px);
             r == g && g == b
         })
-    })
+    }).all(|gray| gray)
 }
 
 /// Result of a single bounded prepass over a developed crop region at 8-bit precision.
@@ -167,13 +166,14 @@ pub struct DevelopedCropAnalysis {
 
 /// Allocation-free bounded prepass analyzing 8-bit gray exactness and exact-white outer margins
 /// across `crop_px` (honoring `redactions` which are guaranteed non-white black boxes).
-pub fn analyze_developed_crop_8bit(
-    img: &Image16,
+pub fn analyze_developed_crop_8bit<'a>(
+    img: impl Into<Pixels<'a>>,
     crop_px: [u32; 4],
     t: &Tone,
     redactions: &[[f32; 4]],
     force_gray: bool,
 ) -> DevelopedCropAnalysis {
+    let img = img.into();
     let [cx0, cy0, cx1, cy1] = crop_px;
     let cw = (cx1 - cx0) as usize;
     let ch = (cy1 - cy0) as usize;
@@ -181,12 +181,10 @@ pub fn analyze_developed_crop_8bit(
         return DevelopedCropAnalysis { is_gray8: true, non_white_bounds: None };
     }
     let table = Developed::of(img, t);
-    let stride = img.width as usize * 4;
-    let x_off = cx0 as usize * 4;
     let (mut is_gray8, mut x0, mut y0, mut x1, mut y1) = (0..ch)
         .into_par_iter()
-        .map(|dy| {
-            let src_row = &img.data[(cy0 as usize + dy) * stride + x_off..][..cw * 4];
+        .map_init(Vec::new, |room, dy| {
+            let src_row = img.row(cy0 as usize + dy, cx0 as usize, cx1 as usize, room);
             let mut row_gray = true;
             let mut rx0 = usize::MAX;
             let mut rx1 = 0usize;
@@ -234,7 +232,8 @@ pub fn analyze_developed_crop_8bit(
 }
 
 /// Allocation-free prepass checking whether every developed pixel in `crop_px` is exact 16-bit gray.
-pub fn is_developed_crop_gray16(img: &Image16, crop_px: [u32; 4], t: &Tone) -> bool {
+pub fn is_developed_crop_gray16<'a>(img: impl Into<Pixels<'a>>, crop_px: [u32; 4], t: &Tone) -> bool {
+    let img = img.into();
     let [cx0, cy0, cx1, cy1] = crop_px;
     let cw = (cx1 - cx0) as usize;
     let ch = (cy1 - cy0) as usize;
@@ -242,20 +241,19 @@ pub fn is_developed_crop_gray16(img: &Image16, crop_px: [u32; 4], t: &Tone) -> b
         return true;
     }
     let table = Developed::of(img, t);
-    let stride = img.width as usize * 4;
-    let x_off = cx0 as usize * 4;
-    (0..ch).into_par_iter().all(|dy| {
-        let src_row = &img.data[(cy0 as usize + dy) * stride + x_off..][..cw * 4];
+    (0..ch).into_par_iter().map_init(Vec::new, |room, dy| {
+        let src_row = img.row(cy0 as usize + dy, cx0 as usize, cx1 as usize, room);
         src_row.chunks_exact(4).all(|px| {
             let [r, g, b] = table.px(px);
             r == g && g == b
         })
-    })
+    }).all(|gray| gray)
 }
 
 /// Developed histogram, 3 × 256 bins (R, G, B), sampling every `HIST_STRIDE`th pixel in x and y
 /// like the GPU pass.
-pub fn histogram(img: &Image16, t: &Tone) -> Vec<u32> {
+pub fn histogram<'a>(img: impl Into<Pixels<'a>>, t: &Tone) -> Vec<u32> {
+    let img = img.into();
     let table = Developed::of(img, t);
     let s = HIST_STRIDE as usize;
     let w = img.width as usize;
@@ -266,9 +264,9 @@ pub fn histogram(img: &Image16, t: &Tone) -> Vec<u32> {
             || vec![0u32; HIST_BINS * 3],
             |mut bins, y| {
                 for x in (0..w).step_by(s) {
-                    let i = (y * w + x) * 4;
+                    let p = img.at(x, y);
                     for c in 0..3 {
-                        bins[c * HIST_BINS + table.bins[c][img.data[i + c] as usize] as usize] += 1;
+                        bins[c * HIST_BINS + table.bins[c][p[c] as usize] as usize] += 1;
                     }
                 }
                 bins
@@ -283,6 +281,7 @@ pub fn histogram(img: &Image16, t: &Tone) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Image16;
     use crate::{Curve, Levels};
 
     /// Every possible sample, under tones that use every setting, comes out of the tables as

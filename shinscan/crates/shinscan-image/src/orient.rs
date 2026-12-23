@@ -13,7 +13,7 @@
 
 use rayon::prelude::*;
 
-use crate::Image16;
+use crate::Pixels;
 use crate::planes::brightness;
 
 /// The quarter turns clockwise that make the page upright, and how sure the vote is (0..1).
@@ -41,17 +41,17 @@ struct Vote {
 }
 
 impl Grid {
-    fn from(img: &Image16, dpi: f32) -> Grid {
+    fn from(img: Pixels, dpi: f32) -> Grid {
         let f = ((dpi / 150.0).round() as usize).max(1);
         let (fw, fh) = (img.width as usize, img.height as usize);
         let (w, h) = (fw / f, fh / f);
         let t = crate::document::paper_level(img) * 0.5;
         let mut ink = vec![false; w * h];
         ink.par_chunks_mut(w.max(1)).enumerate().for_each_init(
-            || vec![0f32; fw],
-            |light, (y, out)| {
+            || (vec![0f32; fw], Vec::new()),
+            |(light, room), (y, out)| {
                 for yy in y * f..(y + 1) * f {
-                    brightness(&img.data[yy * fw * 4..][..fw * 4], light);
+                    brightness(img.row(yy, 0, fw, room), light);
                     for (on, px) in out.iter_mut().zip(light.chunks_exact(f)) {
                         *on |= px.iter().fold(false, |on, &l| on | (l < t));
                     }
@@ -179,8 +179,8 @@ impl Grid {
 }
 
 /// How to turn a page so its text is upright, or `None` when there is too little text to tell.
-pub fn upright(img: &Image16, dpi: f32) -> Option<Upright> {
-    let g = Grid::from(img, dpi);
+pub fn upright<'a>(img: impl Into<Pixels<'a>>, dpi: f32) -> Option<Upright> {
+    let g = Grid::from(img.into(), dpi);
     if g.w < 32 || g.h < 32 {
         return None;
     }
@@ -224,6 +224,7 @@ pub fn upright(img: &Image16, dpi: f32) -> Option<Upright> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Image16;
 
     fn draw_rect(img: &mut Image16, x0: usize, y0: usize, w: usize, h: usize) {
         let iw = img.width as usize;

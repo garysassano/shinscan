@@ -9,7 +9,7 @@
 
 use rayon::prelude::*;
 
-use crate::Image16;
+use crate::{Image16, Pixels};
 use crate::document::nth;
 use crate::planes::brightness;
 use crate::runs::Runs;
@@ -29,8 +29,8 @@ pub struct Item {
 const MIN_SIDE_MM: f32 = 12.0;
 const MIN_AREA_MM2: f32 = 400.0;
 
-pub fn find_items(img: &Image16, dpi: f32) -> Vec<Item> {
-    Glass::new(img, dpi).map_or(Vec::new(), |g| g.items(0.06, 0.08))
+pub fn find_items<'a>(img: impl Into<Pixels<'a>>, dpi: f32) -> Vec<Item> {
+    Glass::new(img.into(), dpi).map_or(Vec::new(), |g| g.items(0.06, 0.08))
 }
 
 /// A scan reduced to about 75 dpi, and what its lid looks like.
@@ -49,7 +49,7 @@ pub(crate) struct Glass {
 }
 
 impl Glass {
-    pub(crate) fn new(img: &Image16, dpi: f32) -> Option<Glass> {
+    pub(crate) fn new(img: Pixels, dpi: f32) -> Option<Glass> {
         let k = (dpi / 75.0).round().max(1.0) as usize;
         let fw = img.width as usize;
         let (w, h) = (fw / k, img.height as usize / k);
@@ -58,11 +58,11 @@ impl Glass {
         }
         let (mut light, mut color) = (vec![0f32; w * h], vec![0f32; w * h]);
         light.par_chunks_mut(w).zip(color.par_chunks_mut(w)).enumerate().for_each_init(
-            || vec![[0f32; 4]; w],
-            |sums, (y, (light, color))| {
+            || (vec![[0f32; 4]; w], Vec::new()),
+            |(sums, room), (y, (light, color))| {
                 sums.fill([0.0; 4]);
-                for row in img.data[y * k * fw * 4..].chunks_exact(fw * 4).take(k) {
-                    add_cells(&row[..w * k * 4], k, sums);
+                for y in y * k..(y + 1) * k {
+                    add_cells(img.row(y, 0, w * k, room), k, sums);
                 }
                 shades(sums, (k * k) as f32 * 65535.0, light, color);
             },
@@ -191,7 +191,8 @@ impl Item {
 /// A photo that lies alone on the glass. `None` when anything else lies there too, such as a
 /// caption or a second photo, when it is no full rectangle, or when it fills the glass: then
 /// cutting could lose something, or there is nothing to cut.
-pub fn lone_photo(img: &Image16, dpi: f32) -> Option<Item> {
+pub fn lone_photo<'a>(img: impl Into<Pixels<'a>>, dpi: f32) -> Option<Item> {
+    let img = img.into();
     /// Dust is smaller; a word is larger.
     const SPECK_MM2: f32 = 8.0;
     let glass = Glass::new(img, dpi)?;
@@ -213,7 +214,7 @@ pub fn lone_photo(img: &Image16, dpi: f32) -> Option<Item> {
 
 /// Moves a roughly known rectangle onto the edges of what lies there, to a fraction of a
 /// millimetre. A side that can't be read stays where it is.
-fn sharpen_edges(img: &Image16, mm: f32, lid: [f32; 2], it: Item) -> Item {
+fn sharpen_edges(img: Pixels, mm: f32, lid: [f32; 2], it: Item) -> Item {
     const SAMPLES: usize = 64;
     let (fw, fh) = (img.width as isize, img.height as isize);
     let (s, c) = it.angle_deg.to_radians().sin_cos();
@@ -225,7 +226,7 @@ fn sharpen_edges(img: &Image16, mm: f32, lid: [f32; 2], it: Item) -> Item {
         if x < 0 || y < 0 || x >= fw || y >= fh {
             return 0.0;
         }
-        let p = &img.data[(y * fw + x) as usize * 4..];
+        let p = img.at(x as usize, y as usize);
         let [r, g, b] = [p[0], p[1], p[2]].map(|n| n as f32 / 65535.0);
         (0.2126 * r + 0.7152 * g + 0.0722 * b - lid[0]).abs() + (r.max(g).max(b) - r.min(g).min(b) - lid[1]).max(0.0)
     };
@@ -442,7 +443,8 @@ pub fn item_corners(it: &Item) -> [[f32; 2]; 4] {
 /// [`crate::find_item`]) with a 3 mm margin, grown to hold every mark of ink on the glass so
 /// nothing is ever cut. `None` when nothing is found or it is nearly the whole glass (over 85%
 /// of it): then there is nothing to cut.
-pub fn suggest_area(img: &Image16, dpi: f32) -> Option<[f32; 4]> {
+pub fn suggest_area<'a>(img: impl Into<Pixels<'a>>, dpi: f32) -> Option<[f32; 4]> {
+    let img = img.into();
     let (w, h) = (img.width as f32, img.height as f32);
     let items = find_items(img, dpi);
     let [x0, y0, x1, y1] = if !items.is_empty() {
@@ -464,18 +466,17 @@ pub fn suggest_area(img: &Image16, dpi: f32) -> Option<[f32; 4]> {
 /// The bounding box (pixels) of everything clearly darker than the paper or lid: text, lines,
 /// dots, pictures. Read on 1 mm cells (a cell counts when its darkest pixel is 0.3 below the
 /// paper); a 2 mm band at the glass's edges is skipped (the scanner's frame).
-fn ink_box(img: &Image16, dpi: f32) -> Option<[f32; 4]> {
+fn ink_box(img: Pixels, dpi: f32) -> Option<[f32; 4]> {
     let (w, h) = (img.width as usize, img.height as usize);
     let cell = ((dpi / 25.4).round() as usize).max(1);
     let edge = 2 * cell;
-    let rgba = |y: usize| &img.data[y * w * 4..][..w * 4];
     // Paper: the 95th percentile of a sparse sample.
     let sample: Vec<f32> = (0..h.div_ceil(cell))
         .into_par_iter()
         .flat_map_iter(|y| {
-            rgba(y * cell).as_chunks::<4>().0.iter().step_by(cell).map(|p| {
+            (0..w).step_by(cell).map(move |x| {
                 let mut v = [0.0];
-                brightness(p, &mut v);
+                brightness(&img.at(x, y * cell), &mut v);
                 v[0]
             })
         })
@@ -488,15 +489,15 @@ fn ink_box(img: &Image16, dpi: f32) -> Option<[f32; 4]> {
     let marked: Vec<(usize, usize)> = (0..ch)
         .into_par_iter()
         .map_init(
-            || (vec![0f32; w], vec![0u8; cw]),
-            |(light, dark), cy| {
+            || (vec![0f32; w], vec![0u8; cw], Vec::new()),
+            |(light, dark, room), cy| {
                 let (y0, y1) = (cy * cell, ((cy + 1) * cell).min(h));
                 if y0 < edge || y1 + edge > h {
                     return Vec::new();
                 }
                 dark.fill(0);
                 for y in y0..y1 {
-                    brightness(rgba(y), light);
+                    brightness(img.row(y, 0, w, room), light);
                     for (dark, light) in dark.iter_mut().zip(light.chunks(cell)) {
                         *dark |= light.iter().fold(0, |d, &l| d | (l < paper - 0.3) as u8);
                     }
@@ -513,7 +514,8 @@ fn ink_box(img: &Image16, dpi: f32) -> Option<[f32; 4]> {
 
 /// The item cut out upright: an exact copy when it isn't turned, otherwise resampled
 /// (bilinear). Parts of the rectangle off the scan come out white.
-pub fn cut_item(img: &Image16, it: &Item) -> Image16 {
+pub fn cut_item<'a>(img: impl Into<Pixels<'a>>, it: &Item) -> Image16 {
+    let img = img.into();
     let (w, h) = (it.size[0].round().max(1.0) as usize, it.size[1].round().max(1.0) as usize);
     let (fw, fh) = (img.width as usize, img.height as usize);
     let mut data = vec![0u16; w * h * 4];
@@ -525,7 +527,7 @@ pub fn cut_item(img: &Image16, it: &Item) -> Image16 {
                 let (sx, sy) = (x0 + x as i64, y0 + y as i64);
                 let o = &mut row[x * 4..x * 4 + 4];
                 if sx >= 0 && sy >= 0 && (sx as usize) < fw && (sy as usize) < fh {
-                    o.copy_from_slice(&img.data[(sy as usize * fw + sx as usize) * 4..][..4]);
+                    o.copy_from_slice(&img.at(sx as usize, sy as usize));
                 } else {
                     o.copy_from_slice(&[65535; 4]);
                 }
@@ -547,10 +549,10 @@ pub fn cut_item(img: &Image16, it: &Item) -> Image16 {
                 let (x0, y0) = (sx as usize, sy as usize);
                 let (x1, y1) = ((x0 + 1).min(fw - 1), (y0 + 1).min(fh - 1));
                 let (fx, fy) = (sx - x0 as f32, sy - y0 as f32);
+                let [a, b, c, d] = [img.at(x0, y0), img.at(x1, y0), img.at(x0, y1), img.at(x1, y1)];
                 for ch in 0..4 {
-                    let at = |xx: usize, yy: usize| img.data[(yy * fw + xx) * 4 + ch] as f32;
-                    let top = at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx;
-                    let bot = at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx;
+                    let top = a[ch] as f32 * (1.0 - fx) + b[ch] as f32 * fx;
+                    let bot = c[ch] as f32 * (1.0 - fx) + d[ch] as f32 * fx;
                     o[ch] = (top * (1.0 - fy) + bot * fy).round() as u16;
                 }
             }

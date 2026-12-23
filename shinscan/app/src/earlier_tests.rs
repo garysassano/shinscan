@@ -1,4 +1,5 @@
 use super::*;
+use shinscan_image::Image16;
 use crate::capture::BackingState;
 use shinscan_image::{Curve, SheetMode};
 
@@ -115,7 +116,7 @@ fn looks(s: &State) -> Vec<(u32, u32, u32)> {
         .iter()
         .map(|p| {
             let img = p.image().unwrap();
-            let rgba = doc::developed_rgba(&img, &p.tone);
+            let rgba = doc::developed_rgba(&crate::wide(&img), &p.tone);
             let mut sum = 0u32;
             for (i, v) in rgba.iter().enumerate() {
                 sum = sum.wrapping_mul(31).wrapping_add(u32::from(*v) ^ i as u32);

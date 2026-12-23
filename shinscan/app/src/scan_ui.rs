@@ -3,25 +3,27 @@
 
 use rune::{El, Tx, col, row, text};
 use rune_kit::{Button, IconButton, IconButtonVariant, Kit, Popover, Select, glyphs};
-use shinscan_devices::{Device, Source};
+use shinscan_devices::Source;
 use shinscan_settings as settings;
 
-use crate::chrome::{Style, button, caption, font, hline, look, px, switch_row};
+use crate::chrome::{Size, Style, button, caption, font, hline, look, px, switch_row};
 use crate::page_state::OpenMenu;
 use crate::ui::hint;
 use crate::{Busy, LENS, State, current_source, device, icons, jobs, options, select_device, start_scan};
 
 /// The detail choices people pick from, and what each is good for. Everything else the scanner
-/// offers is in "All resolutions".
-const DETAIL: [u32; 4] = [150, 300, 600, 1200];
+/// offers is under "Other resolutions". Below 300 dpi little time is saved (an HP OfficeJet 5200
+/// needs 22 s at 200 and at 300 dpi, 13 s at 150), and Export can make a file smaller afterwards.
+const DETAIL: [u32; 3] = [300, 600, 1200];
 
 fn use_for(dpi: u32) -> &'static str {
     match dpi {
-        0..=150 => "Quick copy",
-        151..=300 => "Documents",
-        301..=600 => "Fine print, photos",
-        601..=1200 => "Stamps, small photos",
-        _ => "Slides and negatives",
+        300 => "Documents",
+        600 => "Fine print, photos",
+        1200 => "Stamps, small photos",
+        1201.. => "Slides and negatives",
+        // One in between: the usual ones around it say what they are for.
+        _ => "",
     }
 }
 
@@ -30,19 +32,23 @@ fn dpi_of(label: &str) -> Option<u32> {
 }
 
 /// The rows to show out of what the scanner offers: the usual ones, or its four finest when it
-/// has fewer than two of those (film), and always the chosen one. Returns choice indices.
-fn detail_rows_of(names: &[String], chosen: usize) -> Vec<usize> {
+/// has fewer than two of those (film). A single one left over is a row too, not a list of one.
+/// They do not depend on what is chosen, so choosing never moves them. Returns choice indices.
+fn detail_rows_of(names: &[String]) -> Vec<usize> {
     let usual = |i: &usize| dpi_of(&names[*i]).is_some_and(|d| DETAIL.contains(&d));
     let mut rows: Vec<usize> = (0..names.len()).filter(usual).collect();
     if rows.len() < 2 {
         rows = (names.len().saturating_sub(4)..names.len()).collect();
     }
-    if chosen < names.len() && !rows.contains(&chosen) {
-        rows.push(chosen);
+    if names.len() == rows.len() + 1 {
+        rows = (0..names.len()).collect();
     }
     rows.sort_by_key(|&i| dpi_of(&names[i]));
     rows
 }
+
+/// A choice with a name and a note on one line.
+const ROW_H: f32 = 44.0;
 
 fn finding(s: &State) -> bool {
     s.caps.is_none() && matches!(s.busy, Busy::Discovering | Busy::Opening)
@@ -58,6 +64,12 @@ fn find_scanners(s: &mut State) {
 
 fn menu_open(s: &State) -> bool {
     matches!(s.menu, OpenMenu::Scan | OpenMenu::Device)
+}
+
+/// The empty canvas has the menu's source and detail too. Of the two, a list opens in the menu
+/// while that is open.
+fn spot(s: &State, on_canvas: bool) -> settings::Spot {
+    if on_canvas { settings::Spot { key: "first.", live: !menu_open(s) } } else { settings::Spot::ONLY }
 }
 
 /// The scanner button: which scanner, how it will scan, and all of its settings when pressed.
@@ -139,7 +151,7 @@ fn section(k: &Kit, name: &str, body: El) -> El {
 fn menu_body(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let mut body = col().w_full().padding(px(18.0)).gap(px(16.0)).child(section(k, "Scanner", scanner_picker(s, k, layer)));
     if s.caps.is_some() {
-        body = body.child(section(k, "Source", source(s, k, layer))).child(section(k, "Detail", detail(s, k, layer, false)));
+        body = body.child(section(k, "Source", source(s, k, layer, false))).child(section(k, "Detail", detail(s, k, layer, false)));
         if let Some(more) = more(s, k, layer) {
             body = body.child(more);
         }
@@ -149,7 +161,7 @@ fn menu_body(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         body = body.child(hint(k, "Check the cable or the network, then look for scanners again. You can still open images and PDFs."));
     }
     let footer = row().w_full().h(px(60.0)).px(px(18.0)).center_y().justify_end().child(
-        button(k, Button::new("Done").on_press(|s: &mut State| s.menu = OpenMenu::None), Style::Bordered, 36.0, 16.0).key("scan-menu-done"),
+        button(k, Button::new("Done").on_press(|s: &mut State| s.menu = OpenMenu::None), Style::Bordered, Size::Normal).key("scan-menu-done"),
     );
     col().w_full().min_h(0.0).shrink()
         .child(rune_kit::popover::fit_scroll(body))
@@ -157,48 +169,65 @@ fn menu_body(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(footer)
 }
 
-/// The scanner choice and the search for scanners.
+/// Which scanner, and the search for scanners.
 fn scanner_picker(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    let names: Vec<String> = s.devices.iter().map(Device::name).collect();
-    let picker = if names.is_empty() {
-        let l = look(k);
-        row().w_full().h(px(36.0)).px(px(10.0)).center_y().radius(px(8.0)).border(1.0, l.edge)
-            .child(text(if finding(s) { "Finding scanners…" } else { "No scanner found" }).font(font(13.0, 400.0)).color(k.c.text_muted).truncate())
+    let picker = if s.devices.is_empty() {
+        row().w_full().h(px(settings::CONTROL_H)).px(px(settings::FIELD_PAD)).center_y()
+            .radius(px(settings::CONTROL_RADIUS)).fill(k.c.bg_base).border(1.0, look(k).edge)
+            .child(text(if finding(s) { "Finding scanners…" } else { "No scanner found" }).font(font(14.0, 400.0)).color(k.c.text_muted).truncate())
     } else {
-        Select::new("device", &names)
-            .label("Scanner").appearance(rune_kit::SelectAppearance::Field)
-            .current(device(s).map(|d| d.name()).as_deref())
-            .fill()
+        // By number: two scanners can have the same name.
+        let options = s.devices.iter().enumerate().map(|(i, d)| rune_kit::SelectOption::new(i.to_string(), d.name()));
+        let select = Select::options("device", options)
+            .label("Scanner")
+            .current(s.device.map(|i| i.to_string()).as_deref())
             .open(s.menu == OpenMenu::Device)
             .on_toggle(|s: &mut State| s.menu = if s.menu == OpenMenu::Device { OpenMenu::Scan } else { OpenMenu::Device })
             .on_close(|s: &mut State| if s.menu == OpenMenu::Device { s.menu = OpenMenu::Scan })
             .on_choose(|s: &mut State, picked: &str, _: &mut Tx| {
                 s.menu = OpenMenu::Scan;
-                if let Some(i) = s.devices.iter().position(|d| d.name() == picked) {
-                    if s.device != Some(i) && s.busy == Busy::Idle {
-                        select_device(s, i);
-                    }
+                if let Some(i) = picked.parse().ok().filter(|&i| i < s.devices.len() && s.device != Some(i) && s.busy == Busy::Idle) {
+                    select_device(s, i);
                 }
-            })
-            .build(k, layer)
+            });
+        settings::dropdown(select, &settings::fields(k), layer)
     };
-    row().w_full().gap(px(8.0)).center_y()
-        .child(col().grow(1.0).min_w(0.0).child(picker))
-        .child(
-            IconButton::new(&icons::REFRESH)
-                .variant(IconButtonVariant::Ghost)
-                .label("Refresh scanners")
-                .help("Look for USB and network scanners again")
-                .size_px(px(36.0), px(36.0))
-                .disabled(s.busy != Busy::Idle)
-                .on_press(find_scanners)
-                .build(k).key("refresh-scanners"),
-        )
+    let refresh = IconButton::new(&icons::REFRESH)
+        .variant(IconButtonVariant::Ghost)
+        .label("Refresh scanners")
+        .help("Look for USB and network scanners again")
+        .size_px(px(settings::CONTROL_H), px(settings::CONTROL_H))
+        .disabled(s.busy != Busy::Idle)
+        .on_press(find_scanners)
+        .build(k).radius(px(settings::CONTROL_RADIUS)).key("refresh-scanners");
+    row().w_full().gap(px(8.0)).center_y().child(col().w(0.0).grow(1.0).child(picker)).child(refresh)
+}
+
+/// One of several rows to choose from. On the grey canvas it brings its own background.
+fn choice_row(k: &Kit, key: String, on: bool, on_canvas: bool, label: String, choose: impl Fn(&mut State) + 'static) -> El {
+    let l = look(k);
+    let (fill, edge) = if on_canvas { (l.popover, l.edge_strong) } else { (rune::Color::TRANSPARENT, l.edge) };
+    row()
+        .key(key)
+        .w_full()
+        .h(px(ROW_H))
+        .px(px(settings::FIELD_PAD))
+        .gap(px(10.0))
+        .center_y()
+        .radius(px(settings::CONTROL_RADIUS))
+        .border(1.0, if on { k.c.text_muted } else { edge })
+        .fill(if on { l.selected } else { fill })
+        .hover_fill(if on { l.selected } else { l.raised })
+        .focusable(true)
+        .role("radio")
+        .checked(on)
+        .label(label)
+        .on_press(choose)
 }
 
 /// Glass, feeder or film, with what the scanner will read and what its feeder sees.
-fn source(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    col().w_full().gap(px(8.0)).child(short_switch(s, k, options::SOURCE, "Source", layer)).child(area_readout(s, k))
+fn source(s: &State, k: &Kit, layer: &mut Vec<El>, on_canvas: bool) -> El {
+    col().w_full().gap(px(8.0)).child(short_switch(s, k, options::SOURCE, "Source", layer, on_canvas)).child(area_readout(s, k))
 }
 
 /// Capture extent comes from the scanner, never from a detected page edge.
@@ -242,50 +271,42 @@ fn megapixels(s: &State, dpi: u32) -> Option<f32> {
 /// On the grey canvas the rows bring their own background.
 fn detail(s: &State, k: &Kit, layer: &mut Vec<El>, on_canvas: bool) -> El {
     let l = look(k);
-    let (fill, edge) = if on_canvas { (l.popover, l.edge_strong) } else { (rune::Color::TRANSPARENT, l.edge) };
     let names = s.panel.choices(options::RES);
     let chosen = s.panel.get::<usize>(options::RES).unwrap_or(usize::MAX);
-    let rows = detail_rows_of(names, chosen);
+    let rows = detail_rows_of(names);
+    let time_at = |dpi| megapixels(s, dpi).and_then(|mp| crate::scan_time(s, mp)).unwrap_or_default();
+    let note = |time: String| text(time).font(font(12.0, 400.0)).color(k.c.text_muted).a11y_hidden();
     let mut list = col().w_full().gap(px(6.0)).role("radiogroup").label("Detail");
     for &i in &rows {
         let Some(dpi) = dpi_of(&names[i]) else { continue };
         let on = i == chosen;
-        let time = megapixels(s, dpi).and_then(|mp| crate::scan_time(s, mp)).unwrap_or_default();
-        let line = row()
-            .key(format!("detail-{dpi}"))
-            .w_full()
-            .h(px(44.0))
-            .px(px(12.0))
-            .gap(px(10.0))
-            .center_y()
-            .radius(px(9.0))
-            .border(1.0, if on { k.c.text_muted } else { edge })
-            .fill(if on { l.selected } else { fill })
-            .hover_fill(if on { l.selected } else { l.raised })
-            .focusable(true)
-            .role("radio")
-            .checked(on)
-            .label(format!("{dpi} dpi, {}{}{time}", use_for(dpi), if time.is_empty() { "" } else { ", " }))
-            .on_press(move |s: &mut State| {
-                if s.panel.get::<usize>(options::RES) != Some(i) {
-                    s.panel.set(options::RES, settings::Value::Choice(i));
-                }
-            })
-            .child(text(format!("{dpi} dpi")).font(font(13.0, 600.0)).color(k.c.text_base).w(px(64.0)).a11y_hidden())
+        let time = time_at(dpi);
+        let label = [&format!("{dpi} dpi"), use_for(dpi), &time].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(", ");
+        let line = choice_row(k, format!("detail-{dpi}"), on, on_canvas, label, move |s: &mut State| {
+            if s.panel.get::<usize>(options::RES) != Some(i) {
+                s.panel.set(options::RES, settings::Value::Choice(i));
+            }
+        })
+            .child(text(format!("{dpi} dpi")).font(font(14.0, 600.0)).color(k.c.text_base).w(px(68.0)).a11y_hidden())
             .child(text(use_for(dpi)).font(font(13.0, 400.0)).color(if on { k.c.text_base } else { l.soft }).truncate().w(0.0).grow(1.0).a11y_hidden())
-            .child(text(time).font(font(12.0, 400.0)).color(k.c.text_muted).a11y_hidden());
+            .child(note(time));
         list = list.child(k.focus_ring(k.apply_interaction_motion(line), 2.0, 2.0));
     }
     if names.len() > rows.len() {
-        list = list.child(
-            row().w_full().gap(px(10.0)).center_y()
-                .child(text("All resolutions").font(font(13.0, 400.0)).color(if on_canvas { l.soft } else { k.c.text_muted }).w(0.0).grow(1.0))
-                .child(col().w(px(150.0)).child(settings::control(&s.panel, LENS, options::RES, false, k, layer))),
-        );
+        let mut f = settings::fields(k);
+        let mut rest = settings::Rest { name: "Other resolutions", shown: &rows, note: None };
+        if let Some(dpi) = names.get(chosen).filter(|_| !rows.contains(&chosen)).and_then(|n| dpi_of(n)) {
+            // It holds the choice: it looks like the chosen row.
+            f.c.bg_base = l.selected;
+            f.elevation = f.elevation.with_input(vec![rune::Shadow { spread: 1.0, inset: true, color: k.c.text_muted, ..Default::default() }]);
+            rest.note = Some(note(time_at(dpi)));
+        }
+        list = list.child(settings::rest_dropdown(&s.panel, LENS, options::RES, rest, spot(s, on_canvas), &f, layer).h(px(ROW_H)));
     }
     let mp = chosen_mp(s);
     if mp > 60.0 {
-        list = list.child(hint(k, format!("A very large scan: about {:.1} GB of memory while editing.", mp * 8.0 * 2.0 / 1000.0)));
+        // Measured on whole color pages: the window itself, and 18 bytes a pixel at the busiest moment.
+        list = list.child(hint(k, format!("A very large scan: cleaning it can take {:.1} GB of memory.", 0.2 + mp * 18.0 / 1000.0)));
     }
     list
 }
@@ -300,7 +321,7 @@ fn more(s: &State, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
     let mut body = col().w_full().gap(px(14.0));
     if s.panel.choices(options::BITS).len() > 1 {
         any = true;
-        body = body.child(section(k, "Bit depth", short_switch(s, k, options::BITS, "Bit depth", layer)));
+        body = body.child(section(k, "Bit depth", short_switch(s, k, options::BITS, "Bit depth", layer, false)));
     }
     if crate::feeder_chosen(s) {
         any = true;
@@ -323,18 +344,18 @@ fn skeleton(k: &Kit) -> El {
     let bar = |h: f32| rune_kit::Skeleton::new().height(px(h)).radius(px(9.0)).build(k);
     let word = |w: f32, h: f32| col().h(px(h)).justify_center().child(rune_kit::Skeleton::new().width(px(w)).height(px(11.0)).radius(px(4.0)).build(k));
     let mut rows = col().w_full().gap(px(6.0));
-    for _ in 0..DETAIL.len() {
-        rows = rows.child(bar(44.0));
+    // The usual ones and "Other resolutions".
+    for _ in 0..DETAIL.len() + 1 {
+        rows = rows.child(bar(ROW_H));
     }
     col().key("capture-skeleton").w_full().gap(px(16.0))
-        .child(col().w_full().gap(px(8.0)).child(word(52.0, 18.0)).child(bar(38.0)).child(word(170.0, 17.0)))
-        .child(col().w_full().gap(px(8.0)).child(word(44.0, 18.0)).child(rows.child(row().w_full().h(px(31.0)).center_y()
-            .child(word(96.0, 18.0)).child(col().grow(1.0)).child(col().w(px(150.0)).child(bar(31.0))))))
+        .child(col().w_full().gap(px(8.0)).child(word(52.0, 18.0)).child(bar(settings::CONTROL_H)).child(word(170.0, 17.0)))
+        .child(col().w_full().gap(px(8.0)).child(word(44.0, 18.0)).child(rows))
 }
 
 /// A scanner choice as a switch with short names ("Flatbed", "Feeder", "Film"), the full name
 /// in each one's hover text. More choices than fit side by side: a list.
-fn short_switch(s: &State, k: &Kit, id: &'static str, title: &str, layer: &mut Vec<El>) -> El {
+fn short_switch(s: &State, k: &Kit, id: &'static str, title: &str, layer: &mut Vec<El>, on_canvas: bool) -> El {
     let p = &s.panel;
     let names = p.choices(id);
     let short = |n: &str| -> String {
@@ -348,7 +369,7 @@ fn short_switch(s: &State, k: &Kit, id: &'static str, title: &str, layer: &mut V
         }
     };
     if names.len() > 3 {
-        return settings::control(p, LENS, id, false, k, layer);
+        return settings::choice_at(p, LENS, id, spot(s, on_canvas), k, layer);
     }
     let shown: Vec<String> = names.iter().map(|n| short(n)).collect();
     let tips: Vec<_> = names.iter().zip(&shown).map(|(name, label)| match name.as_str() {
@@ -370,9 +391,6 @@ fn short_switch(s: &State, k: &Kit, id: &'static str, title: &str, layer: &mut V
 /// Finding a scanner shows the same block with the controls still to come, so nothing moves
 /// when it answers.
 pub(crate) fn first_scan(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    // While the popover is open its lists are the ones on screen.
-    let mut unseen = Vec::new();
-    let layer = if menu_open(s) { &mut unseen } else { layer };
     let source = current_source(s);
     let (title, note) = if finding(s) {
         ("Looking for scanners…", "You can open images and PDFs in the meantime.")
@@ -395,21 +413,21 @@ pub(crate) fn first_scan(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             .child(text(note).font(font(14.0, 400.0)).color(look(k).soft).wrap().w_full()));
     if s.caps.is_some() {
         body = body
-            .child(section(k, "Source", self::source(s, k, layer)))
+            .child(section(k, "Source", self::source(s, k, layer, true)))
             .child(section(k, "Detail", detail(s, k, layer, true)));
     } else if finding(s) {
         body = body.child(skeleton(k));
     }
     let feeder = matches!(source, Some(Source::Adf | Source::AdfDuplex));
     let first = if s.caps.is_none() && !finding(s) {
-        button(k, Button::new("Look again").icon(&icons::REFRESH).on_press(find_scanners).disabled(s.busy != Busy::Idle), Style::Primary, 48.0, 18.0)
+        button(k, Button::new("Look again").icon(&icons::REFRESH).on_press(find_scanners).disabled(s.busy != Busy::Idle), Style::Primary, Size::Big)
     } else {
         button(k, Button::new(if feeder { "Scan pages" } else { "Scan page" }).icon(&icons::SCAN).shortcut("Ctrl+Enter")
             .disabled(s.caps.is_none() || s.busy != Busy::Idle)
-            .on_press(|s: &mut State| start_scan(s)), Style::Primary, 48.0, 18.0).key("first-scan-start")
+            .on_press(|s: &mut State| start_scan(s)), Style::Primary, Size::Big).key("first-scan-start")
     };
     let open = button(k, Button::new("Open scan or file").icon(&glyphs::FOLDER_OPEN).shortcut("Ctrl+O")
-        .on_press(crate::earlier::show), Style::Bordered, 48.0, 18.0).key("first-scan-open");
+        .on_press(crate::earlier::show), Style::Bordered, Size::Big).key("first-scan-open");
     let actions = row().w_full().gap(px(10.0)).child(first.w(0.0).grow(1.0)).child(open.w(0.0).grow(1.0));
     let body = body.child(col().w_full().gap(px(12.0)).child(actions)
         .child(text("You can also drag images and PDFs anywhere on this window.").font(font(13.0, 400.0)).color(look(k).soft).wrap().w_full()));
@@ -426,17 +444,17 @@ mod tests {
     }
 
     #[test]
-    fn detail_shows_the_usual_choices_and_the_chosen_one() {
+    fn detail_shows_the_usual_choices() {
         let n = names(&[75, 100, 150, 200, 300, 600, 1200]);
-        assert_eq!(detail_rows_of(&n, 4), [2, 4, 5, 6]);
-        // An unusual choice (from "All resolutions") still shows, in order.
-        assert_eq!(detail_rows_of(&n, 3), [2, 3, 4, 5, 6]);
+        assert_eq!(detail_rows_of(&n), [4, 5, 6]);
+        // One left over needs no list.
+        assert_eq!(detail_rows_of(&names(&[200, 300, 600, 1200])), [0, 1, 2, 3]);
     }
 
     #[test]
     fn detail_never_comes_up_empty() {
-        assert_eq!(detail_rows_of(&names(&[1200, 2400, 3200, 4800, 6400]), 0), [0, 1, 2, 3, 4]);
-        assert_eq!(detail_rows_of(&names(&[300]), 0), [0]);
-        assert!(detail_rows_of(&[], usize::MAX).is_empty());
+        assert_eq!(detail_rows_of(&names(&[1200, 2400, 3200, 4800, 6400])), [0, 1, 2, 3, 4]);
+        assert_eq!(detail_rows_of(&names(&[300])), [0]);
+        assert!(detail_rows_of(&[]).is_empty());
     }
 }

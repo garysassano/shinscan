@@ -1,9 +1,7 @@
-@group(0) @binding(1) var img: texture_2d<u32>;
-
 fn raw_at(p: vec2<i32>) -> vec3<f32> {
     let dim = vec2<i32>(P.sizes.zw);
     let q = clamp(p, vec2<i32>(0), dim - vec2<i32>(1));
-    return vec3<f32>(textureLoad(img, q, 0).rgb) / 65535.0;
+    return texel(q);
 }
 
 fn bilinear(p: vec2<f32>) -> vec3<f32> {

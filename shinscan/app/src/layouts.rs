@@ -5,7 +5,7 @@
 use rune::{El, ScrollSpec, col, row, text};
 use rune_kit::{Button, Kit, glyphs};
 
-use crate::chrome::{Style, button, changed_dot, chevron, font, hline, look, px, vline};
+use crate::chrome::{Size, Style, button, changed_dot, chevron, font, hline, look, px, vline};
 use crate::page_state::{reset_section, section_changed, use_on_all_pages};
 use crate::panels::{pages_panel, panel_body};
 use crate::ui::{canvas_stage, grip, select_workspace, status_bar, tool_bar};
@@ -159,7 +159,7 @@ fn scan_button(s: &State, k: &Kit) -> El {
             .disabled(s.caps.is_none() || s.busy != Busy::Idle)
             .on_press(|s: &mut State| start_scan(s))
     };
-    button(k, b, if scanning || waiting { Style::Danger } else { Style::Primary }, 40.0, 18.0).w(px(98.0)).key("primary-scan")
+    button(k, b, if scanning || waiting { Style::Danger } else { Style::Primary }, Size::Bar).w(px(98.0)).key("primary-scan")
 }
 
 /// Exports every page; each card in the list has a button for its page alone.
@@ -171,7 +171,7 @@ fn export_button(s: &State, k: &Kit) -> El {
         .help("Save as PDF, PNG, JPEG or TIFF")
         .disabled(n == 0 || s.busy != Busy::Idle)
         .on_press(|s: &mut State, tx: &mut rune::Tx| doc::export(s, tx));
-    button(k, b, Style::Bordered, 40.0, 16.0).key("export")
+    button(k, b, Style::Bordered, Size::Bar).key("export")
 }
 
 fn top_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32) -> El {
@@ -242,9 +242,9 @@ fn section_actions(s: &State, k: &Kit, i: usize) -> Option<El> {
             .w_full()
             .gap(px(8.0))
             .center_y()
-            .child(button(k, reset, Style::Quiet, 36.0, 10.0).key(format!("reset-{}", ws::get(i).key)))
+            .child(button(k, reset, Style::Text, Size::Normal).key(format!("reset-{}", ws::get(i).key)))
             .child(col().grow(1.0))
-            .child(button(k, copy, Style::Bordered, 36.0, 14.0).key(format!("all-{}", ws::get(i).key))),
+            .child(button(k, copy, Style::Bordered, Size::Normal).key(format!("all-{}", ws::get(i).key))),
     )
 }
 
@@ -292,7 +292,7 @@ fn section_panel(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, short: boo
             .child(panel_body(s, k, layer, i, width - 2.0 * inset)),
     ));
     if let Some(actions) = section_actions(s, k, i) {
-        p = p.child(hline(k)).child(row().w_full().h(px(if short { 48.0 } else { 60.0 })).pl(px(10.0)).pr(px(16.0)).center_y().child(actions));
+        p = p.child(hline(k)).child(row().w_full().h(px(if short { 48.0 } else { 60.0 })).px(inset).center_y().child(actions));
     }
     p
 }

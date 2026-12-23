@@ -1,4 +1,3 @@
-@group(0) @binding(1) var img: texture_2d<u32>;
 @group(0) @binding(2) var<storage, read_write> bins: array<atomic<u32>, 768>;
 var<workgroup> local_bins: array<atomic<u32>, 768>;
 
@@ -11,7 +10,7 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invo
     let p = gid.xy * stride;
     let dim = vec2<u32>(P.sizes.zw);
     if (all(p < dim)) {
-        let raw = vec3<f32>(textureLoad(img, vec2<i32>(p), 0).rgb) / 65535.0;
+        let raw = texel(vec2<i32>(p));
         let c = develop(raw);
         let b = vec3<u32>(clamp(c * 255.0 + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(255.0)));
         atomicAdd(&local_bins[b.x], 1u);

@@ -53,7 +53,7 @@ fn main() {
         return;
     }
     let opts = si::PageOptions { profile: si::ItemProfile::Card, crop: true, straighten: true, upright: true, ..Default::default() };
-    let (first, _) = app::render_page(&img, Some(opts), dpi);
+    let (first, _) = app::render_page(&std::sync::Arc::new(si::NativeImage::compact(&img)), Some(opts), dpi);
     let mut bad = 0;
     for quarter in 0..4u8 {
         for tilt in [0.0, 1.3, -7.5, 38.0] {
@@ -62,10 +62,10 @@ fn main() {
             let found = si::lone_card(&scan, dpi);
             let find_ms = t.elapsed().as_secs_f32() * 1e3;
             let t = std::time::Instant::now();
-            let (page, _) = app::render_page(&scan, Some(opts), dpi);
+            let (page, _) = app::render_page(&std::sync::Arc::new(si::NativeImage::compact(&scan)), Some(opts), dpi);
             let ms = t.elapsed().as_secs_f32() * 1e3;
             let same = page.size() == first.size();
-            let diff = if same { difference(&page, &first) } else { f32::INFINITY };
+            let diff = if same { difference(&page.to_rgba16().unwrap(), &first.to_rgba16().unwrap()) } else { f32::INFINITY };
             let ok = found.is_some() && same && diff < 2.5;
             bad += usize::from(!ok);
             print!("turned {:>5.1}°: {} × {} px, differs {diff:.2}, found in {find_ms:.0} ms, page in {ms:.0} ms", quarter as f32 * 90.0 + tilt, page.width, page.height);

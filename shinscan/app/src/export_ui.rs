@@ -6,7 +6,7 @@ use rune_kit::{Button, Dialog, Kit, Slider};
 use shinscan_image::{ExportDpi, ExportEncoding, ExportFormat, ExportOptions, OutputColor, SourceColorModel};
 use shinscan_settings as settings;
 
-use crate::chrome::{Style, button, disclosure, font, hline, look, px};
+use crate::chrome::{Size, Style, button, disclosure, font, hline, look, px};
 use crate::page_state::{ActiveModal, Selection};
 use crate::{State, doc, jobs, options};
 
@@ -463,11 +463,11 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
 
     let place = row().w_full().gap(px(8.0)).center_y()
         .child(
-            row().key("export-folder").w(0.0).grow(1.0).h(px(36.0)).px(px(11.0)).center_y().radius(px(8.0)).fill(k.c.layer_01).border(1.0, l.edge)
-                .child(text(folder.clone()).font(font(13.0, 400.0)).color(l.soft).truncate().w(0.0).grow(1.0))
+            row().key("export-folder").w(0.0).grow(1.0).h(px(settings::CONTROL_H)).px(px(settings::FIELD_PAD)).center_y().radius(px(settings::CONTROL_RADIUS)).fill(k.c.layer_01).border(1.0, l.edge)
+                .child(text(folder.clone()).font(font(14.0, 400.0)).color(l.soft).truncate().w(0.0).grow(1.0))
                 .help(folder),
         )
-        .child(button(k, Button::new("Change…").help("Choose another folder or name for this export").on_press(|s: &mut State, tx: &mut Tx| doc::pick_export_dest(s, tx)), Style::Bordered, 36.0, 14.0).key("export-change"));
+        .child(button(k, Button::new("Change…").help("Choose another folder or name for this export").on_press(|s: &mut State, tx: &mut Tx| doc::pick_export_dest(s, tx)), Style::Bordered, Size::Normal).key("export-change"));
     let place = group(k, "Save to", place);
     let mut pin = None;
     if pinned {
@@ -481,8 +481,8 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
 
     let go = if files > 1 { format!("Export {files} {}", if opts.format == ExportFormat::Pdf { "PDFs" } else { "files" }) } else { format!("Export {}", opts.format.label()) };
     let footer = row().w_full().h(px(64.0)).px(px(28.0)).gap(px(8.0)).center_y().justify_end()
-        .child(button(k, Button::new("Cancel").on_press(cancel), Style::Quiet, 40.0, 16.0).key("export-cancel"))
-        .child(button(k, Button::new(go).disabled(targets.is_empty() || opts.validate().is_err()).on_press(proceed), Style::Primary, 40.0, 20.0).key("export-continue"));
+        .child(button(k, Button::new("Cancel").on_press(cancel), Style::Quiet, Size::Normal).key("export-cancel"))
+        .child(button(k, Button::new(go).disabled(targets.is_empty() || opts.validate().is_err()).on_press(proceed), Style::Primary, Size::Normal).key("export-continue"));
     let mut main = col().w(0.0).grow(1.0).h_full().min_h(0.0)
         .child(col().key("export-body").w_full().grow(1.0).min_h(0.0).px(px(28.0)).pt(px(24.0)).pb(px(if pinned { 12.0 } else { 24.0 })).scroll(ScrollSpec::default()).child(body));
     if let Some(pin) = pin {
@@ -519,7 +519,7 @@ mod tests {
         let mut s = crate::initial_state();
         let req600 = ScanRequest { source: Source::Flatbed, resolution: 600, color_mode: ColorMode::Color, bit_depth: 8, area_mm: None };
         let req150 = ScanRequest { source: Source::Flatbed, resolution: 150, color_mode: ColorMode::Color, bit_depth: 8, area_mm: None };
-        let p1_orig = std::sync::Arc::new(Image16 { width: 4961, height: 7016, data: vec![65535; 4], srgb: true });
+        let p1_orig = crate::packed(&Image16 { width: 4961, height: 7016, data: vec![65535; 4], srgb: true });
         let mut p1 = doc::new_page_with_meta(
             &mut s,
             Image16 { width: 4961, height: 7016, data: vec![65535; 4], srgb: true },
@@ -532,7 +532,7 @@ mod tests {
         p1.opts = Some(PageOptions { paper: Some((210.0, 297.0)), sheet_mode: SheetMode::Blend, ..Default::default() });
         p1.placement = Some(((210.0, 297.0), shinscan_image::Placement::Placed { item_mm: (210.0, 297.0) }));
 
-        let p2_orig = std::sync::Arc::new(Image16 { width: 1240, height: 1754, data: vec![65535; 4], srgb: true });
+        let p2_orig = crate::packed(&Image16 { width: 1240, height: 1754, data: vec![65535; 4], srgb: true });
         let mut p2 = doc::new_page_with_meta(
             &mut s,
             Image16 { width: 1240, height: 1754, data: vec![65535; 4], srgb: true },

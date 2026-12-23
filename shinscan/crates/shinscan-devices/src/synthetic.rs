@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use shinscan_image::{Image16, synthetic_negative, synthetic_print};
+use shinscan_image::{Image16, NativeImage, synthetic_negative, synthetic_print};
 
 use crate::{Backend, Capabilities, ColorMode, DeliveredPage, Error, ErrorKind, Found, PageSide, Progress, Route, ScanRequest, Scanner, Source, SourceCaps, SourceColorModel, SourceFacts, Transport, pixels};
 
@@ -51,7 +51,7 @@ pub fn capabilities() -> Capabilities {
         sources: vec![
             SourceCaps {
                 source: Source::Flatbed,
-                resolutions: vec![75, 150, 300, 600, 1200],
+                resolutions: vec![75, 100, 150, 200, 300, 400, 600, 1200],
                 color_modes: vec![ColorMode::Color, ColorMode::Gray],
                 bit_depths: vec![8, 16],
                 max_area_mm: (216.0, 297.0),
@@ -76,7 +76,7 @@ impl Scanner for Synthetic {
         Ok(capabilities())
     }
 
-    fn scan(&mut self, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Vec<Image16>, Error> {
+    fn scan(&mut self, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Vec<NativeImage>, Error> {
         let caps = capabilities();
         let sc = caps.source(req.source).ok_or_else(|| Error::new(ErrorKind::Rejected, format!("no {} on the test scanner", req.source.label())))?;
         if !sc.resolutions.contains(&req.resolution) {
@@ -122,10 +122,10 @@ impl Scanner for Synthetic {
             progress(Progress::Fraction((i + 1) as f32 / steps as f32));
         }
         progress(Progress::Page(1));
-        Ok(vec![img])
+        Ok(vec![NativeImage::compact(&img)])
     }
 
-    fn scan_with_meta(&mut self, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Vec<(Image16, SourceFacts)>, Error> {
+    fn scan_with_meta(&mut self, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Vec<(NativeImage, SourceFacts)>, Error> {
         let mut out = Vec::new();
         let route = Route { transport: Transport::Synthetic, address: ADDRESS.into() };
         self.scan_incremental(0, &route, req, cancel, progress, &mut |p| {
@@ -201,7 +201,7 @@ mod tests {
             next += st.rows.height;
             data.extend_from_slice(&st.rows.data);
         }
-        assert!(data == pages[0].data, "strips differ from the page");
+        assert!(data == pages[0].to_rgba16().unwrap().data, "strips differ from the page");
     }
 
     #[test]

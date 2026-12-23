@@ -6,8 +6,8 @@ struct Params {
     base: vec4<f32>,   // film base rgb, invert flag
     tone: vec4<f32>,   // black, white, gamma, exposure (stops)
     misc: vec4<f32>,   // dmax (stops), histogram stride, sRGB-input flag, backdrop grey
-    lv_black: vec4<f32>, // per-channel levels (samplers): black rgb
-    lv_white: vec4<f32>, // white rgb
+    lv_black: vec4<f32>, // per-channel levels (samplers): black rgb; what a texel's sample is times
+    lv_white: vec4<f32>, // white rgb; 1 when the scan's texture is gray
     lv_gamma: vec4<f32>, // gamma rgb, tone-curve point count
     curve: array<vec4<f32>, 16>, // tone-curve points: x, y, tangent (CURVE_MAX)
     curve_n: vec4<f32>, // point counts of the red, green, blue curves

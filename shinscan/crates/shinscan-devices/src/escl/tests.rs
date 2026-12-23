@@ -144,7 +144,7 @@ fn discovers_and_scans_a_16_bit_page() {
     let pages = s.scan(&req, &AtomicBool::new(false), &mut |p| events.push(p)).unwrap();
     assert_eq!(pages.len(), 1);
     assert_eq!(pages[0].size(), (4, 3));
-    assert_eq!(&pages[0].data[..4], &[1000, 2000, 3000, 65535]);
+    assert_eq!(&pages[0].to_rgba16().unwrap().data[..4], &[1000, 2000, 3000, 65535]);
     assert_eq!(events, [Progress::Started, Progress::Page(1)]);
     let posted = f.posted.lock().unwrap();
     assert!(posted[0].contains("<scan:ColorMode>RGB48</scan:ColorMode>"), "{}", posted[0]);
