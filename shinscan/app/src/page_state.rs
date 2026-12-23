@@ -160,8 +160,6 @@ pub(crate) enum PageField {
     Despeckle,
     #[serde(rename = "page.strength")]
     Strength,
-    #[serde(rename = "page.dust_strength")]
-    DustStrength,
     #[serde(rename = "page.color")]
     ColorMode,
     #[serde(rename = "page.descreen")]
@@ -185,7 +183,6 @@ impl PageField {
             Self::Stains => "page.stains",
             Self::Despeckle => "page.specks",
             Self::Strength => "page.strength",
-            Self::DustStrength => "page.dust_strength",
             Self::ColorMode => "page.color",
             Self::Descreen => "page.descreen",
             Self::Grain => "page.grain",
@@ -217,7 +214,6 @@ pub(crate) enum PageEdit {
     ToggleClean,
     ToggleStains,
     ToggleDespeckle,
-    SetDustStrength(Strength),
     SetColor(shinscan_image::OutputColor),
     ToggleDescreen,
     SetGrain(u8),
@@ -255,7 +251,6 @@ pub(crate) fn blank_options(source: Source, profile: ItemProfile) -> PageOptions
         despeckle: false,
         clean: false,
         strength: Strength::Normal,
-        dust: Some(Strength::Normal),
         center: false,
         fed: matches!(source, Source::Adf | Source::AdfDuplex),
         paper: None,
@@ -283,7 +278,6 @@ fn copy_field(field: PageField, from: &PageOptions, to: &mut PageOptions) {
         PageField::Stains => to.stains = from.stains,
         PageField::Despeckle => to.despeckle = from.despeckle,
         PageField::Strength => to.strength = from.strength,
-        PageField::DustStrength => to.dust = Some(from.dust_strength()),
         PageField::ColorMode => to.color = from.color,
         PageField::Grain => to.filters.grain = from.filters.grain,
         PageField::Sharpen => to.filters.sharpen = from.filters.sharpen,
@@ -303,7 +297,7 @@ fn section_fields(section: usize) -> &'static [PageField] {
     use PageField::*;
     match section {
         workspace::CROP => &[Upright, Crop, Straighten, Center],
-        workspace::CLEAN => &[Clean, Stains, Despeckle, Strength, DustStrength, Descreen, Grain, Sharpen],
+        workspace::CLEAN => &[Clean, Stains, Despeckle, Strength, Descreen, Grain, Sharpen],
         workspace::LIGHT => &[ColorMode],
         workspace::LAYOUT => &[Paper, SheetMode],
         _ => &[],
@@ -372,7 +366,7 @@ fn normalize_opts(o: PageOptions, kind: identify::Kind, film: bool) -> Option<Pa
     if film {
         return o.filters.any().then(|| PageOptions { filters: o.filters, ..blank_options(Source::Film, ItemProfile::Automatic) });
     }
-    let active = o.fixes() || o.filters.any() || o.strength != Strength::Normal || o.dust_strength() != Strength::Normal || kind != identify::Kind::Raw;
+    let active = o.fixes() || o.filters.any() || o.strength != Strength::Normal || kind != identify::Kind::Raw;
     active.then_some(o)
 }
 
@@ -525,10 +519,6 @@ pub(crate) fn edit_page(s: &mut State, edit: PageEdit) -> bool {
                 PageEdit::ToggleDespeckle => {
                     o.despeckle = !o.despeckle;
                     Some(PageField::Despeckle)
-                }
-                PageEdit::SetDustStrength(st) => {
-                    o.dust = Some(st);
-                    Some(PageField::DustStrength)
                 }
                 PageEdit::SetColor(color) => {
                     o.color = color;
@@ -849,7 +839,6 @@ mod state_machine_tests {
                         10 => PageEdit::ApplyKind(kinds[rng.range(kinds.len())]),
                         11 => PageEdit::SetGrain(rng.range(4) as u8),
                         12 => PageEdit::SetSharpen(rng.range(4) as u8),
-                        8 => PageEdit::SetDustStrength([Strength::Gentle, Strength::Normal, Strength::Strong][rng.range(3)]),
                         _ => PageEdit::ResetSection(rng.range(workspace::ALL.len())),
                     };
                     s.compare = [Look::After, Look::Split, Look::Before][rng.range(3)];

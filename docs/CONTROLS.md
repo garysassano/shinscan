@@ -25,7 +25,7 @@ Rule: **Every setting or action has ONE canonical UI home and ONE state mutation
 | The image covers (`Just the item` / `The whole sheet`), Orientation, Position | `Page.opts.sheet_mode`, `sheet_orientation`, `sheet_align` | **Page layout** | Synchronous `PageEdit` |
 | Manual cleanup tools (Heal, Eraser, Rectangle, 4 corners, Radius, Undo, Clear) | `CanvasTool::Brush`, `Page.marks` | **Clean up** | `Ctrl+Z`, `[`, `]`, `Esc` |
 | Redact: Black out an area, list (hover highlight, remove) | `CanvasTool::Redact`, `Page.redactions` | **Clean up** | `Ctrl+Z`, `Esc` |
-| Clean paper, Dust & specks (with its Gentle / Normal / Strong), Rust & stains | `Page.opts` + `Page.manual` | **Clean up** | Synchronous `PageEdit` |
+| Clean paper, Remove dust and hairs, Rust & stains | `Page.opts` + `Page.manual` | **Clean up** | Synchronous `PageEdit` |
 | Filters: Descreen, Grain & noise, Sharpen | `Page.opts.filters` + `Page.manual` | **Clean up** | Synchronous `PageEdit` |
 | Histogram + draggable Black/Grey/White markers | `Page.tone` (`black`, `gamma`, `white`) | **Light and color** → Advanced | Shares `ToneEdit` with Tone sliders |
 | Color mode (Color / Grayscale) | `Page.opts.color` + `Page.manual` | **Light and color** | Synchronous `PageEdit` |

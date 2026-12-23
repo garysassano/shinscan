@@ -173,7 +173,6 @@ impl Kind {
             Notes => Strength::Gentle,
             _ => Strength::Normal,
         };
-        o.dust = Some(o.strength);
         o.filters.descreen = self == Magazine;
         o.filters.grain = u8::from(self == Photo);
         o.filters.sharpen = u8::from(self == Text);

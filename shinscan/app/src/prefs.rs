@@ -61,8 +61,6 @@ pub struct DefaultRecipe {
     pub grayscale: bool,
     /// "gentle", "normal", or "strong".
     pub strength: String,
-    /// The same for dust; empty in older files, which had one for both.
-    pub dust_strength: String,
     pub descreen: bool,
     pub grain: u8,
     pub sharpen: u8,
@@ -108,7 +106,6 @@ impl DefaultRecipe {
             .into(),
             grayscale: o.color != shinscan_image::OutputColor::Color,
             strength: name(o.strength),
-            dust_strength: name(o.dust_strength()),
             descreen: o.filters.descreen,
             grain: o.filters.grain,
             sharpen: o.filters.sharpen,
@@ -160,7 +157,6 @@ impl DefaultRecipe {
                 _ => shinscan_image::OutputColor::Color,
             },
             strength: strength(&self.strength),
-            dust: Some(strength(if self.dust_strength.is_empty() { &self.strength } else { &self.dust_strength })),
             filters: Filters {
                 descreen: self.descreen,
                 grain: self.grain,
@@ -707,7 +703,6 @@ mod tests {
             despeckle: true,
             color: shinscan_image::OutputColor::Gray,
             strength: Strength::Strong,
-            dust: Some(Strength::Gentle),
             filters: Filters { descreen: true, grain: 2, sharpen: 1, negative: false },
             paper: Some((210.0, 297.0)),
             sheet_mode: SheetMode::Blend,
@@ -734,9 +729,7 @@ mod tests {
         let rec = back.default_recipe.unwrap();
         let restored = rec.to_page_options().unwrap();
         assert!(restored.crop && restored.straighten && restored.clean && restored.color == shinscan_image::OutputColor::Gray);
-        assert_eq!((restored.strength, restored.dust), (Strength::Strong, Some(Strength::Gentle)));
-        let older = DefaultRecipe { dust_strength: String::new(), ..rec.clone() }.to_page_options().unwrap();
-        assert_eq!(older.dust, Some(Strength::Strong), "older files have one strength for both");
+        assert_eq!(restored.strength, Strength::Strong);
         assert!(restored.filters.descreen && restored.filters.grain == 2 && restored.filters.sharpen == 1);
         assert_eq!(restored.paper, Some((210.0, 297.0)));
         assert_eq!(restored.sheet_mode, SheetMode::Blend);

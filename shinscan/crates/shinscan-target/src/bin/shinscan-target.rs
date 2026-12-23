@@ -153,7 +153,7 @@ fn clean(path: &str, dpi: f32, center: bool, save: Option<&String>) -> Result<()
     }
     let c = shinscan_image::clean_document(&mut img);
     let t1 = t.elapsed();
-    let specks = if std::env::args().any(|a| a == "--specks") { shinscan_image::remove_specks(&mut img, dpi) } else { 0 };
+    let specks = if std::env::args().any(|a| a == "--specks") { shinscan_image::remove_dust(&mut img, dpi) } else { 0 };
     eprintln!("removed {specks} specks");
     let moved = if center { shinscan_image::center_content(&mut img, dpi) } else { None };
     eprintln!("clean {c:?} in {:.0} ms; centre {moved:?} in {:.0} ms", t1.as_secs_f64() * 1000.0, (t.elapsed() - t1).as_secs_f64() * 1000.0);
@@ -181,7 +181,7 @@ fn receipt(path: &str, dpi: f32, out: &str) -> Result<(), String> {
     let item = if outlined { None } else { shinscan_image::find_item(&img, dpi) };
     eprintln!("item {item:?} = {:?} mm", item.map(|i| ((i.rect[2] - i.rect[0]) as f32 / dpi * 25.4, (i.rect[3] - i.rect[1]) as f32 / dpi * 25.4)));
     let cleaned = shinscan_image::clean_document(&mut img);
-    let specks = shinscan_image::remove_specks(&mut img, dpi);
+    let specks = shinscan_image::remove_dust(&mut img, dpi);
     let bounds = shinscan_image::content_bounds(&img, dpi);
     let placed = shinscan_image::place_on_paper(&mut img, dpi, (210.0, 297.0), item.map(|i| i.rect));
     let mut tone = shinscan_image::Tone { invert: false, ..Default::default() };

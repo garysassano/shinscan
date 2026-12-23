@@ -17,7 +17,7 @@
 ## What it does
 
 - **Works with the scanner you have.** ShinScan finds USB and network scanners by itself, flatbed or with a document feeder. It speaks eSCL (AirScan), WIA and TWAIN, including older 32-bit drivers.
-- **Tidies up each page.** It straightens, crops, turns text upright, whitens the paper, darkens the ink and removes dust.
+- **Tidies up each page.** It straightens, crops, turns text upright, whitens the paper, darkens the ink and removes dust and hairs.
 - **Knows what you scanned.** Letters, receipts, cards and photos each get settings that suit them. A bank card or ID is cut out along its rounded corners, at its exact size.
 - **Puts front and back on one sheet.** Scan a card, turn it over, scan again. Both sides go on one A4 page at real size.
 - **Never touches the original.** Every change can be adjusted or reset later. ShinScan can also keep the untouched scans in a folder of their own.

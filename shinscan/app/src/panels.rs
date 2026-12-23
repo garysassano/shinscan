@@ -812,7 +812,7 @@ pub(crate) fn layout_tab(s: &State, k: &Kit) -> El {
         .child(sheet_section)
 }
 
-/// The Clean up workspace's primary settings: paper/ink clean-up, and dust/specks with its strength.
+/// The Clean up workspace's primary settings: paper/ink clean-up, and dust.
 /// Specialist switches (stains, descreen, grain, sharpen) live in the collapsible Advanced group.
 fn clean_group(s: &State, k: &Kit) -> El {
     let Some(page) = doc::shown(s) else { return col() };
@@ -823,23 +823,9 @@ fn clean_group(s: &State, k: &Kit) -> El {
         Strength::Strong if o.clean => "Strongly, so faded text comes back",
         _ => "Makes gray or shaded paper white",
     };
-    let dust = match o.dust_strength() {
-        _ if !o.despeckle => "Small marks that are not print",
-        Strength::Gentle => "Only the tiniest specks",
-        Strength::Normal => "Small marks that are not print",
-        Strength::Strong => "Larger marks too, and closer to the text",
-    };
-    let size = o.despeckle.then(|| {
-        const ALL: [Strength; 3] = [Strength::Gentle, Strength::Normal, Strength::Strong];
-        settings::segments(k, "How much dust to remove", &options::STRENGTHS, ALL.iter().position(|s| *s == o.dust_strength()), &[], |s: &mut State, x| {
-            edit_page(s, PageEdit::SetDustStrength(ALL[x]));
-        }).key(PageField::DustStrength.key())
-    });
     let body = col().w_full()
         .child(page_switch(k, PageField::Clean, "Clean paper", clean, o.clean, PageEdit::ToggleClean))
-        .child(crate::chrome::switch_with(k, "Remove dust and specks", dust, o.despeckle, size, |s: &mut State| {
-            edit_page(s, PageEdit::ToggleDespeckle);
-        }).key(PageField::Despeckle.key()));
+        .child(page_switch(k, PageField::Despeckle, "Remove dust and hairs", "Leaves marks that could be content", o.despeckle, PageEdit::ToggleDespeckle));
     body
 }
 

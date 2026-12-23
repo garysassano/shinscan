@@ -153,7 +153,7 @@ fn specks_go_but_punctuation_and_text_stay() {
         img.data[i * 4..i * 4 + 3].copy_from_slice(&[6000; 3]);
     }
     let before = img.data.clone();
-    let n = shinscan_image::remove_specks(&mut img, 300.0);
+    let n = shinscan_image::remove_dust(&mut img, 300.0);
     assert_eq!(n, 3, "the three isolated specks");
     let at = |d: &[u16], x: f32, y: f32| d[(px(y) * 2480 + px(x)) * 4];
     assert!(at(&img.data, 40.0, 150.0) > 60000 && at(&img.data, 150.0, 262.0) > 60000);

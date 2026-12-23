@@ -581,7 +581,7 @@ pub(crate) fn fit_note(r: &jobs::PageResult) -> Option<String> {
         parts.push(if r.faded { "faded ink restored".into() } else { "cleaned".into() });
     }
     if r.specks > 0 {
-        parts.push(format!("{} speck{} removed", r.specks, if r.specks == 1 { "" } else { "s" }));
+        parts.push(format!("{} dust mark{} removed", r.specks, if r.specks == 1 { "" } else { "s" }));
     }
     if r.moved.is_some() {
         parts.push("centred".into());
