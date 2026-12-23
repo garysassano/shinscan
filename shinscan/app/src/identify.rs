@@ -787,22 +787,16 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
                 "scan-other-side",
             ));
     }
-    match (partners.as_slice(), doc::selected_index(s)) {
-        (&[j], Some(i)) => body.child(wide(
-            Button::new(format!("Put pages {} and {} on one sheet", i.min(j) + 1, i.max(j) + 1))
-                .help("Both at real size, one above the other in the middle of the sheet")
-                .on_press(move |s: &mut State| sides::combine(s, j)),
-            "combine-sides",
-        )),
-        ([_, ..], _) => body
-            .child(hint(k, if two_sided { "Or pick the page to put on one sheet with it." } else { "Pick the page to put on one sheet with it." }))
-            .child(col().w_full().gap(8.).children(partners.chunks(3).map(|line| {
-                // Empty places keep the last line's pictures as wide as the others.
-                let empty = (line.len()..3).map(|_| col().w(0.).grow(1.));
-                row().w_full().gap(8.).children(line.iter().map(|&j| partner(s, k, j)).chain(empty))
-            }))),
-        _ => body,
+    if partners.is_empty() {
+        return body;
     }
+    // Pictures even for a single one: it shows which page is meant, and more pages change nothing.
+    body.child(hint(k, if two_sided { "Or pick the page to put on one sheet with it." } else { "Pick the page to put on one sheet with it." }))
+        .child(col().w_full().gap(8.).children(partners.chunks(3).map(|line| {
+            // Empty places keep the last line's pictures as wide as the others.
+            let empty = (line.len()..3).map(|_| col().w(0.).grow(1.));
+            row().w_full().gap(8.).children(line.iter().map(|&j| partner(s, k, j)).chain(empty))
+        })))
 }
 
 /// A page to put on one sheet with the shown one.

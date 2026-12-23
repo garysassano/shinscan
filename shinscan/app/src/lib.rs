@@ -717,12 +717,21 @@ fn time_key(identity: &str, req: &shinscan_devices::ScanRequest) -> String {
 }
 
 fn scan_time_of(known: &[[f32; 2]], mp: f32) -> Option<String> {
-    let words = |secs: f32| if secs < 90.0 { format!("{:.0} s", secs.max(1.0)) } else { format!("{:.0} min", secs / 60.0) };
+    let words = |secs: f32| match (secs.round().max(1.0) as u32 / 60, secs.round().max(1.0) as u32 % 60) {
+        (0, s) => format!("{s} sec"),
+        (m, 0) => format!("{m} min"),
+        (m, s) => format!("{m} min {s} sec"),
+    };
+    // No finer than an estimate can be.
+    let about = |secs: f32| {
+        let step = if secs < 10.0 { 1.0 } else if secs < 120.0 { 5.0 } else { 60.0 };
+        format!("about {}", words((secs / step).round() * step))
+    };
     let i = known.partition_point(|k| k[0] < mp * 0.8);
     match (i.checked_sub(1).map(|i| known[i]), known.get(i)) {
         (_, Some(k)) if k[0] <= mp * 1.25 => Some(words(k[1])),
-        (Some(a), Some(b)) => Some(format!("about {}", words(a[1] + (b[1] - a[1]) * (mp - a[0]) / (b[0] - a[0])))),
-        (Some(a), None) => Some(format!("about {}", words(a[1] * mp / a[0]))),
+        (Some(a), Some(b)) => Some(about(a[1] + (b[1] - a[1]) * (mp - a[0]) / (b[0] - a[0]))),
+        (Some(a), None) => Some(about(a[1] * mp / a[0])),
         (None, Some(b)) => Some(format!("up to {}", words(b[1]))),
         (None, None) => None,
     }
@@ -2132,16 +2141,16 @@ mod tests {
         // As measured on an HP OfficeJet 5200: far from in proportion to the pixels.
         let mut known = Vec::new();
         learn_scan_time(&mut known, 8.9, 18.8);
-        assert_eq!(scan_time_of(&known, 2.2).unwrap(), "up to 19 s");
-        assert_eq!(scan_time_of(&known, 35.6).unwrap(), "about 75 s");
+        assert_eq!(scan_time_of(&known, 2.2).unwrap(), "up to 19 sec");
+        assert_eq!(scan_time_of(&known, 35.6).unwrap(), "about 1 min 15 sec");
         learn_scan_time(&mut known, 35.6, 71.0);
         learn_scan_time(&mut known, 2.2, 13.4);
-        assert_eq!(["2.2", "8.9", "35.6"].map(|mp| scan_time_of(&known, mp.parse().unwrap()).unwrap()), ["13 s", "19 s", "71 s"]);
-        assert_eq!(scan_time_of(&known, 15.9).unwrap(), "about 32 s");
+        assert_eq!(["2.2", "8.9", "35.6"].map(|mp| scan_time_of(&known, mp.parse().unwrap()).unwrap()), ["13 sec", "19 sec", "1 min 11 sec"]);
+        assert_eq!(scan_time_of(&known, 15.9).unwrap(), "about 30 sec");
         assert_eq!(scan_time_of(&known, 142.0).unwrap(), "about 5 min");
         // A second scan of a size is averaged in, not added.
         learn_scan_time(&mut known, 8.8, 22.8);
-        assert_eq!((known.len(), scan_time_of(&known, 8.9).unwrap()), (3, "21 s".into()));
+        assert_eq!((known.len(), scan_time_of(&known, 8.9).unwrap()), (3, "21 sec".into()));
         assert_eq!(scan_time_of(&[], 8.9), None);
         let like = |source, bit_depth| ScanRequest { source, resolution: 300, color_mode: ColorMode::Color, bit_depth, area_mm: None };
         let keys = [("A", Source::Flatbed, 8), ("B", Source::Flatbed, 8), ("A", Source::Adf, 8), ("A", Source::Flatbed, 16)].map(|(id, source, bits)| time_key(id, &like(source, bits)));
