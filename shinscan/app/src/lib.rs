@@ -299,7 +299,7 @@ pub struct State {
     /// Light, dark, or following the system (also drives the native title bar).
     appearance: rune::ColorScheme,
     applied_appearance: rune::ColorScheme,
-    /// Per scanner (identity), the megapixels and seconds of a page for each size it scanned.
+    /// Per scanner and source ([`time_key`]), the megapixels and seconds of a page for each size it scanned.
     scan_times: std::collections::HashMap<String, Vec<[f32; 2]>>,
     /// A failed scan, shown on the canvas with Try again.
     error: Option<String>,
@@ -696,13 +696,24 @@ pub(crate) const RECIPE_W_RANGE: (f32, f32) = (270.0, 560.0);
 pub(crate) const PAGES_W: f32 = 216.0;
 pub(crate) const PAGES_W_RANGE: (f32, f32) = (132.0, 400.0);
 
-/// How long the current scanner takes for a page of `mp` megapixels, from its own scans: between
-/// two sizes it has scanned in proportion, and above the largest as that one grown. `None` below
-/// the smallest, since scanners are slower at coarse detail than their other times suggest (an HP
-/// OfficeJet 5200 needs 13 s at 150 dpi and 22 s at 300), and until it has scanned once: speeds
-/// differ too much between scanners and connections to guess.
+/// How long the current scanner takes for a page of `mp` megapixels from the chosen source, from
+/// its own scans. A size it has scanned is a plain time. Between two of them it is "about" one in
+/// proportion, and above the largest that one grown. Below the smallest it is "up to" that one:
+/// scanners are slower at coarse detail than their other times suggest (an HP OfficeJet 5200 needs
+/// 13 s at 150 dpi and 22 s at 200 and 300). `None` until it has scanned once: speeds differ too
+/// much between scanners and connections to guess.
 pub(crate) fn scan_time(s: &State, mp: f32) -> Option<String> {
-    device(s).and_then(|d| s.scan_times.get(&d.identity)).and_then(|known| scan_time_of(known, mp))
+    let req = scan_request(s, s.caps.as_ref()?)?;
+    s.scan_times.get(&time_key(&device(s)?.identity, &req)).and_then(|known| scan_time_of(known, mp))
+}
+
+/// Where the times of scans like `req` are kept: glass, feeder and film differ, and so do more
+/// bits. The usual 8-bit scan from the glass goes by the scanner alone.
+fn time_key(identity: &str, req: &shinscan_devices::ScanRequest) -> String {
+    match (req.source, req.bit_depth) {
+        (Source::Flatbed, ..=8) => identity.into(),
+        (source, bits) => format!("{identity} {source:?} {bits}"),
+    }
 }
 
 fn scan_time_of(known: &[[f32; 2]], mp: f32) -> Option<String> {
@@ -710,9 +721,10 @@ fn scan_time_of(known: &[[f32; 2]], mp: f32) -> Option<String> {
     let i = known.partition_point(|k| k[0] < mp * 0.8);
     match (i.checked_sub(1).map(|i| known[i]), known.get(i)) {
         (_, Some(k)) if k[0] <= mp * 1.25 => Some(words(k[1])),
-        (Some(a), Some(b)) => Some(words(a[1] + (b[1] - a[1]) * (mp - a[0]) / (b[0] - a[0]))),
-        (Some(a), None) => Some(words(a[1] * mp / a[0])),
-        (None, _) => None,
+        (Some(a), Some(b)) => Some(format!("about {}", words(a[1] + (b[1] - a[1]) * (mp - a[0]) / (b[0] - a[0])))),
+        (Some(a), None) => Some(format!("about {}", words(a[1] * mp / a[0]))),
+        (None, Some(b)) => Some(format!("up to {}", words(b[1]))),
+        (None, None) => None,
     }
 }
 
@@ -1128,7 +1140,7 @@ fn handle(s: &mut State, e: Event) {
             }
             s.evict_to_budget(0);
         }
-        Event::ScanFinished { req: _, result, secs, total_mp } => {
+        Event::ScanFinished { req, result, secs, total_mp } => {
             s.workers.scan.take();
             s.busy = Busy::Idle;
             let delivered_in_job = std::mem::take(&mut s.active_scan_delivered);
@@ -1144,7 +1156,7 @@ fn handle(s: &mut State, e: Event) {
             match result {
                 Ok(comp) => {
                     if total_mp > 0.3 && comp.pages_delivered > 0 {
-                        if let Some(id) = device(s).map(|d| d.identity.clone()) {
+                        if let Some(id) = device(s).map(|d| time_key(&d.identity, &req)) {
                             let n = comp.pages_delivered as f32;
                             learn_scan_time(s.scan_times.entry(id).or_default(), total_mp / n, secs / n);
                         }
@@ -2116,20 +2128,25 @@ mod tests {
     }
 
     #[test]
-    fn scan_times_come_from_scans_of_that_size_and_are_never_made_up_below_the_smallest() {
+    fn scan_times_come_from_the_same_scanner_and_source_and_estimates_say_so() {
         // As measured on an HP OfficeJet 5200: far from in proportion to the pixels.
         let mut known = Vec::new();
         learn_scan_time(&mut known, 8.9, 18.8);
-        assert_eq!(scan_time_of(&known, 2.2), None);
-        assert_eq!(scan_time_of(&known, 35.6).unwrap(), "75 s");
+        assert_eq!(scan_time_of(&known, 2.2).unwrap(), "up to 19 s");
+        assert_eq!(scan_time_of(&known, 35.6).unwrap(), "about 75 s");
         learn_scan_time(&mut known, 35.6, 71.0);
         learn_scan_time(&mut known, 2.2, 13.4);
         assert_eq!(["2.2", "8.9", "35.6"].map(|mp| scan_time_of(&known, mp.parse().unwrap()).unwrap()), ["13 s", "19 s", "71 s"]);
-        assert_eq!(scan_time_of(&known, 142.0).unwrap(), "5 min");
+        assert_eq!(scan_time_of(&known, 15.9).unwrap(), "about 32 s");
+        assert_eq!(scan_time_of(&known, 142.0).unwrap(), "about 5 min");
         // A second scan of a size is averaged in, not added.
         learn_scan_time(&mut known, 8.8, 22.8);
         assert_eq!((known.len(), scan_time_of(&known, 8.9).unwrap()), (3, "21 s".into()));
         assert_eq!(scan_time_of(&[], 8.9), None);
+        let like = |source, bit_depth| ScanRequest { source, resolution: 300, color_mode: ColorMode::Color, bit_depth, area_mm: None };
+        let keys = [("A", Source::Flatbed, 8), ("B", Source::Flatbed, 8), ("A", Source::Adf, 8), ("A", Source::Flatbed, 16)].map(|(id, source, bits)| time_key(id, &like(source, bits)));
+        assert_eq!(keys.iter().collect::<std::collections::HashSet<_>>().len(), 4);
+        assert_eq!(keys[0], "A", "times saved before sources were told apart still count");
     }
 
     #[test]

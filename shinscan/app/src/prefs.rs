@@ -251,7 +251,7 @@ pub struct Saved {
     pub settings: BTreeMap<String, Saved1>,
     /// Per scanner identity: capture option id → label.
     pub capture: BTreeMap<String, BTreeMap<String, String>>,
-    /// Per scanner identity: the megapixels and seconds of a page, for each size it has scanned.
+    /// Per scanner and source (`time_key`): the megapixels and seconds of a page, for each size it has scanned.
     pub scan_times: BTreeMap<String, Vec<[f32; 2]>>,
     /// Older versions kept one speed (seconds per megapixel).
     #[serde(skip_serializing)]
