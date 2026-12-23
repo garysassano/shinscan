@@ -14,7 +14,6 @@ pub const KEEP: &str = "output.keep";
 pub const SKIP_BLANK: &str = "input.skip_blank";
 pub const AUTO_FEED: &str = "input.auto_feed";
 
-pub const STRENGTHS: [&str; 3] = ["Gentle", "Normal", "Strong"];
 pub const LEVELS4: [&str; 4] = ["Off", "Low", "Mid", "High"];
 pub const CUSTOM: usize = PAPER_SIZES.len();
 
