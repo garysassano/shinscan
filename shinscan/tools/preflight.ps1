@@ -243,8 +243,9 @@ $beforeEvents = @(
   @{ t = 0.10; type = 'click'; key = 'ws-clean'; wait_s = 3 },
   @{ t = 0.20; type = 'click'; key = 'page.clean'; wait_s = 3 },
   @{ t = 0.90; type = 'click'; key = 'zoom-in'; wait_s = 3 },
-  @{ t = 1.10; type = 'click'; key = 'tool-compare'; wait_s = 3 },
-  @{ t = 1.30; type = 'move'; x = 10; y = 10 }
+  @{ t = 1.10; type = 'click'; key = 'look-before'; wait_s = 3 },
+  @{ t = 1.30; type = 'click'; key = 'look-split'; wait_s = 3 },
+  @{ t = 1.50; type = 'move'; x = 10; y = 10 }
 )
 $beforeScript = Join-Path $tmp 'narrow-before.json'
 ConvertTo-Json -InputObject $beforeEvents -Depth 4 | Set-Content -Encoding utf8 $beforeScript
@@ -263,6 +264,7 @@ if ($code -eq 0) {
   $st = Get-Content -Raw $beforeTree | ConvertFrom-Json -Depth 200
   Check-TreeWarnings $st 'narrow-before'
   Check ($null -ne ((Find-Key $st 'before-badge') | Select-Object -First 1)) '[narrow-before] the page before its changes is shown and labeled at 900x600'
+  Check ($null -ne ((Find-Key $st 'after-badge') | Select-Object -First 1) -and $null -ne ((Find-Key $st 'look-divider') | Select-Object -First 1)) '[narrow-before] Split shows both sides with the divider at 900x600'
   $slot = (Find-Key $st 'canvas-slot') | Select-Object -First 1
   $tools = (Find-Key $st 'canvas-tools') | Select-Object -First 1
   Check ($null -ne $slot -and $null -ne $tools -and (Rect-Inside $tools.rect $slot.rect 4.0)) '[narrow-before] canvas tools stay inside canvas-slot at 900x600'

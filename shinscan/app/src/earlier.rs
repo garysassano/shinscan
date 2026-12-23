@@ -68,6 +68,10 @@ pub(crate) struct SavedPage {
     tone: Tone,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tone_aside: Option<Tone>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    crop_aside: Option<CropRect>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    marks_aside: Vec<Mark>,
 }
 
 impl SavedPage {
@@ -92,6 +96,8 @@ impl SavedPage {
             redactions: Vec::new(),
             tone: crate::tone_for(Some(self.source())),
             tone_aside: None,
+            crop_aside: None,
+            marks_aside: Vec::new(),
             ..self.clone()
         }
     }
@@ -117,6 +123,8 @@ impl SavedPage {
         p.redactions = self.redactions.clone();
         p.tone = self.tone;
         p.tone_aside = self.tone_aside;
+        p.crop_aside = self.crop_aside;
+        p.marks_aside = self.marks_aside.clone();
     }
 }
 
@@ -241,6 +249,8 @@ fn snapshot(s: &State, p: &doc::Page, folder: &Path) -> Option<SavedPage> {
         redactions: p.redactions.clone(),
         tone: p.tone,
         tone_aside: p.tone_aside,
+        crop_aside: p.crop_aside,
+        marks_aside: p.marks_aside.clone(),
     })
 }
 

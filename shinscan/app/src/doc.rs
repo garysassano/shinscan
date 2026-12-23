@@ -9,6 +9,7 @@ use rune::Tx;
 use shinscan_devices::{ScanRequest, Source};
 use shinscan_image::{Image16, PageOptions, Tone, View};
 
+use crate::before::Look;
 use crate::page_state::{CanvasTool, PageField, Selection};
 use crate::{Busy, State, jobs, tone_for};
 
@@ -56,6 +57,9 @@ pub struct Page {
     pub(crate) tone: Tone,
     /// The light and color settings while they are switched off; `tone` is then the scan's own.
     pub(crate) tone_aside: Option<Tone>,
+    /// The hand crop and the healed marks while they are switched off.
+    pub(crate) crop_aside: Option<shinscan_image::CropRect>,
+    pub(crate) marks_aside: Vec<shinscan_image::Mark>,
     /// The page step's result, developed live on the GPU with `tone`.
     pub(crate) rendered: Option<Arc<Image16>>,
     /// Dimensions of the last completed render (preserved even when `rendered` is evicted).
@@ -178,6 +182,13 @@ impl Page {
         s.captures
             .get(self.capture_id)
             .is_some_and(|c| c.is_resident() || c.backing.is_reloadable())
+    }
+}
+
+impl Page {
+    /// Whether something was cropped, healed or blacked out by hand, switched on or not.
+    pub(crate) fn hand_work(&self) -> bool {
+        self.crop.or(self.crop_aside).is_some() || !self.marks.is_empty() || !self.marks_aside.is_empty() || !self.redactions.is_empty()
     }
 }
 
@@ -379,6 +390,8 @@ pub fn new_page_for_capture(
         outline_uncertain: false,
         tone,
         tone_aside: None,
+        crop_aside: None,
+        marks_aside: Vec::new(),
         req,
         name,
         turns: 0,
@@ -575,7 +588,7 @@ pub fn select_id(s: &mut State, id: u64) {
     crate::page_state::set_tool(s, CanvasTool::Move);
     crate::page_state::close_page_overlays(s);
     s.selection = Selection::Page(id);
-    s.compare = false;
+    s.compare = Look::After;
     s.reveal_page = true;
     refresh_image(s, true);
     crate::multi::offer(s);
@@ -598,16 +611,17 @@ pub fn refresh_image(s: &mut State, refit: bool) {
         }
     }
     let (number, count) = crate::earlier::place(s);
-    if s.compare {
+    if s.compare != Look::After {
         crate::before::prepare(s);
     }
-    let before = crate::before::showing(s).cloned();
+    let before = crate::before::picture(s).cloned();
     let cropping = matches!(s.tool, CanvasTool::Crop(_));
     let Some(p) = shown(s) else {
         crate::page_state::set_tool(s, CanvasTool::Move);
         crate::page_state::close_page_overlays(s);
         s.selection = Selection::None;
-        s.compare = false;
+        s.compare = Look::After;
+        s.split = None;
         s.image = None;
         s.image_rev += 1;
         s.before = None;
@@ -630,12 +644,14 @@ pub fn refresh_image(s: &mut State, refit: bool) {
     };
     let p = shown(s).unwrap();
     let raw_full = raw_expanded.unwrap_or_else(|| p_overview.clone());
-    let img = if let Some(b) = &before {
-        let mut img = b.clone();
+    let before = before.map(|mut img| {
         if !p.redactions.is_empty() {
             shinscan_image::burn_boxes(Arc::make_mut(&mut img), &p.redactions, if p.tone.invert { u16::MAX } else { 0 });
         }
-        Some(p.crop.map_or(img.clone(), |c| Arc::new(shinscan_image::crop_fraction(&img, c))))
+        p.crop.map_or(img.clone(), |c| Arc::new(shinscan_image::crop_fraction(&img, c)))
+    });
+    let img = if let (Some(b), Look::Before) = (&before, s.compare) {
+        Some(b.clone())
     } else if glass {
         Some(raw_full)
     } else if let (Some(c), false, Some(r)) = (p.crop, cropping, p.image()) {
@@ -656,7 +672,7 @@ pub fn refresh_image(s: &mut State, refit: bool) {
     };
     let what = format!("Page {number} of {count}");
     let src = if p.name.is_empty() { String::new() } else { format!(" · {}", p.name) };
-    let compare_note = if before.is_some() { " · Before" } else { "" };
+    let compare_note = if before.is_some() && s.compare == Look::Before { " · Before" } else { "" };
     // Embed-sheet live canvas layout is active whenever not cropping or reviewing items.
     let next_embed = if !cropping && !glass {
         crate::page_state::embed_sheet_px(p)
@@ -710,6 +726,7 @@ pub fn refresh_image(s: &mut State, refit: bool) {
     s.live_size = None;
     s.image = img;
     s.image_rev += 1;
+    crate::before::keep_split(s, before);
     if refit || !same_extent {
         s.view = View::default();
     }
@@ -808,6 +825,8 @@ pub fn duplicate_selected(s: &mut State) {
         redactions: p.redactions.clone(),
         tone: p.tone,
         tone_aside: p.tone_aside,
+        crop_aside: p.crop_aside,
+        marks_aside: p.marks_aside.clone(),
         rendered: p.rendered.clone(),
         rendered_size: p.rendered_size,
         rendered_lease: p.rendered_lease.clone(),
@@ -1052,8 +1071,12 @@ pub fn rotate(s: &mut State, quarters: i32) {
 /// Turns a page with everything placed on it; it needs a new render.
 pub(crate) fn turn(p: &mut Page, quarters: i32) {
     p.turns = ((p.turns as i32 + quarters).rem_euclid(4)) as u8;
-    p.crop = p.crop.map(|c| shinscan_image::turn_crop(c, quarters));
-    p.marks = p.marks.iter().map(|m| m.turned(quarters)).collect();
+    for c in [&mut p.crop, &mut p.crop_aside].into_iter().flatten() {
+        *c = shinscan_image::turn_crop(*c, quarters);
+    }
+    for m in p.marks.iter_mut().chain(&mut p.marks_aside) {
+        *m = m.turned(quarters);
+    }
     p.redactions = p.redactions.iter().map(|&b| shinscan_image::turn_crop(b, quarters)).collect();
     p.marked = None;
     p.marked_lease = None;

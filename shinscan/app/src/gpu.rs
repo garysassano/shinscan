@@ -24,12 +24,16 @@ pub struct Res {
     hist_draw: RenderProgram,
     hist: ComputeProgram,
     view_params: Uniform<Params>,
+    before_params: Uniform<Params>,
     hist_params: Uniform<Params>,
     /// One per histogram drawing (the panel's, the curve's backdrop): same bins, own size.
     hist_draw_params: [Uniform<Params>; 2],
     bins: wgpu::Buffer,
     hist_draw_group: [wgpu::BindGroup; 2],
     tex: Option<Tex>,
+    /// The page before its changes, left of the divider in Split.
+    before: Option<BeforeTex>,
+    before_tiles: TileCache,
     /// Tone the histogram was last built for.
     hist_tone: Option<Tone>,
     /// Byte-limited LRU decoded tile cache for 1:1+ full-detail zoom on reduced overviews.
@@ -42,6 +46,12 @@ pub struct Res {
 /// automatically downscaling 1200 dpi / oversized scans for display preview; full `Arc<Image16>`
 /// always stays untouched for edits and export).
 pub(crate) const MAX_GPU_TEX_BYTES: u64 = 384 << 20;
+
+/// What a picture may take beside `other`: half for two large ones, and what a small one leaves.
+pub(crate) fn texture_budget(other: Option<(u32, u32)>) -> u64 {
+    let bytes = other.map_or(0, |(w, h)| (w as u64 * h as u64).saturating_mul(8));
+    MAX_GPU_TEX_BYTES - bytes.min(MAX_GPU_TEX_BYTES / 2)
+}
 
 /// Splits a slot's GPU texture budget into `(overview_budget, detail_budget)`.
 /// Images that already fit at 1:1 (`factor == 1`) keep 100% of `slot_budget` with zero detail
@@ -109,6 +119,11 @@ fn scale_view_for_tex(view: View, full: (u32, u32), tex: (u32, u32)) -> View {
     View { center: [view.center[0] * sx, view.center[1] * sy], zoom: view.zoom / s }
 }
 
+/// The view that shows, in the leftmost `width` of a canvas `full` wide, what `view` shows there.
+fn left_part(view: View, full: f32, width: f32) -> View {
+    View { center: [view.center[0] - (full - width) / 2.0 / view.zoom.max(1e-6), view.center[1]], zoom: view.zoom }
+}
+
 struct DetailTex {
     region: DetailRegion,
     view_group: wgpu::BindGroup,
@@ -122,6 +137,16 @@ struct Tex {
     detail_budget: u64,
     view_group: wgpu::BindGroup,
     hist_group: wgpu::BindGroup,
+    /// How far the overview is reduced.
+    factor: u32,
+    detail: Option<DetailTex>,
+}
+
+struct BeforeTex {
+    rev: u64,
+    tex_size: (u32, u32),
+    detail_budget: u64,
+    view_group: wgpu::BindGroup,
     detail: Option<DetailTex>,
 }
 
@@ -145,11 +170,14 @@ pub fn build(b: &Build<'_>) -> Res {
         hist_draw,
         hist,
         view_params: Uniform::new(device, "view"),
+        before_params: Uniform::new(device, "before"),
         hist_params: Uniform::new(device, "hist"),
         hist_draw_params,
         bins,
         hist_draw_group,
         tex: None,
+        before: None,
+        before_tiles: TileCache::new(DEFAULT_TILE_CACHE_BYTES),
         hist_tone: None,
         tile_cache: TileCache::new(DEFAULT_TILE_CACHE_BYTES),
         tile_gen: TileGeneration::new(),
@@ -259,6 +287,7 @@ fn update_detail_tex(
 
 fn record_gpu_residency(res: &Res, s: &State) {
     let main_ov = res.tex.as_ref().map_or(0, |t| (t.tex_size.0 as u64) * (t.tex_size.1 as u64) * 8);
+    let before = res.before.as_ref().map_or(0, |t| (t.tex_size.0 as u64) * (t.tex_size.1 as u64) * 8 + t.detail.as_ref().map_or(0, |d| d.region.gpu_bytes()));
     let main_det = res.tex.as_ref().and_then(|t| t.detail.as_ref()).map_or(0, |d| d.region.gpu_bytes());
     let thumbs: u64 = s
         .pages
@@ -270,6 +299,7 @@ fn record_gpu_residency(res: &Res, s: &State) {
     s.budgets.gpu.record_resident(
         main_ov
             .saturating_add(main_det)
+            .saturating_add(before)
             .saturating_add(thumbs),
     );
 }
@@ -286,11 +316,16 @@ impl GpuWidget<State, Res> for ImageWidget {
         s.fit_changed |= previous != size;
         let Some(img) = s.image.clone() else {
             res.tex = None;
+            res.before = None;
             res.tile_cache.clear();
+            res.before_tiles.clear();
             s.budgets.gpu.record_resident(0);
             return;
         };
-        let budget = MAX_GPU_TEX_BYTES;
+        let split = s.split.clone().filter(|(_, b)| s.live_size.is_none() && b.size() == img.size());
+        let divider = (size.0 * s.divider).round();
+        let plain = crate::doc::shown(s).map_or_else(Tone::default, |p| p.plain_tone());
+        let budget = texture_budget(split.as_ref().map(|(_, b)| b.size()));
         let rev = s.image_rev;
         let embed = s.active_embed_sheet();
         let extent = if let Some(sh) = embed {
@@ -307,11 +342,22 @@ impl GpuWidget<State, Res> for ImageWidget {
             s.view = fit;
         }
         let (view, tone) = (s.view, Tone { srgb_input: img.srgb, ..s.shown_tone() });
-        if res.tex.as_ref().map(|t| t.rev) != Some(rev) {
+        if split.is_none() {
+            res.before = None;
+            res.before_tiles.clear();
+        }
+        let max_dim = cx.device().limits().max_texture_dimension_2d.max(1);
+        let (overview, detail) = split_slot_budget(img.size(), max_dim, budget);
+        let factor = gpu_preview_factor(img.width, img.height, max_dim, overview);
+        if let Some(t) = res.tex.as_mut().filter(|t| t.detail_budget != detail) {
+            t.detail_budget = detail;
+            t.detail = None;
+        }
+        if res.tex.as_ref().map(|t| (t.rev, t.factor)) != Some((rev, factor)) {
             res.tex = None;
             res.tile_gen.bump();
             res.tile_cache.invalidate_except(rev);
-            let tex = new_tex(res, cx, &img, rev, budget);
+            let tex = new_tex(res, cx, &img, rev, budget, factor);
             res.tex = Some(tex);
             res.hist_tone = None;
         }
@@ -349,6 +395,27 @@ impl GpuWidget<State, Res> for ImageWidget {
             None => (tex_size, scale_view_for_tex(draw_view, full_size, tex_size)),
         };
         cx.write(&res.view_params, &Params::new([0.0, 0.0, size.0, size.1], size, draw_size, draw_tex_view, srgb, &tone).backdrop(backdrop));
+        if let Some((rev, img)) = split {
+            if res.before.as_ref().map(|t| t.rev) != Some(rev) {
+                res.before = None;
+                res.before_tiles.invalidate_except(rev);
+                let (tex, tex_size, detail_budget) = upload(cx.device(), cx.queue(), &img, budget);
+                let view_group = res.view.bind(cx.device(), 0, &[res.before_params.binding(), wgpu::BindingResource::TextureView(&tex)]);
+                res.before = Some(BeforeTex { rev, tex_size, detail_budget, view_group, detail: None });
+            }
+            let Some(t) = res.before.as_mut() else { return };
+            // The detail covers the whole canvas, so that dragging the divider uploads nothing.
+            update_detail_tex(
+                cx.device(), cx.queue(), &res.view, &res.before_params, &mut res.before_tiles, &res.tile_gen,
+                &img, rev, full_size, t.tex_size, t.detail_budget, size, draw_view, &mut t.detail,
+            );
+            let (draw_size, view) = match &t.detail {
+                Some(det) => ((det.region.width, det.region.height), detail_view_for_region(left_part(draw_view, size.0, divider), det.region)),
+                None => (t.tex_size, scale_view_for_tex(left_part(draw_view, size.0, divider), full_size, t.tex_size)),
+            };
+            let tone = Tone { srgb_input: img.srgb, ..plain };
+            cx.write(&res.before_params, &Params::new([0.0, 0.0, divider, size.1], size, draw_size, view, srgb, &tone).backdrop(backdrop));
+        }
         // The histogram is of the levels' input: before black/white/midtones and the curves,
         // so the markers under it sit on the tones they move (see `levels.rs`).
         let input = Tone { black: 0.0, white: 1.0, gamma: 1.0, curve: Default::default(), channel_curves: Default::default(), ..tone };
@@ -368,10 +435,14 @@ impl GpuWidget<State, Res> for ImageWidget {
             let group = t.detail.as_ref().map_or(&t.view_group, |d| &d.view_group);
             cx.quad(&res.view, &[group]);
         }
+        if let Some(t) = &res.before {
+            let group = t.detail.as_ref().map_or(&t.view_group, |d| &d.view_group);
+            cx.quad(&res.view, &[group]);
+        }
     }
 }
 
-fn new_tex(res: &Res, cx: &Prepare<'_, '_, State>, img: &Arc<Image16>, rev: u64, budget: u64) -> Tex {
+fn new_tex(res: &Res, cx: &Prepare<'_, '_, State>, img: &Arc<Image16>, rev: u64, budget: u64, factor: u32) -> Tex {
     let device = cx.device();
     let (tex_view, tex_size, detail_budget) = upload(device, cx.queue(), img, budget);
     let t = wgpu::BindingResource::TextureView(&tex_view);
@@ -380,6 +451,7 @@ fn new_tex(res: &Res, cx: &Prepare<'_, '_, State>, img: &Arc<Image16>, rev: u64,
         full_size: img.size(),
         tex_size,
         detail_budget,
+        factor,
         view_group: res.view.bind(device, 0, &[res.view_params.binding(), t.clone()]),
         hist_group: res.hist.bind(device, 0, &[res.hist_params.binding(), t, res.bins.as_entire_binding()]),
         detail: None,
@@ -447,6 +519,22 @@ mod tests {
         let full_screen_w = full.0 as f32 * fit.zoom;
         let tex_screen_w = tex.0 as f32 * scaled.zoom;
         assert!((full_screen_w - tex_screen_w).abs() < 0.25, "full={full_screen_w} tex={tex_screen_w}");
+    }
+
+    #[test]
+    fn both_sides_of_the_divider_line_up_and_share_the_budget() {
+        let (view, canvas) = (View { center: [300.0, 200.0], zoom: 1.7 }, (900.0, 600.0));
+        for width in [18.0, 450.0, 882.0] {
+            let (whole, part) = (view.to_image([12.0, 80.0], canvas), left_part(view, canvas.0, width).to_image([12.0, 80.0], (width, canvas.1)));
+            assert!((whole[0] - part[0]).abs() < 1e-2 && (whole[1] - part[1]).abs() < 1e-2, "{width}: {whole:?} {part:?}");
+        }
+        for dims in [(4961u32, 7016u32), (9921, 14031), (640, 320)] {
+            let (overview, detail) = split_slot_budget(dims, 16_384, texture_budget(Some(dims)));
+            let f = gpu_preview_factor(dims.0, dims.1, 16_384, overview);
+            let one = dims.0.div_ceil(f) as u64 * dims.1.div_ceil(f) as u64 * 8 + detail;
+            assert!(2 * one <= MAX_GPU_TEX_BYTES, "{dims:?}");
+        }
+        assert_eq!(texture_budget(None), MAX_GPU_TEX_BYTES);
     }
 
     #[test]

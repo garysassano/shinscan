@@ -72,6 +72,7 @@ pub fn adjust_on_full_glass(s: &mut State) {
     if p.effective_opts().crop {
         if let Some(pm) = doc::shown_mut(s) {
             pm.crop = None;
+            pm.crop_aside = None;
         }
         s.pending_crop_edit = Some((id, rect));
         crate::page_state::edit_page(s, crate::page_state::PageEdit::ToggleCrop);
@@ -85,7 +86,7 @@ pub fn begin(s: &mut State) {
     let Some(p) = doc::shown(s) else { return };
     // On an uncut scan, around what was found on it.
     let found = p.detected_rect.filter(|_| p.region.is_none() && !p.effective_opts().crop && p.effective_opts().paper.is_none());
-    let rect = p.crop.or(found).unwrap_or(WHOLE);
+    let rect = p.crop.or(p.crop_aside).or(found).unwrap_or(WHOLE);
     begin_with(s, rect);
 }
 
@@ -100,12 +101,22 @@ pub fn finish(s: &mut State, keep: bool) {
         let whole = e.rect.iter().zip(WHOLE).all(|(a, b)| (a - b).abs() < 1e-4);
         if let Some(p) = doc::shown_mut(s) {
             let crop = (!whole).then_some(e.rect);
+            p.crop_aside = None;
             if p.crop != crop {
                 p.crop = crop;
                 p.stale_thumb();
             }
         }
     }
+    doc::refresh_image(s, true);
+}
+
+/// The crop drawn by hand off and on again; its box is kept.
+pub(crate) fn switch(s: &mut State) {
+    crate::page_state::set_tool(s, CanvasTool::Move);
+    let Some(p) = doc::shown_mut(s) else { return };
+    std::mem::swap(&mut p.crop, &mut p.crop_aside);
+    p.stale_thumb();
     doc::refresh_image(s, true);
 }
 
@@ -297,7 +308,7 @@ pub fn bar(s: &State, k: &Kit, available: f32) -> Option<El> {
                         rune_kit::IconButton::new(&rune_kit::glyphs::CLOSE).label("Cancel").help(cancel)
                             .on_press(|s: &mut State| finish(s, false)).build(k)
                     } else { Button::new("Cancel").shortcut("Esc").help(cancel).on_press(|s: &mut State| finish(s, false)).dress(k, Style::Quiet) })
-                    .child(Button::new("Done").shortcut("Enter").help(done).on_press(|s: &mut State| finish(s, true)).dress(k, Style::Primary)),
+                    .child(Button::new("Done").shortcut("Enter").help(done).on_press(|s: &mut State| finish(s, true)).dress(k, Style::Primary).key("crop-done")),
             ),
     )
 }

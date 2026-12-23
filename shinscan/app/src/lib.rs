@@ -198,7 +198,11 @@ pub struct State {
     /// Bumped per render request; older results are dropped.
     render_rev: u64,
     /// The canvas shows the page before its changes (see `before.rs`), and that picture.
-    pub(crate) compare: bool,
+    pub(crate) compare: before::Look,
+    /// Left of the divider in Split: the page before its changes, and the revision to upload it by.
+    pub(crate) split: Option<(u64, Arc<Image16>)>,
+    /// Where the divider stands, as a part of the canvas width.
+    pub(crate) divider: f32,
     pub(crate) before: Option<before::Before>,
     /// Show red outline of the embedded raster image bounds inside the PDF/sheet.
     pub(crate) show_bounds: bool,
@@ -343,7 +347,9 @@ fn initial_state() -> State {
         next_id: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         active_scan_delivered: 0,
         render_rev: 0,
-        compare: false,
+        compare: before::Look::After,
+        split: None,
+        divider: 0.5,
         before: None,
         show_bounds: true,
         pending_crop_edit: None,
@@ -749,6 +755,7 @@ pub(crate) fn sample_at(s: &mut State, p: [f32; 2]) {
 
 /// Auto white and black, from the paper and the darkest text.
 pub(crate) fn auto_levels(s: &mut State) {
+    before::edited(s);
     let Some(img) = s.image.clone() else { return };
     let Some(page) = doc::shown_mut(s) else { return };
     let msg = match shinscan_image::auto_levels(&img, &page.tone) {
@@ -758,7 +765,6 @@ pub(crate) fn auto_levels(s: &mut State) {
         }
         None => "Auto found no clear paper and text here; use the samplers instead.".into(),
     };
-    before::off(s);
     s.status = msg;
 }
 
@@ -1749,9 +1755,7 @@ pub mod bench_api {
     }
 
     pub fn show_before(s: &mut State, on: bool) {
-        if s.compare != on {
-            crate::before::toggle(s);
-        }
+        crate::before::show(s, if on { crate::before::Look::Before } else { crate::before::Look::After });
     }
 
     pub fn set_view(s: &mut State, v: shinscan_image::View) {

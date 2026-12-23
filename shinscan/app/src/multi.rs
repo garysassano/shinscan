@@ -33,10 +33,8 @@ pub(crate) fn reviewing(s: &State) -> bool {
 pub(crate) fn available(p: &doc::Page) -> bool {
     p.req.source == shinscan_devices::Source::Flatbed
         && p.region.is_none()
-        && p.crop.is_none()
         && p.turns == 0
-        && p.marks.is_empty()
-        && p.redactions.is_empty()
+        && !p.hand_work()
         && p.tone == crate::tone_for(Some(p.req.source))
 }
 
@@ -163,7 +161,7 @@ pub(crate) fn set_kind(s: &mut State, n: usize, kind: crate::identify::Kind) {
 /// A page split from its scan got another type: as in the list before the split, its size can
 /// tell its edges better. Hand edits lie on the old outline and keep it.
 pub(crate) fn refit(s: &mut State) {
-    let Some(p) = doc::shown(s).filter(|p| p.sides.is_empty() && p.crop.is_none() && p.marks.is_empty() && p.redactions.is_empty()) else { return };
+    let Some(p) = doc::shown(s).filter(|p| p.sides.is_empty() && !p.hand_work()) else { return };
     let (id, cap_id, dpi, kind) = (p.id, p.capture_id, p.dpi(), p.kind.profile());
     let Some(at) = p.region.filter(|_| sized(kind)) else { return };
     let Ok(res) = doc::ensure_resident_sync(s, cap_id) else { return };
@@ -208,7 +206,7 @@ pub(crate) fn split(s: &mut State) {
 fn parts(s: &State) -> Option<Vec<usize>> {
     let p = doc::shown(s).filter(|p| p.region.is_some())?;
     let of: Vec<usize> = (0..s.pages.len()).filter(|&i| s.pages[i].capture_id == p.capture_id).collect();
-    let clean = |p: &doc::Page| p.region.is_some() && p.sides.is_empty() && p.crop.is_none() && p.marks.is_empty() && p.redactions.is_empty();
+    let clean = |p: &doc::Page| p.region.is_some() && p.sides.is_empty() && !p.hand_work();
     (of.len() >= 2 && of.iter().all(|&i| clean(&s.pages[i]))).then_some(of)
 }
 

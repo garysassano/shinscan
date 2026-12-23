@@ -41,7 +41,7 @@ fn gap(a: (f32, f32), b: (f32, f32), sheet: (f32, f32)) -> Option<f32> {
 /// The card a whole scan shows, still uncut: its type and size.
 fn uncut(p: &doc::Page) -> Option<(Kind, (f32, f32))> {
     let kind = p.suggested_kind.filter(|k| crate::identify::two_sided(*k))?;
-    if p.pending || p.kind != Kind::Raw || p.opts.is_some() || p.region.is_some() || p.crop.is_some() {
+    if p.pending || p.kind != Kind::Raw || p.opts.is_some() || p.region.is_some() || p.crop.or(p.crop_aside).is_some() {
         return None;
     }
     let [l, t, r, b] = p.detected_rect?;
@@ -328,7 +328,7 @@ pub(crate) fn change(s: &mut State, change: Change) {
 
 /// Hand edits lie on the joined picture and would be lost.
 pub(crate) fn can_separate(p: &doc::Page) -> bool {
-    p.crop.is_none() && p.marks.is_empty() && p.redactions.is_empty()
+    !p.hand_work()
 }
 
 /// Brings back the two pages as they were.

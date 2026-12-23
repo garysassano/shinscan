@@ -1,6 +1,6 @@
-//! Before and after: one switch between the page as it is and the same page before cleaning,
-//! filters, marks by hand and color changes. Both have the same size and place, so only what was
-//! changed changes on screen. What is blacked out stays black.
+//! Before, Split and After: the page as it is, the same page before cleaning, filters, marks by
+//! hand and color changes, or both with a divider to drag between them. Both have the same size
+//! and place, so only what was changed changes on screen. What is blacked out stays black.
 
 use std::sync::Arc;
 
@@ -9,6 +9,16 @@ use shinscan_image::{Image16, OutputColor};
 use crate::jobs::{self, BeforePart};
 use crate::page_state::{CanvasTool, set_tool};
 use crate::{State, doc};
+
+/// What the canvas shows of the page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Look {
+    #[default]
+    After,
+    /// Before on the left of the divider ([`State::divider`]), after on the right.
+    Split,
+    Before,
+}
 
 /// The picture of the page shown last with the switch on, kept so that switching is instant.
 pub(crate) struct Before {
@@ -27,30 +37,65 @@ fn changed(p: &doc::Page) -> bool {
 
 pub(crate) fn available(s: &State) -> bool {
     s.live_size.is_none() && !crate::multi::reviewing(s)
-        && doc::shown(s).is_some_and(|p| p.rendered_size.is_some() && !p.pending && changed(p))
+        && doc::shown(s).is_some_and(|p| p.rendered_size.is_some() && changed(p))
 }
 
-pub(crate) fn toggle(s: &mut State) {
-    if s.compare {
-        off(s);
-    } else if available(s) {
-        set_tool(s, CanvasTool::Move);
-        s.compare = true;
-        doc::refresh_image(s, false);
+pub(crate) fn show(s: &mut State, look: Look) {
+    if s.compare == look || (s.compare == Look::After && !available(s)) {
+        return;
     }
+    if look != Look::After {
+        set_tool(s, CanvasTool::Move);
+    }
+    s.compare = look;
+    doc::refresh_image(s, false);
+}
+
+/// Between before and after with one key.
+pub(crate) fn flip(s: &mut State) {
+    show(s, if s.compare == Look::Before { Look::After } else { Look::Before });
+}
+
+/// The divider on or off.
+pub(crate) fn toggle_split(s: &mut State) {
+    show(s, if s.compare == Look::Split { Look::After } else { Look::Split });
 }
 
 /// Back to the page as it is.
 pub(crate) fn off(s: &mut State) {
-    if std::mem::take(&mut s.compare) {
-        doc::refresh_image(s, false);
+    show(s, Look::After);
+}
+
+/// Something on the page changed, which Before alone would not show.
+pub(crate) fn edited(s: &mut State) {
+    if s.compare == Look::Before {
+        off(s);
     }
+}
+
+/// The page before its changes, once it is made.
+pub(crate) fn picture(s: &State) -> Option<&Arc<Image16>> {
+    let p = doc::shown(s).filter(|_| s.compare != Look::After)?;
+    s.before.as_ref().filter(|b| (b.page, b.rev) == (p.id, p.rev))?.image.as_ref()
 }
 
 /// The picture to show instead of the page, once it is made.
 pub(crate) fn showing(s: &State) -> Option<&Arc<Image16>> {
-    let p = doc::shown(s).filter(|_| s.compare)?;
-    s.before.as_ref().filter(|b| (b.page, b.rev) == (p.id, p.rev))?.image.as_ref()
+    picture(s).filter(|_| s.compare == Look::Before)
+}
+
+/// Keeps the left of the divider for the canvas. While a change is being worked out the last one
+/// stays, so that the page does not flash.
+pub(crate) fn keep_split(s: &mut State, before: Option<Arc<Image16>>) {
+    let size = s.image.as_ref().map(|i| i.size());
+    if s.compare != Look::Split {
+        s.split = None;
+    } else if let Some(b) = before {
+        if !s.split.as_ref().is_some_and(|(_, old)| Arc::ptr_eq(old, &b)) {
+            s.split = Some((s.image_rev, b));
+        }
+    }
+    s.split.take_if(|(_, b)| Some(b.size()) != size);
 }
 
 /// Has the shown page's picture made unless it is there or on its way.
@@ -111,7 +156,7 @@ pub(crate) fn made(s: &mut State, id: u64, rev: u64, image: Option<Arc<Image16>>
             let lease = s.budgets.cpu.account_existing(crate::memory::MemoryOwner::Render, bytes);
             b._lease = Some(crate::capture::ResidentImage::new(image.clone(), lease));
             b.image = Some(image);
-            if s.compare {
+            if s.compare != Look::After {
                 doc::refresh_image(s, false);
             }
         }
@@ -214,7 +259,7 @@ mod tests {
         doc::refresh_image(&mut s, false);
         s.view = shinscan_image::View { center: [300.0, 200.0], zoom: 3.0 };
         let after = s.image.clone().unwrap();
-        s.compare = true;
+        s.compare = Look::Before;
         let (p, picture) = ((s.pages[0].id, s.pages[0].rev), make_now(&mut s));
         s.before = Some(Before { page: p.0, rev: p.1, image: None, _lease: None });
         // Until it is made the page stays as it is, with its own light and color.
@@ -229,7 +274,16 @@ mod tests {
         for (x, y) in [(w / 4, h / 4), (w * 2 / 5, h * 2 / 5), (w * 49 / 100, h * 49 / 100)] {
             assert_eq!(shown.data[(y * w + x) * 4..][..3], [0, 0, 0], "{x},{y}");
         }
-        toggle(&mut s);
+        // Split keeps the page and its color, with the same picture on the left of the divider.
+        show(&mut s, Look::Split);
+        assert_eq!((s.image.as_ref().unwrap().data == after.data, s.shown_tone().exposure), (true, 1.0));
+        assert_eq!(s.split.as_ref().unwrap().1.data, shown.data);
+        crate::page_state::edit_tone(&mut s, crate::page_state::ToneEdit::Exposure(0.5));
+        assert!(s.compare == Look::Split && s.split.is_some(), "a change is watched against the original");
+        flip(&mut s);
+        assert!(s.compare == Look::Before && s.split.is_none());
+        crate::page_state::edit_tone(&mut s, crate::page_state::ToneEdit::Exposure(1.0));
+        assert_eq!(s.compare, Look::After, "Before alone would hide the change");
         assert_eq!(s.image.as_ref().unwrap().data, after.data);
         assert_eq!(s.view.zoom, 3.0);
     }
@@ -238,13 +292,36 @@ mod tests {
     fn nothing_to_compare_on_an_untouched_page() {
         let mut s = page(PageOptions { crop: true, straighten: true, ..Default::default() });
         assert!(!available(&s), "cutting and straightening are not switched");
-        toggle(&mut s);
-        assert!(!s.compare);
+        flip(&mut s);
+        show(&mut s, Look::Split);
+        assert_eq!(s.compare, Look::After);
         s.pages[0].tone.gamma = 1.4;
         assert!(available(&s));
         crate::page_state::edit_tone(&mut s, crate::page_state::ToneEdit::Toggle);
         assert!(!available(&s));
         crate::page_state::edit_tone(&mut s, crate::page_state::ToneEdit::Toggle);
         assert_eq!(s.pages[0].tone.gamma, 1.4, "switched back on as it was");
+    }
+
+    #[test]
+    fn hand_edits_and_the_hand_crop_switch_off_and_on_without_losing_them() {
+        let mut s = page(PageOptions::default());
+        let plain = s.pages[0].image().unwrap();
+        s.pages[0].crop = Some([0.1, 0.1, 0.6, 0.6]);
+        s.pages[0].marks = vec![shinscan_image::Mark::WhiteArea([[0.2, 0.2], [0.5, 0.2], [0.5, 0.5], [0.2, 0.5]])];
+        doc::remark(&mut s.pages[0]);
+        doc::refresh_image(&mut s, false);
+        let edited = s.image.clone().unwrap();
+        crate::brush::switch(&mut s);
+        crate::crop::switch(&mut s);
+        assert_eq!(s.image.as_ref().unwrap().data, plain.data, "off, the page is as it was");
+        assert!(s.pages[0].hand_work(), "but nothing may treat it as untouched");
+        // Turned while they are off, they still lie on the same spots.
+        for quarters in [1, -1] {
+            doc::turn(&mut s.pages[0], quarters);
+        }
+        crate::crop::switch(&mut s);
+        crate::brush::switch(&mut s);
+        assert_eq!(s.image.as_ref().unwrap().data, edited.data);
     }
 }

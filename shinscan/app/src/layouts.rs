@@ -370,10 +370,16 @@ fn summary(p: &doc::Page, i: usize) -> String {
         }
         .into(),
         ws::CLEAN => {
-            let color = if o.color == OutputColor::Color { "color" } else { "grayscale" };
-            if o.clean { format!("On, {color}") } else { format!("Off, {color}") }
+            let on = o.clean || o.despeckle || o.stains || o.filters.any() || !p.marks.is_empty() || !p.redactions.is_empty();
+            if on { "On" } else { "Off" }.into()
         }
-        ws::LIGHT => if section_changed(p, i) { "Adjusted" } else { "Unchanged" }.into(),
+        ws::LIGHT => match (p.tone != p.plain_tone(), o.color == OutputColor::Color) {
+            (true, true) => "Adjusted",
+            (true, false) => "Adjusted, grayscale",
+            (false, true) => "Unchanged",
+            (false, false) => "Grayscale",
+        }
+        .into(),
         _ => match o.paper {
             Some(mm) => {
                 let name = options::PAPERS[options::paper_index(Some(mm))];

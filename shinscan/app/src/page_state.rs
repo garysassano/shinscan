@@ -160,6 +160,8 @@ pub(crate) enum PageField {
     Despeckle,
     #[serde(rename = "page.strength")]
     Strength,
+    #[serde(rename = "page.dust_strength")]
+    DustStrength,
     #[serde(rename = "page.color")]
     ColorMode,
     #[serde(rename = "page.descreen")]
@@ -183,6 +185,7 @@ impl PageField {
             Self::Stains => "page.stains",
             Self::Despeckle => "page.specks",
             Self::Strength => "page.strength",
+            Self::DustStrength => "page.dust_strength",
             Self::ColorMode => "page.color",
             Self::Descreen => "page.descreen",
             Self::Grain => "page.grain",
@@ -214,7 +217,7 @@ pub(crate) enum PageEdit {
     ToggleClean,
     ToggleStains,
     ToggleDespeckle,
-    SetStrength(Strength),
+    SetDustStrength(Strength),
     SetColor(shinscan_image::OutputColor),
     ToggleDescreen,
     SetGrain(u8),
@@ -252,6 +255,7 @@ pub(crate) fn blank_options(source: Source, profile: ItemProfile) -> PageOptions
         despeckle: false,
         clean: false,
         strength: Strength::Normal,
+        dust: Some(Strength::Normal),
         center: false,
         fed: matches!(source, Source::Adf | Source::AdfDuplex),
         paper: None,
@@ -279,6 +283,7 @@ fn copy_field(field: PageField, from: &PageOptions, to: &mut PageOptions) {
         PageField::Stains => to.stains = from.stains,
         PageField::Despeckle => to.despeckle = from.despeckle,
         PageField::Strength => to.strength = from.strength,
+        PageField::DustStrength => to.dust = Some(from.dust_strength()),
         PageField::ColorMode => to.color = from.color,
         PageField::Grain => to.filters.grain = from.filters.grain,
         PageField::Sharpen => to.filters.sharpen = from.filters.sharpen,
@@ -293,12 +298,13 @@ pub(crate) fn preserve_manual(p: &doc::Page, next: &mut PageOptions) {
     }
 }
 
-/// The page settings each section of the right panel owns. Light and color is the page's tone.
+/// The page settings each section of the right panel owns. Light and color also has the page's tone.
 fn section_fields(section: usize) -> &'static [PageField] {
     use PageField::*;
     match section {
         workspace::CROP => &[Upright, Crop, Straighten, Center],
-        workspace::CLEAN => &[Clean, Stains, Despeckle, Strength, ColorMode, Descreen, Grain, Sharpen],
+        workspace::CLEAN => &[Clean, Stains, Despeckle, Strength, DustStrength, Descreen, Grain, Sharpen],
+        workspace::LIGHT => &[ColorMode],
         workspace::LAYOUT => &[Paper, SheetMode],
         _ => &[],
     }
@@ -309,7 +315,7 @@ pub(crate) fn section_changed(p: &doc::Page, section: usize) -> bool {
     let o = p.effective_opts();
     section_fields(section).iter().any(|f| p.manual.contains(f))
         || match section {
-            workspace::CROP => p.crop.is_some(),
+            workspace::CROP => p.crop.or(p.crop_aside).is_some(),
             workspace::LIGHT => p.tone != tone_for(Some(p.req.source)) || p.tone_aside.is_some(),
             workspace::LAYOUT => o.sheet_orientation != SheetOrientation::Auto || o.sheet_align != SheetAlign::Center,
             _ => false,
@@ -319,17 +325,15 @@ pub(crate) fn section_changed(p: &doc::Page, section: usize) -> bool {
 pub(crate) fn reset_section(s: &mut State, section: usize) {
     if section == workspace::LIGHT {
         edit_tone(s, ToneEdit::ResetAll);
-    } else {
-        edit_page(s, PageEdit::ResetSection(section));
     }
+    edit_page(s, PageEdit::ResetSection(section));
 }
 
 pub(crate) fn use_on_all_pages(s: &mut State, section: usize) {
     if section == workspace::LIGHT {
         edit_tone(s, ToneEdit::CopyToAll);
-    } else {
-        edit_page(s, PageEdit::CopySection(section));
     }
+    edit_page(s, PageEdit::CopySection(section));
 }
 
 /// Gives every other page this page's settings of one section. A crop drawn by hand stays on
@@ -368,7 +372,7 @@ fn normalize_opts(o: PageOptions, kind: identify::Kind, film: bool) -> Option<Pa
     if film {
         return o.filters.any().then(|| PageOptions { filters: o.filters, ..blank_options(Source::Film, ItemProfile::Automatic) });
     }
-    let active = o.fixes() || o.filters.any() || o.strength != Strength::Normal || kind != identify::Kind::Raw;
+    let active = o.fixes() || o.filters.any() || o.strength != Strength::Normal || o.dust_strength() != Strength::Normal || kind != identify::Kind::Raw;
     active.then_some(o)
 }
 
@@ -468,7 +472,7 @@ pub(crate) fn edit_page(s: &mut State, edit: PageEdit) -> bool {
                 next.sheet_orientation = SheetOrientation::Auto;
                 next.sheet_align = SheetAlign::Center;
             }
-            let hand_crop = section == workspace::CROP && page.crop.take().is_some();
+            let hand_crop = section == workspace::CROP && page.crop.take().or(page.crop_aside.take()).is_some();
             if hand_crop {
                 page.stale_thumb();
             }
@@ -522,9 +526,9 @@ pub(crate) fn edit_page(s: &mut State, edit: PageEdit) -> bool {
                     o.despeckle = !o.despeckle;
                     Some(PageField::Despeckle)
                 }
-                PageEdit::SetStrength(st) => {
-                    o.strength = st;
-                    Some(PageField::Strength)
+                PageEdit::SetDustStrength(st) => {
+                    o.dust = Some(st);
+                    Some(PageField::DustStrength)
                 }
                 PageEdit::SetColor(color) => {
                     o.color = color;
@@ -553,7 +557,7 @@ pub(crate) fn edit_page(s: &mut State, edit: PageEdit) -> bool {
             diff
         }
     };
-    crate::before::off(s);
+    crate::before::edited(s);
     if changed {
         doc::render(s, id);
     }
@@ -616,7 +620,7 @@ pub(crate) fn edit_tone(s: &mut State, edit: ToneEdit) -> bool {
     }
     let changed = (page.tone, page.tone_aside) != prev;
     if changed {
-        crate::before::off(s);
+        crate::before::edited(s);
     }
     changed
 }
@@ -658,7 +662,7 @@ pub(crate) fn record(s: &State) {
         .collect();
     let selected = doc::shown(s).map(|p| p.id);
     let row = json!({
-        "tab": crate::workspace::get(s.panel_tab).name, "before": s.compare,
+        "tab": crate::workspace::get(s.panel_tab).name, "before": s.compare == crate::before::Look::Before,
         "selected": selected, "owner": selected,
         "pages": pages
     });
@@ -675,6 +679,7 @@ pub(crate) fn record(s: &State) {
 #[cfg(test)]
 mod state_machine_tests {
     use super::*;
+    use crate::before::Look;
     use crate::identify::Kind;
     use shinscan_devices::{ColorMode, ScanRequest};
     use shinscan_image::Image16;
@@ -836,7 +841,6 @@ mod state_machine_tests {
                         5 => PageEdit::ToggleClean,
                         6 => PageEdit::ToggleStains,
                         7 => PageEdit::ToggleDespeckle,
-                        8 => PageEdit::SetStrength([Strength::Gentle, Strength::Normal, Strength::Strong][rng.range(3)]),
                         9 => PageEdit::SetColor([
                             shinscan_image::OutputColor::Color,
                             shinscan_image::OutputColor::Gray,
@@ -845,9 +849,10 @@ mod state_machine_tests {
                         10 => PageEdit::ApplyKind(kinds[rng.range(kinds.len())]),
                         11 => PageEdit::SetGrain(rng.range(4) as u8),
                         12 => PageEdit::SetSharpen(rng.range(4) as u8),
+                        8 => PageEdit::SetDustStrength([Strength::Gentle, Strength::Normal, Strength::Strong][rng.range(3)]),
                         _ => PageEdit::ResetSection(rng.range(workspace::ALL.len())),
                     };
-                    s.compare = rng.range(2) == 0;
+                    s.compare = [Look::After, Look::Split, Look::Before][rng.range(3)];
                     let changed = edit_page(&mut s, edit);
                     let after = snap_all(&s);
                     for (id, prev) in &before {
@@ -856,7 +861,7 @@ mod state_machine_tests {
                         }
                     }
                     if changed {
-                        assert!(!s.compare, "step {step}: edit should leave flip-before mode");
+                        assert_ne!(s.compare, Look::Before, "step {step}: an edit must be seen");
                     }
                 }
                 // Apply random ToneEdit (including extreme out-of-range values to test clamping).

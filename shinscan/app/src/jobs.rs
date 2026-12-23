@@ -1079,7 +1079,7 @@ fn fix_item(
         r.cleaned = shinscan_image::clean_document_at(img.to_mut(), r.faded, opts.strength).is_some();
     }
     if opts.despeckle {
-        r.specks = shinscan_image::remove_specks_at(img.to_mut(), dpi, opts.strength);
+        r.specks = shinscan_image::remove_specks_at(img.to_mut(), dpi, opts.dust_strength());
     }
     match opts.color {
         shinscan_image::OutputColor::Color => {}

@@ -1,5 +1,7 @@
 # ShinScan — Canonical Control Inventory
 
+One section, one job: **Crop and rotate** is the shape, **Clean up** is dirt and marks, **Light and color** is how light, dark and colored the page is, **Page layout** is the sheet. Every change can be switched off and on again without losing its settings.
+
 Rule: **Every setting or action has ONE canonical UI home and ONE state mutation path.** Before adding a control, check this table so we never introduce duplicated knobs or diverging handlers.
 
 | Control / Action | State Owned By | Canonical Location | Notes / Shortcuts |
@@ -12,7 +14,7 @@ Rule: **Every setting or action has ONE canonical UI home and ONE state mutation
 | Copy page image | `desktop::copy_page` | **Page right-click menu** | `Ctrl+C` while the pages panel has focus; copies what an export would contain |
 | Page right-click menu | `desktop::page_menu` | **Pages panel**, on a page | Shortcut only: apart from Copy, every entry calls the function its button calls |
 | Moving the page | `State.view`, `State.hand` | **Canvas** | Drag; with a tool open, hold `Space` and drag. There is no Move button |
-| Before / after | `State.compare`, `State.before` (`before.rs`) | **Canvas tool bar** | `\`, `Esc`. The same page without cleanup, filters, marks and color, at the same size and place; crop, straightening and turns stay, redactions stay black |
+| Before / After toggle, Split with its divider | `State.compare` (`before::Look`), `State.divider`, `State.before` (`before.rs`) | **Canvas tool bar** | `\` flips between Before and After, `Esc` goes back to After; double-click centers the divider. Before is the same page without cleanup, filters, marks and color, at the same size and place; crop, straightening and turns stay, redactions stay black |
 | Show image bounds | `State.show_bounds` | **Canvas tool bar** | Disabled when the whole page is one image: there is nothing to outline. The bar is only for viewing: nothing in it changes the page |
 | Crop by hand | `CanvasTool::Crop`, `Page.crop` | **Crop and rotate** | `Enter`, `Esc`. On an uncut scan the box starts around what was found |
 | Items on page (Split into several pages / Keep as one page) | `State.multi_items` | **Document type** | Flatbed unedited pages only; every scan with several items shows them numbered first, new or reopened; cards, passports and receipts have their type; nothing splits before **Split into N pages**, and **Undo split** goes back to the items. **Keep as one page** leaves the scan whole and gives it its type. Choosing an item's type looks for its edges again. **Add an item** takes a box drawn around something missed, **×** leaves one out |
@@ -23,10 +25,13 @@ Rule: **Every setting or action has ONE canonical UI home and ONE state mutation
 | The image covers (`Just the item` / `The whole sheet`), Orientation, Position | `Page.opts.sheet_mode`, `sheet_orientation`, `sheet_align` | **Page layout** | Synchronous `PageEdit` |
 | Manual cleanup tools (Heal, Eraser, Rectangle, 4 corners, Radius, Undo, Clear) | `CanvasTool::Brush`, `Page.marks` | **Clean up** | `Ctrl+Z`, `[`, `]`, `Esc` |
 | Redact: Black out an area, list (hover highlight, remove) | `CanvasTool::Redact`, `Page.redactions` | **Clean up** | `Ctrl+Z`, `Esc` |
-| Clean paper, Dust & specks, Rust & stains, Grayscale, Strength | `Page.opts` + `Page.manual` | **Clean up** | Synchronous `PageEdit` |
+| Clean paper, Dust & specks (with its Gentle / Normal / Strong), Rust & stains | `Page.opts` + `Page.manual` | **Clean up** | Synchronous `PageEdit` |
 | Filters: Descreen, Grain & noise, Sharpen | `Page.opts.filters` + `Page.manual` | **Clean up** | Synchronous `PageEdit` |
 | Histogram + draggable Black/Grey/White markers | `Page.tone` (`black`, `gamma`, `white`) | **Light and color** → Advanced | Shares `ToneEdit` with Tone sliders |
-| Light and color on / off | `Page.tone_aside` | **Light and color** | Keeps the settings while off; also exported off |
+| Color mode (Color / Grayscale) | `Page.opts.color` + `Page.manual` | **Light and color** | Synchronous `PageEdit` |
+| Crop by hand on / off | `Page.crop`, `Page.crop_aside` | **Crop and rotate** | Only there once a box was drawn; keeps the box while off |
+| Edits by hand on / off | `Page.marks`, `Page.marks_aside` | **Clean up** | Only there once something was healed or erased; keeps them while off. Black boxes have no switch on purpose: they are only removed one by one |
+| Brightness and tint on / off | `Page.tone_aside` | **Light and color** | Only there once something is changed. Keeps the settings while off; also exported off |
 | Auto, Clear, Brightness | `Page.tone.levels`, `Page.tone.exposure` | **Light and color** | All that shows at first; the histogram, samplers, tone sliders and curve are under its **Advanced** |
 | Black / Gray / White samplers | `Page.tone.levels`, `CanvasTool::Sample` | **Light and color** → Advanced | **Only** home for samplers |
 | Tone sliders: Black point, White point, Midtones | `Page.tone` | **Light and color** → Advanced | Enforces `black <= white - 0.02` via `ToneEdit` |

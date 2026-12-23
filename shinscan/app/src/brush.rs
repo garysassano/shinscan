@@ -189,6 +189,8 @@ fn commit_area(s: &mut State, mut q: [[f32; 2]; 4]) {
 fn commit(s: &mut State, mark: Mark) {
     let cpu = s.budgets.cpu.clone();
     let Some(p) = doc::shown_mut(s) else { return };
+    // Switched off before: a new edit is seen together with the others.
+    p.marks.splice(0..0, std::mem::take(&mut p.marks_aside));
     p.marks.push(mark);
     doc::remark_in(p, &cpu);
     let n = p.marks.len();
@@ -210,11 +212,23 @@ pub fn undo(s: &mut State) -> bool {
     true
 }
 
+/// All edits by hand off, and on again as they were.
+pub(crate) fn switch(s: &mut State) {
+    end(s);
+    let cpu = s.budgets.cpu.clone();
+    let Some(p) = doc::shown_mut(s) else { return };
+    std::mem::swap(&mut p.marks, &mut p.marks_aside);
+    doc::remark_in(p, &cpu);
+    crate::before::edited(s);
+    doc::refresh_image(s, false);
+}
+
 pub fn clear(s: &mut State) {
     if let Some(b) = active_brush_mut(s) { b.corners.clear(); }
     let cpu = s.budgets.cpu.clone();
     let Some(p) = doc::shown_mut(s) else { return };
     p.marks.clear();
+    p.marks_aside.clear();
     doc::remark_in(p, &cpu);
     doc::refresh_image(s, false);
 }
@@ -273,7 +287,7 @@ fn shape_preview(s: &State, brush: &Brush, mut overlay: El) -> El {
 /// Keep the canvas clear all the way to its edges. The controls live in Clean up.
 pub fn controls(s: &State, k: &Kit) -> El {
     use crate::{icons, ui::hint};
-    let marks = doc::shown(s).map_or(0, |p| p.marks.len());
+    let (marks, aside) = doc::shown(s).map_or((0, 0), |p| (p.marks.len(), p.marks_aside.len()));
     let active = active_brush(s).map(|b| b.tool);
     let tools = [
         (Tool::Heal, "Heal", "tool-heal", &icons::BRUSH),
@@ -313,15 +327,22 @@ pub fn controls(s: &State, k: &Kit) -> El {
                 .child(text(format!("Radius  {:.0}", b.size)).font(k.ty.text_small).color(k.c.text_base))
                 .child(col().w(0.0).grow(1.0).child(size).help("Use [ and ] to resize the brush"))));
         }
-    } else if marks == 0 {
+    } else if marks + aside == 0 {
         let help = if film { "Brush away small marks on the frame." } else { "Remove marks or erase a dark page edge." };
         return body.child(crate::ui::reveal_form(hint(k, help).key("brush-idle")));
+    }
+    if marks + aside > 0 {
+        let note = match marks + aside {
+            1 => "One spot healed or erased".to_owned(),
+            n => format!("{n} spots healed or erased"),
+        };
+        body = body.child(crate::chrome::switch_row(k, "Edits by hand", &note, marks > 0, switch).key("marks-switch"));
     }
     let pending = active_brush(s).is_some_and(|b| !b.corners.is_empty());
     let mut actions = row().key("brush-actions").w_full().center_y().gap(4.0)
         .child(Button::new("Undo").disabled(!pending && marks == 0)
             .help("Undo a corner or the last edit (Ctrl+Z)").on_press(|s: &mut State| { undo(s); }).dress(k, Style::Quiet).key("undo-mark"))
-        .child(Button::new("Clear all").disabled(marks == 0)
+        .child(Button::new("Clear all").disabled(marks + aside == 0)
             .help("Remove all manual cleanup on this page").on_press(clear).dress(k, Style::Quiet).key("clear-marks"));
     if active.is_some() {
         actions = actions.child(col().grow(1.0)).child(Button::new("Done")

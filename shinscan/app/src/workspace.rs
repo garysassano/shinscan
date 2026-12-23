@@ -37,7 +37,7 @@ pub(crate) const ALL: [Workspace; 5] = [
         short: "Clean",
         key: "ws-clean",
         scroll: "clean-scroll",
-        subtitle: "Whiter paper, darker ink",
+        subtitle: "Paper, dust and marks",
     },
     Workspace {
         name: "Light and color",

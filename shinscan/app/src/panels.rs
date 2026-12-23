@@ -812,11 +812,39 @@ pub(crate) fn layout_tab(s: &State, k: &Kit) -> El {
         .child(sheet_section)
 }
 
-/// The Clean up workspace's primary settings: per-page output Color / Grayscale mode,
-/// paper/ink clean-up, strength, and dust/specks.
+/// The Clean up workspace's primary settings: paper/ink clean-up, and dust/specks with its strength.
 /// Specialist switches (stains, descreen, grain, sharpen) live in the collapsible Advanced group.
 fn clean_group(s: &State, k: &Kit) -> El {
     let Some(page) = doc::shown(s) else { return col() };
+    let o = page.effective_opts();
+    // How hard it works comes with the page's type; how light or dark is up to Light and color.
+    let clean = match o.strength {
+        Strength::Gentle if o.clean => "Gently, so pencil marks and light gray stay",
+        Strength::Strong if o.clean => "Strongly, so faded text comes back",
+        _ => "Makes gray or shaded paper white",
+    };
+    let dust = match o.dust_strength() {
+        _ if !o.despeckle => "Small marks that are not print",
+        Strength::Gentle => "Only the tiniest specks",
+        Strength::Normal => "Small marks that are not print",
+        Strength::Strong => "Larger marks too, and closer to the text",
+    };
+    let size = o.despeckle.then(|| {
+        const ALL: [Strength; 3] = [Strength::Gentle, Strength::Normal, Strength::Strong];
+        settings::segments(k, "How much dust to remove", &options::STRENGTHS, ALL.iter().position(|s| *s == o.dust_strength()), &[], |s: &mut State, x| {
+            edit_page(s, PageEdit::SetDustStrength(ALL[x]));
+        }).key(PageField::DustStrength.key())
+    });
+    let body = col().w_full()
+        .child(page_switch(k, PageField::Clean, "Clean paper", clean, o.clean, PageEdit::ToggleClean))
+        .child(crate::chrome::switch_with(k, "Remove dust and specks", dust, o.despeckle, size, |s: &mut State| {
+            edit_page(s, PageEdit::ToggleDespeckle);
+        }).key(PageField::Despeckle.key()));
+    body
+}
+
+/// Whether the page is saved in color or grayscale.
+fn color_mode(k: &Kit, page: &doc::Page) -> El {
     let o = page.effective_opts();
     let color_idx = match o.color {
         shinscan_image::OutputColor::Color => 0,
@@ -841,47 +869,16 @@ fn clean_group(s: &State, k: &Kit) -> El {
         },
     )
     .key(PageField::ColorMode.key());
-    let mut color_block = col().w_full().gap(px(8.0)).child(caption(k, "Color mode")).child(color_ctl);
+    let mut block = col().w_full().gap(px(8.0)).child(caption(k, "Color mode")).child(color_ctl);
     if page.req.color_mode != shinscan_devices::ColorMode::Color {
-        color_block = color_block.child(hint(k, "This page was captured in monochrome."));
+        block = block.child(hint(k, "This page was captured in monochrome."));
     }
-    let mut body = col().clip_y().w_full()
-        .child(page_switch(k, PageField::Clean, "Clean paper and ink", "Whitens the paper and darkens the text", o.clean, PageEdit::ToggleClean))
-        .child(page_switch(k, PageField::Despeckle, "Remove dust and specks", "Small marks that are not print", o.despeckle, PageEdit::ToggleDespeckle));
-    if o.clean || o.despeckle {
-        let strength_idx = match o.strength {
-            Strength::Gentle => 0,
-            Strength::Normal => 1,
-            Strength::Strong => 2,
-        };
-        let strength_ctl = settings::segments(k, "Clean-up strength", &options::STRENGTHS, Some(strength_idx), &[], |s: &mut State, x| {
-            let st = match x {
-                0 => Strength::Gentle,
-                2 => Strength::Strong,
-                _ => Strength::Normal,
-            };
-            edit_page(s, PageEdit::SetStrength(st));
-        }).key(PageField::Strength.key());
-        let strength = col().key("clean-strength").gap(8.0).w_full()
-            .child(strength_ctl)
-            .child(hint(
-                k,
-                match o.strength {
-                    Strength::Gentle => "Keep pencil marks and paper texture while removing the smallest specks.",
-                    Strength::Strong => "For faint copies and faxes. Darken text and remove larger marks.",
-                    Strength::Normal if page.kind.profile().receipt() && o.clean =>
-                        "Deepen thermal print. Choose Gentle to keep lighter grays.",
-                    Strength::Normal => "Whiten paper, deepen dark text and remove dust.",
-                },
-            ));
-        body = body.child(crate::ui::reveal_form(strength.pt(px(14.0))));
-    }
-    col().w_full().gap(px(18.0)).child(color_block).child(body)
+    block
 }
 
 /// What most pages need: one press, and one slider.
 fn light_group(s: &State, k: &Kit) -> El {
-    let t = s.shown_tone();
+    let t = doc::shown(s).and_then(|p| p.tone_aside).unwrap_or_else(|| s.shown_tone());
     let levels = &t.levels;
     let ev = |v: f32| format!("{}{v:.1} EV", if v > 0.0 { "+" } else { "" });
     col()
@@ -896,6 +893,7 @@ fn light_group(s: &State, k: &Kit) -> El {
                     button(k, Button::new("Auto")
                         .help("Finds the paper and the darkest text on this page")
                         .on_press(|s: &mut State| crate::auto_levels(s)), Style::Bordered, 36.0, 14.0)
+                        .key("light-auto")
                         .grow(1.0),
                 )
                 .child(button(k, Button::new("Clear").disabled(levels.is_identity()).help("Takes Auto and the colors you picked back").on_press(|s: &mut State| { edit_tone(s, ToneEdit::ResetLevels); }), Style::Quiet, 36.0, 12.0)),
@@ -987,8 +985,11 @@ fn hand_crop(s: &State, k: &Kit) -> Option<El> {
     if !open && doc::shown(s).is_none_or(|p| p.rendered.is_none()) {
         return None;
     }
-    let b = Button::new("Crop by hand").icon(&icons::CROP).help("Drag the edges on the page, or draw a new box").pressed(open).on_press(crate::crop::toggle);
-    Some(row().w_full().pt(px(12.0)).child(button(k, b, Style::Bordered, 36.0, 14.0).key("tool-crop")))
+    let (on, off) = doc::shown(s).map_or((false, false), |p| (p.crop.is_some(), p.crop_aside.is_some()));
+    let drawn = !open && (on || off);
+    let b = Button::new(if drawn { "Change the box" } else { "Crop by hand" }).icon(&icons::CROP).help("Drag the edges on the page, or draw a new box").pressed(open).on_press(crate::crop::toggle);
+    let switch = drawn.then(|| switch_row(k, "Crop by hand", "Only what is inside the box you drew", on, crate::crop::switch).key("crop-switch"));
+    Some(col().w_full().children(switch).child(row().w_full().pt(px(12.0)).child(button(k, b, Style::Bordered, 36.0, 14.0).key("tool-crop"))))
 }
 
 pub(crate) fn crop_tab(s: &State, k: &Kit) -> El {
@@ -1061,23 +1062,24 @@ pub(crate) fn adjust_tab(s: &State, k: &Kit, width: f32) -> El {
     let hist = if has { col().w_full().gap(2.0).child(hist).child(crate::levels::strip(s, k, sz(12.0))) } else { hist };
     let off = page.is_some_and(|p| p.tone_aside.is_some());
     let changed = off || page.is_some_and(|p| p.tone != p.plain_tone());
-    let note = match (off, changed) {
-        (true, _) => "Off, your settings are kept",
-        (_, true) => "Off shows the scan's own colors",
-        _ => "Nothing changed yet",
-    };
-    let switch = switch_row(k, "Use these settings", note, !off, |s: &mut State| {
-        crate::page_state::set_tool(s, CanvasTool::Move);
-        edit_tone(s, ToneEdit::Toggle);
-    });
-    // With nothing to switch off it would do nothing when pressed.
-    let switch = if changed { switch } else { switch.disabled(true).opacity(0.5) }.key("tone-switch");
-    let mut c = col().w_full().gap(px(18.0)).child(switch);
+    // Off, the settings stay readable where they are.
+    let light = light_group(s, k);
+    let mut c = col().w_full().gap(px(18.0));
+    if let Some(p) = page.filter(|p| !p.film()) {
+        c = c.child(color_mode(k, p));
+    }
+    c = c.child(if off { light.opacity(0.45).inert() } else { light });
+    if changed {
+        let note = if off { "Off. What you set is kept" } else { "Off shows the scan's own light" };
+        c = c.child(switch_row(k, "Brightness and tint", note, !off, |s: &mut State| {
+            crate::page_state::set_tool(s, CanvasTool::Move);
+            edit_tone(s, ToneEdit::Toggle);
+        }).key("tone-switch"));
+    }
     if off {
         return c;
     }
     let film = page.map_or(current_source(s) == Some(Source::Film), |p| p.film());
-    c = c.child(light_group(s, k));
     if film || t.invert {
         let f = col()
             .w_full()

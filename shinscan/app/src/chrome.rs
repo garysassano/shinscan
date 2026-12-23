@@ -172,6 +172,11 @@ pub(crate) fn switch(k: &Kit, on: bool) -> El {
 /// A full-width switch row: name, an optional note under it, and the switch. The whole row is
 /// the target.
 pub(crate) fn switch_row(k: &Kit, name: &str, note: &str, on: bool, toggle: impl Fn(&mut State) + 'static) -> El {
+    switch_with(k, name, note, on, None, toggle)
+}
+
+/// A switch with a control of its own under it, above the line that ends the row.
+pub(crate) fn switch_with(k: &Kit, name: &str, note: &str, on: bool, more: Option<El>, toggle: impl Fn(&mut State) + 'static) -> El {
     let mut words = col().w(0.0).grow(1.0).gap(px(1.0))
         .child(text(name.to_owned()).font(font(14.0, 400.0)).color(k.c.text_base).wrap().w_full().a11y_hidden());
     if !note.is_empty() {
@@ -184,14 +189,18 @@ pub(crate) fn switch_row(k: &Kit, name: &str, note: &str, on: bool, toggle: impl
         .gap(px(12.0))
         .center_y()
         .hover_group_pointer()
-        .border_sides([0.0, 0.0, 1.0, 0.0], look(k).line)
+        .border_sides([0.0, 0.0, if more.is_some() { 0.0 } else { 1.0 }, 0.0], look(k).line)
         .child(words)
         .child(switch(k, on));
     let mut sw = rune_kit::headless::Switch::new(on, content).label(name.to_owned()).on_toggle(toggle).build();
     if !note.is_empty() {
         sw = sw.description(note.to_owned());
     }
-    k.focus_ring(sw, 2.0, 2.0)
+    let sw = k.focus_ring(sw, 2.0, 2.0);
+    match more {
+        Some(more) => col().w_full().pb(px(12.0)).gap(px(4.0)).border_sides([0.0, 0.0, 1.0, 0.0], look(k).line).child(sw.key("switch")).child(more),
+        None => sw,
+    }
 }
 
 /// A line that opens and closes what is under it.

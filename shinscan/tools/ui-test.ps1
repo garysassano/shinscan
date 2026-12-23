@@ -77,6 +77,10 @@ $results = 'rail', 'tabs', 'accordion' | ForEach-Object -ThrottleLimit 3 -Parall
       Escape 'closed'
     }
     if ($s.Key -eq 'ws-light') {
+      Press 'segment1' 'gray'
+      Press 'look-split' 'split'
+      Press 'look-before' 'before'
+      Press 'look-after' 'after'
       Press 'light-advanced-toggle' 'light-more'
       Press 'light-advanced-toggle'
     }
@@ -145,6 +149,7 @@ $results = 'rail', 'tabs', 'accordion' | ForEach-Object -ThrottleLimit 3 -Parall
   }
   Check ((Has 'scan' 'device-trigger') -and (Has 'scan' 'refresh-scanners') -and (Has 'scan' 'scan-menu-done')) 'the scanner button opens the scan settings'
 
+  Check ((Has 'before' 'before-badge') -and (Has 'split' 'before-badge') -and !(Has 'after' 'before-badge')) 'the page says what it shows in Before and Split'
   Check (!(Has 'ws-light' 'hist') -and (Has 'light-more' 'hist') -and (Has 'light-more' 'curve-plot')) 'the histogram and curve are under Advanced in Light and color'
 
   for ($n = 0; $n -lt 3; $n++) {

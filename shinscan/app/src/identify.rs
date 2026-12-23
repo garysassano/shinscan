@@ -173,6 +173,7 @@ impl Kind {
             Notes => Strength::Gentle,
             _ => Strength::Normal,
         };
+        o.dust = Some(o.strength);
         o.filters.descreen = self == Magazine;
         o.filters.grain = u8::from(self == Photo);
         o.filters.sharpen = u8::from(self == Text);
@@ -633,7 +634,7 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
     if p.film() {
         return hint(k, "Use Light and color to adjust the film scan.");
     }
-    if !p.redactions.is_empty() || !p.marks.is_empty() {
+    if !p.redactions.is_empty() || !p.marks.is_empty() || !p.marks_aside.is_empty() {
         return hint(
             k,
             "This page has manual marks. Changing its outline could move them. Undo the marks before changing document type.",
@@ -754,7 +755,7 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
         if p.kind.profile().receipt() && p.opts.is_some_and(|o| o.color != shinscan_image::OutputColor::Color && o.clean) {
             kind = kind.child(hint(
                 k,
-                "Thermal print · darker ink and monochrome. Switch Color mode to Color in Clean up to keep color.",
+                "Thermal print · darker ink and monochrome. Switch Color mode to Color in Light and color to keep color.",
             ));
         }
         kind = kind.child(quiet(Button::new("Clear type").on_press(|s: &mut State| apply(s, Raw)), "reset-type"));
@@ -1075,9 +1076,9 @@ mod tests {
         edit_page(&mut s, PageEdit::ToggleStraighten); // Receipt turned it on; now off
         edit_page(&mut s, PageEdit::SetColor(shinscan_image::OutputColor::Color)); // Receipt turned Gray on; now Color
         edit_page(&mut s, PageEdit::SetPaper(Some((158.5, 245.))));
-        s.compare = true;
+        s.compare = crate::before::Look::Before;
         edit_tone(&mut s, ToneEdit::Exposure(0.75));
-        assert!(!s.compare);
+        assert_eq!(s.compare, crate::before::Look::After);
         doc::duplicate_selected(&mut s);
         assert_eq!(s.pages[1].capture_id, s.pages[0].capture_id);
         assert_ne!(s.pages[1].id, s.pages[0].id);

@@ -390,8 +390,10 @@ pub struct PageOptions {
     pub despeckle: bool,
     /// Paper to white and ink to black ([`crate::clean_document`]).
     pub clean: bool,
-    /// How hard paper/ink clean-up and dust removal work.
+    /// How hard paper and ink clean-up works.
     pub strength: crate::Strength,
+    /// How hard dust removal works. `None` (pages saved when there was one for both): as `strength`.
+    pub dust: Option<crate::Strength>,
     /// Descreen, grain reduction and sharpening, after every page fix ([`crate::apply_filters`]).
     pub filters: crate::Filters,
     /// Move the content to the middle of the page ([`crate::center_content`]).
@@ -404,6 +406,10 @@ pub struct PageOptions {
 }
 
 impl PageOptions {
+    pub fn dust_strength(&self) -> crate::Strength {
+        self.dust.unwrap_or(self.strength)
+    }
+
     /// Whether any page fix (not counting filters) is asked for.
     pub fn fixes(&self) -> bool {
         self.color != OutputColor::Color || self.straighten || self.upright || self.crop || self.stains || self.despeckle || self.clean || self.center || self.paper.is_some()

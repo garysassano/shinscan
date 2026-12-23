@@ -31,6 +31,11 @@ icon!(CROP, "ss-crop", r#"<path d="M4 1.5V12H14.5M1.5 4H12V14.5" stroke="current
 icon!(ROTATE_RIGHT, "ss-rotate-right", r#"<path d="M10.5 4.5H13.5V1.5" "#, r#"stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M13.2 4.3A6 6 0 1 0 14 8.5" stroke="currentColor" stroke-linecap="round" fill="none"/>"#);
 icon!(TRASH, "ss-trash", r#"<path d="M2.5 4.5H13.5M6 4.5V2.5H10V4.5M4 4.5L4.7 13.5H11.3L12 4.5M6.8 7V11M9.2 7V11" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#);
 icon!(COMPARE, "ss-compare", r#"<rect x="2" y="2.5" width="12" height="11" rx="1" stroke="currentColor" fill="none"/><path d="M8 1V15" stroke="currentColor" stroke-linecap="round"/><path d="M8 2.5H13C13.6 2.5 14 2.9 14 3.5V12.5C14 13.1 13.6 13.5 13 13.5H8Z" fill="currentColor" opacity="0.35"/>"#);
+// The page as it was, and as it is now.
+icon!(BEFORE, "ss-before", r#"<path d="M2.6 6.2A5.7 5.7 0 1 1 2.3 8.6M2.2 2.8V6.3H5.7M8 5V8.2L10.2 9.6" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#);
+icon!(AFTER, "ss-after", r#"<path d="M8 1.8L9.6 6.4L14.2 8L9.6 9.6L8 14.2L6.4 9.6L1.8 8L6.4 6.4Z" stroke="currentColor" stroke-linejoin="round" fill="none"/>"#);
+// The grip of the divider between before and after.
+icon!(DIVIDER, "ss-divider", r#"<path d="M5.5 4.5L2 8L5.5 11.5M10.5 4.5L14 8L10.5 11.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#);
 icon!(SCAN, "ss-scan", r#"<path d="M2 5V3C2 2.4 2.4 2 3 2H5M11 2H13C13.6 2 14 2.4 14 3V5M14 11V13C14 13.6 13.6 14 13 14H11M5 14H3C2.4 14 2 13.6 2 13V11M2 8H14" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#);
 icon!(EXPORT, "ss-export", r#"<path d="M8 10V1.5M5 4.5L8 1.5L11 4.5M3.5 7.5H2.5V14.5H13.5V7.5H12.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#);
 

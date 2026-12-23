@@ -14,6 +14,7 @@ use rune_kit::{Button, ButtonVariant, Callout, Kit, PaletteFocus, PaletteSeed, P
 use shinscan_gpu as gw;
 use shinscan_image::View;
 
+use crate::before::Look;
 use crate::chrome::{self, px};
 use crate::page_state::{ActiveModal, CanvasTool, set_tool};
 use crate::{Busy, State, doc, gpu, icons, options, sides, start_scan, workspace};
@@ -148,8 +149,8 @@ pub fn keys(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
         (Key::Command('z'), true) | (Key::Text(_), true) if is_char(e, 'z') => return crate::brush::undo(s),
         (Key::Escape, _) if matches!(s.tool, CanvasTool::Crop(_)) => crate::crop::finish(s, false),
         (Key::Escape, _) if !matches!(s.tool, CanvasTool::Move) => set_tool(s, CanvasTool::Move),
-        (Key::Escape, _) if s.compare => crate::before::off(s),
-        (Key::Text(t), false) if t.as_str() == "\\" && !tx.text_focused() => crate::before::toggle(s),
+        (Key::Escape, _) if s.compare != Look::After => crate::before::off(s),
+        (Key::Text(t), false) if t.as_str() == "\\" && !tx.text_focused() => crate::before::flip(s),
         // Space held over the page moves it, whatever tool is open. A control reached with the
         // keyboard keeps its Space.
         (Key::Text(t), false) if t.as_str() == " " && s.over_canvas && !tx.text_focused() && !tx.focus_visible() => s.hand = true,
@@ -319,7 +320,7 @@ fn has_bounds(s: &State) -> bool {
 fn bounds_overlay(s: &State, k: &Kit) -> Option<El> {
     if !s.show_bounds
         || !has_bounds(s)
-        || s.compare
+        || s.compare != Look::After
         || !matches!(s.tool, CanvasTool::Move)
         || s.live_size.is_some()
     {
@@ -429,6 +430,56 @@ fn canvas_badge(k: &Kit, label: &str, left: Option<f32>, right: Option<f32>) -> 
         .child(text(label.to_owned()).font(k.ty.text_xsmall_medium).color(k.c.text_base))
 }
 
+/// The line between before and after, as tall as the page, with a grip in its middle.
+fn divider(s: &State, k: &Kit) -> Option<El> {
+    s.split.as_ref().filter(|_| s.compare == Look::Split && s.live_size.is_none())?;
+    let (w, h) = (s.rect_px.0 / s.scale, s.rect_px.1 / s.scale);
+    let extent = s.active_embed_sheet().map_or_else(|| s.image.as_ref().map(|i| (i.width as f32, i.height as f32)), |sh| Some(sh.sheet_px))?;
+    let [_, y, _, tall] = canvas_rect(s, [0.0, 0.0, extent.0, extent.1])?;
+    let (top, end) = (y.clamp(0.0, h), (y + tall).clamp(0.0, h));
+    if w < 1.0 || end - top < 1.0 {
+        return None;
+    }
+    let (hit, line, grip) = (px(30.0), 2.0, px(30.0));
+    let set = |s: &mut State, at: f32| s.divider = at.clamp(0.02, 0.98);
+    let edge = rune::Color::BLACK.alpha(0.45);
+    Some(k.focus_ring(
+        rune::el()
+            .key("look-divider")
+            .absolute(w * s.divider - hit / 2.0, top)
+            .w(hit)
+            .h(end - top)
+            .cursor(rune::Cursor::ResizeColumn)
+            .instant_changes()
+            .role("slider")
+            .label("Divider between before and after")
+            .focusable(true)
+            .on_key(move |s: &mut State, e: &KeyEvent, tx: &mut Tx| {
+                let step = match e.key { Key::Left => -0.02, Key::Right => 0.02, _ => return false };
+                set(s, s.divider + step);
+                tx.instant();
+                true
+            })
+            .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
+                match d.phase {
+                    Phase::Down if d.clicks == 2 => s.divider = 0.5,
+                    Phase::Down => d.data = s.divider,
+                    Phase::Move => set(s, d.data + d.dx * s.scale / s.rect_px.0.max(1.0)),
+                    _ => {}
+                }
+                tx.instant();
+            })
+            .child(rune::el().absolute((hit - line) / 2.0 - 1.0, 0.0).w(line + 2.0).h(end - top).fill(edge).inert().a11y_hidden())
+            .child(rune::el().absolute((hit - line) / 2.0, 0.0).w(line).h(end - top).fill(rune::Color::WHITE).inert().a11y_hidden())
+            .child(
+                col().absolute((hit - grip) / 2.0, (end - top - grip) / 2.0).w(grip).h(grip).center().radius(grip / 2.0)
+                    .fill(rune::Color::WHITE).border(1.0, edge).inert().a11y_hidden()
+                    .child(rune::icon(&icons::DIVIDER, px(16.0)).color(rune::Color::BLACK)),
+            ),
+        2.0, 0.0,
+    ))
+}
+
 fn attach_canvas_input(el: El, s: &State) -> El {
     let mut area = el
         .role("img")
@@ -497,7 +548,7 @@ fn attach_canvas_input(el: El, s: &State) -> El {
     })
 }
 
-/// How the page is looked at: before its changes, its image bounds and the zoom, floating over
+/// How the page is looked at: before or after its changes, its image bounds and the zoom, floating over
 /// the bottom of the canvas in every style. What changes the page is in the panel.
 /// `room` is the canvas width: with little of it, what the keyboard and the wheel also do goes.
 pub(crate) fn tool_bar(s: &State, k: &Kit, room: f32) -> Option<El> {
@@ -505,24 +556,32 @@ pub(crate) fn tool_bar(s: &State, k: &Kit, room: f32) -> Option<El> {
         return None;
     }
     let l = chrome::look(k);
-    let tiny = room < px(380.0);
+    let tiny = room < px(450.0);
     let side = if tiny { 28.0 } else { 36.0 };
-    let can = s.compare || crate::before::available(s);
-    let before = {
-        let help = if can { "Show the page before cleanup and color changes" } else { "Nothing on this page has been cleaned or recolored" };
-        let ink = if s.compare { k.c.text_base } else { l.soft };
-        let fill = if s.compare { l.selected } else { rune::Color::TRANSPARENT };
-        let b = if tiny {
-            chrome::icon_button(k, &icons::COMPARE, "Before", side, side).help(help).pressed(s.compare).disabled(!can)
-                .on_press(crate::before::toggle).build(k).fill(fill)
+    let can = s.compare != Look::After || crate::before::available(s);
+    // Icon and name, then the name alone, then the icon alone.
+    let (with_icon, names) = (room >= px(540.0) || room < px(250.0), room >= px(250.0));
+    let choice = |on: bool, icon: &'static rune::Icon, name: &'static str, help: &'static str, keys: &'static str, key: &'static str, f: fn(&mut State)| {
+        let ink = if on { k.c.text_base } else { l.soft };
+        let fill = if on { l.selected } else { rune::Color::TRANSPARENT };
+        let help = if can { help } else { "Nothing on this page has been cleaned or recolored" };
+        let h = px(if tiny { 26.0 } else { 30.0 });
+        let b = if names {
+            let skin = rune_kit::ButtonSkin::for_variant(k, ButtonVariant::Ghost).fill(fill).hover(if on { l.selected } else { l.raised }).ink(ink).icon(ink);
+            let mut b = Button::new(name).help(help).pressed(on).disabled(!can).on_press(move |s: &mut State| f(s)).skin(skin);
+            if with_icon { b = b.icon(icon); }
+            if !keys.is_empty() { b = b.shortcut(keys); }
+            b.build(k).h(h).px(px(if tiny { 7.0 } else { 10.0 }))
         } else {
-            let skin = rune_kit::ButtonSkin::for_variant(k, ButtonVariant::Ghost)
-                .fill(fill).hover(if s.compare { l.selected } else { l.raised }).ink(ink).icon(ink);
-            Button::new("Before").icon(&icons::COMPARE).shortcut("\\").help(help).pressed(s.compare).disabled(!can)
-                .on_press(crate::before::toggle).skin(skin).build(k).h(px(36.0)).px(px(12.0))
+            chrome::icon_button(k, icon, name, 26.0, 26.0).help(help).pressed(on).disabled(!can).on_press(move |s: &mut State| f(s)).build(k).fill(fill)
         };
-        b.radius(px(8.0)).key("tool-compare")
+        b.radius(px(7.0)).key(key)
     };
+    // One of two, in a frame of their own; the divider shows both, so then neither is chosen.
+    let toggle = row().key("look-toggle").padding(px(2.0)).center_y().radius(px(9.0)).border(1.0, l.edge).role("group").label("Before or after")
+        .child(choice(s.compare == Look::Before, &icons::BEFORE, "Before", "The page before cleanup and color changes", "\\", "look-before", |s| crate::before::show(s, Look::Before)))
+        .child(choice(s.compare == Look::After, &icons::AFTER, "After", "The page as it will be saved", "", "look-after", |s| crate::before::show(s, Look::After)));
+    let split = choice(s.compare == Look::Split, &icons::COMPARE, "Split", "Both at once, with a divider to drag", "", "look-split", crate::before::toggle_split);
     let zoom = |glyph: &'static rune::Icon, name: &'static str, keys: &'static str, by: f32, key: &'static str| {
         chrome::icon_button(k, glyph, name, side - 4.0, side).shortcut(keys)
             .on_press(move |s: &mut State, tx: &mut Tx| { zoom_by(s, by); tx.instant(); }).build(k).radius(px(8.0)).key(key)
@@ -539,7 +598,9 @@ pub(crate) fn tool_bar(s: &State, k: &Kit, room: f32) -> Option<El> {
         .border(1.0, l.edge_strong)
         .role("toolbar")
         .label("View")
-        .child(before)
+        .child(toggle)
+        .child(split.ml(px(if tiny { 1.0 } else { 4.0 })))
+        .child(rule())
         .child(chrome::icon_button(k, &icons::BOUNDS, "Show image bounds", side, side)
             .help(if has_bounds(s) { "Outline exactly what is stored as an image in the PDF" } else { "The whole page is one image" })
             .disabled(!has_bounds(s))
@@ -631,9 +692,12 @@ pub(crate) fn canvas_stage(s: &State, k: &Kit, layer: &mut Vec<El>, dark: bool, 
                 .w_full()
                 .grow(1.0),
         );
-        if s.compare {
-            let ready = crate::before::showing(s).is_some();
+        if s.compare != Look::After {
+            let ready = s.split.is_some() || crate::before::showing(s).is_some();
             stage_box = stage_box.child(canvas_badge(k, if ready { "Before" } else { "Preparing…" }, Some(12.0), None).key("before-badge"));
+        }
+        if let Some(d) = divider(s, k) {
+            stage_box = stage_box.child(d).child(canvas_badge(k, "After", None, Some(12.0)).key("after-badge"));
         }
         attach_canvas_input(stage_box, s)
     };
