@@ -14,13 +14,27 @@
 pub const CURVE_MAX: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(into = "Vec<[f32; 2]>", from = "Vec<[f32; 2]>")]
 pub struct Curve {
     /// Points in use; fewer than 2 means no curve (identity).
     n: u8,
     pts: [[f32; 2]; CURVE_MAX],
     /// Tangent (dy/dx) at each point.
     ms: [f32; CURVE_MAX],
+}
+
+/// Saved as its points alone; fewer than 2 mean no curve.
+impl From<Curve> for Vec<[f32; 2]> {
+    fn from(c: Curve) -> Self {
+        c.pts[..c.n as usize].to_vec()
+    }
+}
+
+impl From<Vec<[f32; 2]>> for Curve {
+    fn from(pts: Vec<[f32; 2]>) -> Self {
+        Curve::new(&pts)
+    }
 }
 
 impl Default for Curve {

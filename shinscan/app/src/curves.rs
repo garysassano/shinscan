@@ -14,8 +14,9 @@
 //! green or blue channel's own (applied before it, as in Photoshop). The other curves that bend
 //! show faintly in their colours.
 
+use crate::chrome::{Dress as _, Style};
 use rune::{Color, Cursor, Drag, El, Key, LineCap, Phase, PointerEvent, Shape, Tx, canvas_with, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, Kit};
+use rune_kit::{Button, Kit};
 use shinscan_gpu as gw;
 use shinscan_image::{CURVE_MAX, Curve, Tone};
 
@@ -220,7 +221,7 @@ pub fn group(s: &State, k: &Kit, side: f32) -> El {
     let words = match (e.hover, e.selected) {
         (Some(h), _) if (0.0..=1.0).contains(&h[0]) => format!("In {}  →  Out {}", v(h[0]), v(curve.eval(h[0]).clamp(0.0, 1.0))),
         (_, Some(i)) if i < pts.len() => format!("Point {} of {}  ·  In {}  ·  Out {}", i + 1, pts.len(), v(pts[i][0]), v(pts[i][1])),
-        _ => "Click to add a point; drag it off, or double-click it, to remove it".to_owned(),
+        _ => "Click to add a point".to_owned(),
     };
     let tearing = e.grab.as_ref().filter(|g| g.tearing).map(|g| g.i);
     let (selected, hover) = (e.selected, e.hover);
@@ -320,10 +321,10 @@ pub fn group(s: &State, k: &Kit, side: f32) -> El {
             row()
                 .w_full()
                 .center_y()
-                .child(text(words).font(k.ty.text_small).color(k.c.text_muted).truncate().grow(1.0).min_w(0.0))
+                .child(text(words).font(k.ty.text_small).color(k.c.text_muted).truncate().grow(1.0).min_w(0.0)
+                    .help("Drag a point off the curve, or double-click it, to remove it"))
                 .child(
                     Button::new("Reset")
-                        .variant(ButtonVariant::Ghost)
                         .disabled(curve.is_identity())
                         .help("Straighten this curve")
                         .on_press(|s: &mut State| {
@@ -331,7 +332,7 @@ pub fn group(s: &State, k: &Kit, side: f32) -> El {
                             edit_tone(s, ToneEdit::ResetCurve { channel: ch });
                             s.curve_edit = CurveEdit { channel: ch, ..CurveEdit::default() };
                         })
-                        .build(k),
+                        .dress(k, Style::Quiet),
                 ),
         )
         .child(plot)

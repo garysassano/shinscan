@@ -14,14 +14,13 @@ pub const KEEP: &str = "output.keep";
 pub const SKIP_BLANK: &str = "input.skip_blank";
 pub const AUTO_FEED: &str = "input.auto_feed";
 
-pub const STRENGTHS: [&str; 3] = ["Gentle", "Normal", "Strong"];
 pub const LEVELS4: [&str; 4] = ["Off", "Low", "Mid", "High"];
 pub const CUSTOM: usize = PAPER_SIZES.len();
 
 /// Page sizes a scan can be placed on, portrait, in mm (landscape items get the turned sheet).
 /// First entry: no sheet, keep the cropped dimensions. ISO 216 / JIS, ANSI, photo and card sizes.
 pub const PAPER_SIZES: [(&str, f32, f32); 27] = [
-    ("No frame", 0.0, 0.0),
+    ("Item size", 0.0, 0.0),
     ("A4", 210.0, 297.0),
     ("Letter", 215.9, 279.4),
     ("Legal", 215.9, 355.6),
@@ -60,8 +59,6 @@ pub const PAPERS: [&str; CUSTOM + 1] = {
     n
 };
 
-/// Scanner presets contain only acquisition settings.
-pub const PURPOSES: [&str; 1] = ["Manual"];
 
 fn choice(labels: &[&str]) -> Kind {
     Kind::Choice(labels.iter().map(|s| s.to_string()).collect())
@@ -210,15 +207,15 @@ pub fn request(p: &SettingsPanel, caps: &Capabilities) -> Option<ScanRequest> {
     })
 }
 
-/// The size list's entry for a sheet in mm (either way round), 0 ("No frame") for none.
+/// The size list's entry for a sheet in mm (either way round), 0 ("Item size") for none.
 pub fn paper_index(paper: Option<(f32, f32)>) -> usize {
     let Some((w, h)) = paper else { return 0 };
     let (a, b) = (w.min(h), w.max(h));
     PAPER_SIZES.iter().position(|s| s.1 == a && s.2 == b).unwrap_or(CUSTOM)
 }
 
-/// A quick preview: the lowest resolution that still gives ~1,500 px on the long side, at lowest depth.
-pub fn preview_request(p: &SettingsPanel, caps: &Capabilities) -> Option<ScanRequest> {
+/// A quick scan for the demos: the lowest resolution that still gives ~1,500 px on the long side, at lowest depth.
+pub(crate) fn demo_request(p: &SettingsPanel, caps: &Capabilities) -> Option<ScanRequest> {
     let mut req = request(p, caps)?;
     let sc = current_source(p, caps)?;
     let avail_bits = sc.bit_depths_for(req.color_mode);
@@ -256,7 +253,7 @@ mod tests {
     }
 
     #[test]
-    fn bw_only_source_with_empty_bit_depths_handles_apply_and_preview() {
+    fn bw_only_source_with_empty_bit_depths_handles_apply_and_demo() {
         let caps = Capabilities {
             sources: vec![SourceCaps {
                 source: Source::Flatbed,
@@ -274,7 +271,7 @@ mod tests {
         assert_eq!(req.color_mode, ColorMode::BlackWhite);
         assert_eq!(req.bit_depth, 1);
         assert!(caps.allows(&req));
-        let pre = preview_request(&p, &caps).unwrap();
+        let pre = demo_request(&p, &caps).unwrap();
         assert_eq!(pre.color_mode, ColorMode::BlackWhite);
         assert_eq!(pre.bit_depth, 1);
         assert!(caps.allows(&pre));

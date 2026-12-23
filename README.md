@@ -1,43 +1,78 @@
 <p align="center">
-  <img src="shinscan/app/assets/shinscan-icon.png" alt="ShinScan" width="128" height="128">
+  <img src="shinscan/app/assets/shinscan-icon.png" alt="" width="112" height="112">
 </p>
 
 <h1 align="center">ShinScan</h1>
 
 <p align="center">
-  A full-Rust native desktop document scanner built on <a href="third_party/rune">Rune</a> — fast, non-destructive, and clean.
+  Scan paper, receipts, cards and photos on Windows, and get clean, straight files out.
 </p>
 
----
+<p align="center">
+  <a href="https://github.com/garysassano/shinscan/releases/latest"><b>Download for Windows</b></a>
+</p>
 
-## Highlights
+![A letter in ShinScan after clean-up: white paper, dark text, straightened](docs/images/cleaned-letter.png)
 
-- **Non-destructive per-page pipeline:** Every acquired scan keeps its raw image intact; document type, crop, deskew, rotation, color mode, levels, curves, cleanup, and sheet layout are stored independently per page and re-rendered live.
-- **Multi-backend scanner discovery:** Parallel discovery and automatic failover across **eSCL** (network/AirScan), **TWAIN** (64-bit and 32-bit helper), **WIA 2.0**, plus a built-in demo scanner (`SHINSCAN_DEMO=glass`).
-- **Smart A4 sheet placement:** Full-page documents default to seamless **A4 Blend** (clean white paper without clipping fine footers), while receipts and cards default to **A4 Embed** (preserving real physical item bounds inside an A4 PDF page) — plus single-page or multi-page binder PDF/TIFF/PNG/JPEG export.
-- **Independent capture and export resolution.** Scan at 600 dpi when the device supports it and choose **Up to 300 dpi** for smaller copies. Lower-resolution pages keep their original pixels. PNG and TIFF support Gray 8 and Gray 16. PNG and PDF support packed 1-bit black and white.
-- **Verified originals.** With Keep originals enabled, ShinScan saves the scanner-delivered pixels in a dedicated session folder. It compares the stored samples and density before publishing each master and recording its checksum. See the [current spec](docs/SPEC.md) and [export plan](docs/EXPORT-PLAN.md).
-- **Native Rust UI:** Pure upstream Rune UI with monochrome Dark/Light themes, three tools-panel styles (`List`, `Tabs`, `Icon bar`) under one fixed top bar, A/B compare (`Split`, `Side by side`, `Before`, `After`), and interactive crop/brush/color-sampler tools.
+## What it does
 
-## Workspace Layout
+- **Works with the scanner you have.** ShinScan finds USB and network scanners by itself, flatbed or with a document feeder. It speaks eSCL (AirScan), WIA and TWAIN, including older 32-bit drivers.
+- **Tidies up each page.** It straightens, crops, turns text upright, whitens the paper, darkens the ink and removes dust and hairs.
+- **Knows what you scanned.** Letters, receipts, cards and photos each get settings that suit them. A bank card or ID is cut out along its rounded corners, at its exact size.
+- **Puts front and back on one sheet.** Scan a card, turn it over, scan again. Both sides go on one A4 page at real size.
+- **Never touches the original.** Every change can be adjusted or reset later. ShinScan can also keep the untouched scans in a folder of their own.
+- **Opens earlier scans again.** Every raw scan is kept, and so are the pages you made from it. Open either one next month, change something and export it again, without scanning it twice. Images and PDFs from other people or computers are kept the same way.
+- **Exports what you need.** PDF, TIFF, PNG or JPEG, at the resolution you choose. One page, all of them in one PDF, or a separate PDF for each. Three ready-made qualities, or set every detail yourself.
+- **Stays on your computer.** No account, no cloud, no upload.
 
-- `shinscan/app/` — Desktop application (`shinscan.exe`) and icon assets ([`shinscan.svg`](shinscan/app/assets/shinscan.svg), [`shinscan.ico`](shinscan/app/assets/shinscan.ico))
-- `shinscan/crates/shinscan-image/` — Pure-Rust scanning pipeline (crop, deskew, cleanup, levels/curves, A4 placement, PDF/TIFF/PNG/JPEG export)
-- `shinscan/crates/shinscan-gpu/` — GPU-accelerated preview rendering
-- `shinscan/crates/shinscan-devices/` — eSCL, TWAIN, WIA, and test scanner backends
-- `shinscan/crates/shinscan-settings/` — Persistent app preferences and per-page recipes
-- `third_party/rune/` — Upstream Rune native UI framework
+| Before and after | Choose how to scan |
+|---|---|
+| ![The same receipt before and after: gray paper on the left, clean and white on the right](docs/images/before-after.png) | ![The scan settings: scanner, source, detail and bit depth](docs/images/scan-settings.png) |
 
-## Build & Verify
+## Install
 
-On Windows use PowerShell 7, Rust with the MSVC toolchain and the Visual Studio C++ build tools. From a Git checkout, run `git submodule update --init --recursive` to populate the pinned Rune source. A full handover archive already includes Rune.
+You need Windows 10 or 11 (64-bit) and a scanner whose driver is installed. Many network scanners work without a driver.
 
-Run these commands from the repository root. The Windows preflight checks for the x64 DirectX Shader Compiler library at `shinscan/target/release/dxcompiler.dll`. Place it beside the executable before running preflight. For 32-bit TWAIN drivers, install the `i686-pc-windows-msvc` Rust target and run `pwsh -File shinscan/tools/build-twain32.ps1` after building the release app.
+1. Download the `.zip` from the [latest release](https://github.com/garysassano/shinscan/releases/latest).
+2. Unpack it to any folder. Keep the files in it together.
+3. Start `ShinScan.exe`.
+
+Windows may warn that it doesn't know the app, because ShinScan isn't signed yet. Choose **More info**, then **Run anyway**.
+
+To remove ShinScan, delete the folder. Your settings are in `%APPDATA%\ShinScan`, and you can delete that too.
+
+## Use
+
+1. **Scan.** Place the page and press **Scan**. The button beside it shows your scanner. Click it to choose the feeder or the resolution. Your choices are remembered. The **+** beside **Pages** opens an earlier scan, a page you made from it, or any image or PDF. You can also drop files on the window.
+2. **Adjust.** Pages are listed on the left, their settings are on the right. A dot marks a section you changed. **Reset** takes the changes back, **Use on all pages** copies them to every page.
+3. **Fix by hand if needed.** **Crop and rotate** has a crop by hand, **Clean up** heals marks and blacks out private text. **Before** and **After** below the page show what the changes do, and **Split** shows both with a line you can drag. Drag to move around the page; with a tool open, hold `Space`.
+4. **Export.** The button at the top right exports every page, the one below a page only that page. Choose the file type and the quality. The file goes to your scans folder, or anywhere else with **Change…**.
+
+| Shortcut | |
+|---|---|
+| `Ctrl+Enter` | Scan |
+| `Ctrl+O` | Open an earlier scan or a file |
+| `Ctrl+E` | Export |
+| `Ctrl+Shift+E` | Export this page |
+| `Ctrl+R` | Turn the page right |
+| `Ctrl+D` | Duplicate the page |
+| `Delete` | Remove the page |
+| `\` | Switch between before and after |
+| `Ctrl+0` | Fit the page in the window |
+
+**Settings**, at the bottom left, has the light and dark theme, the text size, the export folder and three styles for the panel on the right. **About** shows which version you have.
+
+## Build it yourself
+
+You need [Rust](https://rustup.rs) with the MSVC toolchain, the Visual Studio C++ build tools, the Windows 11 SDK and PowerShell 7.
 
 ```powershell
-# Full verification suite (release build, unit tests, 3 tools-panel styles, narrow/min window checks)
-pwsh -File shinscan\tools\preflight.ps1
-
-# Launch release build
-.\shinscan\target\release\shinscan.exe
+git clone --recurse-submodules https://github.com/garysassano/shinscan.git
+cd shinscan
+rustup target add i686-pc-windows-msvc
+pwsh -File shinscan/tools/package.ps1
 ```
+
+The app is then in `shinscan/target/package`. The window is drawn with [Rune](https://github.com/anomalyco/rune), which the clone brings along.
+
+How ShinScan works inside: [spec](docs/SPEC.md) and [list of controls](docs/CONTROLS.md).

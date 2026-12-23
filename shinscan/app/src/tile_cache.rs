@@ -19,18 +19,10 @@ pub const DEFAULT_TILE_CACHE_BYTES: u64 = 64 << 20;
 /// ~8.4 megapixels of RGBA16, comfortably larger than a 4K viewport + 512 px border).
 pub const MAX_DETAIL_TEX_BYTES: u64 = 64 << 20;
 
-/// Slot discriminator so main (After) and comparison (Before) tiles never collide.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TileSlot {
-    Main = 0,
-    Before = 1,
-}
-
 /// Unique key for a single decoded full-resolution tile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TileKey {
     pub source_rev: u64,
-    pub slot: TileSlot,
     pub tile_size: u32,
     pub tx: u32,
     pub ty: u32,
@@ -319,11 +311,11 @@ impl TileCache {
         self.max_bytes
     }
 
-    /// Invalidates all tiles belonging to a slot when its source revision changes.
-    pub fn invalidate_slot_except(&mut self, slot: TileSlot, keep_rev: u64) {
+    /// Drops the tiles of every other source revision.
+    pub fn invalidate_except(&mut self, keep_rev: u64) {
         let mut freed = 0u64;
         self.entries.retain(|k, v| {
-            let keep = k.slot != slot || k.source_rev == keep_rev;
+            let keep = k.source_rev == keep_rev;
             if !keep {
                 freed = freed.saturating_add(v.bytes);
             }
@@ -396,12 +388,11 @@ impl TileCache {
         &mut self,
         img: &Image16,
         source_rev: u64,
-        slot: TileSlot,
         tile_size: u32,
         tx: u32,
         ty: u32,
     ) -> TilePixels {
-        let key = TileKey { source_rev, slot, tile_size, tx, ty };
+        let key = TileKey { source_rev, tile_size, tx, ty };
         let tick = self.next_tick();
         if let Some(e) = self.entries.get_mut(&key) {
             e.last_used = tick;
@@ -420,7 +411,6 @@ impl TileCache {
         &mut self,
         img: &Image16,
         source_rev: u64,
-        slot: TileSlot,
         region: &DetailRegion,
     ) -> Vec<u16> {
         let rw = region.width as usize;
@@ -441,7 +431,7 @@ impl TileCache {
                 if copy_x1 <= copy_x0 {
                     continue;
                 }
-                let tile = self.get_or_extract(img, source_rev, slot, ts, tx, ty);
+                let tile = self.get_or_extract(img, source_rev, ts, tx, ty);
                 match tile {
                     TilePixels::White { .. } => {
                         // `out` is already initialized to exact white (65535).
@@ -473,8 +463,6 @@ impl TileCache {
 pub struct GpuResidencyBreakdown {
     pub main_overview_bytes: u64,
     pub main_detail_bytes: u64,
-    pub before_overview_bytes: u64,
-    pub before_detail_bytes: u64,
     pub staging_chunk_bytes: u64,
     pub thumbnails_bytes: u64,
     pub in_flight_bytes: u64,
@@ -485,8 +473,6 @@ impl GpuResidencyBreakdown {
     pub fn scan_texture_bytes(&self) -> u64 {
         self.main_overview_bytes
             .saturating_add(self.main_detail_bytes)
-            .saturating_add(self.before_overview_bytes)
-            .saturating_add(self.before_detail_bytes)
     }
 
     /// Total estimated GPU + staging residency including thumbnails and in-flight uploads.
@@ -831,7 +817,7 @@ mod tests {
         let region = plan_detail_viewport(full, overview, viewport, view_1to1, 512, 1, 16_384, MAX_DETAIL_TEX_BYTES)
             .expect("1:1 on reduced overview must engage full-detail viewport");
         let mut cache = TileCache::new(DEFAULT_TILE_CACHE_BYTES);
-        let assembled = cache.assemble_region(&img, 7, TileSlot::Main, &region);
+        let assembled = cache.assemble_region(&img, 7, &region);
 
         // Verify exact 1:1 pixel identity across the entire assembled detail texture.
         for dy in 0..region.height as usize {
@@ -880,14 +866,14 @@ mod tests {
         let epoch = TileGeneration::new();
 
         // Top-right tile (tx=2, ty=0) is exact white -> 0 resident bytes!
-        let white_tile = cache.get_or_extract(&img, 1, TileSlot::Main, 256, 2, 0);
+        let white_tile = cache.get_or_extract(&img, 1, 256, 2, 0);
         assert!(matches!(white_tile, TilePixels::White { .. }));
         assert_eq!(cache.stats().resident_bytes, 0);
         assert_eq!(cache.stats().white_omitted, 1);
 
         // Load 4 non-white tiles -> resident_bytes must never exceed 2 tiles and evictions >= 2.
         for (tx, ty) in [(0, 0), (1, 0), (0, 2), (1, 2)] {
-            let _ = cache.get_or_extract(&img, 1, TileSlot::Main, 256, tx, ty);
+            let _ = cache.get_or_extract(&img, 1, 256, tx, ty);
             assert!(cache.stats().resident_bytes <= tile_bytes * 2);
         }
         assert!(cache.stats().evictions >= 2);
@@ -897,7 +883,7 @@ mod tests {
         // late worker completion with old token is discarded.
         let old_token = epoch.current();
         let _new_token = epoch.bump();
-        let late_key = TileKey { source_rev: 1, slot: TileSlot::Main, tile_size: 256, tx: 0, ty: 3 };
+        let late_key = TileKey { source_rev: 1, tile_size: 256, tx: 0, ty: 3 };
         let late_px = TilePixels::extract_from_image(&img, 256, 0, 3);
         assert!(!cache.insert_if_current(&epoch, old_token, late_key, late_px));
         assert_eq!(cache.stats().stale_discards, 1);

@@ -341,7 +341,7 @@ fn steps(b: &mut Bench, fx: &Fixture, dir: &Path) {
     edit(b, "fix: paper white, ink black", &|i| { clean_document(i); });
     let mut clean = img.clone();
     clean_document(&mut clean);
-    b.run("fix: specks", || clean.clone(), |mut i| { remove_specks(&mut i, dpi); i }, |i| i.into());
+    b.run("fix: specks", || clean.clone(), |mut i| { remove_dust(&mut i, dpi); i }, |i| i.into());
     edit(b, "fix: stains", &|i| { remove_stains(i, dpi); });
     edit(b, "fix: black and white", &|i| to_black_and_white(i, dpi));
     edit(b, "filter: sharpen", &|i| apply_filters(i, Filters { sharpen: 1, ..Default::default() }, dpi));

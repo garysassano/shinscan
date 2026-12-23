@@ -174,7 +174,7 @@ fn longest_run(cells: impl Iterator<Item = bool>, gap: usize) -> usize {
 }
 
 /// How an item placed on a sheet (e.g. a receipt on A4) is stored and exported.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SheetMode {
     /// PDF page MediaBox is the chosen sheet while the embedded image keeps the
     /// item's exact cropped pixel boundaries at 1:1 physical size.
@@ -185,7 +185,7 @@ pub enum SheetMode {
 }
 
 /// Orientation of the output sheet.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SheetOrientation {
     #[default]
     Auto,
@@ -194,7 +194,7 @@ pub enum SheetOrientation {
 }
 
 /// Where a smaller item sits on the output sheet.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SheetAlign {
     #[default]
     Center,
@@ -232,7 +232,7 @@ pub fn sheet_offset_mm(sheet_mm: (f32, f32), item_mm: (f32, f32), align: SheetAl
 }
 
 /// Per-page output color mode applied non-destructively from the raw original scan.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum OutputColor {
     /// Keep full RGB color (default whenever meaningful color is present).
     #[default]
@@ -367,7 +367,8 @@ pub fn to_black_and_white(img: &mut Image16, dpi: f32) {
 
 /// What to fix: either part can be turned off.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct PageOptions {
     /// A physical item on the glass, independent of the output sheet.
     pub profile: crate::ItemProfile,
@@ -385,11 +386,11 @@ pub struct PageOptions {
     pub sheet_align: SheetAlign,
     /// Remove muted warm stains: staple rust, foxing ([`crate::remove_stains`]).
     pub stains: bool,
-    /// Whiten small isolated marks (dust, specks) ([`crate::remove_specks`]).
+    /// Whiten dust, specks and hairs ([`crate::remove_dust`]).
     pub despeckle: bool,
     /// Paper to white and ink to black ([`crate::clean_document`]).
     pub clean: bool,
-    /// How hard paper/ink clean-up and dust removal work.
+    /// How hard paper and ink clean-up works.
     pub strength: crate::Strength,
     /// Descreen, grain reduction and sharpening, after every page fix ([`crate::apply_filters`]).
     pub filters: crate::Filters,

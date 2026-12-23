@@ -1,15 +1,17 @@
 //! Recipes belong to completed pages. Nothing here changes a device request.
+use crate::chrome::Dress as _;
+use crate::chrome::{Style, button, font, look, px};
 use crate::page_state::{ActiveModal, PageEdit, edit_page, open_modal};
 use crate::{
     State, doc, multi, sides, panels,
     ui::{hint, label, sz},
 };
-use rune::{El, ScrollSpec, TextEdit, col, row, text};
-use rune_kit::{Button, ButtonVariant, Dialog, Kit, TextInput};
+use rune::{El, ScrollSpec, TextEdit, col, el, row, text};
+use rune_kit::{Button, Dialog, Kit, TextInput};
 use shinscan_image::{ItemProfile, PageOptions, Strength};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) enum Kind {
     Raw,
     Document,
@@ -17,13 +19,15 @@ pub(crate) enum Kind {
     Text,
     Faded,
     Notes,
+    // Earlier versions had a type of its own for each roll width.
+    #[serde(alias = "Terminal", alias = "Store")]
     Receipt,
-    Terminal,
-    Store,
     Id,
     Business,
+    Passport,
+    // Postcard was a type of its own that took one size only.
+    #[serde(alias = "Postcard")]
     Photo,
-    Postcard,
     Magazine,
 }
 
@@ -34,18 +38,27 @@ const TYPES: &[Kind] = &[
     Document,
     Invoice(1400, 2100),
     Receipt,
-    Terminal,
-    Store,
     Id,
     Business,
+    Passport,
     Photo,
-    Postcard,
     Magazine,
     Text,
     Faded,
     Notes,
 ];
-const GROUPS: &[&str] = &["All", "Paper", "Receipts", "Cards", "Photos"];
+const GROUPS: &[&str] = &["All", "Paper", "IDs and cards", "Photos"];
+/// Sizes invoice and receipt books are sold in, in mm. Any other can be typed in.
+const INVOICES: [(&str, f32, f32); 8] = [
+    ("10 × 17 cm", 100., 170.),
+    ("14 × 21 cm", 140., 210.),
+    ("A5", 148., 210.),
+    ("14.8 × 21.5 cm", 148., 215.),
+    ("Half letter", 139.7, 215.9),
+    ("15 × 23 cm", 150., 230.),
+    ("A4", 210., 297.),
+    ("Letter", 215.9, 279.4),
+];
 
 impl Kind {
     // Stable key, gallery heading, example and processing summary.
@@ -57,21 +70,18 @@ impl Kind {
             Text => ("text", "Text page", "Books and contracts", "Grayscale · sharpen"),
             Faded => ("faded", "Faded copy", "Light ink and old faxes", "Strong cleanup"),
             Notes => ("notes", "Handwriting", "Pencil and colored notes", "Gentle cleanup"),
-            Receipt => ("receipt", "Receipt", "Thermal and paper receipts", "57–58 or 80 mm roll"),
-            Terminal => ("terminal", "Payment slip", "Card terminal receipts", "57–58 mm roll"),
-            Store => ("store", "Shop receipt", "Checkout and grocery bills", "80 mm roll"),
+            Receipt => ("receipt", "Receipt", "Cash register, card terminal", "57–58 or 80 mm roll"),
             Id => ("id", "ID or bank card", "Licenses and credit cards", "85.6 × 53.98 mm"),
-            Business => ("business", "Business card", "Printed contact cards", "85 × 55 mm"),
-            Photo => ("photo", "Photo print", "Camera and family prints", "Color · reduce grain"),
-            Postcard => ("postcard", "Postcard", "10 × 15 cm prints", "100 × 150 mm"),
+            Business => ("business", "Business card", "Printed contact cards", "85 × 55 or 89 × 51 mm"),
+            Passport => ("passport", "Passport", "Photo page or open booklet", "Color · 125 × 88 mm"),
+            Photo => ("photo", "Photo print", "Any size, also postcards", "Color · reduce grain"),
             Magazine => ("magazine", "Magazine", "Halftone prints and ads", "Remove printing dots"),
         }
     }
     fn group(self) -> usize {
         match self {
-            Receipt | Terminal | Store => 2,
-            Id | Business => 3,
-            Photo | Postcard | Magazine => 4,
+            Id | Business | Passport => 2,
+            Photo | Magazine => 3,
             _ => 1,
         }
     }
@@ -81,12 +91,11 @@ impl Kind {
     pub(crate) fn profile(self) -> ItemProfile {
         match self {
             Receipt => ItemProfile::Receipt,
-            Terminal => ItemProfile::NarrowReceipt,
-            Store => ItemProfile::WideReceipt,
             Id => ItemProfile::Card,
-            Business => ItemProfile::Fixed(850, 550),
-            Postcard => ItemProfile::Fixed(1000, 1500),
+            Business => ItemProfile::BusinessCard,
+            Passport => ItemProfile::Passport,
             Invoice(x, y) => ItemProfile::Fixed(x, y),
+            Photo => ItemProfile::Photo,
             _ => ItemProfile::Automatic,
         }
     }
@@ -95,7 +104,7 @@ impl Kind {
         // been overridden in a different workspace.
         match self {
             Invoice(w, h) => format!("{} × {} mm", w as f32 / 10., h as f32 / 10.),
-            Receipt | Terminal | Store | Id | Business | Postcard => self.info().3.into(),
+            Receipt | Id | Business => self.info().3.into(),
             _ => self.info().2.into(),
         }
     }
@@ -106,7 +115,7 @@ impl Kind {
     pub(crate) fn default_sheet_mode(self) -> shinscan_image::SheetMode {
         match self {
             Document | Invoice(..) | Text | Faded | Notes | Magazine => shinscan_image::SheetMode::Blend,
-            Raw | Receipt | Terminal | Store | Id | Business | Photo | Postcard => shinscan_image::SheetMode::Embed,
+            Raw | Receipt | Id | Business | Passport | Photo => shinscan_image::SheetMode::Embed,
         }
     }
 
@@ -124,7 +133,7 @@ impl Kind {
             binder_paper
         } else if matches!(self, Document | Invoice(..) | Text | Faded | Notes | Magazine) {
             Some(infer_standard_paper(p).unwrap_or((210.0, 297.0)))
-        } else if matches!(self, Receipt | Terminal | Store | Id | Business) {
+        } else if matches!(self, Receipt | Id | Business | Passport) {
             Some((210.0, 297.0))
         } else {
             None
@@ -140,9 +149,9 @@ impl Kind {
         o.profile = self.profile();
         o.straighten = self != Raw && p.region.is_none();
         o.crop = self != Raw && p.region.is_none();
-        o.clean = matches!(self, Document | Invoice(..) | Notes | Text | Faded | Receipt | Terminal | Store);
+        o.clean = matches!(self, Document | Invoice(..) | Notes | Text | Faded | Receipt);
         o.despeckle = o.clean && self != Notes;
-        let prefers_gray = matches!(self, Text | Faded | Receipt | Terminal | Store);
+        let prefers_gray = matches!(self, Text | Faded | Receipt);
         let region_rect = p.region.as_ref().map(|it| {
             let (w, h) = (p.original_size.0.max(1) as f32, p.original_size.1.max(1) as f32);
             [
@@ -158,7 +167,7 @@ impl Kind {
         } else {
             shinscan_image::OutputColor::Color
         };
-        o.upright = (o.clean && self != Notes) || self == Id;
+        o.upright = (o.clean && self != Notes) || matches!(self, Id | Passport);
         o.strength = match self {
             Faded => Strength::Strong,
             Notes => Strength::Gentle,
@@ -342,17 +351,21 @@ pub(crate) fn classify(
     let ink_frac = dark_ink as f32 / total as f32;
     let has_color = has_meaningful_color(img, detected_rect);
 
-    if (51.0..=63.0).contains(&short_mm) && long_mm >= 65.0 && paper_frac >= 0.40 && color_frac < 0.25 {
-        return Some(Terminal);
+    // A roll is 57–58 mm wide at least, so a white card of either size is not a short receipt.
+    let business = (54.0..=56.0).contains(&short_mm) && (83.5..=87.0).contains(&long_mm)
+        || (49.8..=52.0).contains(&short_mm) && (87.4..=90.4).contains(&long_mm);
+    if business && paper_frac >= 0.40 && color_frac < 0.25 {
+        return Some(Business);
     }
-    if (74.0..=86.0).contains(&short_mm) && long_mm >= 85.0 && paper_frac >= 0.40 && color_frac < 0.25 {
-        return Some(Store);
+    let roll = (51.0..=63.0).contains(&short_mm) && long_mm >= 65.0 || (74.0..=86.0).contains(&short_mm) && long_mm >= 85.0;
+    if roll && paper_frac >= 0.40 && color_frac < 0.25 {
+        return Some(Receipt);
     }
     if (50.0..=58.0).contains(&short_mm) && (80.0..=91.0).contains(&long_mm) {
         return Some(Id);
     }
     if (94.0..=108.0).contains(&short_mm) && (142.0..=158.0).contains(&long_mm) && color_frac >= 0.18 {
-        return Some(Postcard);
+        return Some(Photo);
     }
     if detected_rect.is_some() && paper_frac < 0.30 && color_frac >= 0.25 {
         return Some(Photo);
@@ -423,14 +436,13 @@ fn current(s: &State) -> Option<Kind> {
 
 fn apply(s: &mut State, kind: Kind) {
     if let Some(i) = picker_ref(s).and_then(|p| p.item) {
-        if let Some(c) = s.multi_items.as_mut().and_then(|(_, cs)| cs.get_mut(i)) {
-            c.kind = kind;
-        }
+        multi::set_kind(s, i, kind);
         s.modal = ActiveModal::None;
         return;
     }
     s.modal = ActiveModal::None;
     edit_page(s, PageEdit::ApplyKind(kind));
+    multi::refit(s);
 }
 
 fn pick(s: &mut State, kind: Kind) {
@@ -478,19 +490,15 @@ fn invoice_dialog(fields: &[TextEdit; 2], k: &Kit, layer: &mut Vec<El>, width: f
         fields_row = fields_row.child(col().w(0.).grow(1.).gap(5.).child(label(k, title)).child(field));
     }
     let mut body = col().w_full().gap(10.).padding(18.);
-    for pair in [
-        [("14 × 21 cm", 140., 210.), ("A5", 148., 210.)],
-        [("A4", 210., 297.), ("Letter", 215.9, 279.4)],
-    ] {
+    for pair in INVOICES.chunks(2) {
         let mut line = row().w_full().gap(8.);
-        for (title, w, h) in pair {
-            let chosen = valid == Some(Invoice((w * 10.) as u16, (h * 10.) as u16));
+        for &(title, w, h) in pair {
+            let chosen = valid == Some(Invoice((w * 10.).round() as u16, (h * 10.).round() as u16));
             line = line.child(
                 Button::new(title)
-                    .variant(if chosen { ButtonVariant::Submit } else { ButtonVariant::Neutral })
                     .on_press(move |s: &mut State| set_dims(s, w, h))
-                    .build(k)
-                    .key(format!("invoice-{}", w as u32))
+                    .dress(k, if chosen { Style::Primary } else { Style::Bordered })
+                    .key(format!("invoice-{}x{}", w as u32, h as u32))
                     .w(0.)
                     .grow(1.),
             );
@@ -511,26 +519,24 @@ fn invoice_dialog(fields: &[TextEdit; 2], k: &Kit, layer: &mut Vec<El>, width: f
         .justify_end()
         .child(
             Button::new("Back")
-                .variant(ButtonVariant::Ghost)
                 .on_press(|s: &mut State| {
                     if let Some(p) = picker_mut(s) {
                         p.invoice = None;
                     }
                 })
-                .build(k)
+                .dress(k, Style::Quiet)
                 .key("invoice-back"),
         )
         .child(
             Button::new("Use invoice")
-                .variant(ButtonVariant::Submit)
                 .disabled(valid.is_none())
                 .on_press(accept_invoice)
-                .build(k)
+                .dress(k, Style::Primary)
                 .key("invoice-apply"),
         );
     Dialog::new("invoice-dimensions", "Invoice size")
         .width((width - 48.).min(sz(435.)))
-        .height((height - 48.).min(sz(342.)))
+        .height((height - 48.).min(sz(434.)))
         .open(true)
         .child(col().w_full().grow(1.).min_h(0.).scroll(ScrollSpec::default()).child(body))
         .footer(footer)
@@ -568,21 +574,18 @@ fn joined(p: &doc::Page, k: &Kit) -> El {
     }
     body = body
         .child(
-            Button::new("Swap upper and lower")
-                .variant(ButtonVariant::Neutral)
+            button(k, Button::new("Swap upper and lower")
                 .disabled(!sides::allows(p, sides::Change::Swap))
-                .on_press(|s: &mut State| sides::change(s, sides::Change::Swap))
-                .build(k)
+                .on_press(|s: &mut State| sides::change(s, sides::Change::Swap)), Style::Bordered, 36., 14.)
                 .w_full()
                 .key("swap-sides"),
         )
         .child(
             Button::new("Separate pages")
-                .variant(ButtonVariant::Ghost)
                 .disabled(!sides::can_separate(p))
                 .help("Give each its own page again, as it was")
                 .on_press(sides::separate)
-                .build(k)
+                .dress(k, Style::Quiet)
                 .key("separate-sides"),
         );
     if !sides::can_separate(p) {
@@ -591,17 +594,46 @@ fn joined(p: &doc::Page, k: &Kit) -> El {
     body
 }
 
+/// What choosing a type does to the page, in words.
+fn steps(kind: Kind, o: Option<&PageOptions>) -> String {
+    let Some(o) = o else { return "Keeps the scan as it is.".into() };
+    let mut does = Vec::new();
+    if o.crop {
+        // A page fills most of the glass.
+        let page = matches!(kind, Document | Text | Faded | Notes | Magazine);
+        does.push(if page { "trims the edges" } else { "cuts it out" }.to_owned());
+    }
+    if o.straighten {
+        does.push("straightens it".into());
+    }
+    if o.upright {
+        does.push("turns it upright".into());
+    }
+    if o.clean {
+        does.push("cleans the paper".into());
+    }
+    if o.filters.descreen {
+        does.push("removes printing dots".into());
+    }
+    if let Some(paper) = o.paper {
+        let name = crate::options::PAPERS[crate::options::paper_index(Some(paper))];
+        does.push(format!("puts it on {}", if name == "Custom" { "your sheet" } else { name }));
+    } else if kind == Photo {
+        does.push("keeps its own size".into());
+    }
+    let last = does.pop().unwrap_or_else(|| "keeps the scan as it is".into());
+    let text = if does.is_empty() { last } else { format!("{} and {last}", does.join(", ")) };
+    format!("{}{}.", text[..1].to_uppercase(), &text[1..])
+}
+
 pub(crate) fn panel(s: &State, k: &Kit) -> El {
     let Some(p) = doc::shown(s) else {
         return hint(k, "Scan a page or open a file to identify its contents.");
     };
-    if doc::on_preview(s) {
-        return hint(k, "Finish scanning to identify items on the page.");
-    }
     if p.film() {
         return hint(k, "Use Light and color to adjust the film scan.");
     }
-    if !p.redactions.is_empty() || !p.marks.is_empty() {
+    if !p.redactions.is_empty() || !p.marks.is_empty() || !p.marks_aside.is_empty() {
         return hint(
             k,
             "This page has manual marks. Changing its outline could move them. Undo the marks before changing document type.",
@@ -612,92 +644,82 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
     }
     let mut body = col().w_full().gap(14.);
     if multi::available(p) {
-        let several = multi::reviewing(s);
-        let control = shinscan_settings::segments(
-            k,
-            "Items on the page",
-            &["One item", "Several"],
-            Some(usize::from(several)),
-            &[],
-            |s: &mut State, i| {
-                if (i == 1) == multi::reviewing(s) {
-                    return;
-                }
-                if i == 1 {
-                    multi::find(s);
-                } else {
-                    s.multi_items = None;
-                    doc::refresh_image(s, true);
-                }
-            },
-        )
-        .key("item-count");
-        body = body.child(control);
-        if several {
+        if multi::reviewing(s) {
             let n = s.multi_items.as_ref().map_or(0, |(_, it)| it.len());
-            if n < 2 {
-                return body.child(hint(k, "No separate items found. Try One item, or leave more space between items."));
-            }
-            body = body
-                .child(label(k, &format!("{n} items found")))
-                .child(hint(k, "Click a number on the scan or choose a type below. Split to preview each page."));
+            body = if n < 2 {
+                body.child(hint(k, "Several items need some space between them to be found. Add what is missing by hand."))
+            } else {
+                body.child(label(k, &format!("{n} items found")))
+                    .child(hint(k, "Click a number on the scan or an item below to change its type."))
+            };
             if let Some((_, items)) = &s.multi_items {
                 for (n, c) in items.iter().enumerate() {
                     let title = format!("{}    {}", n + 1, c.kind.info().1);
                     body = body.child(
-                        Button::new(title)
-                            .variant(ButtonVariant::Neutral)
-                            .trailing_with(|c| rune::icon(&crate::icons::RIGHT, sz(12.)).color(c))
-                            .on_press(move |s: &mut State| open_item(s, n))
-                            .build(k)
+                        row()
                             .w_full()
-                            .key(format!("set-item-{n}")),
+                            .center_y()
+                            .gap(px(4.))
+                            .child(
+                                button(k, Button::new(title)
+                                    .trailing_with(|c| rune::icon(&rune_kit::glyphs::CHEVRON_RIGHT, px(14.)).color(c))
+                                    .on_press(move |s: &mut State| open_item(s, n)), Style::Bordered, 36., 14.)
+                                    .w(0.)
+                                    .grow(1.)
+                                    .key(format!("set-item-{n}")),
+                            )
+                            .child(
+                                rune_kit::IconButton::new(&rune_kit::glyphs::CLOSE)
+                                    .label(format!("Leave out item {}", n + 1))
+                                    .on_press(move |s: &mut State| multi::remove(s, n))
+                                    .build(k)
+                                    .key(format!("remove-item-{n}")),
+                            ),
                     );
                 }
             }
+            body = body.child(
+                button(k, Button::new("Add an item").help("Draw a box around something that wasn't found").on_press(crate::crop::begin_item), Style::Quiet, 36., 14.)
+                    .w_full()
+                    .key("add-item"),
+            );
+            let whole = row().child(button(k, Button::new("Keep as one page").help("The scan stays whole. You can look for its items again later.").on_press(multi::keep_whole), Style::Quiet, 34., 10.).key("keep-whole"));
+            if n < 2 {
+                return body.child(whole);
+            }
             return body.child(
-                Button::new(format!("Split into {n} pages"))
-                    .variant(ButtonVariant::Submit)
-                    .on_press(multi::split)
-                    .build(k)
+                button(k, Button::new(format!("Split into {n} pages")).on_press(multi::split), Style::Primary, 36., 14.)
                     .w_full()
                     .key("split-items"),
-            );
+            ).child(whole);
         }
     }
     let (key, title, _, _) = p.kind.info();
-    let choose = Button::new("All types")
-        .variant(ButtonVariant::Ghost)
-        .trailing_with(|c| rune::icon(&crate::icons::RIGHT, sz(12.)).color(c))
-        .on_press(open)
-        .build(k)
-        .key("all-types");
+    let (title, detail) = match key {
+        "raw" => (title, "Choose what this page is".to_string()),
+        _ if p.auto_detected => (title, format!("Recognized. {}", p.kind.detail())),
+        _ => (title, p.kind.detail()),
+    };
+    let l = look(k);
+    let wide = |b: Button, key: &'static str| button(k, b, Style::Bordered, 36., 14.).w_full().key(key);
+    let quiet = |b: Button, key: &'static str| row().child(button(k, b, Style::Quiet, 34., 10.).key(key));
     let mut kind = col()
         .w_full()
-        .gap(9.)
+        .gap(px(10.))
         .child(
             row()
                 .w_full()
                 .center_y()
-                .child(label(k, "Document type"))
-                .child(col().grow(1.))
-                .child(choose),
-        )
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(12.)
-                .padding(12.)
-                .radius(9.)
-                .fill(k.c.bg_deep)
-                .border(1., k.c.border_muted)
+                .gap(px(12.))
+                .padding(px(12.))
+                .radius(px(10.))
+                .border(1., l.edge)
                 .role("button")
-                .label(format!("Change type, {title}"))
-                .hover_fill(k.c.surface_raised)
-                .hover_border(k.c.border_strong)
-                .press_fill(k.c.layer_01)
-                .key("current-type")
+                .label(format!("Document type, {title}"))
+                .help("Paper, receipts, cards and photos, with what each one sets")
+                .hover_fill(l.raised)
+                .hover_border(l.edge_strong)
+                .key("all-types")
                 .focusable(true)
                 .on_press(open)
                 .child(symbol(k, p.kind, true))
@@ -706,86 +728,118 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
                         .w(0.)
                         .grow(1.)
                         .gap(2.)
-                        .child(label(k, title))
-                        .child(hint(k, if p.auto_detected { format!("Auto-detected · {}", p.kind.detail()) } else { p.kind.detail() })),
-                ),
+                        .child(text(title).font(font(14., 500.)).color(k.c.text_base))
+                        .child(text(detail)
+                            .font(font(13., 400.)).color(k.c.text_muted).wrap().w_full()),
+                )
+                .child(rune::icon(&rune_kit::glyphs::CHEVRON_RIGHT, px(14.)).color(k.c.text_muted)),
         );
+    let suggested = p.suggested_kind.filter(|_| key == "raw");
+    if let Some(kind) = suggested {
+        let does = steps(kind, kind.recipe_in(p, doc::binder_paper(s, p.id)).as_ref());
+        body = body.child(
+            col().w_full().gap(px(10.))
+                .child(label(k, &format!("Looks like: {}", kind.title())))
+                .child(button(k, Button::new(format!("Set up as {}", kind.title())).on_press(move |s: &mut State| apply(s, kind)), Style::Primary, 36., 14.)
+                    .w_full().key("apply-suggested-type"))
+                .child(hint(k, format!("{does} You can undo it with Clear type.")).key("suggested-steps"))
+                .child(label(k, "Or something else")),
+        );
+    }
     if key == "raw" {
-        if let Some(suggested) = p.suggested_kind {
-            kind = kind.child(
-                Button::new(format!("Use detected: {}", suggested.title()))
-                    .variant(ButtonVariant::Neutral)
-                    .help("Apply the auto-detected document type (you can swap or clear it anytime)")
-                    .on_press(move |s: &mut State| apply(s, suggested))
-                    .build(k)
-                    .w_full()
-                    .key("apply-suggested-type"),
-            );
+        if suggested.is_none() {
+            kind = kind.child(hint(k, "A type sets the crop, clean-up and sheet that suit it. What you changed by hand stays."));
         }
-        kind = kind.child(hint(k, "Choose a type to suggest settings. Your manual changes stay in place."));
     } else {
         if p.kind.profile().receipt() && p.opts.is_some_and(|o| o.color != shinscan_image::OutputColor::Color && o.clean) {
             kind = kind.child(hint(
                 k,
-                "Thermal print · darker ink and monochrome. Switch Color mode to Color in Clean up to keep color.",
+                "Thermal print · darker ink and monochrome. Switch Color mode to Color in Light and color to keep color.",
             ));
         }
-        kind = kind.child(
-            Button::new("Clear type")
-                .variant(ButtonVariant::Ghost)
-                .on_press(|s: &mut State| apply(s, Raw))
-                .build(k)
-                .key("reset-type"),
-        );
+        kind = kind.child(quiet(Button::new("Clear type").on_press(|s: &mut State| apply(s, Raw)), "reset-type"));
+    }
+    if multi::available(p) {
+        kind = kind.child(quiet(Button::new("Split into several pages").help("Finds each card, receipt or photo on the glass, to give each its own page").on_press(multi::find), "find-items"));
     }
     if multi::can_join(s) {
-        kind = kind.child(
-            Button::new("Undo split")
-                .variant(ButtonVariant::Ghost)
-                .help("Put the items of this scan back on one page")
-                .on_press(multi::join)
-                .build(k)
-                .key("join-items"),
-        );
-    }
-    if p.manual.iter().any(|&f| f != crate::page_state::PageField::Paper) {
-        kind = kind.child(Button::new("Restore type defaults").variant(ButtonVariant::Neutral)
-            .help("Reset manual switches and filters. Keep the output sheet and hand edits.")
-            .on_press(|s: &mut State| {
-                edit_page(s, PageEdit::RestoreTypeDefaults);
-            }).build(k).key("restore-defaults"));
+        kind = kind.child(quiet(Button::new("Undo split").help("Put the items of this scan back on one page").on_press(multi::join), "join-items"));
     }
     if p.outline_uncertain && !p.pending {
         kind = kind.child(hint(k, "Outline uncertain. Check the automatic crop."));
     }
     body = body.child(kind);
-    if let Some((a, b)) = sides::pair(s) {
-        body = body
-            .child(label(k, "Front and back"))
-            .child(
-                Button::new(format!("Put pages {} and {} on one sheet", a + 1, b + 1))
-                    .variant(ButtonVariant::Neutral)
-                    .help("Both at real size, one above the other in the middle of the sheet")
-                    .on_press(sides::combine)
-                    .build(k)
-                    .w_full()
-                    .key("combine-sides"),
-            );
-    } else if p.kind == Id {
-        body = body
-            .child(label(k, "Front and back"))
-            .child(hint(k, "Turn the card over on the glass, then scan. Both sides go on one sheet."))
-            .child(
-                Button::new("Scan other side")
-                    .variant(ButtonVariant::Neutral)
-                    .disabled(!sides::can_scan(s))
-                    .on_press(sides::scan_other)
-                    .build(k)
-                    .w_full()
-                    .key("scan-other-side"),
-            );
+    let partners = sides::partners(s);
+    // Another page of its size may be another card, so this is offered even then.
+    let two_sided = two_sided(p.kind);
+    if two_sided || !partners.is_empty() {
+        body = body.child(label(k, "Front and back"));
     }
-    body
+    if two_sided {
+        body = body
+            .child(hint(k, "Turn the card over on the glass, then scan. Both sides go on one sheet."))
+            .child(wide(
+                Button::new("Scan other side").disabled(!sides::can_scan(s)).on_press(sides::scan_other),
+                "scan-other-side",
+            ));
+    }
+    match (partners.as_slice(), doc::selected_index(s)) {
+        (&[j], Some(i)) => body.child(wide(
+            Button::new(format!("Put pages {} and {} on one sheet", i.min(j) + 1, i.max(j) + 1))
+                .help("Both at real size, one above the other in the middle of the sheet")
+                .on_press(move |s: &mut State| sides::combine(s, j)),
+            "combine-sides",
+        )),
+        ([_, ..], _) => body
+            .child(hint(k, if two_sided { "Or pick the page to put on one sheet with it." } else { "Pick the page to put on one sheet with it." }))
+            .child(col().w_full().gap(8.).children(partners.chunks(3).map(|line| {
+                // Empty places keep the last line's pictures as wide as the others.
+                let empty = (line.len()..3).map(|_| col().w(0.).grow(1.));
+                row().w_full().gap(8.).children(line.iter().map(|&j| partner(s, k, j)).chain(empty))
+            }))),
+        _ => body,
+    }
+}
+
+/// A page to put on one sheet with the shown one.
+fn partner(s: &State, k: &Kit, j: usize) -> El {
+    let p = &s.pages[j];
+    let l = crate::chrome::look(k);
+    let h = px(64.);
+    let picture = match &p.thumb {
+        Some((_, t)) => {
+            let (w, th) = (t.size().0 as f32, t.size().1 as f32);
+            // Of a whole scan, only the card on it.
+            let [x0, y0, x1, y1] = sides::uncut_rect(p).unwrap_or([0., 0., 1., 1.]);
+            let (cw, ch) = ((x1 - x0) * w, (y1 - y0) * th);
+            let f = (px(84.) / cw).min((h - px(12.)) / ch);
+            el().w(cw * f).h(ch * f).clip_rounded(px(2.)).child(el().pixels(t).w(w * f).h(th * f).absolute(-x0 * w * f, -y0 * th * f))
+        }
+        None => symbol(k, p.kind, false),
+    };
+    let name = format!("Page {}", j + 1);
+    let item = col()
+        .key(format!("combine-with-{}", j + 1))
+        .w(0.)
+        .grow(1.)
+        .gap(px(4.))
+        .pb(px(6.))
+        .radius(px(8.))
+        .border(1., l.edge)
+        .hover_fill(l.raised)
+        .focusable(true)
+        .role("button")
+        .label(format!("Put on one sheet with page {}", j + 1))
+        .help("Both at real size, one above the other in the middle of the sheet")
+        .on_press(move |s: &mut State| sides::combine(s, j))
+        .child(col().w_full().h(h).center().child(picture))
+        .child(row().w_full().justify_center().child(text(name).font(k.ty.text_small).color(k.c.text_base)).a11y_hidden());
+    k.focus_ring(k.apply_interaction_motion(item), 2.0, 2.0)
+}
+
+/// Kinds that are scanned front and back.
+pub(crate) fn two_sided(kind: Kind) -> bool {
+    matches!(kind, Id | Business)
 }
 
 // Native strokes share one small coordinate system, including the roll's torn edge.
@@ -804,13 +858,8 @@ fn symbol(k: &Kit, kind: Kind, active: bool) -> El {
             p
         };
         let (outline, detail) = match kind {
-            Receipt | Terminal | Store => {
-                let x = match kind {
-                    Terminal => 10.,
-                    Store => 4.,
-                    _ => 7.,
-                };
-                let y = 42. - x;
+            Receipt => {
+                let (x, y) = (7., 35.);
                 (
                     path(&[(x, 2.), (y, 2.), (y, 37.), (y - 4., 34.), (21., 38.), (x + 4., 34.), (x, 37.)]).close(),
                     path(&[(x + 4., 9.), (y - 4., 9.)])
@@ -822,7 +871,20 @@ fn symbol(k: &Kit, kind: Kind, active: bool) -> El {
                         .line_to(point(y - 4., 28.)),
                 )
             }
-            Id | Business | Photo | Postcard => {
+            Passport => (
+                path(&[(1., 5.), (41., 5.), (41., 35.), (1., 35.)]).close(),
+                path(&[(6., 10.), (15., 10.), (15., 22.), (6., 22.)])
+                    .close()
+                    .move_to(point(21., 12.))
+                    .line_to(point(35., 12.))
+                    .move_to(point(21., 18.))
+                    .line_to(point(30., 18.))
+                    .move_to(point(6., 27.))
+                    .line_to(point(36., 27.))
+                    .move_to(point(6., 31.))
+                    .line_to(point(36., 31.)),
+            ),
+            Id | Business | Photo => {
                 let draw = match kind {
                     Id => path(&[(6., 16.), (15., 16.), (15., 25.), (6., 25.)])
                         .close()
@@ -835,12 +897,6 @@ fn symbol(k: &Kit, kind: Kind, active: bool) -> El {
                         .line_to(point(34., 21.))
                         .move_to(point(7., 25.))
                         .line_to(point(27., 25.)),
-                    Postcard => path(&[(23., 11.), (23., 29.)])
-                        .move_to(point(28., 12.))
-                        .line_to(point(35., 12.))
-                        .line_to(point(35., 18.))
-                        .line_to(point(28., 18.))
-                        .close(),
                     _ => path(&[(5., 28.), (14., 19.), (19., 24.), (28., 14.), (37., 26.)]),
                 };
                 (path(&[(2., 8.), (40., 8.), (40., 32.), (2., 32.)]).close(), draw)
@@ -1019,9 +1075,9 @@ mod tests {
         edit_page(&mut s, PageEdit::ToggleStraighten); // Receipt turned it on; now off
         edit_page(&mut s, PageEdit::SetColor(shinscan_image::OutputColor::Color)); // Receipt turned Gray on; now Color
         edit_page(&mut s, PageEdit::SetPaper(Some((158.5, 245.))));
-        s.compare = crate::page_state::CompareMode::Flip;
+        s.compare = crate::before::Look::Before;
         edit_tone(&mut s, ToneEdit::Exposure(0.75));
-        assert_eq!(s.compare, crate::page_state::CompareMode::Off);
+        assert_eq!(s.compare, crate::before::Look::After);
         doc::duplicate_selected(&mut s);
         assert_eq!(s.pages[1].capture_id, s.pages[0].capture_id);
         assert_ne!(s.pages[1].id, s.pages[0].id);
@@ -1057,7 +1113,7 @@ mod tests {
         assert!(p.opts.is_none());
         assert!(p.image().unwrap().data == raw_img.data);
         let req = p.req.clone();
-        let mut typed = Terminal.recipe(p).unwrap();
+        let mut typed = Receipt.recipe(p).unwrap();
         // Full glass contains the vivid blue photo (item 1), so smart color detection preserves Color.
         assert!(typed.color == shinscan_image::OutputColor::Color && typed.clean && typed.crop && typed.straighten);
         typed.paper = Some((210., 297.));
@@ -1089,34 +1145,101 @@ mod tests {
         assert!(s.pages[0].opts.is_none());
     }
 
+    /// An opened scan of a card: setting it up says what it will do and does it, clearing the type
+    /// brings the scan back, and Crop alone cuts out the same card and changes nothing else.
     #[test]
-    fn several_cards_become_pages_and_can_go_back_together() {
+    fn a_card_on_an_opened_scan_is_set_up_cleared_and_cropped() {
+        let mut s = crate::initial_state();
+        let req = ScanRequest { source: Source::Flatbed, resolution: 200, color_mode: ColorMode::Color, bit_depth: 8, area_mm: None };
+        let page = doc::new_page(&mut s, shinscan_image::synthetic_cards(1700, 2338, 200.0, false), req, String::new());
+        s.pages.push(page);
+        doc::select(&mut s, 0);
+        let render = |s: &mut State| {
+            let id = s.pages[0].id;
+            doc::render_now(s, id);
+            s.pages[0].pending = false;
+            let img = s.pages[0].rendered.clone().unwrap();
+            [img.width, img.height].map(|v| (v as f32 / 200.0 * 25.4).round() as u32)
+        };
+        let whole = render(&mut s);
+        assert_eq!((whole, s.pages[0].kind, s.pages[0].suggested_kind), ([216, 297], Raw, Some(Id)));
+        assert_eq!(steps(Id, Id.recipe(&s.pages[0]).as_ref()), "Cuts it out, straightens it, turns it upright and puts it on A4.");
+
+        apply(&mut s, Id);
+        assert_eq!(render(&mut s), [86, 54]);
+        assert_eq!(s.pages[0].opts.unwrap().paper, Some((210.0, 297.0)));
+        apply(&mut s, Raw);
+        assert!(s.pages[0].opts.is_none());
+        assert_eq!(render(&mut s), whole);
+
+        // As it lies: on its side.
+        edit_page(&mut s, PageEdit::ToggleCrop);
+        let [w, h] = render(&mut s);
+        assert!((54..=60).contains(&w) && (86..=91).contains(&h) && s.pages[0].opts.unwrap().paper.is_none(), "{w} x {h}");
+        edit_page(&mut s, PageEdit::ToggleCrop);
+        assert!(s.pages[0].opts.is_none());
+        assert_eq!(render(&mut s), whole);
+
+        // By hand it starts around the card.
+        crate::crop::begin(&mut s);
+        let crate::page_state::CanvasTool::Crop(e) = &s.tool else { panic!("no box") };
+        assert!(e.rect[2] - e.rect[0] < 0.5 && e.rect[3] - e.rect[1] < 0.5);
+        crate::crop::finish(&mut s, false);
+
+        // A sheet chosen by hand stays.
+        edit_page(&mut s, PageEdit::SetPaper(Some((148.0, 210.0))));
+        apply(&mut s, Id);
+        apply(&mut s, Raw);
+        assert_eq!(s.pages[0].opts.unwrap().paper, Some((148.0, 210.0)));
+    }
+
+    #[test]
+    fn a_new_scan_of_several_things_shows_them_and_splits_only_when_asked() {
         let card = |y: f32| shinscan_image::Item { center: [400., y], size: [337., 212.5], angle_deg: 0. };
         // `fresh`: the first render of a new scan; anything else must leave the page alone.
         let render = |s: &mut State, fresh: bool, cards: Vec<shinscan_image::Item>| {
+            let apart = cards.into_iter().map(|it| (it, Id)).collect();
             let img = s.pages[0].rendered.clone().unwrap();
             let p = &mut s.pages[0];
             p.auto_identify = fresh;
             p.rendered_size = None;
-            let result = crate::jobs::PageResult { cards, ..Default::default() };
+            let result = crate::jobs::PageResult { apart, suggested_kind: Some(Document), ..Default::default() };
             let ev = crate::jobs::Event::Processed { id: p.id, rev: p.rev, small: img.clone(), image: img, result };
             crate::handle(s, ev);
         };
         for (fresh, cards) in [(false, vec![card(150.), card(450.)]), (true, vec![card(150.)]), (true, vec![])] {
             let mut s = two_items();
             render(&mut s, fresh, cards);
-            assert_eq!(s.pages.len(), 1);
-            assert!(!multi::can_join(&s));
+            assert!(s.pages.len() == 1 && !multi::reviewing(&s) && !multi::can_join(&s));
+            assert_eq!(s.pages[0].kind, if fresh { Document } else { Raw });
         }
+
+        let mut s = two_items();
+        s.panel_tab = crate::workspace::CLEAN;
+        render(&mut s, true, vec![card(150.), card(450.)]);
+        assert!(s.pages.len() == 1 && s.pages[0].kind == Raw && multi::reviewing(&s));
+        // One item after all: now it gets the type it looks like.
+        multi::keep_whole(&mut s);
+        assert!(s.pages[0].kind == Document && s.pages[0].offer.is_none() && !multi::reviewing(&s));
 
         let mut s = two_items();
         let (id, cap_id) = (s.pages[0].id, s.pages[0].capture_id);
         render(&mut s, true, vec![card(150.), card(450.)]);
+        multi::split(&mut s);
         assert_eq!(s.pages.len(), 2);
-        assert!(s.pages.iter().all(|p| p.kind == Id && p.auto_detected && p.region.is_some() && p.capture_id == cap_id));
+        assert!(s.pages.iter().all(|p| p.kind == Id && p.region.is_some() && p.capture_id == cap_id));
         assert!(s.pages.iter().all(|p| p.opts.is_some_and(|o| o.upright && !o.clean)));
         assert_eq!(doc::selected_index(&s), Some(0));
 
+        // Either card can get its own back, though the other one lies beside it.
+        for i in 0..2 {
+            doc::select(&mut s, i);
+            let id = s.pages[i].id;
+            doc::render_now(&mut s, id);
+            s.pages[i].pending = false;
+            assert!(two_sided(s.pages[i].kind) && crate::sides::item_mm(&s.pages[i]).is_some());
+        }
+        doc::select(&mut s, 0);
         // Hand edits would be lost, so they keep the pages apart.
         s.pages[1].crop = Some(shinscan_image::CropRect::default());
         assert!(!multi::can_join(&s));
@@ -1125,7 +1248,47 @@ mod tests {
         assert_eq!(s.pages.len(), 1);
         let p = &s.pages[0];
         assert!(p.id == id && p.region.is_none() && p.opts.is_none() && p.kind == Raw && !p.auto_identify);
+        assert!(multi::reviewing(&s) && s.multi_items.as_ref().unwrap().1.iter().all(|c| c.kind == Id));
         assert_eq!(doc::selected_index(&s), Some(0));
+    }
+
+    #[test]
+    fn an_opened_scan_shows_its_items_and_takes_one_drawn_by_hand() {
+        let mut s = two_items();
+        multi::find(&mut s);
+        let found: Vec<_> = s.multi_items.take().unwrap().1.iter().map(|c| (c.region, Id)).collect();
+        s.panel_tab = crate::workspace::CLEAN;
+        s.pages[0].offer = Some(multi::Offer::new(&found));
+        doc::select(&mut s, 0);
+        let items = |s: &State| s.multi_items.as_ref().map(|(_, v)| v.iter().map(|c| (c.region, c.kind)).collect::<Vec<_>>());
+        assert!(multi::reviewing(&s) && items(&s) == Some(found.clone()) && s.pages.len() == 1);
+
+        // One is left out, and comes back by a loose box around it; giving up adds nothing.
+        multi::remove(&mut s, 0);
+        let (w, h) = (s.pages[0].original_size.0 as f32, s.pages[0].original_size.1 as f32);
+        let it = found[0].0;
+        let around = [(it.center[0] - it.size[0] / 2.0 - 9.0) / w, (it.center[1] - it.size[1] / 2.0 - 7.0) / h, (it.center[0] + it.size[0] / 2.0 + 6.0) / w, (it.center[1] + it.size[1] / 2.0 + 8.0) / h];
+        for keep in [false, true] {
+            crate::crop::begin_item(&mut s);
+            let crate::page_state::CanvasTool::Crop(e) = &mut s.tool else { panic!("no box") };
+            e.rect = around;
+            crate::crop::finish(&mut s, keep);
+            assert_eq!(items(&s).unwrap().len(), 1 + usize::from(keep));
+        }
+        let back = items(&s).unwrap()[1].0;
+        assert!((0..2).all(|k| (back.center[k] - it.center[k]).abs() < 10.0 && (back.size[k] - it.size[k]).abs() < 17.0), "{back:?} {it:?}");
+        assert!(s.pages[0].crop.is_none());
+
+        // Another panel hides them. Coming back shows them as they were left, until it is one item.
+        let left = items(&s);
+        crate::ui::select_workspace(&mut s, crate::workspace::CLEAN);
+        doc::select(&mut s, 0);
+        assert!(s.multi_items.is_none() && s.panel_tab == crate::workspace::CLEAN);
+        crate::ui::select_workspace(&mut s, crate::workspace::IDENTIFY);
+        assert_eq!(items(&s), left);
+        multi::keep_whole(&mut s);
+        doc::select(&mut s, 0);
+        assert!(s.multi_items.is_none());
     }
 
     #[test]
@@ -1135,7 +1298,7 @@ mod tests {
         let original = s.captures.get(cap_id).unwrap().resident.clone().unwrap();
         multi::find(&mut s);
         assert_eq!(s.multi_items.as_ref().unwrap().1.len(), 2);
-        for (i, kind) in [(0, Terminal), (1, Photo)] {
+        for (i, kind) in [(0, Receipt), (1, Photo)] {
             open_item(&mut s, i);
             pick(&mut s, kind);
         }
@@ -1145,7 +1308,7 @@ mod tests {
         assert_eq!(s.pages.len(), 2);
         assert!(s.pages.iter().all(|p| p.region.is_some() && p.capture_id == cap_id));
         assert!(Arc::ptr_eq(s.captures.get(cap_id).unwrap().resident.as_ref().unwrap(), &original));
-        assert_eq!(s.pages[0].kind, Terminal);
+        assert_eq!(s.pages[0].kind, Receipt);
         assert_eq!(s.pages[0].opts.unwrap().color, shinscan_image::OutputColor::Gray);
         assert_eq!(s.pages[1].kind, Photo);
         assert_eq!(s.pages[1].opts.unwrap().color, shinscan_image::OutputColor::Color);
@@ -1236,10 +1399,10 @@ mod tests {
         let det_h_mm = (b - t) as f32 / ppmm;
         assert!((50.0..=66.0).contains(&det_w_mm), "detected receipt width {det_w_mm:.1} mm out of range");
         assert!((112.0..=138.0).contains(&det_h_mm), "detected receipt height {det_h_mm:.1} mm out of range");
-        // Classification must recognize Receipt (Terminal), never Text page.
+        // Classification must recognize Receipt, never Text page.
         let ink = shinscan_image::ink(&raw);
         let kind = classify(&raw, dpi, Some(rect), ink);
-        assert_eq!(kind, Some(Terminal), "tilted 58mm receipt should auto-classify as Terminal Receipt, got {kind:?}");
+        assert_eq!(kind, Some(Receipt), "tilted 58mm receipt should auto-classify as Receipt, got {kind:?}");
         // Full Receipt recipe with upright enabled must NOT rotate it 90° sideways.
         let opts = shinscan_image::PageOptions {
             crop: true,
@@ -1248,7 +1411,7 @@ mod tests {
             clean: true,
             despeckle: true,
             color: shinscan_image::OutputColor::Gray,
-            profile: ItemProfile::NarrowReceipt,
+            profile: ItemProfile::Receipt,
             ..Default::default()
         };
         let (final_img, final_report) = crate::jobs::render_page(&raw, None, Some(opts), 0, dpi);
@@ -1351,6 +1514,43 @@ mod tests {
         assert_eq!(classify(&img, dpi, None, shinscan_image::ink(&img)), Some(Text));
     }
 
+    /// White paper with a few lines of print, exactly as large as the picture, at 300 dpi.
+    fn printed(w_mm: f32, h_mm: f32, paper: [u16; 3]) -> Option<Kind> {
+        let px = |mm: f32| (mm * 300.0 / 25.4).round() as u32;
+        let (w, h) = (px(w_mm), px(h_mm));
+        let data = (0..w * h).flat_map(|i| {
+            let (x, y) = (i % w, i / w);
+            let ink = (60..w - 200).contains(&x) && (80..h - 120).contains(&y) && y % 60 < 8;
+            let [r, g, b] = if ink { [6000; 3] } else { paper };
+            [r, g, b, 65535]
+        }).collect();
+        let img = Image16 { width: w, height: h, data, srgb: true };
+        classify(&img, 300.0, None, shinscan_image::ink(&img))
+    }
+
+    #[test]
+    fn a_white_business_card_is_not_a_receipt_and_a_short_receipt_is_no_card() {
+        let white = [63000; 3];
+        for (w, h) in [(85.0, 55.0), (55.0, 85.0), (88.9, 50.8)] {
+            assert_eq!(printed(w, h, white), Some(Business), "{w} × {h}");
+        }
+        for (w, h) in [(57.5, 85.0), (57.0, 70.0), (58.0, 140.0), (79.5, 90.0)] {
+            assert_eq!(printed(w, h, white), Some(Receipt), "{w} × {h}");
+        }
+        assert_eq!(printed(85.6, 54.0, [20000, 34000, 60000]), Some(Id), "a colored card stays an ID or bank card");
+    }
+
+    #[test]
+    fn a_passport_keeps_its_tint_and_a_postcard_is_a_photo() {
+        let s = two_items();
+        let o = Passport.recipe(&s.pages[0]).unwrap();
+        assert!(!o.clean && !o.despeckle && o.color == shinscan_image::OutputColor::Color && o.crop);
+        for (w, h) in [(105.0, 148.0), (100.0, 150.0)] {
+            assert_eq!(printed(w, h, [20000, 34000, 60000]), Some(Photo), "{w} × {h}");
+        }
+        assert_eq!(serde_json::from_str::<Kind>("\"Postcard\"").unwrap(), Photo);
+    }
+
     #[test]
     fn a4_document_defaults_to_blend_and_subsequent_receipt_inherits_a4_embed() {
         use crate::page_state::{PageEdit, edit_page};
@@ -1371,12 +1571,12 @@ mod tests {
         doc::select_id(&mut s, p1_id);
 
         // Receipt scanned FIRST in an empty binder still defaults to A4 + Embed!
-        let solo_receipt = Terminal.recipe_in(&s.pages[0], None).unwrap();
+        let solo_receipt = Receipt.recipe_in(&s.pages[0], None).unwrap();
         assert_eq!(solo_receipt.paper, Some((210.0, 297.0)), "receipt should default to A4 sheet");
         assert_eq!(solo_receipt.sheet_mode, SheetMode::Embed, "receipt should default to Embed mode");
 
         // Receipt first -> Document second produces BOTH A4 (Embed on receipt, Blend on document)!
-        edit_page(&mut s, PageEdit::ApplyKind(Terminal));
+        edit_page(&mut s, PageEdit::ApplyKind(Receipt));
         let o1 = s.pages[0].effective_opts();
         assert_eq!(o1.paper, Some((210.0, 297.0)));
         assert_eq!(o1.sheet_mode, SheetMode::Embed);
@@ -1390,18 +1590,19 @@ mod tests {
         assert_eq!(o2.paper, Some((210.0, 297.0)), "Document after receipt should also be A4");
         assert_eq!(o2.sheet_mode, SheetMode::Blend, "Document should default to Blend mode");
 
-        // Manual override protection: explicitly choosing No frame on Page 2 survives a type change.
+        // Manual override protection: explicitly choosing Item size on Page 2 survives a type change.
         edit_page(&mut s, PageEdit::SetPaper(None));
         edit_page(&mut s, PageEdit::ApplyKind(Text));
-        assert_eq!(s.pages[1].effective_opts().paper, None, "manual No frame choice must survive type change");
+        assert_eq!(s.pages[1].effective_opts().paper, None, "manual Item size choice must survive type change");
         assert_eq!(s.pages[1].effective_opts().sheet_mode, SheetMode::Blend);
 
-        // ApplyPaperToAll updates every page's sheet size while preserving each page's Embed vs Blend mode.
-        edit_page(&mut s, PageEdit::SetPaper(Some((210.0, 297.0))));
-        edit_page(&mut s, PageEdit::ApplyPaperToAll);
-        assert_eq!(s.pages[0].effective_opts().paper, Some((210.0, 297.0)));
+        // Using the page layout everywhere updates every page's sheet size while preserving each
+        // page's Embed vs Blend mode.
+        edit_page(&mut s, PageEdit::SetPaper(Some((148.0, 210.0))));
+        edit_page(&mut s, PageEdit::CopySection(crate::workspace::LAYOUT));
+        assert_eq!(s.pages[0].effective_opts().paper, Some((148.0, 210.0)));
         assert_eq!(s.pages[0].effective_opts().sheet_mode, SheetMode::Embed);
-        assert_eq!(s.pages[1].effective_opts().paper, Some((210.0, 297.0)));
+        assert_eq!(s.pages[1].effective_opts().paper, Some((148.0, 210.0)));
         assert_eq!(s.pages[1].effective_opts().sheet_mode, SheetMode::Blend);
     }
 
@@ -1483,6 +1684,6 @@ mod tests {
             b as f32 / raw.height as f32,
         ];
         let kind = classify(&raw, dpi, Some(rect), shinscan_image::ink(&raw));
-        assert_eq!(kind, Some(Terminal), "receipt with isolated glass dust must auto-classify as Terminal, got {kind:?}");
+        assert_eq!(kind, Some(Receipt), "receipt with isolated glass dust must auto-classify as Receipt, got {kind:?}");
     }
 }

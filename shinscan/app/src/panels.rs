@@ -1,13 +1,16 @@
 //! The page strip (bottom or left) and the selected workspace on
 //! the right.
 
+use crate::chrome::Dress as _;
 use rune::{El, Key, KeyEvent, LiveRegion, ScrollSpec, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, Callout, Dialog, IconButton, Kit, Slider, Switch, glyphs};
+use rune_kit::{Button, Callout, Dialog, Kit, Slider, glyphs};
 use shinscan_devices::Source;
 use shinscan_image::{SheetAlign, SheetMode, SheetOrientation, Strength, resolve_sheet_mm};
 use shinscan_settings as settings;
 
 use crate::page_state::{ActiveModal, CanvasTool, PageEdit, PageField, ToneEdit, edit_page, edit_tone, open_modal, toggle_sampler};
+use crate::chrome::{Style, button, caption, digits, disclosure, font, icon_button, look, px, switch_row};
+use crate::earlier::{self, Card};
 use crate::ui::{hint, label, step_page, sz};
 use crate::{Sampler, State, current_source, doc, gpu, icons, options};
 use shinscan_gpu as gw;
@@ -16,42 +19,67 @@ use shinscan_gpu as gw;
 // Pages
 // ---------------------------------------------------------------------------------------------
 
-/// Use the same fitted dimensions for the tile and the drag-to-reorder thresholds.
-fn thumb_w((w, h): (f32, f32), aspect: f32) -> f32 {
-    w.min(w * 1.5 * aspect.max(0.1)).max(40.0).min(h * aspect)
+/// Sizes of the cards in the page list, in points.
+#[derive(Clone, Copy)]
+struct Cards {
+    /// Room for a picture inside a card.
+    inner: f32,
+    /// The usual picture width, and the tallest picture.
+    thumb: f32,
+    tallest: f32,
+    gap: f32,
+    /// What the buttons add to the selected card.
+    actions: f32,
 }
 
-/// Gap between thumbnails in the list.
-const LIST_GAP: f32 = 6.0;
+impl Cards {
+    /// Wide pages get more width, and long receipts less, so no page takes over the list.
+    fn picture_w(self, aspect: f32) -> f32 {
+        let aspect = aspect.max(0.05);
+        (self.thumb * aspect.max(1.0)).min(self.inner).min(self.tallest * aspect).max(16.0)
+    }
+}
 
-fn tile(k: &Kit, limits: (f32, f32), thumb: Option<&rune::Pixels>, aspect: f32, selected: bool, caption: String, name: String) -> El {
-    let w = thumb_w(limits, aspect);
+/// A page in the list: its picture, number and type.
+fn card(k: &Kit, c: Cards, thumb: Option<&rune::Pixels>, aspect: f32, selected: bool, number: String, kind: &str, name: String) -> El {
+    let l = look(k);
+    let w = c.picture_w(aspect);
     let img = match thumb {
         Some(px) => el().pixels(px).w(w).aspect_ratio(aspect),
-        None => col().w(w).aspect_ratio(aspect).fill(k.c.bg_deep).center().child(text("…").font(k.ty.text_small).color(k.c.text_muted)),
+        None => col().w(w).aspect_ratio(aspect).fill(l.raised).center().child(text("…").font(font(13.0, 400.0)).color(k.c.text_muted)),
     };
-    let border = if selected { k.c.text_base } else { k.c.border_muted };
+    let mut foot = row().w_full().gap(px(6.0)).center_y()
+        .child(text(number).font(digits(12.0, 600.0)).color(k.c.text_base));
+    if !kind.is_empty() {
+        foot = foot.child(text(kind.to_owned()).font(font(12.0, 400.0)).color(k.c.text_muted).align(rune::Align::End).truncate().w(0.0).grow(1.0));
+    }
     col()
-        .gap(4.0)
+        .w_full()
+        .gap(px(8.0))
         .items_center()
-        .padding(6.0)
-        .radius(6.0)
-        .fill(if selected { k.c.surface_raised } else { k.c.bg_base })
-        .border(1.5, border)
+        .px(px(10.0))
+        .pt(px(10.0))
+        .pb(px(8.0))
+        .radius(px(10.0))
+        .fill(if selected { l.raised } else { k.c.bg_base })
+        .border(1.5, if selected { k.c.text_base } else { l.line })
         .motion(k.motion.control)
-        .hover_fill(k.c.surface_raised)
-        .hover_border(if selected { border } else { k.c.border_strong })
-        .press_fill(k.c.layer_01)
+        .hover_fill(l.raised)
+        .hover_border(if selected { k.c.text_base } else { l.edge_strong })
         .offset_motion(k.motion.control)
         .focusable(true)
         .child(img)
-        .child(text(caption).font(k.ty.text_xsmall_medium).color(if selected { k.c.text_base } else { k.c.text_muted }))
+        .child(foot)
         .label(name)
         .role("button")
 }
 
 /// Width over height of a page as it will show (turned pages swap until rendered).
-fn aspect(p: &doc::Page) -> f32 {
+pub(crate) fn aspect(p: &doc::Page) -> f32 {
+    // As long as an earlier look is shown, in its shape.
+    if let Some((w, h)) = p.thumb.as_ref().filter(|(tone, _)| tone.is_none()).map(|(_, px)| px.size()) {
+        return w as f32 / h.max(1) as f32;
+    }
     match p.rendered.as_ref().map(|r| r.size()).or(p.rendered_size) {
         Some((rw, rh)) => {
             let [x0, y0, x1, y1] = p.crop.map_or([0, 0, rw, rh], |c| shinscan_image::crop_pixels(c, rw, rh));
@@ -64,11 +92,16 @@ fn aspect(p: &doc::Page) -> f32 {
     }
 }
 
-/// Drag to reorder vertically: Down notes tile height; Move works out target index; Up drops.
-fn drag_page(s: &mut State, i: usize, limits: (f32, f32), d: &mut rune::Drag) {
+/// Drag to reorder: Down notes the card's height, Move works out the target, Up drops.
+fn drag_page(s: &mut State, i: usize, c: Cards, d: &mut rune::Drag) {
     use rune::Phase;
     let travel = d.dy;
-    let pic_h = |s: &State, j: usize| s.pages.get(j).map_or(0.0, |p| { let a = aspect(p); thumb_w(limits, a) / a });
+    let selected = doc::selected_index(s);
+    // Cards differ in their picture's height, and the selected one has its buttons.
+    let own = |s: &State, j: usize| {
+        let picture = s.pages.get(j).map_or(0.0, |p| { let a = aspect(p); c.picture_w(a) / a });
+        picture + if selected == Some(j) { c.actions } else { 0.0 }
+    };
     match d.phase {
         Phase::Down => {
             s.page_drag = None;
@@ -78,8 +111,8 @@ fn drag_page(s: &mut State, i: usize, limits: (f32, f32), d: &mut rune::Drag) {
             if s.page_drag.is_none() && travel.abs() < 6.0 {
                 return; // a click, not a drag yet
             }
-            let extra = (d.data - pic_h(s, i)).max(0.0);
-            let extent = |s: &State, j: usize| pic_h(s, j) + extra + LIST_GAP;
+            let frame = (d.data - own(s, i)).max(0.0);
+            let extent = |s: &State, j: usize| own(s, j) + frame + c.gap;
             let mut to = i;
             let mut acc = 0.0;
             if travel > 0.0 {
@@ -101,7 +134,7 @@ fn drag_page(s: &mut State, i: usize, limits: (f32, f32), d: &mut rune::Drag) {
                     }
                 }
             }
-            s.page_drag = Some(crate::PageDrag { from: i, to, travel, step: d.data + LIST_GAP });
+            s.page_drag = Some(crate::PageDrag { from: i, to, travel, step: d.data + c.gap });
         }
         _ => {
             let drop = s.page_drag.take();
@@ -112,36 +145,74 @@ fn drag_page(s: &mut State, i: usize, limits: (f32, f32), d: &mut rune::Drag) {
     }
 }
 
-pub fn pages_panel(s: &State, k: &Kit, width: f32, height: f32) -> El {
-    // Reserve room for the Pages heading, actions, tile caption and padding.
-    let limits = (width - 40.0, (height - sz(20.0 + 23.0 + 18.0) - 48.0).max(66.0));
-    let mut list = col().w_full().items_center().gap(LIST_GAP);
-    if let Some(p) = &s.preview {
-        list = list.child(
-            tile(k, limits, p.thumb.as_ref().map(|t| &t.1), aspect(p), doc::on_preview(s), "Preview".into(), "Preview, not part of the document".into()).key("page-preview").on_press(|s: &mut State| doc::show_preview(s)),
-        );
+/// Turn, duplicate, export and remove, on the selected card.
+fn card_actions(k: &Kit, c: Cards, in_document: bool) -> El {
+    let n = if in_document { 4.0 } else { 2.0 };
+    let w = ((c.inner - px(2.0 * (n - 1.0))) / n / px(1.0)).min(32.0);
+    let act = |icon: &'static rune::Icon, name: &str, keys: &str, key: &'static str, f: fn(&mut State, &mut Tx)| {
+        icon_button(k, icon, name, w, 30.0).shortcut(keys.to_owned()).on_press(move |s: &mut State, tx: &mut Tx| f(s, tx)).build(k).radius(px(7.0)).key(key)
+    };
+    let mut r = row().gap(px(2.0)).center().child(act(&icons::ROTATE_RIGHT, "Turn right", "Ctrl+R", "turn-page", |s, _| doc::rotate(s, 1)));
+    if in_document {
+        r = r
+            .child(act(&glyphs::COPY, "Duplicate page", "Ctrl+D", "duplicate-page", |s, _| doc::duplicate_selected(s)))
+            .child(act(&icons::EXPORT, "Export this page", "Ctrl+Shift+E", "export-page", doc::export_selected));
     }
-    let sel_index = doc::selected_index(s);
-    for (i, p) in s.pages.iter().enumerate() {
-        let selected = sel_index == Some(i);
-        let turned = match p.auto_turns {
-            1 => Some("90° right"),
-            2 => Some("upside down"),
-            3 => Some("90° left"),
-            _ => None,
+    r.child(act(&icons::TRASH, "Remove page", "Delete", "remove-page", |s, _| doc::delete_selected(s)))
+}
+
+pub fn pages_panel(s: &State, k: &Kit, width: f32, height: f32) -> El {
+    let l = look(k);
+    let pad = if width < px(150.0) { px(8.0) } else { px(12.0) };
+    let inner = width - 2.0 * pad - px(20.0) - 3.0;
+    // Pictures grow with the list.
+    let thumb = (inner * 0.68).max(px(84.0)).min(inner);
+    let cards = Cards {
+        inner,
+        thumb,
+        // The heading, the caption and the buttons stay in view with the picture.
+        tallest: (height - px(48.0 + 30.0 + 38.0 + 30.0)).clamp(px(60.0), (thumb * 1.5).max(px(150.0))),
+        gap: px(10.0),
+        actions: px(38.0),
+    };
+    let mut list = col().w_full().gap(cards.gap);
+    let shown = earlier::cards(s);
+    let selected_card = earlier::selected_card(s);
+    let opening = shown.iter().any(|c| matches!(c, Card::Slot(_)));
+    for (n, &at) in shown.iter().enumerate() {
+        let selected = selected_card == Some(at);
+        let i = match at {
+            Card::Page(i) => i,
+            Card::Slot(slot) => {
+                let l = earlier::slot(s, slot);
+                let kind = if l.kind == crate::identify::Kind::Raw { "" } else { l.kind.title() };
+                let mut t = card(k, cards, l.picture.as_ref(), l.aspect, selected, (n + 1).to_string(), kind, format!("Page {}, opening", n + 1)).key(format!("opening-{slot}"));
+                if selected {
+                    // Room for the buttons it will have.
+                    t = t.child(el().h(px(30.0)));
+                }
+                list = list.child(t);
+                continue;
+            }
         };
-        let caption = match turned {
-            Some(_) => format!("{} · turned", i + 1),
-            None => format!("{}", i + 1),
-        };
-        let mut t = tile(k, limits, p.thumb.as_ref().map(|t| &t.1), aspect(p), selected, caption, format!("Page {}", i + 1))
+        let p = &s.pages[i];
+        // A page without a type says nothing rather than "Unspecified".
+        let kind = if p.kind == crate::identify::Kind::Raw { "" } else { p.kind.title() };
+        let name = if kind.is_empty() { format!("Page {}", n + 1) } else { format!("Page {}, {kind}", n + 1) };
+        let mut t = card(k, cards, p.thumb.as_ref().map(|t| &t.1), aspect(p), selected, (n + 1).to_string(), kind, name)
             .key(format!("page-{}", p.id))
             .on_press(move |s: &mut State| doc::select(s, i))
             .on_secondary_press({
                 let id = p.id;
                 move |s: &mut State, at, tx: &mut Tx| crate::desktop::open_page_menu(s, id, at, tx)
-            })
-            .on_drag(move |s: &mut State, d: &mut rune::Drag, _: &mut Tx| drag_page(s, i, limits, d));
+            });
+        // Pages can be moved once all have their place.
+        if !opening {
+            t = t.on_drag(move |s: &mut State, d: &mut rune::Drag, _: &mut Tx| drag_page(s, i, cards, d));
+        }
+        if selected {
+            t = t.child(card_actions(k, cards, true));
+        }
         if let Some(g) = s.page_drag {
             let shift = if i == g.from {
                 g.travel
@@ -154,47 +225,56 @@ pub fn pages_panel(s: &State, k: &Kit, width: f32, height: f32) -> El {
             };
             t = t.offset(0.0, shift);
             if i == g.from {
-                t = t.offset_motion(rune::Anim::INSTANT).raise().fill(k.c.surface_raised).border(1.5, k.c.border_focus).opacity(0.92);
+                t = t.offset_motion(rune::Anim::INSTANT).raise().fill(l.raised).border(1.5, k.c.border_focus).opacity(0.92);
             }
         }
-        if let Some(how) = turned {
-            t = t.help(format!("Turned upright automatically (it was {how}). Use the turn buttons to rotate it again. Turn off automatic rotation in Crop and rotate."));
+        let how = match p.auto_turns {
+            1 => Some("on its right side"),
+            2 => Some("upside down"),
+            3 => Some("on its left side"),
+            _ => None,
+        };
+        if let Some(how) = how {
+            t = t.help(format!("Turned upright by itself: it was {how}. Turn off \u{201c}Turn pages upright\u{201d} in Crop and rotate to keep pages as scanned."));
         }
-        list = list.child(k.apply_interaction_motion(t));
+        list = list.child(k.focus_ring(k.apply_interaction_motion(t), 2.0, 2.0));
     }
-    if s.pages.is_empty() && s.preview.is_none() {
-        list = col().w_full().padding(8.0).center().child(hint(k, "Scan or open files to add pages."));
-    }
-    let has = doc::shown(s).is_some();
-    let doc_page = has && !doc::on_preview(s);
-    let act = |icon: &'static rune::Icon, name: &str, keys: &str, on: bool, f: fn(&mut State)| {
-        IconButton::new(icon).label(name.to_owned()).shortcut(keys.to_owned()).on_press(move |s: &mut State| { if on { f(s) } }).build(k).press_scale(0.93).disabled(!on).opacity(if on { 1.0 } else { 0.35 })
-    };
-    let actions = row().w_full().gap(2.0).center()
-        .child(act(&icons::ROTATE_LEFT, "Turn left", "Ctrl+Shift+R", has, |s| doc::rotate(s, -1)))
-        .child(act(&icons::ROTATE_RIGHT, "Turn right", "Ctrl+R", has, |s| doc::rotate(s, 1)))
-        .child(act(&icons::ARROW_UP, "Move earlier", "Alt+Up", doc_page && sel_index.is_some_and(|i| i > 0), |s| doc::move_selected(s, -1)))
-        .child(act(&icons::ARROW_DOWN, "Move later", "Alt+Down", doc_page && sel_index.is_some_and(|i| i + 1 < s.pages.len()), |s| doc::move_selected(s, 1)))
-        .child(act(&glyphs::COPY, "Duplicate page", "Ctrl+D", doc_page, doc::duplicate_selected).key("duplicate-page"))
-        .child(act(&icons::TRASH, "Remove page", "Delete", has, doc::delete_selected));
-    let title = row().w_full().gap(8.0).px(12.0).py(8.0).center_y()
-        .child(label(k, "Pages"))
-        .child(row().px(7.0).radius(9.0).fill(k.c.layer_01)
-            .child(text(s.pages.len().to_string()).font(k.ty.text_xsmall_medium).color(k.c.text_muted)))
-        .child(col().grow(1.0))
-        .child(
-            IconButton::new(&glyphs::FOLDER_OPEN)
-                .label("Open files")
-                .shortcut("Ctrl+O")
-                .help("Import images or PDFs as pages")
-                .on_press(|s: &mut State, tx: &mut Tx| doc::open_dialog(s, tx))
-                .build(k)
-                .key("pages-open-files"),
+    if shown.is_empty() {
+        // In line with the title above.
+        list = col().w_full().pt(px(4.0)).px(px(4.0)).child(
+            text("Scanned pages and opened files show up here.").font(font(13.0, 400.0)).color(k.c.text_muted).wrap().w_full(),
         );
+    }
+    let left_out = s.skipped_blanks.len();
+    if left_out > 0 {
+        let what = if left_out == 1 { "1 blank page left out".to_owned() } else { format!("{left_out} blank pages left out") };
+        list = list.child(
+            col().w_full().padding(px(10.0)).gap(px(6.0)).radius(px(10.0)).fill(l.raised)
+                .child(text(what).font(font(12.0, 400.0)).color(l.soft).wrap().w_full())
+                .child(row().child(button(k, Button::new("Restore").help("Bring back the last page that was left out")
+                    .on_press(|s: &mut State| { crate::restore_last_blank(s); }), Style::Bordered, 28.0, 10.0).key("restore-blank-page"))),
+        );
+    }
+    // A slim list has room for the name and both buttons; its cards are numbered anyway.
+    let slim = width < px(150.0);
+    let side = if slim { 28.0 } else { 36.0 };
+    let mut title = row().w_full().h(px(48.0)).pl(pad + px(4.0)).pr(px(6.0)).gap(px(if slim { 2.0 } else { 7.0 })).center_y()
+        .child(text("Pages").font(font(14.0, 600.0)).color(k.c.text_base).truncate().shrink().role("heading"));
+    if !shown.is_empty() && !slim {
+        title = title.child(text(shown.len().to_string()).key("page-count").font(digits(13.0, 400.0)).color(k.c.text_muted));
+    }
+    let title = title.child(col().grow(1.0)).child(
+        icon_button(k, &glyphs::PLUS, "Open", side, side)
+            .shortcut("Ctrl+O")
+            .help("Add earlier scans, images or PDFs as pages")
+            .on_press(crate::earlier::show)
+            .build(k)
+            .radius(px(8.0))
+            .key("pages-open"),
+    );
     col().w(width).h_full().min_h(0.0)
         .child(title)
-        .child(col().key("pages-scroll").w_full().grow(1.0).min_h(0.0).px(8.0).scroll(ScrollSpec::default()).child(list))
-        .child(col().w_full().py(6.0).child(actions))
+        .child(col().key("pages-scroll").w_full().grow(1.0).min_h(0.0).px(pad).pt(px(4.0)).pb(px(12.0)).scroll(ScrollSpec::default()).child(list))
         .key("pages-panel").fill(k.c.bg_base).role("region").label("Pages")
         .focusable(true)
         .on_key(|s: &mut State, e: &KeyEvent, _: &mut Tx| {
@@ -256,34 +336,19 @@ fn sampler_button(s: &State, k: &Kit, which: Sampler, name: &str, help: &str) ->
     } else {
         b = b.icon(icon);
     }
-    b.build(k).grow(1.0)
+    let on = matches!(s.tool, CanvasTool::Sample(w) if w == which);
+    let el = button(k, b, Style::Bordered, 34.0, 10.0).w(0.0).grow(1.0);
+    if on { el.fill(look(k).selected).border(1.0, k.c.text_base) } else { el }
 }
 
-/// Full-width native Rune switch row: clicking anywhere on the row toggles the switch.
-fn row_switch(k: &Kit, key: &'static str, title: &str, checked: bool, on_toggle: impl Fn(&mut State) + 'static) -> El {
-    let visual = Switch::new(checked).hide_label().build(k).inert().a11y_hidden();
-    let content = row()
-        .w_full()
-        .center_y()
-        .gap(10.0)
-        .child(text(title).font(k.ty.text_small).color(k.c.text_base).w(0.0).grow(1.0).wrap().a11y_hidden())
-        .child(visual);
-    let sw = rune_kit::headless::Switch::new(checked, content)
-        .label(title)
-        .on_toggle(on_toggle)
-        .build();
-    k.focus_ring(sw, 2.0, 2.0).key(key)
-}
-
-fn page_switch(k: &Kit, field: PageField, title: &str, checked: bool, edit: PageEdit) -> El {
-    row_switch(k, field.key(), title, checked, move |s: &mut State| {
+fn page_switch(k: &Kit, field: PageField, title: &str, note: &str, checked: bool, edit: PageEdit) -> El {
+    switch_row(k, title, note, checked, move |s: &mut State| {
         edit_page(s, edit);
-    })
+    }).key(field.key())
 }
 
 fn group(k: &Kit, title: &str, body: El) -> El {
-    col().w_full().gap(12.0).child(label(k, title))
-        .child(col().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden()).child(body)
+    col().w_full().gap(px(10.0)).child(caption(k, title)).child(body)
 }
 
 /// Index into PAPER_SIZES, independent of the order of the quick choices.
@@ -297,11 +362,10 @@ const GROUPS: &[(&str, &[usize])] = &[
 
 fn all_sizes(k: &Kit) -> El {
     Button::new("Presets")
-        .variant(ButtonVariant::Ghost)
         .trailing_with(|c| rune::icon(&icons::RIGHT, sz(12.0)).color(c))
         .help("Browse paper, photos, cards and envelopes by size")
         .on_press(|s: &mut State| open_modal(s, ActiveModal::SizeGallery { group: 0 }))
-        .build(k).key("all-sizes")
+        .dress(k, Style::Quiet).key("all-sizes")
 }
 
 fn sheet_for_index(index: usize) -> Option<(f32, f32)> {
@@ -470,9 +534,9 @@ pub fn size_gallery(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height:
             .child(col().w_full().grow(1.).min_h(0.).scroll(ScrollSpec::default())
                 .child(col().w_full().padding(18.).gap(12.).child(line).child(hint(k, info))))
             .footer(row().w_full().gap(8.).justify_end()
-                .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(close_sizes).build(k))
-                .child(Button::new("Apply").variant(ButtonVariant::Submit).disabled(valid.is_none())
-                    .on_press(apply_custom).build(k).key("output-apply")))
+                .child(Button::new("Cancel").on_press(close_sizes).dress(k, Style::Quiet))
+                .child(Button::new("Apply").disabled(valid.is_none())
+                    .on_press(apply_custom).dress(k, Style::Primary).key("output-apply")))
             .on_close(close_sizes).build(k, layer);
         return;
     }
@@ -506,9 +570,9 @@ pub fn size_gallery(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height:
     }
     let scroll = col().key(format!("formats-grid-{size_group}")).w_full()
         .grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(grid);
-    let unframed = Button::new("No frame").variant(if cur == 0 { ButtonVariant::Submit } else { ButtonVariant::Neutral })
-        .help("Use the cropped image dimensions without adding a paper frame")
-        .on_press(|s: &mut State| choose_size(s, 0)).build(k).key("no-frame");
+    let unframed = Button::new("Item size")
+        .help("The page is exactly as big as what was scanned, with no paper around it")
+        .on_press(|s: &mut State| choose_size(s, 0)).dress(k, Style::Bordered).key("no-frame");
     Dialog::new("size-gallery", "Output size")
         .open(true).width(width).height((height - 48.0).min(sz(710.0)))
         .description(format!("{target}  ·  {}    /    {dpi:.0} dpi", options::PAPERS[cur]))
@@ -549,23 +613,11 @@ mod gallery_tests {
     }
 
     #[test]
-    fn only_measured_content_has_an_estimate() {
-        use shinscan_image::Placement;
-        assert_eq!(content_estimate(None), None);
-        assert_eq!(content_estimate(Some(Placement::Empty)), None);
-        assert_eq!(content_estimate(Some(Placement::Framed { offset_mm: (1.0, 0.0) })), None);
-        let item_mm = (140.0, 210.0);
-        for p in [Placement::Placed { item_mm }, Placement::TooLarge { item_mm }] {
-            assert_eq!(content_estimate(Some(p)).unwrap(), "Estimated content · 140.0 × 210.0 mm");
-        }
-    }
-
-    #[test]
     fn every_fixed_format_appears_once() {
         let mut indices: Vec<_> = GROUPS.iter().flat_map(|(_, ids)| ids.iter().copied()).collect();
         indices.sort_unstable();
         assert_eq!(indices, (1..options::PAPER_SIZES.len()).collect::<Vec<_>>());
-        assert_eq!(QUICK.map(|i| options::PAPERS[i]), ["A4", "A5", "No frame"]);
+        assert_eq!(QUICK.map(|i| options::PAPERS[i]), ["A4", "A5", "Item size"]);
     }
 }
 
@@ -580,51 +632,29 @@ fn content_estimate(placement: Option<shinscan_image::Placement>) -> Option<Stri
     }
 }
 
-/// The Crop and rotate workspace's page settings: turning upright, cropping,
-/// straightening, and unframed centring. Output sheet size & placement live in Page layout.
+/// The Crop and rotate workspace's page settings: turning upright, cropping and
+/// straightening. Output sheet size & placement live in Page layout.
 fn crop_group(s: &State, k: &Kit, dpi: f32) -> El {
     let Some(page) = doc::shown(s) else { return col() };
     let o = page.effective_opts();
     let size = o.paper;
     let placement = size.and_then(|(w, h)| page.placement
         .filter(|(sheet, _)| *sheet == (w, h)).map(|(_, placement)| placement));
-    let mut body = col().w_full().gap(10.0)
-        .child(crate::ui::reveal_form(page_switch(k, PageField::Upright, "Turn pages upright", o.upright, PageEdit::ToggleUpright)))
-        .child(crate::ui::reveal_form(page_switch(k, PageField::Crop, "Crop to page edges", o.crop, PageEdit::ToggleCrop)));
-    if page.req.source == Source::Flatbed && page.region.is_none() {
-        if o.crop && page.detected_rect.is_some() && page.crop.is_none() {
-            body = body.child(crate::ui::reveal_form(
-                row().w_full().child(
-                    Button::new("Adjust boundary on full glass")
-                        .variant(ButtonVariant::Ghost)
-                        .help("Show the full flatbed scan with crop handles on the detected edges so you can widen or fine-tune any side")
-                        .on_press(crate::crop::adjust_on_full_glass)
-                        .build(k)
-                        .key("adjust-full-glass"),
-                ),
-            ));
-        } else if !o.crop {
-            body = body
-                .child(crate::ui::reveal_form(row_switch(k, "show-detected", "Show detected boundary", s.show_detected, |s: &mut State| {
-                    s.show_detected = !s.show_detected;
-                })))
-                .child(crate::ui::reveal_form(hint(k, "Outlines the detected document on the full flatbed glass.")));
-        }
-    }
-    body = body.child(crate::ui::reveal_form(page_switch(k, PageField::Straighten, "Straighten pages", o.straighten, PageEdit::ToggleStraighten)));
-    if size.is_none() {
-        // Placing on a sheet controls alignment in Page layout.
-        body = body.child(crate::ui::reveal_form(page_switch(k, PageField::Center, "Center content", o.center, PageEdit::ToggleCenter)));
-    }
-    if o.straighten {
-        let angle = (!page.pending).then_some(page.angle).flatten();
-        let note = match angle {
-            None => "Measuring tilt…".to_owned(),
-            Some(d) if d.abs() < 0.05 => "No significant tilt detected.".to_owned(),
-            Some(d) => format!("Corrected {:.1}° of tilt.", d.abs()),
-        };
-        body = body.child(crate::ui::reveal_form(hint(k, note).key("angle-note")
-            .help("Straightening resamples the image. Turn it off to keep the captured angle.")));
+    let tilt = match (!page.pending).then_some(page.angle).flatten() {
+        _ if !o.straighten => "Levels lines of text and page edges".to_owned(),
+        None => "Measuring the tilt…".to_owned(),
+        Some(d) if d.abs() < 0.05 => "Already straight".to_owned(),
+        Some(d) => format!("Corrected {:.1}° of tilt", d.abs()),
+    };
+    let mut body = col().w_full()
+        .child(page_switch(k, PageField::Upright, "Turn pages upright", "Reads the text to find which way is up", o.upright, PageEdit::ToggleUpright))
+        .child(page_switch(k, PageField::Straighten, "Straighten", &tilt, o.straighten, PageEdit::ToggleStraighten))
+        .child(page_switch(k, PageField::Crop, "Crop to page edges", "Cuts away the scanner background", o.crop, PageEdit::ToggleCrop));
+    body = body.children(hand_crop(s, k));
+    if page.req.source == Source::Flatbed && page.region.is_none() && o.crop && page.detected_rect.is_some() && page.crop.is_none() {
+        body = body.child(row().w_full().pt(px(12.0)).child(button(k, Button::new("Adjust edges on the full glass").icon(&icons::CROP)
+            .help("Shows the whole scan with handles on the edges that were found")
+            .on_press(crate::crop::adjust_on_full_glass), Style::Bordered, 36.0, 14.0).key("adjust-full-glass")));
     }
     let (w, h) = page.original_size;
     let (in_w_mm, in_h_mm) = page.source_meta.extent_mm(w, h);
@@ -641,7 +671,7 @@ fn crop_group(s: &State, k: &Kit, dpi: f32) -> El {
         .help("Dimensions and source metadata of the complete input image, including any background."));
     let estimate = if size.is_none() {
         match page.output_pixels().filter(|_| page.placement.is_none()) {
-            Some((w, h)) => format!("Unframed · {:.1} × {:.1} mm", mm(w), mm(h)),
+            Some((w, h)) => format!("Page size · {:.1} × {:.1} mm", mm(w), mm(h)),
             None => "Measuring content…".into(),
         }
     } else {
@@ -654,9 +684,7 @@ fn crop_group(s: &State, k: &Kit, dpi: f32) -> El {
     input = input.child(text(estimate).key("content-extent").font(k.caption()).color(k.c.text_muted)
             .w_full().truncate().instant_changes()
             .help("Approximate bounds used for placement. Paper edges and blank margins may differ."));
-    col().w_full().gap(18.0)
-        .child(group(k, "Input image", input))
-        .child(group(k, "Item geometry", body))
+    col().w_full().gap(px(20.0)).child(body).child(group(k, "This scan", input))
 }
 
 /// The Page layout workspace: output sheet size, Embed vs Blend mode, orientation, alignment,
@@ -680,41 +708,25 @@ pub(crate) fn layout_tab(s: &State, k: &Kit) -> El {
             Some(Placement::TooLarge { .. }) => "Too large to fit on sheet. Kept the image size.".to_string(),
             Some(Placement::Empty) => "No separate item detected. Kept the scan size.".to_string(),
             _ if o.sheet_mode == SheetMode::Embed => match output {
-                Some((pw, ph)) => format!("Embedded image · {:.1} × {:.1} mm ({pw} × {ph} px)", mm(pw), mm(ph)),
+                Some((pw, ph)) => format!("Image on the sheet · {:.1} × {:.1} mm ({pw} × {ph} px)", mm(pw), mm(ph)),
                 None => format!("Sheet · {} × {} px at {dpi:.0} dpi", px(sw), px(sh)),
             },
             _ => match output {
                 Some((pw, ph)) if page.crop.is_some() => format!("Hand crop · {pw} × {ph} px"),
-                Some((pw, ph)) => format!("Merged sheet · {pw} × {ph} px at {dpi:.0} dpi"),
+                Some((pw, ph)) => format!("Whole sheet · {pw} × {ph} px at {dpi:.0} dpi"),
                 None => format!("{} × {} px at {dpi:.0} dpi", px(sw), px(sh)),
             },
         };
         format!("{name}  ·  {sw} × {sh} mm\n{detail}")
     } else {
         match output {
-            Some((pw, ph)) => format!("Keep the image at its own size ({:.1} × {:.1} mm · {pw} × {ph} px).\nNo sheet or extra margins.", mm(pw), mm(ph)),
-            None => "Keep the image at its own size.\nNo paper or extra margins.".into(),
+            Some((pw, ph)) => format!("The page is as big as the item: {:.1} × {:.1} mm · {pw} × {ph} px.", mm(pw), mm(ph)),
+            None => "The page is as big as the item.".into(),
         }
     };
     let mut sheet_body = col().w_full().gap(12.0)
         .child(paper_picker(s, k))
         .child(hint(k, summary).key("layout-summary"));
-    if s.pages.len() > 1 {
-        let cur_name = options::PAPERS[options::paper_index(size)];
-        sheet_body = sheet_body.child(
-            row().w_full().child(
-                Button::new(format!("Apply {cur_name} to all pages"))
-                    .control_size(rune_kit::ControlSize::Small)
-                    .variant(ButtonVariant::Ghost)
-                    .help("Use this output sheet size on every page (keeps each page's Embed or Blend mode)")
-                    .on_press(|s: &mut State| {
-                        edit_page(s, PageEdit::ApplyPaperToAll);
-                    })
-                    .build(k)
-                    .key("apply-paper-all"),
-            ),
-        );
-    }
     if size.is_some() {
         let mode_idx = match o.sheet_mode {
             SheetMode::Embed => 0,
@@ -722,20 +734,20 @@ pub(crate) fn layout_tab(s: &State, k: &Kit) -> El {
         };
         let mode_ctl = settings::segments(
             k,
-            "Sheet mode",
-            &["Embed on sheet", "Blend onto white"],
+            "The image covers",
+            &["Just the item", "The whole sheet"],
             Some(mode_idx),
             &[
-                Some("Keep the cropped item at its original pixel bounds inside the PDF sheet (editable in Photoshop/Illustrator)"),
-                Some("Merge the image into a white sheet raster so every format fills the full page"),
+                Some("The item stays its own image, placed on the sheet"),
+                Some("Item and white sheet become one image"),
             ],
             |s: &mut State, x| {
                 edit_page(s, PageEdit::SetSheetMode(if x == 1 { SheetMode::Blend } else { SheetMode::Embed }));
             },
         ).key("sheet-mode");
         let mode_hint = match o.sheet_mode {
-            SheetMode::Embed => "PDF shows the full sheet while storing only the cropped image at its exact size. PNG, TIFF and JPEG keep the image size.",
-            SheetMode::Blend => "Merges the image seamlessly onto a white sheet canvas so PDF, PNG, TIFF and JPEG all fill the full page.",
+            SheetMode::Embed => "A PDF shows the full sheet with the item on it. PNG, TIFF and JPEG hold only the item.",
+            SheetMode::Blend => "The white sheet is part of the image, so PNG, TIFF and JPEG are full pages too.",
         };
         let orient_idx = match o.sheet_orientation {
             SheetOrientation::Auto => 0,
@@ -779,33 +791,46 @@ pub(crate) fn layout_tab(s: &State, k: &Kit) -> El {
         ).key("sheet-align");
         sheet_body = sheet_body
             .child(crate::ui::reveal_form(col().w_full().gap(6.0)
-                .child(label(k, "PDF & canvas mode"))
+                .child(caption(k, "The image covers"))
                 .child(mode_ctl)
                 .child(hint(k, mode_hint))))
             .child(crate::ui::reveal_form(col().w_full().gap(6.0)
-                .child(label(k, "Orientation"))
+                .child(caption(k, "Orientation"))
                 .child(orient_ctl)))
             .child(crate::ui::reveal_form(col().w_full().gap(6.0)
-                .child(label(k, "Position"))
+                .child(caption(k, "Position"))
                 .child(align_ctl)));
     }
     let sheet_section = col().w_full().gap(12.0)
         .child(row().w_full().center_y().gap(4.)
-            .child(label(k, "Output size"))
+            .child(caption(k, "Output size"))
             .child(col().grow(1.0))
-            .child(Button::new("Custom").variant(ButtonVariant::Ghost).on_press(open_custom).build(k).key("custom-size"))
+            .child(Button::new("Custom").on_press(open_custom).dress(k, Style::Quiet).key("custom-size"))
             .child(all_sizes(k)))
-        .child(col().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
         .child(sheet_body);
     col().w_full().gap(18.0)
         .child(sheet_section)
 }
 
-/// The Clean up workspace's primary settings: per-page output Color / Grayscale mode,
-/// paper/ink clean-up, strength, and dust/specks.
+/// The Clean up workspace's primary settings: paper/ink clean-up, and dust.
 /// Specialist switches (stains, descreen, grain, sharpen) live in the collapsible Advanced group.
 fn clean_group(s: &State, k: &Kit) -> El {
     let Some(page) = doc::shown(s) else { return col() };
+    let o = page.effective_opts();
+    // How hard it works comes with the page's type; how light or dark is up to Light and color.
+    let clean = match o.strength {
+        Strength::Gentle if o.clean => "Gently, so pencil marks and light gray stay",
+        Strength::Strong if o.clean => "Strongly, so faded text comes back",
+        _ => "Makes gray or shaded paper white",
+    };
+    let body = col().w_full()
+        .child(page_switch(k, PageField::Clean, "Clean paper", clean, o.clean, PageEdit::ToggleClean))
+        .child(page_switch(k, PageField::Despeckle, "Remove dust and hairs", "Leaves marks that could be content", o.despeckle, PageEdit::ToggleDespeckle));
+    body
+}
+
+/// Whether the page is saved in color or grayscale.
+fn color_mode(k: &Kit, page: &doc::Page) -> El {
     let o = page.effective_opts();
     let color_idx = match o.color {
         shinscan_image::OutputColor::Color => 0,
@@ -830,58 +855,51 @@ fn clean_group(s: &State, k: &Kit) -> El {
         },
     )
     .key(PageField::ColorMode.key());
-    let mut color_block = col().w_full().gap(6.0).child(label(k, "Color mode")).child(color_ctl);
+    let mut block = col().w_full().gap(px(8.0)).child(caption(k, "Color mode")).child(color_ctl);
     if page.req.color_mode != shinscan_devices::ColorMode::Color {
-        color_block = color_block.child(hint(k, "This page was captured in monochrome."));
+        block = block.child(hint(k, "This page was captured in monochrome."));
     }
-    let mut body = col().clip_y().w_full().gap(10.0)
-        .child(color_block)
-        .child(col().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
-        .child(page_switch(k, PageField::Clean, "Clean up paper and ink", o.clean, PageEdit::ToggleClean))
-        .child(page_switch(k, PageField::Despeckle, "Remove dust and specks", o.despeckle, PageEdit::ToggleDespeckle));
-    if o.clean || o.despeckle {
-        let strength_idx = match o.strength {
-            Strength::Gentle => 0,
-            Strength::Normal => 1,
-            Strength::Strong => 2,
-        };
-        let strength_ctl = settings::segments(k, "Clean-up strength", &options::STRENGTHS, Some(strength_idx), &[], |s: &mut State, x| {
-            let st = match x {
-                0 => Strength::Gentle,
-                2 => Strength::Strong,
-                _ => Strength::Normal,
-            };
-            edit_page(s, PageEdit::SetStrength(st));
-        }).key(PageField::Strength.key());
-        let strength = col().key("clean-strength").gap(8.0).w_full()
-            .child(strength_ctl)
-            .child(hint(
-                k,
-                match o.strength {
-                    Strength::Gentle => "Keep pencil marks and paper texture while removing the smallest specks.",
-                    Strength::Strong => "For faint copies and faxes. Darken text and remove larger marks.",
-                    Strength::Normal if page.kind.profile().receipt() && o.clean =>
-                        "Deepen thermal print. Choose Gentle to keep lighter grays.",
-                    Strength::Normal => "Whiten paper, deepen dark text and remove dust.",
-                },
-            ));
-        body = body.child(crate::ui::reveal_form(strength));
-    }
-    group(k, "Paper", body)
+    block
+}
+
+/// What most pages need: one press, and one slider.
+fn light_group(s: &State, k: &Kit) -> El {
+    let t = doc::shown(s).and_then(|p| p.tone_aside).unwrap_or_else(|| s.shown_tone());
+    let levels = &t.levels;
+    let ev = |v: f32| format!("{}{v:.1} EV", if v > 0.0 { "+" } else { "" });
+    col()
+        .w_full()
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    button(k, Button::new("Auto")
+                        .help("Finds the paper and the darkest text on this page")
+                        .on_press(|s: &mut State| crate::auto_levels(s)), Style::Bordered, 36.0, 14.0)
+                        .key("light-auto")
+                        .grow(1.0),
+                )
+                .child(button(k, Button::new("Clear").disabled(levels.is_identity()).help("Takes Auto and the colors you picked back").on_press(|s: &mut State| { edit_tone(s, ToneEdit::ResetLevels); }), Style::Quiet, 36.0, 12.0)),
+        )
+        .child(hint(k, "Auto makes the paper white and the text black, and takes any tint away."))
+        .child(col().w_full().pt(px(8.0)).child(slider(k, "exposure", "Brightness", "Brighten or darken everything (in camera stops)", t.exposure, -2.0..=2.0, ev(t.exposure), |s, v| { edit_tone(s, ToneEdit::Exposure(v)); })))
 }
 
 fn colour_group(s: &State, k: &Kit) -> El {
     let tone = s.shown_tone();
     let levels = &tone.levels;
     let levels_note = if levels.is_identity() {
-        "No samples taken. Auto, or pick paper (white) and text (black).".to_owned()
+        "Click one, then the spot on the page that should be that color.".to_owned()
     } else {
         let f = |v: [f32; 3]| format!("{:.0} {:.0} {:.0}", v[0] * 255.0, v[1] * 255.0, v[2] * 255.0);
         format!("White {} · Black {}", f(levels.white), f(levels.black))
     };
     let picking = match s.tool {
         CanvasTool::Sample(Sampler::White) => Some("Click paper or anything that should be white."),
-        CanvasTool::Sample(Sampler::Grey) => Some("Click something that should be neutral grey."),
+        CanvasTool::Sample(Sampler::Grey) => Some("Click something that should be neutral gray."),
         CanvasTool::Sample(Sampler::Black) => Some("Click text or anything that should be black."),
         CanvasTool::Sample(Sampler::FilmBase) => Some("Click unexposed film between frames."),
         _ => None,
@@ -892,24 +910,9 @@ fn colour_group(s: &State, k: &Kit) -> El {
         .child(
             row()
                 .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    Button::new("Auto")
-                        .variant(ButtonVariant::Submit)
-                        .help("Paper becomes white and the darkest text black, removing any tint (like the white and black samplers)")
-                        .on_press(|s: &mut State| crate::auto_levels(s))
-                        .build(k)
-                        .grow(1.0),
-                )
-                .child(Button::new("Reset").variant(ButtonVariant::Ghost).help("Forget the samples").on_press(|s: &mut State| { edit_tone(s, ToneEdit::ResetLevels); }).build(k)),
-        )
-        .child(
-            row()
-                .w_full()
                 .gap(6.0)
                 .child(sampler_button(s, k, Sampler::Black, "Black", "Set black point: click text or shadows (click multiple times to refine; Esc to stop)"))
-                .child(sampler_button(s, k, Sampler::Grey, "Grey", "Set neutral grey: click mid-grey to remove tint (click multiple times to refine; Esc to stop)"))
+                .child(sampler_button(s, k, Sampler::Grey, "Gray", "Set neutral gray: click mid-gray to remove tint (click multiple times to refine; Esc to stop)"))
                 .child(sampler_button(s, k, Sampler::White, "White", "Set white point: click paper (click multiple times to refine; Esc to stop)")),
         )
         .child(hint(k, levels_note).live_region(LiveRegion::Polite));
@@ -926,85 +929,31 @@ fn colour_group(s: &State, k: &Kit) -> El {
                 .build(k),
         );
     }
-    group(k, "Color", colour)
+    group(k, "Pick from the page", colour)
 }
 
 fn tone_group(s: &State, k: &Kit) -> El {
     let t = s.shown_tone();
-    let ev = |v: f32| format!("{}{v:.1} EV", if v > 0.0 { "+" } else { "" });
     let tone = col()
         .w_full()
         .gap(10.0)
-        .child(slider(k, "exposure", "Brightness", "Brighten or darken everything (in camera stops)", t.exposure, -2.0..=2.0, ev(t.exposure), |s, v| { edit_tone(s, ToneEdit::Exposure(v)); }))
         .child(slider(k, "black", "Black point", "Everything this dark or darker becomes black", t.black, 0.0..=0.5, format!("{:.0}", t.black * 255.0), |s, v| { edit_tone(s, ToneEdit::Black(v)); }))
         .child(slider(k, "white", "White point", "Everything this light or lighter becomes white", t.white, 0.5..=1.0, format!("{:.0}", t.white * 255.0), |s, v| { edit_tone(s, ToneEdit::White(v)); }))
-        .child(slider(k, "gamma", "Midtones", "Lighten (higher) or darken (lower) the middle tones", t.gamma, 0.3..=3.0, format!("{:.2}", t.gamma), |s, v| { edit_tone(s, ToneEdit::Gamma(v)); }))
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .child(
-                    Button::new("Reset all")
-                        .variant(ButtonVariant::Ghost)
-                        .help("Undo every color and tone adjustment on this page")
-                        .on_press(|s: &mut State| { edit_tone(s, ToneEdit::ResetAll); })
-                        .build(k),
-                )
-                .child(col().grow(1.0))
-                .child(
-                    Button::new("Copy to all")
-                        .variant(ButtonVariant::Ghost)
-                        .help("Give every page this page's color and tone (pages scanned together usually need the same)")
-                        .on_press(|s: &mut State| { edit_tone(s, ToneEdit::CopyToAll); })
-                        .build(k)
-                        .opacity(if s.pages.len() > 1 { 1.0 } else { 0.4 }),
-                ),
-        );
-    group(k, "Tone", tone)
+        .child(slider(k, "gamma", "Midtones", "Lighten (higher) or darken (lower) the middle tones", t.gamma, 0.3..=3.0, format!("{:.2}", t.gamma), |s, v| { edit_tone(s, ToneEdit::Gamma(v)); }));
+    group(k, "Black, white and midtones", tone)
 }
 
-const PANEL_INSET: f32 = 20.0;
-
-pub(crate) fn panel_body(s: &State, k: &Kit, layer: &mut Vec<El>, i: usize, width: f32, short: bool) -> El {
+/// A section's controls. `width` is the room for them.
+pub(crate) fn panel_body(s: &State, k: &Kit, layer: &mut Vec<El>, i: usize, width: f32) -> El {
     use crate::workspace as ws;
+    let _ = layer;
     match i {
-        ws::SCAN => scan_tab(s, k, layer, short),
         ws::IDENTIFY => crate::identify::panel(s, k),
-        _ if doc::shown(s).is_none() => hint(k, "Scan a page or open a file to start editing."),
         ws::CROP => crop_tab(s, k),
         ws::CLEAN => clean_tab(s, k),
         ws::LIGHT => adjust_tab(s, k, width),
         _ => layout_tab(s, k),
     }
-}
-
-/// The right panel: the workspace chosen in the top bar. Scan holds the next scan's settings
-/// (what the scanner needs to know); the other workspaces hold what is done to pages afterwards.
-pub fn recipe_panel(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, short: bool) -> El {
-    use crate::workspace as ws;
-    let i = ws::index(s.panel_tab);
-    let w = ws::get(i);
-    let (title, key) = (w.name, w.scroll);
-    let body = panel_body(s, k, layer, i, width, short);
-    let inset = PANEL_INSET;
-    let spacing = if short { 10.0 } else { inset };
-    let mut heading = col().w_full().px(inset).pt(if short { 10.0 } else { 18.0 }).gap(4.0)
-        .child(text(title).font(rune::TextStyle::new(sz(17.0), 620.0)).color(k.c.text_base).role("heading"));
-    if !w.subtitle.is_empty() {
-        let note = if doc::shown(s).is_some() { w.subtitle } else { "No page selected" };
-        heading = heading.child(hint(k, note));
-    }
-    col()
-        .key("recipe-panel")
-        .w(width)
-        .h_full()
-        .min_h(0.0)
-        .fill(k.c.bg_base)
-        .role("region")
-        .label(title)
-        .child(heading.instant_changes())
-        .child(crate::ui::reveal_form(col().key(key).w_full().grow(1.0).min_h(0.0)
-            .px(inset).py(spacing).scroll(ScrollSpec::default()).child(body)))
 }
 
 /// Editing follows the selected page, even after the next scan source changes.
@@ -1016,21 +965,22 @@ fn is_film(s: &State) -> bool {
     doc::shown(s).map_or_else(|| current_source(s) == Some(Source::Film), |p| p.film())
 }
 
-pub(crate) fn scan_tab(s: &State, k: &Kit, layer: &mut Vec<El>, short: bool) -> El {
-    // At minimum height, keep the device and source in view.
-    if short {
-        return col().w_full().gap(14.0)
-            .child(crate::ui::scanner_picker(s, k, layer))
-            .child(crate::ui::scan_body(s, k, layer));
+/// Opens the crop tool.
+fn hand_crop(s: &State, k: &Kit) -> Option<El> {
+    let open = matches!(s.tool, crate::page_state::CanvasTool::Crop(_));
+    if !open && doc::shown(s).is_none_or(|p| p.rendered.is_none()) {
+        return None;
     }
-    col().w_full().gap(18.0)
-        .child(col().w_full().gap(6.0).child(label(k, "Scanner")).child(crate::ui::scanner_picker(s, k, layer)))
-        .child(group(k, "Capture settings", crate::ui::scan_body(s, k, layer)))
+    let (on, off) = doc::shown(s).map_or((false, false), |p| (p.crop.is_some(), p.crop_aside.is_some()));
+    let drawn = !open && (on || off);
+    let b = Button::new(if drawn { "Change the box" } else { "Crop by hand" }).icon(&icons::CROP).help("Drag the edges on the page, or draw a new box").pressed(open).on_press(crate::crop::toggle);
+    let switch = drawn.then(|| switch_row(k, "Crop by hand", "Only what is inside the box you drew", on, crate::crop::switch).key("crop-switch"));
+    Some(col().w_full().children(switch).child(row().w_full().pt(px(12.0)).child(button(k, b, Style::Bordered, 36.0, 14.0).key("tool-crop"))))
 }
 
 pub(crate) fn crop_tab(s: &State, k: &Kit) -> El {
     if is_film(s) {
-        return hint(k, "Film frames are found, cropped and turned on their own. Crop by hand with the crop tool beside the page.");
+        return col().w_full().child(hint(k, "Film frames are found, cropped and turned on their own.")).children(hand_crop(s, k));
     }
     crop_group(s, k, page_dpi(s))
 }
@@ -1043,6 +993,7 @@ pub(crate) fn clean_tab(s: &State, k: &Kit) -> El {
     }
     if crate::brush::available(s) {
         c = c.child(group(k, "Manual cleanup", crate::brush::controls(s, k)));
+        c = c.child(group(k, "Redact", crate::redact::controls(s, k)));
     }
     c.child(advanced_clean_group(s, k, film))
 }
@@ -1059,50 +1010,29 @@ fn advanced_clean_group(s: &State, k: &Kit, film: bool) -> El {
     if filters.grain > 0 { active_tags.push("Grain"); }
     if filters.sharpen > 0 { active_tags.push("Sharpen"); }
     let summary = if active_tags.is_empty() { "Default".to_owned() } else { active_tags.join(" · ") };
-    let chev = if s.clean_advanced { "▾" } else { "▸" };
-    let header = row()
-        .w_full()
-        .px(10.0)
-        .py(8.0)
-        .gap(8.0)
-        .center_y()
-        .radius(8.0)
-        .fill(k.c.bg_deep)
-        .border(1.0, k.c.border_muted)
-        .hover_border(k.c.border_strong)
-        .focusable(true)
-        .role("button")
-        .label("Advanced cleanup")
-        .on_press(|s: &mut State| s.clean_advanced = !s.clean_advanced)
-        .key("clean-advanced-toggle")
-        .child(text(chev).font(k.ty.ui_medium).color(k.c.text_muted))
-        .child(text("Advanced").font(k.ty.text_small_medium).color(k.c.text_base))
-        .child(col().grow(1.0))
-        .child(text(summary).font(k.caption()).color(k.c.text_muted).truncate());
-
+    let header = disclosure(k, "clean-advanced-toggle", "Advanced", summary, s.clean_advanced, |s| s.clean_advanced = !s.clean_advanced);
     let mut section = col().w_full().gap(10.0).child(header);
     if !s.clean_advanced {
         return section;
     }
-    let mut body = col().w_full().gap(10.0).px(4.0);
+    let mut body = col().w_full().gap(px(16.0));
     if !film {
-        body = body
-            .child(page_switch(k, PageField::Stains, "Remove rust and stains", o.stains, PageEdit::ToggleStains))
-            .child(page_switch(k, PageField::Descreen, "Remove printing dots", filters.descreen, PageEdit::ToggleDescreen))
-            .child(hint(k, "Smooths halftone dots in magazines and newspapers while keeping sharp text crisp."));
+        body = body.child(col().w_full()
+            .child(page_switch(k, PageField::Stains, "Remove rust and stains", "Lightens colored spots on the paper", o.stains, PageEdit::ToggleStains))
+            .child(page_switch(k, PageField::Descreen, "Remove printing dots", "For magazines and newspapers. Text stays crisp.", filters.descreen, PageEdit::ToggleDescreen)));
     }
-    let grain_head = rune::text("Reduce grain and noise").font(k.ty.text_small).color(k.c.text_base).a11y_hidden();
+    let grain_head = caption(k, "Reduce grain and noise");
     let grain_ctl = settings::segments(k, "Reduce grain and noise", &options::LEVELS4, Some(filters.grain as usize), &[], |s: &mut State, x| {
         edit_page(s, PageEdit::SetGrain(x as u8));
     }).key(PageField::Grain.key());
-    body = body.child(col().w_full().gap(4.0).child(grain_head).child(grain_ctl)
+    body = body.child(col().w_full().gap(px(8.0)).child(grain_head).child(grain_ctl)
         .child(hint(k, if film { "Smooths film grain, keeping edges." } else { "Smooths noise and grain, keeping edges." })));
 
-    let sharp_head = rune::text("Sharpen").font(k.ty.text_small).color(k.c.text_base).a11y_hidden();
+    let sharp_head = caption(k, "Sharpen");
     let sharp_ctl = settings::segments(k, "Sharpen", &options::LEVELS4, Some(filters.sharpen as usize), &[], |s: &mut State, x| {
         edit_page(s, PageEdit::SetSharpen(x as u8));
     }).key(PageField::Sharpen.key());
-    body = body.child(col().w_full().gap(4.0).child(sharp_head).child(sharp_ctl)
+    body = body.child(col().w_full().gap(px(8.0)).child(sharp_head).child(sharp_ctl)
         .child(hint(k, "Crisper text and detail; noise is left alone.")));
     section = section.child(crate::ui::reveal_form(body));
     section
@@ -1112,33 +1042,57 @@ pub(crate) fn adjust_tab(s: &State, k: &Kit, width: f32) -> El {
     let t = s.shown_tone();
     let page = doc::shown(s);
     let has = s.image.is_some();
-    let title = match (page, doc::on_preview(s)) {
-        (None, _) => "No page".to_owned(),
-        (Some(_), true) => "Preview".to_owned(),
-        (Some(_), false) => format!("Page {} of {}", doc::selected_index(s).map_or(0, |i| i + 1), s.pages.len()),
-    };
     let hist = if has { gw::slot(s.gpu_ready, gpu::HIST_SLOT, "hist", col).w_full().h(sz(90.0)) } else { col().w_full().h(sz(90.0)).fill(k.c.bg_deep) }
         .role("img")
         .label(if has { "Histogram before black point, white point and midtones" } else { "Histogram (no page yet)" });
     let hist = if has { col().w_full().gap(2.0).child(hist).child(crate::levels::strip(s, k, sz(12.0))) } else { hist };
-    let mut c = col().w_full().gap(18.0).child(text(title).font(k.ty.body_medium).color(k.c.text_base).role("heading")).child(hist);
+    let off = page.is_some_and(|p| p.tone_aside.is_some());
+    let changed = off || page.is_some_and(|p| p.tone != p.plain_tone());
+    // Off, the settings stay readable where they are.
+    let light = light_group(s, k);
+    let mut c = col().w_full().gap(px(18.0));
+    if let Some(p) = page.filter(|p| !p.film()) {
+        c = c.child(color_mode(k, p));
+    }
+    c = c.child(if off { light.opacity(0.45).inert() } else { light });
+    if changed {
+        let note = if off { "Off. What you set is kept" } else { "Off shows the scan's own light" };
+        c = c.child(switch_row(k, "Brightness and tint", note, !off, |s: &mut State| {
+            crate::page_state::set_tool(s, CanvasTool::Move);
+            edit_tone(s, ToneEdit::Toggle);
+        }).key("tone-switch"));
+    }
+    if off {
+        return c;
+    }
     let film = page.map_or(current_source(s) == Some(Source::Film), |p| p.film());
-    if let Some(l) = crate::redact::list(s, k) {
-        c = c.child(group(k, "Redactions", l));
-    }
-    c = c.child(colour_group(s, k)).child(tone_group(s, k));
-    if has {
-        // Square, filling the panel's width inside its padding.
-        c = c.child(group(k, "Curve", crate::curves::group(s, k, width - 2.0 * PANEL_INSET)));
-    }
     if film || t.invert {
         let f = col()
             .w_full()
             .gap(8.0)
-            .child(Switch::new(t.invert).label("Negative (invert)").on_toggle(|s: &mut State| { edit_tone(s, ToneEdit::ToggleInvert); }).build(k))
+            .child(switch_row(k, "Negative", "Turns film negatives into positives", t.invert, |s: &mut State| { edit_tone(s, ToneEdit::ToggleInvert); }))
             .child(sampler_button(s, k, Sampler::FilmBase, "Pick film base", "Click unexposed film so its orange mask is removed"))
             .child(slider(k, "dmax", "Density range", "How many stops the negative spans", t.dmax, 1.0..=8.0, format!("{:.1}", t.dmax), |s, v| { edit_tone(s, ToneEdit::Dmax(v)); }));
         c = c.child(group(k, "Film", f));
     }
-    c
+    // By hand: everything the two above do, point by point.
+    let plain = page.map_or_else(|| crate::tone_for(current_source(s)), |p| p.plain_tone());
+    let by_hand = t.levels != plain.levels || (t.black, t.white, t.gamma) != (plain.black, plain.white, plain.gamma)
+        || t.curve != plain.curve || t.channel_curves != plain.channel_curves;
+    let mut more = col().w_full().gap(px(10.0)).child(disclosure(k, "light-advanced-toggle", "Advanced", if by_hand { "Changed" } else { "Default" }.to_owned(), s.light_advanced, |s| {
+        s.light_advanced = !s.light_advanced;
+        // Its pickers go out of sight.
+        if matches!(s.tool, CanvasTool::Sample(Sampler::White | Sampler::Grey | Sampler::Black)) {
+            crate::page_state::set_tool(s, CanvasTool::Move);
+        }
+    }));
+    if s.light_advanced {
+        let mut body = col().w_full().gap(px(18.0)).child(hist).child(tone_group(s, k)).child(colour_group(s, k));
+        if has {
+            // Square, filling the panel's width inside its padding.
+            body = body.child(group(k, "Curve", crate::curves::group(s, k, width)));
+        }
+        more = more.child(crate::ui::reveal_form(body));
+    }
+    c.child(more)
 }

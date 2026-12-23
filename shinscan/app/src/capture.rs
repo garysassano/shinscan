@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use shinscan_image::{
     Image16, MasterFormat, NativeImage, NativePixelLayout, SourceFacts,
@@ -330,7 +331,7 @@ impl CaptureStore {
         self.records.get(&capture_id).unwrap()
     }
 
-    /// Removes capture records no longer referenced by any page, preview, or skipped blank.
+    /// Removes capture records no longer referenced by any page or skipped blank.
     /// Permanent masters are NEVER deleted; only owned `SessionCache` files are removed.
     pub fn prune_unreferenced(&mut self, live_ids: &HashSet<u64>, scratch: &ScratchDiskBudget) {
         let dead: Vec<u64> = self
@@ -542,10 +543,18 @@ pub fn detect_orphaned_masters(session_dir: &Path) -> Result<Vec<PathBuf>, Strin
     Ok(orphans)
 }
 
-/// Removes ONLY abandoned private session-cache directories created by dead ShinScan processes.
+/// How long a crashed session's cache stays when it holds scans: with Keep originals off they
+/// can be the only copy.
+const CACHE_GRACE: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// Removes ONLY abandoned private session-cache directories created by dead ShinScan processes:
+/// empty ones at once, ones with files a week after the last was written.
 pub fn cleanup_abandoned_session_caches() -> usize {
-    let base = std::env::temp_dir();
-    let Ok(rd) = std::fs::read_dir(&base) else {
+    cleanup_session_caches_in(&std::env::temp_dir(), SystemTime::now())
+}
+
+fn cleanup_session_caches_in(base: &Path, now: SystemTime) -> usize {
+    let Ok(rd) = std::fs::read_dir(base) else {
         return 0;
     };
     let my_pid = std::process::id();
@@ -555,11 +564,15 @@ pub fn cleanup_abandoned_session_caches() -> usize {
         if let Some(rest) = name.strip_prefix("shinscan-session-cache-") {
             if let Some(pid_str) = rest.split('-').next() {
                 if let Ok(pid) = pid_str.parse::<u32>() {
-                    if pid != my_pid && !pid_is_alive(pid) && entry.path().is_dir() {
-                        if std::fs::remove_dir_all(entry.path()).is_ok() {
-                            removed += 1;
-                        }
+                    let path = entry.path();
+                    let Some(written) = path.is_dir().then(|| last_written(&path)).flatten() else { continue };
+                    if pid == my_pid || writer_may_live(pid, written) {
+                        continue;
                     }
+                    // `remove_dir` only ever removes an empty directory.
+                    let gone = std::fs::remove_dir(&path).is_ok()
+                        || (now.duration_since(written).is_ok_and(|age| age > CACHE_GRACE) && std::fs::remove_dir_all(&path).is_ok());
+                    removed += usize::from(gone);
                 }
             }
         }
@@ -579,7 +592,8 @@ pub fn cleanup_abandoned_staging(dir: &Path) -> usize {
         let name = entry.file_name().to_string_lossy().into_owned();
         let pid = parse_staging_pid(&name);
         if let Some(pid) = pid {
-            if pid != my_pid && !pid_is_alive(pid) {
+            let Ok(written) = entry.metadata().and_then(|m| m.modified()) else { continue };
+            if pid != my_pid && !writer_may_live(pid, written) && !in_use(&entry.path()) {
                 if std::fs::remove_file(entry.path()).is_ok() {
                     removed += 1;
                 }
@@ -603,21 +617,161 @@ fn parse_staging_pid(name: &str) -> Option<u32> {
     None
 }
 
-fn pid_is_alive(pid: u32) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        Path::new(&format!("/proc/{pid}")).exists()
+/// When `dir` or a file directly in it was last written. None when that can't be read for all.
+fn last_written(dir: &Path) -> Option<SystemTime> {
+    let mut newest = std::fs::metadata(dir).and_then(|m| m.modified()).ok()?;
+    for entry in std::fs::read_dir(dir).ok()? {
+        newest = newest.max(entry.ok()?.metadata().ok()?.modified().ok()?);
     }
-    #[cfg(not(target_os = "linux"))]
+    Some(newest)
+}
+
+/// Whether some program has the file open, here or, on a shared folder, on another computer.
+fn in_use(path: &Path) -> bool {
+    #[cfg(windows)]
     {
-        // Conservative on non-Linux without platform probe: only treat pid 0 as dead.
-        pid != 0
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(0).open(path).is_err()
     }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// What the system says about a process id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Process {
+    Gone,
+    /// Running, started at this time.
+    Since(SystemTime),
+    Unknown,
+}
+
+/// Whether the process that wrote something at `written` may still run. Process ids are used
+/// again: one that started after the write belongs to another process. Unclear counts as yes.
+fn writer_may_live(pid: u32, written: SystemTime) -> bool {
+    may_have_written(process(pid), written)
+}
+
+fn may_have_written(p: Process, written: SystemTime) -> bool {
+    match p {
+        Process::Gone => false,
+        // Two seconds for file systems that keep coarse times.
+        Process::Since(start) => start <= written + Duration::from_secs(2),
+        Process::Unknown => true,
+    }
+}
+
+#[cfg(windows)]
+fn process(pid: u32) -> Process {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+    if pid == 0 {
+        return Process::Gone;
+    }
+    // SAFETY: plain calls with valid out-pointers; the handle is closed before returning.
+    unsafe {
+        let handle = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, pid) {
+            Ok(h) => h,
+            // The documented answer for an id no process has. Anything else, such as no access, is unclear.
+            Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Process::Gone,
+            Err(_) => return Process::Unknown,
+        };
+        let ended = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
+        let (mut start, mut exit, mut kernel, mut user) = <(FILETIME, FILETIME, FILETIME, FILETIME)>::default();
+        let times = GetProcessTimes(handle, &mut start, &mut exit, &mut kernel, &mut user);
+        let _ = CloseHandle(handle);
+        if ended {
+            return Process::Gone;
+        }
+        // 100 ns steps since 1601; Unix time starts 11,644,473,600 s later.
+        let ticks = (u64::from(start.dwHighDateTime) << 32) | u64::from(start.dwLowDateTime);
+        match (times, ticks.checked_sub(116_444_736_000_000_000)) {
+            (Ok(()), Some(t)) => Process::Since(SystemTime::UNIX_EPOCH + Duration::from_nanos(t * 100)),
+            _ => Process::Unknown,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn process(pid: u32) -> Process {
+    if Path::new(&format!("/proc/{pid}")).exists() { Process::Unknown } else { Process::Gone }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn process(pid: u32) -> Process {
+    if pid == 0 { Process::Gone } else { Process::Unknown }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn only_a_writer_that_is_surely_gone_counts_as_gone() {
+        let now = SystemTime::now();
+        assert!(!may_have_written(Process::Gone, now));
+        assert!(may_have_written(Process::Unknown, now), "unclear keeps the file");
+        assert!(may_have_written(Process::Since(now - MINUTE), now), "started before the write");
+        assert!(!may_have_written(Process::Since(now), now - MINUTE), "the id went to a newer process");
+        assert!(writer_may_live(std::process::id(), now), "this process runs");
+        assert!(!writer_may_live(99_999_999, now));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_system_tells_running_reused_and_ended_processes_apart() {
+        let mut child = std::process::Command::new("cmd").args(["/c", "pause"]).stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null()).spawn().unwrap();
+        let (pid, now) = (child.id(), SystemTime::now());
+        assert!(matches!(process(pid), Process::Since(t) if t <= now + MINUTE && t >= now - MINUTE), "{:?}", process(pid));
+        assert!(writer_may_live(pid, now + MINUTE));
+        assert!(!writer_may_live(pid, now - 10 * MINUTE), "written before this process began");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(process(pid), Process::Gone, "ended, though its handle is still open");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_somebody_has_open_stays() {
+        let dir = std::env::temp_dir().join(format!("shinscan-open-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".shinscan-99999999-0.tmp.png");
+        let open = std::fs::File::create(&path).unwrap();
+        assert_eq!(cleanup_abandoned_staging(&dir), 0);
+        assert!(path.exists());
+        drop(open);
+        assert_eq!(cleanup_abandoned_staging(&dir), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_crashed_sessions_scans_stay_for_a_week() {
+        let base = std::env::temp_dir().join(format!("shinscan-caches-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let cache = |pid: u32, id: &str| base.join(format!("shinscan-session-cache-{pid}-{id}"));
+        let (empty, full, mine) = (cache(99_999_999, "a"), cache(99_999_999, "b"), cache(std::process::id(), "c"));
+        for d in [&empty, &full, &mine] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(full.join("scan.png"), b"only copy").unwrap();
+        std::fs::create_dir_all(base.join("something-else")).unwrap();
+
+        let now = SystemTime::now();
+        assert_eq!(cleanup_session_caches_in(&base, now), 1);
+        assert!(!empty.exists() && full.join("scan.png").exists() && mine.exists());
+        assert_eq!(cleanup_session_caches_in(&base, now + CACHE_GRACE - MINUTE), 0);
+        assert_eq!(cleanup_session_caches_in(&base, now + CACHE_GRACE + MINUTE), 1);
+        assert!(!full.exists() && mine.exists() && base.join("something-else").exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
     #[test]
     fn orphan_detection_and_abandoned_staging_cleanup_preserve_valid_and_damaged_files() {

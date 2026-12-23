@@ -17,7 +17,7 @@ use crate::wide::wide;
 
 /// One item: a rectangle in the scan's pixels, turned `angle_deg` clockwise.
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Item {
     pub center: [f32; 2],
     /// Width along the item's own x axis, height along its y axis.
@@ -43,7 +43,7 @@ pub(crate) struct Glass {
     /// Luminance and chroma (0–1).
     light: Vec<f32>,
     color: Vec<f32>,
-    lid: [f32; 2],
+    pub(crate) lid: [f32; 2],
     /// Median distance of the frame's luminance from the lid's.
     noise: f32,
 }
@@ -91,6 +91,15 @@ impl Glass {
     /// [`find_items`] with its own limits for how far from the lid an item must be, in brightness
     /// and in color (0–1). Low limits also find a white card by its faint shadows.
     pub(crate) fn items(&self, min_l: f32, min_c: f32) -> Vec<Item> {
+        let mm = 25.4 / self.dpi;
+        let large = |it: &Item| (it.size[0].min(it.size[1]) + 0.5 * self.k as f32) * mm >= MIN_SIDE_MM;
+        in_reading_order(self.outlines(min_l, min_c, MIN_AREA_MM2).into_iter().map(|(it, ..)| it).filter(large).collect())
+    }
+
+    /// Everything of at least `min_area` mm² that differs from the lid: the rectangle around it,
+    /// the share of the rectangle it covers, and whether it is a line along the edge of the glass:
+    /// the scanner's frame, or the dark strip where something thick lifts the lid.
+    fn outlines(&self, min_l: f32, min_c: f32, min_area: f32) -> Vec<(Item, f32, bool)> {
         let &Glass { w, h, k, dpi, .. } = self;
         // Noise in the frame sets how far from the lid counts as an item.
         let t_l = (self.noise * 6.0).max(min_l);
@@ -128,28 +137,163 @@ impl Glass {
         for (run, &p) in on.runs.iter().zip(&part) {
             count[p as usize] += (run.to - run.from) as usize;
         }
-        let large = |p: usize| (count[p] as f32) * mm * mm >= MIN_AREA_MM2;
+        let large = |p: usize| (count[p] as f32) * mm * mm >= min_area;
         let mut edges: std::collections::BTreeMap<u32, Vec<[f32; 2]>> = Default::default();
+        // Of each part, how much lies in the outermost 3 mm and 8 mm, and whether it touches the edge.
+        let rims = [3.0, 8.0].map(|r| (r / mm).round() as usize);
+        let mut at_rim = vec![([0usize; 2], false); on.runs.len()];
         for y in 0..h {
             for i in on.row(y).filter(|&i| large(part[i] as usize)) {
+                let (from, to) = (on.runs[i].from as usize, on.runs[i].to as usize);
+                let at = &mut at_rim[part[i] as usize];
+                for (sum, rim) in at.0.iter_mut().zip(rims) {
+                    *sum += if y < rim || y + rim >= h {
+                        to - from
+                    } else {
+                        rim.min(to).saturating_sub(from) + to.saturating_sub(from.max(w.saturating_sub(rim)))
+                    };
+                }
+                at.1 |= y == 0 || y == h - 1 || from == 0 || to == w;
                 // Pixel corners, so the rectangle covers whole pixels.
                 let (x0, x1, y) = (on.runs[i].from as f32, on.runs[i].to as f32, y as f32);
                 edges.entry(part[i]).or_default().extend([[x0, y], [x1, y], [x0, y + 1.0], [x1, y + 1.0]]);
             }
         }
         let mut items = Vec::new();
-        for edge in edges.into_values() {
+        for (p, edge) in edges {
             let Some((c, s, a)) = min_rect(&hull(edge)) else { continue };
-            if s[0].min(s[1]) * mm < MIN_SIDE_MM {
-                continue;
-            }
             // Back to full resolution, a quarter pixel in from each side (the reduced edge is soft).
             let kf = k as f32;
             let inset = 0.5 * kf;
             let angle_deg = if a.to_degrees().abs() < 0.3 { 0.0 } else { a.to_degrees() };
-            items.push(Item { center: [c[0] * kf, c[1] * kf], size: [(s[0] * kf - inset).max(1.0), (s[1] * kf - inset).max(1.0)], angle_deg });
+            let item = Item { center: [c[0] * kf, c[1] * kf], size: [(s[0] * kf - inset).max(1.0), (s[1] * kf - inset).max(1.0)], angle_deg };
+            let (all, ([rim, wide], touches)) = (count[p as usize], at_rim[p as usize]);
+            let covered = all as f32 / (s[0] * s[1]).max(1.0);
+            // The shadow is wider where the lid stands higher: 7 mm were measured beside a passport.
+            items.push((item, covered, rim == all || (touches && covered < 0.1 && wide * 20 >= all * 19)));
         }
-        in_reading_order(items)
+        items
+    }
+}
+
+impl Item {
+    /// The cut as a turn about the scan's center and a crop, as pages are described.
+    pub fn fit(&self, size: (u32, u32)) -> crate::PageFit {
+        let (cx, cy) = (size.0 as f32 / 2.0, size.1 as f32 / 2.0);
+        let (s, c) = self.angle_deg.to_radians().sin_cos();
+        let (dx, dy) = (self.center[0] - cx, self.center[1] - cy);
+        let (u, v) = (cx + dx * c + dy * s, cy - dx * s + dy * c);
+        let (hw, hh) = (self.size[0] / 2.0, self.size[1] / 2.0);
+        crate::PageFit { measured_deg: self.angle_deg, angle_deg: self.angle_deg, crop: [u - hw, v - hh, u + hw, v + hh], edges: [true; 4] }
+    }
+}
+
+/// A photo that lies alone on the glass. `None` when anything else lies there too, such as a
+/// caption or a second photo, when it is no full rectangle, or when it fills the glass: then
+/// cutting could lose something, or there is nothing to cut.
+pub fn lone_photo(img: &Image16, dpi: f32) -> Option<Item> {
+    /// Dust is smaller; a word is larger.
+    const SPECK_MM2: f32 = 8.0;
+    let glass = Glass::new(img, dpi)?;
+    let mm = dpi / 25.4;
+    let (w, h) = (img.width as f32, img.height as f32);
+    let mut lone = None;
+    for (it, covered, rim) in glass.outlines(0.06, 0.08, SPECK_MM2) {
+        let (short, area) = (it.size[0].min(it.size[1]) / mm, it.size[0] * it.size[1] / (mm * mm));
+        if rim {
+            continue;
+        }
+        if lone.is_some() || short < MIN_SIDE_MM || area < MIN_AREA_MM2 || covered < 0.93 || it.size[0] * it.size[1] > 0.85 * w * h {
+            return None;
+        }
+        lone = Some(it);
+    }
+    lone.map(|it| sharpen_edges(img, mm, glass.lid, it))
+}
+
+/// Moves a roughly known rectangle onto the edges of what lies there, to a fraction of a
+/// millimetre. A side that can't be read stays where it is.
+fn sharpen_edges(img: &Image16, mm: f32, lid: [f32; 2], it: Item) -> Item {
+    const SAMPLES: usize = 64;
+    let (fw, fh) = (img.width as isize, img.height as isize);
+    let (s, c) = it.angle_deg.to_radians().sin_cos();
+    let (u, v) = ([c, s], [-s, c]);
+    let (hw, hh) = (it.size[0] / 2.0, it.size[1] / 2.0);
+    // How unlike the lid the scan is at a point; nothing lies beyond the scan.
+    let unlike = |x: f32, y: f32| -> f32 {
+        let (x, y) = (x.floor() as isize, y.floor() as isize);
+        if x < 0 || y < 0 || x >= fw || y >= fh {
+            return 0.0;
+        }
+        let p = &img.data[(y * fw + x) as usize * 4..];
+        let [r, g, b] = [p[0], p[1], p[2]].map(|n| n as f32 / 65535.0);
+        (0.2126 * r + 0.7152 * g + 0.0722 * b - lid[0]).abs() + (r.max(g).max(b) - r.min(g).min(b) - lid[1]).max(0.0)
+    };
+    let median = |v: &mut Vec<f32>, share: f32| {
+        let at = ((v.len() - 1) as f32 * share) as usize;
+        *v.select_nth_unstable_by(at, f32::total_cmp).1
+    };
+    // Along, outward, half length, distance from the middle, and how a turn moves the side.
+    let neg = |a: [f32; 2]| [-a[0], -a[1]];
+    let sides = [(v, neg(u), hh, hw, 1.0f32), (u, neg(v), hw, hh, -1.0), (v, u, hh, hw, -1.0), (u, v, hw, hh, 1.0)];
+    let reach = (2.5 * mm).ceil() as isize;
+    let found: Vec<Vec<[f32; 2]>> = sides.iter().map(|&(along, out, half, far, _)| {
+        (0..SAMPLES).filter_map(|i| {
+            let t = half * 0.92 * (2.0 * (i as f32 + 0.5) / SAMPLES as f32 - 1.0);
+            // Five pixels side by side, against noise.
+            let at = |d: isize| -> f32 {
+                let d = far + d as f32;
+                (-2..=2).map(|j| {
+                    let t = t + j as f32;
+                    unlike(it.center[0] + along[0] * t + out[0] * d, it.center[1] + along[1] * t + out[1] * d)
+                }).sum::<f32>() / 5.0
+            };
+            let inside = (-reach..-reach / 3).map(at).sum::<f32>() / (reach - reach / 3) as f32;
+            let limit = (inside / 2.0).max(0.03);
+            // From the inside out, to where the lid begins.
+            let mut d = -reach / 3;
+            if at(d) < limit {
+                return None;
+            }
+            while d < reach && (at(d) >= limit || at(d + 1) >= limit) {
+                d += 1;
+            }
+            // Between the last pixel of the photo and the first of the lid.
+            let (last, first) = (at(d - 1), at(d));
+            (d < reach).then(|| [t, (d - 1) as f32 + ((last - limit) / (last - first).max(1e-6)).clamp(0.0, 1.0)])
+        }).collect()
+    }).collect();
+    // Each side's slope is the median of those between points half a side apart.
+    let slopes: Vec<(f32, f32)> = found.iter().zip(&sides).filter(|(p, _)| p.len() * 5 >= SAMPLES * 3).map(|(p, side)| {
+        let half = p.len() / 2;
+        let mut all: Vec<f32> = (0..p.len() - half).map(|i| (p[i + half][1] - p[i][1]) / (p[i + half][0] - p[i][0])).collect();
+        (median(&mut all, 0.5) * side.4, side.2)
+    }).collect();
+    let weight: f32 = slopes.iter().map(|s| s.1 * s.1).sum();
+    if weight == 0.0 {
+        return it;
+    }
+    let turn = slopes.iter().map(|s| s.0 * s.1 * s.1).sum::<f32>() / weight;
+    // Sides that turn different ways are no rectangle's.
+    if turn.abs() > 0.05 || slopes.iter().any(|s| (s.0 - turn).abs() > 0.03) {
+        return it;
+    }
+    // A little inside most of the points, so no lid stays along the cut.
+    let moved: Vec<f32> = found.iter().zip(&sides).map(|(p, side)| {
+        if p.len() * 5 < SAMPLES * 3 {
+            return 0.0;
+        }
+        let mut all: Vec<f32> = p.iter().map(|[t, d]| d - t * turn * side.4).collect();
+        median(&mut all, 0.2) - 0.1 * mm
+    }).collect();
+    let angle = it.angle_deg.to_radians() + turn;
+    let (s, c) = angle.sin_cos();
+    let (dx, dy) = ((moved[2] - moved[0]) / 2.0, (moved[3] - moved[1]) / 2.0);
+    let angle_deg = if angle.to_degrees().abs() < 0.05 { 0.0 } else { angle.to_degrees() };
+    Item {
+        center: [it.center[0] + dx * c - dy * s, it.center[1] + dx * s + dy * c],
+        size: [it.size[0] + moved[0] + moved[2], it.size[1] + moved[1] + moved[3]],
+        angle_deg,
     }
 }
 
@@ -227,7 +371,7 @@ fn dilate(m: &[u8], w: usize, r: usize) -> Vec<u8> {
 }
 
 /// Convex hull (Andrew's monotone chain), counter-clockwise in y-down coordinates' mirror.
-fn hull(mut p: Vec<[f32; 2]>) -> Vec<[f32; 2]> {
+pub(crate) fn hull(mut p: Vec<[f32; 2]>) -> Vec<[f32; 2]> {
     p.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
     p.dedup();
     if p.len() < 3 {
@@ -255,7 +399,7 @@ fn hull(mut p: Vec<[f32; 2]>) -> Vec<[f32; 2]> {
 }
 
 /// Minimum-area rectangle around a hull: (centre, [w, h], angle in radians within ±45°).
-fn min_rect(hull: &[[f32; 2]]) -> Option<([f32; 2], [f32; 2], f32)> {
+pub(crate) fn min_rect(hull: &[[f32; 2]]) -> Option<([f32; 2], [f32; 2], f32)> {
     if hull.len() < 3 {
         return None;
     }
@@ -293,11 +437,11 @@ pub fn item_corners(it: &Item) -> [[f32; 2]; 4] {
     [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]].map(|[u, v]| [it.center[0] + u * c - v * sn, it.center[1] + u * sn + v * c])
 }
 
-/// A scan area to suggest after a preview, as fractions of the scan `[x0, y0, x1, y1]`: what
+/// The part of a scan worth keeping, as fractions of it `[x0, y0, x1, y1]`: what
 /// lies on the glass (the items [`find_items`] finds, or a sheet found by its edge shadows,
 /// [`crate::find_item`]) with a 3 mm margin, grown to hold every mark of ink on the glass so
 /// nothing is ever cut. `None` when nothing is found or it is nearly the whole glass (over 85%
-/// of it): then there is nothing to save by scanning less.
+/// of it): then there is nothing to cut.
 pub fn suggest_area(img: &Image16, dpi: f32) -> Option<[f32; 4]> {
     let (w, h) = (img.width as f32, img.height as f32);
     let items = find_items(img, dpi);
@@ -521,6 +665,94 @@ mod tests {
             }
         }
         assert_eq!(suggest_area(&img2, 100.0), None);
+    }
+
+    /// A 216 × 297 mm glass at 200 dpi with a grainy lid. `at` paints what lies there, in mm.
+    fn scan(at: impl Fn(f32, f32) -> Option<[f32; 3]> + Sync) -> Image16 {
+        let mm = 200.0 / 25.4;
+        let (w, h) = ((216.0 * mm) as usize, (297.0 * mm) as usize);
+        let mut data = vec![65535u16; w * h * 4];
+        data.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+            let mut seed = y as u32 * 7919 + 1;
+            for x in 0..w {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let grain = ((seed >> 16) as f32 / 65535.0 - 0.5) * 0.03;
+                let v = at((x as f32 + 0.5) / mm, (y as f32 + 0.5) / mm).unwrap_or([0.925, 0.925, 0.914]);
+                for c in 0..3 {
+                    row[x * 4 + c] = ((v[c] + grain).clamp(0.0, 1.0) * 65535.0) as u16;
+                }
+            }
+        });
+        Image16 { width: w as u32, height: h as u32, data, srgb: true }
+    }
+
+    /// A photo print `size` mm large around `center`, turned, with a white border and a shadow.
+    #[derive(Clone, Copy)]
+    struct Print {
+        center: [f32; 2],
+        size: [f32; 2],
+        turn: f32,
+        border: f32,
+        shadow: f32,
+    }
+
+    const PRINT: Print = Print { center: [100.0, 90.0], size: [150.0, 100.0], turn: 2.1, border: 0.0, shadow: 0.0 };
+
+    impl Print {
+        fn color(self, x: f32, y: f32) -> Option<[f32; 3]> {
+            let (s, c) = self.turn.to_radians().sin_cos();
+            let (dx, dy) = (x - self.center[0], y - self.center[1]);
+            let (u, v) = (dx * c + dy * s, dy * c - dx * s);
+            let (a, b) = (self.size[0] / 2.0 - u.abs(), self.size[1] / 2.0 - v.abs());
+            if a < 0.0 || b < 0.0 {
+                // Under the lower edge, fading out.
+                let d = v - self.size[1] / 2.0;
+                return (a >= 0.0 && d >= 0.0 && d < self.shadow).then(|| [0.925 - 0.1 * (1.0 - d / self.shadow); 3]);
+            }
+            if a.min(b) < self.border {
+                return Some([0.995; 3]);
+            }
+            let t = v / self.size[1] + 0.5;
+            Some([0.95 - 0.8 * t, 0.65 - 0.5 * t, 0.45 - 0.2 * t + 0.05 * (u / 9.0).sin()])
+        }
+    }
+
+    #[test]
+    fn a_photo_alone_on_the_glass_is_cut_at_its_edges() {
+        let mm = 200.0 / 25.4;
+        for p in [
+            PRINT,
+            Print { border: 4.0, ..PRINT },
+            Print { shadow: 1.0, turn: -3.4, ..PRINT },
+            Print { size: [89.0, 127.0], center: [75.0, 90.0], turn: 14.0, ..PRINT },
+            Print { turn: 0.0, ..PRINT },
+        ] {
+            let it = lone_photo(&scan(|x, y| p.color(x, y)), 200.0).expect("a photo");
+            let what = format!("{it:?} at {}°, border {}", p.turn, p.border);
+            assert!((it.angle_deg - p.turn).abs() < 0.1, "{what}");
+            for k in 0..2 {
+                assert!((it.center[k] / mm - p.center[k]).abs() < 0.5, "{what}");
+                let lost = p.size[k] - it.size[k] / mm;
+                assert!((-0.1..0.8).contains(&lost), "{lost} mm: {what}");
+            }
+        }
+        // Dust and the scanner's frame are not something else on the glass.
+        let img = scan(|x, y| if x < 0.8 || (x - 180.0).hypot(y - 250.0) < 0.6 { Some([0.2; 3]) } else { PRINT.color(x, y) });
+        assert!((lone_photo(&img, 200.0).expect("a photo").size[0] / mm - 150.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn a_page_is_never_cut_down_to_a_photo_when_more_lies_there() {
+        let word = |x: f32, y: f32, at: [f32; 2]| (0.0..22.0).contains(&(x - at[0])) && (0.0..3.0).contains(&(y - at[1])) && (x * 1.3).fract() < 0.6;
+        let ink = Some([0.1; 3]);
+        let none = |name: &str, img: Image16| assert_eq!(lone_photo(&img, 200.0), None, "{name}");
+        none("an empty glass", scan(|_, _| None));
+        none("a caption", scan(|x, y| if word(x, y, [60.0, 170.0]) { ink } else { PRINT.color(x, y) }));
+        none("a printed page", scan(|x, y| (20..28).any(|n| word(x, y, [30.0, n as f32 * 8.0]) || word(x, y, [70.0, n as f32 * 8.0])).then_some([0.1; 3])));
+        let second = Print { center: [100.0, 220.0], ..PRINT };
+        none("two photos", scan(|x, y| PRINT.color(x, y).or(second.color(x, y))));
+        none("a photo as large as the glass", scan(|x, y| Print { center: [108.0, 148.5], size: [214.0, 295.0], turn: 0.0, ..PRINT }.color(x, y)));
+        none("a round thing", scan(|x, y| ((x - 100.0).hypot(y - 120.0) < 50.0).then_some([0.7, 0.2, 0.2])));
     }
 
     #[test]

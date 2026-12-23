@@ -10,7 +10,7 @@ New-Item -ItemType Directory -Force "$Out/prefs","$Out/folder" | Out-Null
 $Out = (Resolve-Path $Out).Path
 $steps = @(
   'ws-identify','all-types','type-receipt','ws-layout','segment0','ws-crop','page.straighten',
-  'ws-clean','ws-light','ws-scan','ws-identify','ws-layout',
+  'ws-clean','ws-light','ws-crop','ws-identify','ws-layout',
   'duplicate-page','segment1','ws-crop','page.straighten','ws-clean','ws-layout',
   'page-1','page-2','page-1','custom-size','Escape'
 )
@@ -42,7 +42,7 @@ if (@($states | Where-Object { $_.selected -ne $_.owner }).Count) { throw 'Wrong
 $round = @($states | Where-Object {
   $_.pages.Count -eq 1 -and $_.pages[0].edits.manual -contains 'page.straighten'
 })
-if (($round.tab | Select-Object -Unique).Count -ne 6) { throw 'Did not visit all six workspaces' }
+if (($round.tab | Select-Object -Unique).Count -ne 5) { throw 'Did not visit all five sections' }
 function Read-Edits($page) { $page.edits | ConvertTo-Json -Compress -Depth 100 }
 $first = Read-Edits $round[0].pages[0]
 foreach ($row in $round) {
@@ -57,8 +57,17 @@ if ($a.edits.type -ne 'Receipt' -or $b.edits.type -ne 'Receipt' -or
     ($a.edits.settings.paper -join ',') -ne '210,297' -or ($b.edits.settings.paper -join ',') -ne '148,210') {
   throw 'Incorrect final page settings'
 }
-if ($Receipt -and (($a.output_px -join ',') -ne '2480,3508' -or ($b.output_px -join ',') -ne '1748,2480')) {
-  throw 'Rendered receipt does not match the two output sheets'
+if ($Receipt) {
+  # Blended pages have the pixels of the whole sheet. Embedded ones keep the cut item's own,
+  # which are fewer than both the scan's and the sheet's.
+  foreach ($case in @($a, 2480, 3508), @($b, 1748, 2480)) {
+    $page, $w, $h = $case
+    $x, $y = $page.output_px
+    $ok = if ($page.edits.settings.sheet_mode -eq 'Embed') {
+      $x -gt 100 -and $y -gt 100 -and $x -le $w -and $y -le $h -and $x -lt $page.input_px[0] -and $y -lt $page.input_px[1]
+    } else { $x -eq $w -and $y -eq $h }
+    if (!$ok) { throw "Rendered receipt ($x x $y px) does not match its output sheet ($w x $h px)" }
+  }
 }
 function Get-Controls($node) {
   if (!$node) { return }
@@ -76,4 +85,4 @@ foreach ($i in 0..7) {
   $radio = @($tree.elements | Where-Object { $_.path -like '*/size-shortcuts/*' -and $_.itemSelected })
   if ($radio.Count -ne 1 -or $radio[0].label -ne $expected) { throw "Visible paper size mismatch at sample $i" }
 }
-Write-Host "Six workspaces, two pages, one capture. All checks passed. State log at $trace"
+Write-Host "Five sections, two pages, one capture. All checks passed. State log at $trace"

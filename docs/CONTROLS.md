@@ -1,33 +1,49 @@
 # ShinScan — Canonical Control Inventory
 
+One section, one job: **Crop and rotate** is the shape, **Clean up** is dirt and marks, **Light and color** is how light, dark and colored the page is, **Page layout** is the sheet. Every change can be switched off and on again without losing its settings.
+
 Rule: **Every setting or action has ONE canonical UI home and ONE state mutation path.** Before adding a control, check this table so we never introduce duplicated knobs or diverging handlers.
 
 | Control / Action | State Owned By | Canonical Location | Notes / Shortcuts |
 |---|---|---|---|
-| Scanner picker & Refresh | `State.device` / `jobs::discover` | **Scan** (top) | — |
-| Source, Scan resolution, Bit depth, Auto-feed, Skip blank | `State.panel` (`input.*`) | **Scan** | Acquisition only (always captures Color when supported; valid per-profile combinations); never mutates pages |
-| Capture presets (select / save / update / remove) | `State.purpose`, `State.own_purposes` | **Scan** | Acquisition settings only |
-| Scan page / Cancel / Open files / Preview | `State.busy` / `jobs` | **Scan** (bottom) | `Ctrl+Enter`, `Esc`, `Ctrl+O`, `Ctrl+P` |
-| Export & Export dialog (Scope, Format, PDF images, Output resolution, Color & depth) | `State.export_opts`, `doc::export` | **Top bar** → `ActiveModal::ExportDialog` | `Ctrl+E` / `Ctrl+S` (all), `Ctrl+Shift+E` (page), `Esc` (cancel active export); defaults `Lossless` + `Original` + `Match page` |
-| Pages strip (select, drag reorder, turn, move, duplicate, delete) | `State.pages`, `State.selection` | **Pages panel** | `Ctrl+R`, `Ctrl+Shift+R`, `Ctrl+D`, `Delete`, `Alt+Arrows` |
+| Scanner picker & Refresh | `State.device` / `jobs::discover` | **Scanner button** (top bar) → scan settings (`OpenMenu::Scan`) | The button shows scanner, source and resolution |
+| Source, Detail (scan resolution), Bit depth, Auto-feed, Skip blank | `State.panel` (`input.*`) | **Scanner button** → scan settings | Acquisition only (always captures Color when supported; valid per-profile combinations); never mutates pages. The first-scan block on an empty canvas shows the same source and detail controls |
+| Scan page / Stop | `State.busy` / `jobs` | **Top bar** | `Ctrl+Enter`, `Esc`; also in the first-scan block |
+| Export & Export dialog (Pages, File type, Quality, Advanced: resolution / color / PDF images / JPEG quality / darkness, Save to for one export) | `State.export_opts`, `State.export_flow`, `doc::export` | **Top bar** (all pages) and the **selected page's card** (that page) → `ActiveModal::ExportDialog` | `Ctrl+E` / `Ctrl+S` (all), `Ctrl+Shift+E` (page), `Enter` (export, in the dialog), `Esc` (cancel active export); default quality `Full quality` (lossless). One PDF or one per page is remembered |
+| Pages (select, drag reorder, turn, duplicate, remove) | `State.pages`, `State.selection` | **Pages panel** (left); the buttons are on the selected page's card | `Ctrl+R`, `Ctrl+Shift+R`, `Ctrl+D`, `Delete`, `Alt+Arrows` |
 | Copy page image | `desktop::copy_page` | **Page right-click menu** | `Ctrl+C` while the pages panel has focus; copies what an export would contain |
 | Page right-click menu | `desktop::page_menu` | **Pages panel**, on a page | Shortcut only: apart from Copy, every entry calls the function its button calls |
-| Canvas tools: Move, Manual cleanup, Redact, Crop/Scan area, Before/After | `State.tool`, `State.compare` | **Canvas tool rail** (left) + floating **Compare bar** (`Flip` / `Split` / `Side by side`) | `Esc`, `Enter`, `\`, `Ctrl+Z` (undo) |
-| Items on page (One item / Several / Split) | `State.multi_items` | **Identify** | Flatbed unedited pages only; cards are preset to `ID or bank card`; a scan of only cards splits by itself, with **Undo split** |
-| Two items on one sheet (Scan other side / Put pages on one sheet / Turn / Swap / Separate) | `Page.sides`, `State.other_side` | **Identify** | Same-size items that fit one above the other; other side needs the flatbed. Crop, marks and redactions on the joined page must be undone before its items change |
-| Document type / All types / Clear / Restore defaults | `Page.kind`, `Page.opts`, `Page.manual` | **Identify** | Preserves `Page.manual` overrides |
-| Upright, Crop edges, Straighten, unframed Center | `Page.opts` + `Page.manual` | **Crop and rotate** | Item geometry only; turns run before sheet placement |
-| Output size (A4, A5, No frame, Presets, Custom) | `Page.opts.paper` | **Page layout** | Only sheet selector in the app |
-| PDF & canvas mode (`Embed on sheet` / `Blend onto white`), Orientation, Position | `Page.opts.sheet_mode`, `sheet_orientation`, `sheet_align` | **Page layout** | Synchronous `PageEdit` |
-| Show image bounds (red PDF outline) | `State.show_bounds` | **Page layout** | Draws red 2px stroke around exported raster bounds on canvas |
-| Manual cleanup tools (Heal, Eraser, Box, 4 corners, Radius, Undo, Clear) | `CanvasTool::Brush`, `Page.marks` | **Clean up** | Tool rail button opens this |
-| Clean paper, Dust & specks, Rust & stains, Grayscale, Strength | `Page.opts` + `Page.manual` | **Clean up** | Synchronous `PageEdit` |
+| Moving the page | `State.view`, `State.hand` | **Canvas** | Drag; with a tool open, hold `Space` and drag. There is no Move button |
+| Before / After toggle, Split with its divider | `State.compare` (`before::Look`), `State.divider`, `State.before` (`before.rs`) | **Canvas tool bar** | `\` flips between Before and After, `Esc` goes back to After; double-click centers the divider. Before is the same page without cleanup, filters, marks and color, at the same size and place; crop, straightening and turns stay, redactions stay black |
+| Show image bounds | `State.show_bounds` | **Canvas tool bar** | Disabled when the whole page is one image: there is nothing to outline. The bar is only for viewing: nothing in it changes the page |
+| Crop by hand | `CanvasTool::Crop`, `Page.crop` | **Crop and rotate** | `Enter`, `Esc`. On an uncut scan the box starts around what was found |
+| Items on page (Split into several pages / Keep as one page) | `State.multi_items` | **Document type** | Flatbed unedited pages only; every scan with several items shows them numbered first, new or reopened; cards, passports and receipts have their type; nothing splits before **Split into N pages**, and **Undo split** goes back to the items. **Keep as one page** leaves the scan whole and gives it its type. Choosing an item's type looks for its edges again. **Add an item** takes a box drawn around something missed, **×** leaves one out |
+| Two items on one sheet (Scan other side / Put pages on one sheet / Turn / Swap / Separate) | `Page.sides`, `State.other_side` | **Document type** | Same-size items that fit one above the other, wherever their pages are: one is a button, several are small pictures to pick from; the first page goes on top. A card on a whole scan is offered too and is cut out first. Other side needs the flatbed. Crop, marks and redactions on the joined page must be undone before its items change |
+| Document type / Set up as the recognized type / Clear | `Page.kind`, `Page.opts`, `Page.manual` | **Document type** | The only place that asks about what was recognized, and it says what setting up will do; nothing is asked on the picture. **Clear type** brings the scan back as it came, unless a sheet was chosen by hand. The type card opens the gallery; preserves `Page.manual` overrides |
+| Upright, Crop edges, Straighten | `Page.opts` + `Page.manual` | **Crop and rotate** | Item geometry only; turns run before sheet placement. Without a type, Crop edges cuts at the edges of what was recognized. Centering has no switch; pages saved with it keep it until **Reset** |
+| Output size (A4, A5, Item size, Presets, Custom) | `Page.opts.paper` | **Page layout** | Only sheet selector in the app |
+| The image covers (`Just the item` / `The whole sheet`), Orientation, Position | `Page.opts.sheet_mode`, `sheet_orientation`, `sheet_align` | **Page layout** | Synchronous `PageEdit` |
+| Manual cleanup tools (Heal, Eraser, Rectangle, 4 corners, Radius, Undo, Clear) | `CanvasTool::Brush`, `Page.marks` | **Clean up** | `Ctrl+Z`, `[`, `]`, `Esc` |
+| Redact: Black out an area, list (hover highlight, remove) | `CanvasTool::Redact`, `Page.redactions` | **Clean up** | `Ctrl+Z`, `Esc` |
+| Clean paper, Remove dust and hairs, Rust & stains | `Page.opts` + `Page.manual` | **Clean up** | Synchronous `PageEdit` |
 | Filters: Descreen, Grain & noise, Sharpen | `Page.opts.filters` + `Page.manual` | **Clean up** | Synchronous `PageEdit` |
-| Histogram + draggable Black/Grey/White markers | `Page.tone` (`black`, `gamma`, `white`) | **Light and color** | Shares `ToneEdit` with Tone sliders |
-| Redactions list (hover highlight, remove) | `Page.redactions` | **Light and color** | Shown when redactions exist |
-| Color: Auto, Reset, White / Grey / Black samplers | `Page.tone.levels`, `CanvasTool::Sample` | **Light and color** | **Only** home for samplers (removed from tool rail) |
-| Tone sliders: Brightness, Black point, White point, Midtones, Reset all, Copy to all | `Page.tone` | **Light and color** | Enforces `black <= white - 0.02` via `ToneEdit` |
-| Tone curve (RGB / R / G / B + Reset) | `Page.tone.curve`, `channel_curves` | **Light and color** | Synchronous `ToneEdit` |
+| Histogram + draggable Black/Grey/White markers | `Page.tone` (`black`, `gamma`, `white`) | **Light and color** → Advanced | Shares `ToneEdit` with Tone sliders |
+| Color mode (Color / Grayscale) | `Page.opts.color` + `Page.manual` | **Light and color** | Synchronous `PageEdit` |
+| Crop by hand on / off | `Page.crop`, `Page.crop_aside` | **Crop and rotate** | Only there once a box was drawn; keeps the box while off |
+| Edits by hand on / off | `Page.marks`, `Page.marks_aside` | **Clean up** | Only there once something was healed or erased; keeps them while off. Black boxes have no switch on purpose: they are only removed one by one |
+| Brightness and tint on / off | `Page.tone_aside` | **Light and color** | Only there once something is changed. Keeps the settings while off; also exported off |
+| Auto, Clear, Brightness | `Page.tone.levels`, `Page.tone.exposure` | **Light and color** | All that shows at first; the histogram, samplers, tone sliders and curve are under its **Advanced** |
+| Black / Gray / White samplers | `Page.tone.levels`, `CanvasTool::Sample` | **Light and color** → Advanced | **Only** home for samplers |
+| Tone sliders: Black point, White point, Midtones | `Page.tone` | **Light and color** → Advanced | Enforces `black <= white - 0.02` via `ToneEdit` |
+| Tone curve (RGB / R / G / B + Reset) | `Page.tone.curve`, `channel_curves` | **Light and color** → Advanced | Synchronous `ToneEdit` |
 | Film: Negative invert, Pick film base, Density range | `Page.tone` | **Light and color** | Shown for film or inverted pages |
-| App settings: Tools panel (`List` / `Tabs` / `Icon bar`), Appearance, Text size, Default recipe, Folder, File name, Keep originals, Originals folder / Reveal / Retry / Save elsewhere / Restore blank | `State.panel` (`output.*`), `State.original_saves`, `State.skipped_blanks` | **Status bar → Settings popover** | Persisted via `prefs.rs`; originals verified into dedicated archive; failed saves stay pinned with **Retry** and **Save elsewhere** |
-| Zoom (− / % / + / Fit) & Appearance (System / Light / Dark) | `State.view`, `State.appearance` | **Status bar** | `Ctrl+0`, `Ctrl+1`, `Ctrl+=`, `Ctrl+-` |
+| Reset / Use on all pages | `PageEdit::ResetSection`, `PageEdit::CopySection` | **Foot of each section** except Document type | Only that section's settings. A dot marks a changed section. Hand crops, marks and redactions are never copied; the sheet mode only when it was chosen by hand |
+| Appearance (System / Light / Dark), Text size, Adjustments panel (`Icon bar` / `Tabs` / `List`) | `State.appearance`, `State.inspector_style` | **Settings** (bottom bar) → Appearance | `ActiveModal::Settings`; persisted via `prefs.rs` |
+| Export folder, File name | `State.panel` (`output.*`) | **Settings** → Saving | — |
+| Keep originals, Originals folder / Reveal / Retry / Save elsewhere | `State.panel` (`output.*`), `State.original_saves` | **Settings** → Originals | Verified into a dedicated archive; failed saves stay pinned and also show in the bottom bar |
+| Default recipe for new pages | `prefs.rs` | **Settings** → New pages | — |
+| Version, author, project page | `Cargo.toml` (`version`, `authors`, `repository`) | **Settings** → About | The only place in the window with the logo |
+| Restore a skipped blank page | `State.skipped_blanks` | **Pages panel**, under the list | Shown only when there is one |
+| Open: **Choose files** (images and PDFs from anywhere), and the earlier scans: folders of originals, their raw scans (what **Open scan** opens), the pages made from them, Show in folder | `State.earlier`, `earlier.rs`, `jobs` | **Pages panel** (+) → `ActiveModal::Earlier` | `Ctrl+O`, again in the dialog for **Choose files**; `Enter` (open, in the dialog); also in the first-scan block, or drop files on the window |
+| Width of the page list | `State.pages_w` (saved; `None` is the default, 216 pt) | **Edge of the Pages panel** (`pages-grip`) | Drag, double-click for the default; 132 to 400 pt, less in a small window |
+| Zoom (− / % / + / Fit) | `State.view` | **Canvas tool bar** | `Ctrl+0`, `Ctrl+1`, `Ctrl+=`, `Ctrl+-`; in a narrow canvas % and Fit give way |

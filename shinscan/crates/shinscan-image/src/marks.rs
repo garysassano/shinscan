@@ -11,7 +11,7 @@ use crate::Image16;
 
 /// Manual edits stay in page fractions. A stroke radius uses the shorter side.
 #[derive(Clone, Debug, PartialEq)]
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum Mark {
     Stroke { points: Vec<[f32; 2]>, radius: f32, erase: bool },
     WhiteArea([[f32; 2]; 4]),

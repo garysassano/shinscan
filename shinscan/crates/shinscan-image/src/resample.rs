@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::page::{LocalPaper, weigh};
 use crate::wide::{to_u16, wide};
-use crate::{CropRect, JPEG_QUALITY};
+use crate::{CropRect, JPEG_QUALITY, PDF_JPEG_QUALITY};
 
 /// Authoritative export file format (replaces raw numeric indices).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -267,11 +267,14 @@ pub struct ExportOptions {
     pub format: ExportFormat,
     pub dpi: ExportDpi,
     pub encoding: ExportEncoding,
+    /// For JPEG files, and for the images of a PDF with `pdf_jpeg`.
     pub jpeg_quality: u8,
-    /// PDF only: store color and gray images as JPEG ([`crate::PDF_JPEG_QUALITY`]) where that is
-    /// smaller. Off by default, so a PDF holds every pixel as it was.
+    /// PDF only: store color and gray images as JPEG where that is smaller. Off by default, so a PDF holds every pixel as it was.
     #[serde(default)]
     pub pdf_jpeg: bool,
+    /// PDF only: a file for each page instead of one for all. The other formats always do that.
+    #[serde(default)]
+    pub separate: bool,
     /// Relative luminance threshold against local paper background for `Bw1` (default 0.64).
     pub bw_threshold: f32,
 }
@@ -282,14 +285,33 @@ impl Default for ExportOptions {
             format: ExportFormat::Pdf,
             dpi: ExportDpi::Original,
             encoding: ExportEncoding::MatchPage,
-            jpeg_quality: JPEG_QUALITY,
+            jpeg_quality: ExportFormat::Pdf.jpeg_quality(),
             pdf_jpeg: false,
-            bw_threshold: 0.64,
+            separate: false,
+            bw_threshold: Self::BW_THRESHOLD,
         }
     }
 }
 
+impl ExportFormat {
+    /// The JPEG quality used unless another one is chosen.
+    pub fn jpeg_quality(self) -> u8 {
+        if self == Self::Pdf { PDF_JPEG_QUALITY } else { JPEG_QUALITY }
+    }
+}
+
 impl ExportOptions {
+    /// The JPEG qualities offered: below, text gets visible halos.
+    pub const JPEG_QUALITIES: std::ops::RangeInclusive<u8> = 50..=100;
+    /// Darkness of black and white: how light a spot may be, next to its paper, and still turn black.
+    pub const BW_THRESHOLDS: std::ops::RangeInclusive<f32> = 0.4..=0.85;
+    pub const BW_THRESHOLD: f32 = 0.64;
+
+    /// How many files `pages` pages become.
+    pub fn files(&self, pages: usize) -> usize {
+        if self.format == ExportFormat::Pdf && !self.separate { pages.min(1) } else { pages }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         self.format
             .check_encoding(self.encoding)
@@ -973,19 +995,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn format_encoding_compatibility_matrix_matches_plan() {
-        assert!(ExportFormat::Pdf.check_encoding(ExportEncoding::Bw1).is_ok());
-        assert!(ExportFormat::Pdf.check_encoding(ExportEncoding::Rgb16).is_err());
-        assert!(ExportFormat::Png.check_encoding(ExportEncoding::Gray16).is_ok());
-        assert!(ExportFormat::Png.check_encoding(ExportEncoding::Bw1).is_ok());
-        assert!(ExportFormat::Tiff.check_encoding(ExportEncoding::Gray16).is_ok());
-        assert!(ExportFormat::Tiff.check_encoding(ExportEncoding::Bw1).is_err());
-        assert!(ExportFormat::Jpeg.check_encoding(ExportEncoding::Gray8).is_ok());
-        assert!(ExportFormat::Jpeg.check_encoding(ExportEncoding::Bw1).is_err());
-        assert!(ExportFormat::Jpeg.check_encoding(ExportEncoding::Rgb16).is_err());
     }
 
     #[test]

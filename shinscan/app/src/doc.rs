@@ -9,10 +9,11 @@ use rune::Tx;
 use shinscan_devices::{ScanRequest, Source};
 use shinscan_image::{Image16, PageOptions, Tone, View};
 
-use crate::page_state::{CanvasTool, CompareMode, PageField, Selection};
+use crate::before::Look;
+use crate::page_state::{CanvasTool, PageField, Selection};
 use crate::{Busy, State, jobs, tone_for};
 
-/// One page of the document (or the preview, which is shown like a page but never exported).
+/// One page of the document.
 pub struct Page {
     pub(crate) id: u64,
     /// Stable across duplication, reordering and splitting a single scan.
@@ -54,6 +55,11 @@ pub struct Page {
     /// Areas blacked out (page fractions), burned into `marked` after the marks.
     pub(crate) redactions: Vec<shinscan_image::CropRect>,
     pub(crate) tone: Tone,
+    /// The light and color settings while they are switched off; `tone` is then the scan's own.
+    pub(crate) tone_aside: Option<Tone>,
+    /// The hand crop and the healed marks while they are switched off.
+    pub(crate) crop_aside: Option<shinscan_image::CropRect>,
+    pub(crate) marks_aside: Vec<shinscan_image::Mark>,
     /// The page step's result, developed live on the GPU with `tone`.
     pub(crate) rendered: Option<Arc<Image16>>,
     /// Dimensions of the last completed render (preserved even when `rendered` is evicted).
@@ -61,11 +67,14 @@ pub struct Page {
     pub(crate) rendered_lease: Option<Arc<crate::capture::ResidentImage>>,
     /// A reduced copy of `rendered` and the thumbnail made from it with the tone it shows.
     pub(crate) small: Option<Arc<Image16>>,
-    pub(crate) thumb: Option<(Tone, rune::Pixels)>,
+    /// Without a tone it is of an earlier look, shown until the new one is made.
+    pub(crate) thumb: Option<(Option<Tone>, rune::Pixels)>,
     /// What the page step did, for the status line.
     pub(crate) note: String,
     /// Quarter turns the last render added to make the text upright (0 when none).
     pub(crate) auto_turns: u8,
+    /// The automatic turn a reopened page had. The first render makes up for a different one.
+    pub(crate) kept_turn: Option<u8>,
     /// Measurements belong to the displayed render until its replacement arrives.
     pub(crate) placement: Option<((f32, f32), shinscan_image::Placement)>,
     pub(crate) angle: Option<f32>,
@@ -75,6 +84,9 @@ pub struct Page {
     pub(crate) suggested_kind: Option<crate::identify::Kind>,
     /// Live scanner captures auto-apply `suggested_kind` once on first render.
     pub(crate) auto_identify: bool,
+    /// What lies on the glass when that is several things, until the scan is split or kept as one
+    /// item. Empty while an opened scan waits to be looked at.
+    pub(crate) offer: Option<crate::multi::Offer>,
     /// True when the active `kind` was chosen automatically (cleared on any manual type choice).
     pub(crate) auto_detected: bool,
     /// Which connection failed over, if any.
@@ -88,9 +100,22 @@ pub struct Page {
 }
 
 impl Page {
+    /// The small picture needs making again. Until then the old one stays, so nothing flashes.
+    pub(crate) fn stale_thumb(&mut self) {
+        if let Some((tone, _)) = &mut self.thumb {
+            *tone = None;
+        }
+    }
+
     pub fn rendered_dpi(&self) -> (f32, f32) {
         let (x, y) = (self.source_meta.dpi_x, self.source_meta.dpi_y);
         if (self.turns + self.auto_turns) % 2 == 1 { (y, x) } else { (x, y) }
+    }
+
+    /// The page as it was scanned: no light and color settings. Turning a negative into a picture
+    /// is not one of them.
+    pub(crate) fn plain_tone(&self) -> Tone {
+        Tone { invert: self.tone.invert, base: self.tone.base, dmax: self.tone.dmax, ..Tone::default() }
     }
 
     pub fn dpi(&self) -> f32 {
@@ -105,6 +130,15 @@ impl Page {
         self.outline_uncertain = result.matched_profile == Some(false);
         self.note = crate::fit_note(result).unwrap_or_default();
         self.auto_turns = result.upright;
+    }
+
+    /// A reopened page stays the way up it was left in, with its crop, marks and black boxes on
+    /// the same spots, even if the text would turn it otherwise now. True when it needs another
+    /// render for that.
+    pub(crate) fn keep_turn(&mut self, found: u8) -> bool {
+        let Some(was) = self.kept_turn.take().filter(|&was| was % 4 != found % 4) else { return false };
+        self.turns = (self.turns + was + 4 - found % 4) % 4;
+        true
     }
 
     pub fn film(&self) -> bool {
@@ -151,6 +185,13 @@ impl Page {
     }
 }
 
+impl Page {
+    /// Whether something was cropped, healed or blacked out by hand, switched on or not.
+    pub(crate) fn hand_work(&self) -> bool {
+        self.crop.or(self.crop_aside).is_some() || !self.marks.is_empty() || !self.marks_aside.is_empty() || !self.redactions.is_empty()
+    }
+}
+
 /// Heals a page's marks and burns its redactions onto a copy of the rendered page.
 fn finish(p: &Page, img: &mut Image16) {
     shinscan_image::apply_marks(img, &p.marks);
@@ -167,7 +208,7 @@ fn finish(p: &Page, img: &mut Image16) {
 /// (copy-on-write). Any undo, redaction edit, or render revision change rebuilds cleanly from
 /// `rendered` so stale unredacted pixels are never reused.
 pub fn remark_in(p: &mut Page, cpu: &Arc<crate::memory::CpuBudget>) {
-    p.thumb = None;
+    p.stale_thumb();
     if p.marks.is_empty() && p.redactions.is_empty() {
         p.marked = None;
         p.marked_lease = None;
@@ -219,7 +260,7 @@ pub fn remark_in(p: &mut Page, cpu: &Arc<crate::memory::CpuBudget>) {
 }
 
 pub fn remark(p: &mut Page) {
-    p.thumb = None;
+    p.stale_thumb();
     p.marked_lease = None;
     p.marked = match (&p.rendered, p.marks.is_empty() && p.redactions.is_empty()) {
         (Some(r), false) => {
@@ -348,6 +389,9 @@ pub fn new_page_for_capture(
         pending: false,
         outline_uncertain: false,
         tone,
+        tone_aside: None,
+        crop_aside: None,
+        marks_aside: Vec::new(),
         req,
         name,
         turns: 0,
@@ -364,11 +408,13 @@ pub fn new_page_for_capture(
         thumb: None,
         note: String::new(),
         auto_turns: 0,
+        kept_turn: None,
         placement: None,
         angle: None,
         detected_rect: None,
         suggested_kind: None,
         auto_identify: false,
+        offer: None,
         auto_detected: false,
         failover: String::new(),
         original_file: None,
@@ -377,20 +423,15 @@ pub fn new_page_for_capture(
     }
 }
 
-pub fn on_preview(s: &State) -> bool {
-    s.selection == Selection::Preview && s.preview.is_some()
-}
-
 pub fn selected_index(s: &State) -> Option<usize> {
     match s.selection {
         Selection::Page(id) => s.pages.iter().position(|p| p.id == id),
-        Selection::None | Selection::Preview => None,
+        Selection::None => None,
     }
 }
 
 pub fn shown(s: &State) -> Option<&Page> {
     match s.selection {
-        Selection::Preview => s.preview.as_ref(),
         Selection::Page(id) => s.pages.iter().find(|p| p.id == id),
         Selection::None => None,
     }
@@ -398,16 +439,12 @@ pub fn shown(s: &State) -> Option<&Page> {
 
 pub fn shown_mut(s: &mut State) -> Option<&mut Page> {
     match s.selection {
-        Selection::Preview => s.preview.as_mut(),
         Selection::Page(id) => s.pages.iter_mut().find(|p| p.id == id),
         Selection::None => None,
     }
 }
 
 pub fn find_mut(s: &mut State, id: u64) -> Option<&mut Page> {
-    if s.preview.as_ref().is_some_and(|p| p.id == id) {
-        return s.preview.as_mut();
-    }
     s.pages.iter_mut().find(|p| p.id == id)
 }
 
@@ -512,6 +549,9 @@ pub fn render_now(s: &mut State, id: u64) {
     };
     let (img, result) = jobs::render_page_axes(&original, region, opts, turns, dpi, axes);
     drop(original);
+    if find_mut(s, id).is_some_and(|p| p.keep_turn(result.upright)) {
+        return render_now(s, id);
+    }
     let small = Arc::new(shinscan_image::reduce(&img, jobs::THUMB_MAX));
     let render_bytes = (img.data.capacity() as u64).saturating_mul(2);
     let rendered_arc = Arc::new(img);
@@ -548,28 +588,15 @@ pub fn select_id(s: &mut State, id: u64) {
     crate::page_state::set_tool(s, CanvasTool::Move);
     crate::page_state::close_page_overlays(s);
     s.selection = Selection::Page(id);
-    s.compare = CompareMode::Off;
+    s.compare = Look::After;
     s.reveal_page = true;
     refresh_image(s, true);
-}
-
-/// Shows the preview.
-pub fn show_preview(s: &mut State) {
-    if s.preview.is_none() {
-        return;
-    }
-    crate::page_state::set_tool(s, CanvasTool::Move);
-    crate::page_state::close_page_overlays(s);
-    s.selection = Selection::Preview;
-    s.compare = CompareMode::Off;
-    s.reveal_page = true;
-    refresh_image(s, true);
+    crate::multi::offer(s);
 }
 
 /// Puts the shown page on the canvas (its rendered copy, or the original for Before);
 /// `refit` fits it to the window.
 pub fn refresh_image(s: &mut State, refit: bool) {
-    crate::area_hint::prepare(s);
     // Touch active page/capture and reload if the shown page's previously completed render was evicted.
     if let Some((pid, cap_id, needs_render)) = shown(s).map(|p| {
         (p.id, p.capture_id, p.rendered.is_none() && p.rendered_size.is_some() && !p.pending)
@@ -583,33 +610,28 @@ pub fn refresh_image(s: &mut State, refit: bool) {
             render(s, pid);
         }
     }
-    let count = s.pages.len();
-    let index = selected_index(s);
-    let on_preview = on_preview(s);
-    let compare = s.compare;
-    let flip_before = compare == CompareMode::Flip;
+    let (number, count) = crate::earlier::place(s);
+    if s.compare != Look::After {
+        crate::before::prepare(s);
+    }
+    let before = crate::before::picture(s).cloned();
     let cropping = matches!(s.tool, CanvasTool::Crop(_));
     let Some(p) = shown(s) else {
         crate::page_state::set_tool(s, CanvasTool::Move);
         crate::page_state::close_page_overlays(s);
         s.selection = Selection::None;
-        s.compare = CompareMode::Off;
+        s.compare = Look::After;
+        s.split = None;
         s.image = None;
         s.image_rev += 1;
-        s.before_image = None;
-        s.before_rev += 1;
+        s.before = None;
         s.embed_sheet = None;
         return;
     };
-    let area = if on_preview { crate::crop::area_for(s, p.req.source) } else { None };
-    let items = crate::multi::reviewing(s);
-    let hinted = on_preview && area.is_none() && s.area_hint.is_some_and(|(id, h)| id == p.id && h.is_some());
-    let glass = items || hinted;
-    let need_raw = flip_before || glass || (on_preview && cropping) || area.is_some() || matches!(compare, CompareMode::Split | CompareMode::SideBySide);
+    let glass = crate::multi::reviewing(s);
     let cap_id = p.capture_id;
-    let p_region = p.region;
     let p_overview = p.overview.clone();
-    let raw_expanded = if need_raw {
+    let raw_expanded = if glass {
         match s.captures.get(cap_id).and_then(|r| r.resident.as_ref()) {
             Some(res) => res.native.to_rgba16().ok().map(Arc::new),
             None => {
@@ -622,54 +644,42 @@ pub fn refresh_image(s: &mut State, refit: bool) {
     };
     let p = shown(s).unwrap();
     let raw_full = raw_expanded.unwrap_or_else(|| p_overview.clone());
-    let raw_img = if let Some(reg) = p_region {
-        if raw_full.size() == p.original_size {
-            Arc::new(shinscan_image::cut_item(&raw_full, &reg))
-        } else {
-            raw_full.clone()
+    let before = before.map(|mut img| {
+        if !p.redactions.is_empty() {
+            shinscan_image::burn_boxes(Arc::make_mut(&mut img), &p.redactions, if p.tone.invert { u16::MAX } else { 0 });
         }
-    } else {
-        raw_full.clone()
-    };
-    let img = if flip_before {
-        Some(raw_img.clone())
-    } else if glass || (on_preview && cropping) {
+        p.crop.map_or(img.clone(), |c| Arc::new(shinscan_image::crop_fraction(&img, c)))
+    });
+    let img = if let (Some(b), Look::Before) = (&before, s.compare) {
+        Some(b.clone())
+    } else if glass {
         Some(raw_full)
-    } else if let Some(a) = area {
-        Some(Arc::new(shinscan_image::crop_fraction(&raw_full, a.frac)))
     } else if let (Some(c), false, Some(r)) = (p.crop, cropping, p.image()) {
         Some(Arc::new(shinscan_image::crop_fraction(&r, c)))
     } else {
         p.image().or_else(|| p.small.clone())
     };
-    let found = s.multi_items.as_ref().filter(|(id, _)| items && *id == p.id).map(|(_, v)| v.len());
+    let found = s.multi_items.as_ref().filter(|(id, _)| glass && *id == p.id).map(|(_, v)| v.len());
 
-    let cropped = match area {
-        Some(a) => format!(" · scan area {:.0} × {:.0} mm", a.mm[2], a.mm[3]),
-        None if p.crop.is_some() => " · cropped by hand".into(),
-        None if found.is_some() => match found.unwrap_or(0) {
+    let cropped = match found {
+        _ if p.crop.is_some() => " · cropped by hand".into(),
+        Some(n) => match n {
             0 => " · no separate items found on the glass".into(),
             1 => " · 1 item on the glass".into(),
             n => format!(" · {n} items on the glass: each will be its own page"),
         },
         None => String::new(),
     };
-    let what = if on_preview { "Preview".to_owned() } else { format!("Page {} of {count}", index.map_or(0, |i| i + 1)) };
+    let what = format!("Page {number} of {count}");
     let src = if p.name.is_empty() { String::new() } else { format!(" · {}", p.name) };
-    let compare_note = match compare {
-        CompareMode::Flip => " · Original",
-        CompareMode::Edited => " · Edited",
-        CompareMode::Split => " · Split",
-        CompareMode::SideBySide => " · Side by side",
-        CompareMode::Off => "",
-    };
-    // Embed-sheet live canvas layout is active whenever not flipping to raw, cropping, or reviewing items.
-    let next_embed = if !flip_before && !cropping && !glass && !on_preview {
+    let compare_note = if before.is_some() && s.compare == Look::Before { " · Before" } else { "" };
+    // Embed-sheet live canvas layout is active whenever not cropping or reviewing items.
+    let next_embed = if !cropping && !glass {
         crate::page_state::embed_sheet_px(p)
     } else {
         None
     };
-    let (dx, dy) = if flip_before || glass { (p.source_meta.dpi_x, p.source_meta.dpi_y) } else { p.rendered_dpi() };
+    let (dx, dy) = if glass { (p.source_meta.dpi_x, p.source_meta.dpi_y) } else { p.rendered_dpi() };
     let (status, detail) = match &img {
         Some(i) => {
             let mm_w = i.width as f32 * 25.4 / dx;
@@ -716,32 +726,25 @@ pub fn refresh_image(s: &mut State, refit: bool) {
     s.live_size = None;
     s.image = img;
     s.image_rev += 1;
-    if matches!(compare, CompareMode::Split | CompareMode::SideBySide) {
-        let same_before = s.before_image.as_ref().is_some_and(|b| Arc::ptr_eq(b, &raw_img));
-        if !same_before {
-            s.before_image = Some(raw_img);
-            s.before_rev += 1;
-        }
-    } else if s.before_image.is_some() {
-        s.before_image = None;
-        s.before_rev += 1;
-    }
+    crate::before::keep_split(s, before);
     if refit || !same_extent {
         s.view = View::default();
     }
 }
 
+fn all_gone(s: &mut State) {
+    refresh_image(s, true);
+    s.status = "No pages. Scan one, or open files.".into();
+    s.status_detail.clear();
+}
+
 pub fn delete_selected(s: &mut State) {
     crate::page_state::set_tool(s, CanvasTool::Move);
     let fallback_index = match s.selection {
-        Selection::Preview => {
-            s.preview = None;
-            s.selection = Selection::None;
-            (!s.pages.is_empty()).then_some(0)
-        }
         Selection::Page(id) => {
             if let Some(i) = s.pages.iter().position(|p| p.id == id) {
-                s.pages.remove(i);
+                let page = s.pages.remove(i);
+                crate::earlier::put_aside(s, &page);
                 s.selection = Selection::None;
                 s.pages.len().checked_sub(1).map(|last| i.min(last))
             } else {
@@ -751,10 +754,9 @@ pub fn delete_selected(s: &mut State) {
         }
         Selection::None => return,
     };
-    match (fallback_index, s.preview.is_some()) {
-        (Some(i), _) => select(s, i),
-        (None, true) => show_preview(s),
-        (None, false) => refresh_image(s, true),
+    match fallback_index {
+        Some(i) => select(s, i),
+        None => all_gone(s),
     }
     s.prune_unreferenced_captures();
 }
@@ -764,13 +766,13 @@ pub fn delete_selected(s: &mut State) {
 pub fn remove_page(s: &mut State, id: u64) {
     let Some(i) = s.pages.iter().position(|p| p.id == id) else { return };
     let was_shown = s.selection == Selection::Page(id);
-    s.pages.remove(i);
+    let page = s.pages.remove(i);
+    crate::earlier::put_aside(s, &page);
     if was_shown {
         s.selection = Selection::None;
-        match ((!s.pages.is_empty()).then_some(i.min(s.pages.len().saturating_sub(1))), s.preview.is_some()) {
-            (Some(j), _) => select(s, j),
-            (None, true) => show_preview(s),
-            (None, false) => refresh_image(s, true),
+        match s.pages.len().checked_sub(1).map(|last| i.min(last)) {
+            Some(j) => select(s, j),
+            None => all_gone(s),
         }
     }
     s.prune_unreferenced_captures();
@@ -822,6 +824,9 @@ pub fn duplicate_selected(s: &mut State) {
         marked_key: p.marked_key,
         redactions: p.redactions.clone(),
         tone: p.tone,
+        tone_aside: p.tone_aside,
+        crop_aside: p.crop_aside,
+        marks_aside: p.marks_aside.clone(),
         rendered: p.rendered.clone(),
         rendered_size: p.rendered_size,
         rendered_lease: p.rendered_lease.clone(),
@@ -829,11 +834,13 @@ pub fn duplicate_selected(s: &mut State) {
         thumb: None,
         note: p.note.clone(),
         auto_turns: p.auto_turns,
+        kept_turn: p.kept_turn,
         placement: p.placement,
         angle: p.angle,
         detected_rect: p.detected_rect,
         suggested_kind: p.suggested_kind,
         auto_identify: false,
+        offer: None,
         auto_detected: p.auto_detected,
         failover: p.failover.clone(),
         original_file: p.original_file.clone(),
@@ -858,9 +865,7 @@ pub fn move_page(s: &mut State, from: usize, to: usize) {
     let p = s.pages.remove(from);
     s.pages.insert(to, p);
     s.reveal_page = true;
-    if !on_preview(s) {
-        refresh_image(s, false);
-    }
+    refresh_image(s, false);
     s.status = format!("Page {} moved to place {}.", from + 1, to + 1);
 }
 
@@ -942,7 +947,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_scan_preset_does_not_change_the_selected_page() {
+    fn a_scan_setting_does_not_change_the_selected_page() {
         let mut s = crate::initial_state();
         let original = sheet(&mut s);
         let opts = original.opts;
@@ -1066,8 +1071,12 @@ pub fn rotate(s: &mut State, quarters: i32) {
 /// Turns a page with everything placed on it; it needs a new render.
 pub(crate) fn turn(p: &mut Page, quarters: i32) {
     p.turns = ((p.turns as i32 + quarters).rem_euclid(4)) as u8;
-    p.crop = p.crop.map(|c| shinscan_image::turn_crop(c, quarters));
-    p.marks = p.marks.iter().map(|m| m.turned(quarters)).collect();
+    for c in [&mut p.crop, &mut p.crop_aside].into_iter().flatten() {
+        *c = shinscan_image::turn_crop(*c, quarters);
+    }
+    for m in p.marks.iter_mut().chain(&mut p.marks_aside) {
+        *m = m.turned(quarters);
+    }
     p.redactions = p.redactions.iter().map(|&b| shinscan_image::turn_crop(b, quarters)).collect();
     p.marked = None;
     p.marked_lease = None;
@@ -1078,13 +1087,12 @@ pub(crate) fn turn(p: &mut Page, quarters: i32) {
 /// Returns true when one changed.
 pub fn update_thumbs(s: &mut State) -> bool {
     let mut built = 0;
-    for p in s.pages.iter_mut().chain(s.preview.as_mut()) {
+    for p in s.pages.iter_mut() {
         if built >= 3 {
             break;
         }
         let Some(small) = &p.small else { continue };
-        let needs_reload = p.thumb.as_ref().is_some_and(|(_, px)| px.take_reload_requested());
-        if !needs_reload && p.thumb.as_ref().is_some_and(|(t, _)| *t == p.tone) {
+        if p.thumb.as_ref().is_some_and(|(t, _)| *t == Some(p.tone)) {
             continue;
         }
         let healed;
@@ -1104,19 +1112,38 @@ pub fn update_thumbs(s: &mut State) -> bool {
             }
             None => small,
         };
-        let rgb = shinscan_image::develop_rgb16(small, &p.tone);
-        let rgba: Vec<u8> = rgb.chunks_exact(3).flat_map(|c| [(c[0] >> 8) as u8, (c[1] >> 8) as u8, (c[2] >> 8) as u8, 255]).collect();
+        let rgba = developed_rgba(small, &p.tone);
         if let Some((tone, px)) = &mut p.thumb {
-            *tone = p.tone;
-            px.set_gpu_only(small.width, small.height, rgba);
+            *tone = Some(p.tone);
+            px.set(small.width, small.height, rgba);
         } else {
-            let px = rune::Pixels::from_rgba_gpu_only(small.width, small.height, rgba);
-            px.on_reload(|_| crate::jobs::wake());
-            p.thumb = Some((p.tone, px));
+            // Not the GPU-only kind: Rune can ask for those again and again, and the list flickers.
+            p.thumb = Some((Some(p.tone), rune::Pixels::from_rgba(small.width, small.height, rgba)));
         }
         built += 1;
     }
     built > 0
+}
+
+pub(crate) fn developed_rgba(img: &Image16, tone: &Tone) -> Vec<u8> {
+    let rgb = shinscan_image::develop_rgb16(img, tone);
+    rgb.chunks_exact(3).flat_map(|c| [(c[0] >> 8) as u8, (c[1] >> 8) as u8, (c[2] >> 8) as u8, 255]).collect()
+}
+
+/// A page as it exports, its longer side at most `max` pixels. None while its pixels are on disk.
+pub(crate) fn picture(p: &Page, max: u32, gray: bool) -> Option<rune::Pixels> {
+    let mut small = shinscan_image::reduce(p.image()?.as_ref(), max);
+    if let Some(c) = p.crop {
+        small = shinscan_image::crop_fraction(&small, c);
+    }
+    let mut rgba = developed_rgba(&small, &p.tone);
+    if gray {
+        for c in rgba.as_chunks_mut::<4>().0 {
+            let y = ((c[0] as u32 * 54 + c[1] as u32 * 183 + c[2] as u32 * 19) >> 8) as u8;
+            *c = [y, y, y, 255];
+        }
+    }
+    Some(rune::Pixels::from_rgba(small.width, small.height, rgba))
 }
 
 /// Pages targeted by the active export flow (`Some(id)` = that single page, `None` = entire binder).
@@ -1137,7 +1164,7 @@ pub fn export(s: &mut State, _tx: &mut Tx) {
 pub fn export_selected(s: &mut State, _tx: &mut Tx) {
     let Some(id) = (match s.selection {
         Selection::Page(id) => Some(id),
-        Selection::None | Selection::Preview => None,
+        Selection::None => None,
     }) else {
         s.status = "Select a scanned page first to export it on its own.".into();
         return;
@@ -1163,44 +1190,86 @@ fn start_export(s: &mut State) {
         return;
     }
     s.export_keep.clear();
+    crate::export_ui::begin(s);
     crate::page_state::open_modal(s, crate::page_state::ActiveModal::ExportDialog);
 }
 
-/// The export's save dialog (after the Export dialog and optional hidden-data dialog).
-pub fn ask_where(s: &mut State, tx: &mut Tx) {
-    let plan = crate::save_plan(s);
-    let stem = jobs::next_stem(&plan.folder, &plan.pattern);
+/// Forgets everything that was for one export only.
+pub(crate) fn end_export(s: &mut State) {
+    s.export_page_id = None;
+    s.export_keep.clear();
+    s.export_flow = Default::default();
+}
+
+/// `path` with the format's extension. A dot in the name that starts no known one belongs to the name.
+fn named_for(path: &Path, format: shinscan_image::ExportFormat) -> std::path::PathBuf {
+    let known = path.extension().and_then(|e| e.to_str()).and_then(|e| shinscan_image::ExportFormat::from_key(&e.to_ascii_lowercase()));
+    if known == Some(format) {
+        return path.to_owned();
+    }
+    if known.is_some() {
+        return path.with_extension(format.ext());
+    }
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(".");
+    name.push(format.ext());
+    path.with_file_name(name)
+}
+
+/// Where the open export goes: the file picked with Change…, else the next free name in the
+/// folder for scans.
+pub(crate) fn export_dest(s: &State) -> std::path::PathBuf {
+    let format = s.export_opts.format;
+    if let Some((path, _)) = &s.export_flow.picked {
+        return named_for(path, format);
+    }
+    let stem = &s.export_flow.stem;
+    let page = s.export_page_id.filter(|_| s.pages.len() > 1).and_then(|id| s.pages.iter().position(|p| p.id == id));
+    let name = match page {
+        Some(i) => format!("{stem}-p{}.{}", i + 1, format.ext()),
+        None => format!("{stem}.{}", format.ext()),
+    };
+    crate::save_plan(s).folder.join(name)
+}
+
+/// The system's save dialog, for another name or folder than the usual one.
+pub(crate) fn pick_export_dest(s: &mut State, tx: &mut Tx) {
+    let dest = export_dest(s);
+    let format = s.export_opts.format;
+    let o = rune::FileDialogOptions {
+        title: "Export to".into(),
+        directory: dest.parent().filter(|d| d.is_dir()).map(Path::to_owned),
+        file_name: dest.file_name().map(|n| n.to_string_lossy().into_owned()),
+        ..Default::default()
+    }
+    .filter(format.filter_label(), &[format.ext()]);
+    tx.save_file_with_filter(o, |s: &mut State, r, _: &mut Tx| match r {
+        Ok(Some(choice)) => {
+            // The system has asked before it hands out the name of a file that exists.
+            let replace = choice.path.is_file();
+            s.export_flow.picked = Some((choice.path, replace));
+        }
+        Ok(None) => {}
+        Err(e) => s.status = format!("Couldn't open the save dialog: {e}"),
+    });
+}
+
+/// Starts the export the dialog describes.
+pub(crate) fn export_now(s: &mut State) {
     let opts = s.export_opts;
     #[cfg(any(debug_assertions, feature = "dev-tools"))]
     if let Some(dest) = std::env::var_os("SHINSCAN_EXPORT_DEST").filter(|v| !v.is_empty()).map(std::path::PathBuf::from) {
+        s.export_flow = Default::default();
         export_to(s, dest, opts);
         return;
     }
-    let ext = opts.format.ext();
-    let (title, file_name) = match s.export_page_id.filter(|_| s.pages.len() > 1) {
-        Some(id) => {
-            let num = s.pages.iter().position(|p| p.id == id).map_or(1, |i| i + 1);
-            (format!("Export page {num}"), format!("{stem}-p{num}.{ext}"))
-        }
-        None => ("Export".into(), format!("{stem}.{ext}")),
-    };
-    let o = rune::FileDialogOptions { title, directory: Some(plan.folder.clone()), file_name: Some(file_name), ..Default::default() }
-        .filter(opts.format.filter_label(), &[ext]);
-    tx.save_file_with_filter(o, move |s: &mut State, r, _: &mut Tx| match r {
-        Ok(Some(choice)) => {
-            let confirmed = choice.path.is_file().then(|| choice.path.clone());
-            export_with_consent(s, choice.path, opts, confirmed);
-        }
-        Ok(None) => {
-            s.export_page_id = None;
-            s.export_keep.clear();
-        }
-        Err(e) => {
-            s.export_page_id = None;
-            s.export_keep.clear();
-            s.status = format!("Couldn't open the save dialog: {e}");
-        }
-    });
+    // Something else may have taken the name since the dialog opened.
+    let plan = crate::save_plan(s);
+    s.export_flow.stem = jobs::next_stem(&plan.folder, &plan.pattern);
+    let dest = export_dest(s);
+    let confirmed = s.export_flow.picked.take().filter(|(path, replace)| *replace && *path == dest).map(|(path, _)| path);
+    s.export_flow = Default::default();
+    export_with_consent(s, dest, opts, confirmed);
 }
 
 /// Exports targeted pages (all pages, or the single selected page when `s.export_page_id` is set)
@@ -1279,25 +1348,31 @@ fn export_with_consent(
         Some(num) if s.pages.len() > 1 => format!("Exporting page {num}…"),
         _ => format!("Exporting {count} page{}…", if count == 1 { "" } else { "s" }),
     };
-    let protected = s.pages.iter().chain(&s.skipped_blanks).chain(&s.preview)
+    let protected = s.pages.iter().chain(&s.skipped_blanks)
         .flat_map(|p| std::iter::once(p).chain(&p.sides))
         .filter_map(|p| p.original_file.clone())
         .chain(s.original_saves.values().filter_map(|state| match state {
             crate::OriginalSaveState::Verified(receipt) => Some(receipt.path.clone()),
             _ => None,
-        })).collect();
+        }))
+        .chain(s.opened_from.values().cloned())
+        .collect();
     let policy = jobs::ExportPolicy { protected, confirmed, memory: Some(s.budgets.cpu.clone()) };
     s.cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     s.workers.export = Some(jobs::export(pages, path, opts, std::mem::take(&mut s.export_keep), policy, s.cancel.clone()));
 }
 
-/// Open: images become pages (files are never changed).
+/// Asks for files from anywhere: another program, person or computer. They become pages, and
+/// are never changed themselves.
 pub fn open_dialog(s: &mut State, tx: &mut Tx) {
     let o = rune::FileDialogOptions { title: "Open images or PDFs".into(), ..Default::default() }.filter("Images and PDFs", &OPENABLE).filter("PDF", &["pdf"]).filter("Images", &OPENABLE[1..]);
     let _ = s;
     tx.open_files(o, |s: &mut State, r, _: &mut Tx| match r {
-        Ok(Some(paths)) => open_files(s, &paths),
-        Ok(None) => {}
+        Ok(Some(paths)) if !paths.is_empty() => {
+            crate::earlier::close(s);
+            open_files(s, &paths);
+        }
+        Ok(_) => {}
         Err(e) => s.status = format!("Couldn't open the file dialog: {e}"),
     });
 }
@@ -1309,7 +1384,7 @@ pub fn open_dialog(s: &mut State, tx: &mut Tx) {
 pub fn open_file(s: &mut State, path: &Path, override_dpi: Option<u32>, now: bool) -> Result<(), String> {
     if is_pdf(path) {
         s.status = format!("Opening {}…", path.file_name().unwrap_or_default().to_string_lossy());
-        jobs::open_pdf(path.to_path_buf());
+        jobs::open_files_ordered(vec![path.to_path_buf()], None);
         return Ok(());
     }
     let is_tiff = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff"));
@@ -1336,7 +1411,8 @@ pub fn is_pdf(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
 }
 
-/// Opens several files in exact drop order off the UI thread (images and PDFs mixed).
+/// Opens several files in exact drop order off the UI thread (images and PDFs mixed). A copy
+/// goes to the originals when those are kept, so they can be found and edited again later.
 pub fn open_files(s: &mut State, paths: &[std::path::PathBuf]) {
     if paths.is_empty() {
         return;
@@ -1347,7 +1423,9 @@ pub fn open_files(s: &mut State, paths: &[std::path::PathBuf]) {
     } else {
         format!("Opening {n} files…")
     };
-    jobs::open_files_ordered(paths.to_vec());
+    s.show_opened = true;
+    let keep = s.panel.get::<bool>(crate::options::KEEP).unwrap_or(false);
+    jobs::open_files_ordered(paths.to_vec(), keep.then(|| crate::options::resolved_originals_folder(&s.panel)));
 }
 
 /// Adds an opened image (a file, or a rendered PDF page) with its trustworthy [`SourceFacts`].
@@ -1366,6 +1444,7 @@ pub fn add_opened_with_meta(s: &mut State, original: Image16, meta: shinscan_ima
     };
     let mut page = new_page_with_meta(s, original, req, meta, name);
     page.original_file = Some(path.to_path_buf());
+    page.offer = Some(Default::default());
     if !is_pdf(path) {
         if let Some(rec) = s.captures.get_mut(page.capture_id) {
             let bytes = std::fs::metadata(path).map_or(0, |m| m.len());
@@ -1382,6 +1461,9 @@ pub fn add_opened_with_meta(s: &mut State, original: Image16, meta: shinscan_ima
     } else {
         render(s, id);
     }
-    select(s, s.pages.len() - 1);
-    s.panel_tab = crate::workspace::IDENTIFY;
+    // Of several files the first is shown, as with several scans. The list would jump otherwise.
+    if now || std::mem::take(&mut s.show_opened) {
+        select(s, s.pages.len() - 1);
+        s.panel_tab = crate::workspace::IDENTIFY;
+    }
 }

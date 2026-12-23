@@ -6,16 +6,19 @@ use std::sync::Arc;
 
 use shinscan_image::{Image16, Item, PageOptions, SheetAlign, SheetMode, SheetOrientation};
 
+use crate::identify::Kind;
 use crate::{State, doc};
 
 const A4: (f32, f32) = (210.0, 297.0);
+/// Every ID and bank card.
+const ID_MM: (f32, f32) = (85.6, 53.98);
 /// Space between the two, less when they would not fit otherwise.
 const GAP_MM: f32 = 20.0;
 const LEAST_GAP_MM: f32 = 10.0;
 const MARGIN_MM: f32 = 5.0;
 
 /// A finished page's size on paper, when its picture is the item alone and not a whole sheet.
-fn item_mm(p: &doc::Page) -> Option<(f32, f32)> {
+pub(crate) fn item_mm(p: &doc::Page) -> Option<(f32, f32)> {
     let whole_sheet = p.opts.is_some_and(|o| o.paper.is_some() && o.sheet_mode == SheetMode::Blend);
     if p.pending || p.film() || whole_sheet || !p.sides.is_empty() {
         return None;
@@ -35,22 +38,35 @@ fn gap(a: (f32, f32), b: (f32, f32), sheet: (f32, f32)) -> Option<f32> {
     (a.0.max(b.0) <= sheet.0 - 2.0 * MARGIN_MM && free >= LEAST_GAP_MM).then(|| free.min(GAP_MM))
 }
 
-/// The shown page and its neighbour, the next one first, when they are the same size and fit
-/// on one sheet. The upper one comes first.
-pub(crate) fn pair(s: &State) -> Option<(usize, usize)> {
-    if doc::on_preview(s) {
+/// The card a whole scan shows, still uncut: its type and size.
+fn uncut(p: &doc::Page) -> Option<(Kind, (f32, f32))> {
+    let kind = p.suggested_kind.filter(|k| crate::identify::two_sided(*k))?;
+    if p.pending || p.kind != Kind::Raw || p.opts.is_some() || p.region.is_some() || p.crop.or(p.crop_aside).is_some() {
         return None;
     }
-    let i = doc::selected_index(s)?;
-    [Some((i, i + 1)), i.checked_sub(1).map(|h| (h, i))]
-        .into_iter()
-        .flatten()
-        .find(|&(a, b)| s.pages.get(a).zip(s.pages.get(b)).is_some_and(|(p, q)| belong(p, q)))
+    let [l, t, r, b] = p.detected_rect?;
+    let ((w, h), (dx, dy)) = (p.rendered_size?, p.rendered_dpi());
+    let box_mm = ((r - l) * w as f32 * 25.4 / dx, (b - t) * h as f32 * 25.4 / dy);
+    // The box around a tilted card is larger than the card.
+    Some((kind, if kind == Kind::Id { ID_MM } else { box_mm }))
+}
+
+/// Where the card lies on a scan that is still uncut, in fractions of it.
+pub(crate) fn uncut_rect(p: &doc::Page) -> Option<[f32; 4]> {
+    uncut(p).and(p.detected_rect)
+}
+
+/// The pages that can share a sheet with the shown one, wherever they are in the document: the
+/// same size, and both fit. A card on a whole scan counts with its own size.
+pub(crate) fn partners(s: &State) -> Vec<usize> {
+    let Some(i) = doc::selected_index(s) else { return Vec::new() };
+    (0..s.pages.len()).filter(|&j| j != i && belong(&s.pages[i.min(j)], &s.pages[i.max(j)])).collect()
 }
 
 /// Same size, and both fit on the upper one's sheet.
 fn belong(p: &doc::Page, q: &doc::Page) -> bool {
-    let (Some(m), Some(n)) = (item_mm(p), item_mm(q)) else { return false };
+    let mm = |p| uncut(p).map(|(_, mm)| mm).or_else(|| item_mm(p));
+    let (Some(m), Some(n)) = (mm(p), mm(q)) else { return false };
     // A back may be turned the other way.
     let same = (m.0.max(m.1) - n.0.max(n.1)).abs() < 5.0 && (m.0.min(m.1) - n.0.min(n.1)).abs() < 5.0;
     same && p.original_srgb == q.original_srgb && gap(m, n, upright_sheet(p)).is_some()
@@ -67,13 +83,13 @@ pub(crate) struct OtherSide {
 /// Whether the shown page can get its other side from the glass now.
 pub(crate) fn can_scan(s: &State) -> bool {
     let glass = crate::current_source(s) == Some(shinscan_devices::Source::Flatbed);
-    glass && s.busy == crate::Busy::Idle && !doc::on_preview(s) && doc::shown(s).is_some_and(|p| item_mm(p).is_some())
+    glass && s.busy == crate::Busy::Idle && doc::shown(s).is_some_and(|p| item_mm(p).is_some())
 }
 
 /// Scans the glass for the other side of the shown page.
 pub(crate) fn scan_other(s: &mut State) {
     let Some(front) = doc::shown(s).filter(|_| can_scan(s)).map(|p| p.id) else { return };
-    crate::start_scan(s, false);
+    crate::start_scan(s);
     if matches!(s.busy, crate::Busy::Scanning { .. }) {
         s.other_side = Some(OtherSide { front, back: None });
     }
@@ -93,7 +109,7 @@ pub(crate) fn settle(s: &mut State) -> bool {
     }
     s.other_side = None;
     if i == j || !belong(p, q) {
-        s.status = "The two sides don't match in size, so the new scan is its own page.".into();
+        s.status = "The two don't match in size, so they stay on their own pages.".into();
         return true;
     }
     let q = s.pages.remove(j);
@@ -107,7 +123,7 @@ pub(crate) fn settle(s: &mut State) -> bool {
 }
 
 /// The size of a finished page's picture at `dpi`.
-fn pixels_at(p: &doc::Page, dpi: f32) -> Option<(u32, u32)> {
+pub(crate) fn pixels_at(p: &doc::Page, dpi: f32) -> Option<(u32, u32)> {
     let ((w, h), (dx, dy)) = (p.output_pixels()?, p.rendered_dpi());
     Some(((w as f32 * dpi / dx).round().max(1.0) as u32, (h as f32 * dpi / dy).round().max(1.0) as u32))
 }
@@ -147,25 +163,29 @@ pub(crate) fn parts(p: &doc::Page) -> Vec<shinscan_image::CropRect> {
 
 /// The finished page with its hand crop and marks, at `dpi`.
 fn picture(p: &doc::Page, dpi: f32) -> Option<Image16> {
-    let img = p.image()?;
+    Some(sized(&*p.image()?, p.crop, pixels_at(p, dpi)?))
+}
+
+/// `img` cut to `crop`, at `to` pixels.
+pub(crate) fn sized(img: impl std::borrow::Borrow<Image16>, crop: Option<shinscan_image::CropRect>, to: (u32, u32)) -> Image16 {
+    let img = img.borrow();
     let (w, h) = img.size();
-    let [l, t, r, b] = p.crop.map_or([0, 0, w, h], |c| shinscan_image::crop_pixels(c, w, h));
+    let [l, t, r, b] = crop.map_or([0, 0, w, h], |c| shinscan_image::crop_pixels(c, w, h));
     let (cw, ch) = (r - l, b - t);
     let mut data = Vec::with_capacity(cw as usize * ch as usize * 4);
     for y in t..b {
         data.extend_from_slice(&img.data[((y * w + l) * 4) as usize..((y * w + r) * 4) as usize]);
     }
-    let to = pixels_at(p, dpi)?;
     if to != (cw, ch) {
         let rgb: Vec<u16> = data.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
         let rgb = shinscan_image::resample_rgb16(cw, ch, &rgb, to.0, to.1, shinscan_image::ResampleMethod::Lanczos3AntiRing);
         data = rgb.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], u16::MAX]).collect();
     }
-    Some(Image16 { width: to.0, height: to.1, data, srgb: img.srgb })
+    Image16 { width: to.0, height: to.1, data, srgb: img.srgb }
 }
 
 /// `a` above `b`, both centered, on white (or on `paper`, the sample that shows as white).
-fn stack(a: &Image16, b: &Image16, gap: u32, paper: u16) -> Image16 {
+pub(crate) fn stack(a: &Image16, b: &Image16, gap: u32, paper: u16) -> Image16 {
     let (w, h) = (a.width.max(b.width), a.height + gap + b.height);
     let mut data = vec![paper; w as usize * h as usize * 4];
     data.iter_mut().skip(3).step_by(4).for_each(|v| *v = u16::MAX);
@@ -180,17 +200,43 @@ fn stack(a: &Image16, b: &Image16, gap: u32, paper: u16) -> Image16 {
     Image16 { width: w, height: h, data, srgb: a.srgb }
 }
 
-/// Puts the pair on one sheet, in place of its two pages.
-pub(crate) fn combine(s: &mut State) {
-    let Some((i, j)) = pair(s) else { return };
-    if join(s, i) {
-        doc::select(s, i);
-        s.status = format!("Pages {} and {} are on one page now.", i + 1, j + 1);
+/// Puts the shown page and page `j` on one sheet, in the place of the first of them, which goes
+/// on top.
+pub(crate) fn combine(s: &mut State, j: usize) {
+    let Some(i) = doc::selected_index(s).filter(|_| partners(s).contains(&j)) else { return };
+    let (a, b) = (i.min(j), i.max(j));
+    let cut: Vec<_> = [a, b].into_iter().filter_map(|n| uncut(&s.pages[n]).map(|(kind, _)| (n, kind))).collect();
+    if !cut.is_empty() {
+        if s.busy != crate::Busy::Idle {
+            s.status = "Wait for the scan to finish, then try again.".into();
+            return;
+        }
+        for (n, kind) in cut {
+            let id = s.pages[n].id;
+            let paper = doc::binder_paper(s, id);
+            let p = &mut s.pages[n];
+            p.opts = kind.recipe_in(p, paper);
+            (p.kind, p.auto_detected) = (kind, true);
+            doc::render(s, id);
+        }
+        // `settle` joins them once they are cut.
+        s.other_side = Some(OtherSide { front: s.pages[a].id, back: Some(s.pages[b].id) });
+        s.status = "Cutting out the card…".into();
+        return;
+    }
+    let lower = s.pages.remove(b);
+    s.pages.insert(a + 1, lower);
+    if join(s, a) {
+        doc::select(s, a);
+        s.status = format!("Pages {} and {} are on one page now.", a + 1, b + 1);
+    } else {
+        let lower = s.pages.remove(a + 1);
+        s.pages.insert(b, lower);
     }
 }
 
 /// Joins pages `i` and `i + 1`.
-fn join(s: &mut State, i: usize) -> bool {
+pub(crate) fn join(s: &mut State, i: usize) -> bool {
     let j = i + 1;
     for k in [i, j] {
         if s.pages[k].image().is_none() {
@@ -213,7 +259,7 @@ fn join(s: &mut State, i: usize) -> bool {
     };
     let mut meta = (*front.source_meta).clone();
     (meta.dpi_x, meta.dpi_y) = (dpi, dpi);
-    let (req, name, kind, tone) = (front.req.clone(), front.name.clone(), front.kind, front.tone);
+    let (req, name, kind, tone) = (front.req.clone(), front.name.clone(), front.kind, (front.tone, front.tone_aside));
     let size = [img.width as f32, img.height as f32];
     let mut page = doc::new_page_shared_with_meta(s, Arc::new(img), req, Arc::new(meta), name);
     // The whole picture is the item: nothing on it is looked for, cut or turned again.
@@ -225,7 +271,7 @@ fn join(s: &mut State, i: usize) -> bool {
         sheet_align: SheetAlign::Center,
         ..Default::default()
     });
-    (page.kind, page.tone) = (kind, tone);
+    (page.kind, (page.tone, page.tone_aside)) = (kind, tone);
     page.sides = s.pages.drain(i..=j).collect();
     for p in &mut page.sides {
         // Made again when the pages are taken apart.
@@ -274,7 +320,7 @@ pub(crate) fn change(s: &mut State, change: Change) {
         return;
     }
     let p = &mut s.pages[i];
-    (p.id, p.opts, p.tone, p.kind, p.manual) = (old.id, old.opts, old.tone, old.kind, old.manual);
+    (p.id, p.opts, p.tone, p.tone_aside, p.kind, p.manual) = (old.id, old.opts, old.tone, old.tone_aside, old.kind, old.manual);
     doc::render(s, old.id);
     doc::select(s, i);
     s.prune_unreferenced_captures();
@@ -282,7 +328,7 @@ pub(crate) fn change(s: &mut State, change: Change) {
 
 /// Hand edits lie on the joined picture and would be lost.
 pub(crate) fn can_separate(p: &doc::Page) -> bool {
-    p.crop.is_none() && p.marks.is_empty() && p.redactions.is_empty()
+    !p.hand_work()
 }
 
 /// Brings back the two pages as they were.
@@ -342,8 +388,8 @@ mod tests {
         s.pages[1].kind = Kind::Business;
         let before = s.pages[0].image().unwrap();
         doc::select(&mut s, 1);
-        assert_eq!(pair(&s), Some((0, 1)));
-        combine(&mut s);
+        assert_eq!(partners(&s), [0]);
+        combine(&mut s, 0);
         assert_eq!((s.pages.len(), doc::selected_index(&s)), (1, Some(0)));
         let id = s.pages[0].id;
         doc::render_now(&mut s, id);
@@ -358,7 +404,7 @@ mod tests {
         let sheet = crate::page_state::pdf_sheet_for(p).unwrap();
         assert_eq!(sheet.size_mm, A4);
         assert!((sheet.offset_mm.0 - (210.0 - 85.6) / 2.0).abs() < 0.1 && (sheet.offset_mm.1 - (297.0 - 127.96) / 2.0).abs() < 0.2);
-        assert!(p.exportable(&s) && pair(&s).is_none());
+        assert!(p.exportable(&s) && partners(&s).is_empty());
         let path = std::env::temp_dir().join(format!("shinscan-sides-{}.pdf", std::process::id()));
         crate::jobs::write_export(&[doc::build_export_page(&s, p).unwrap()], &path, 0, &[]).unwrap();
         let pdf = std::fs::read(&path).unwrap();
@@ -385,7 +431,7 @@ mod tests {
         let mut s = crate::initial_state();
         let ids = [page(&mut s, CARD, 100, 50_000), page(&mut s, CARD, 100, 30_000)];
         doc::select(&mut s, 0);
-        combine(&mut s);
+        combine(&mut s, 1);
         let id = s.pages[0].id;
         doc::render_now(&mut s, id);
         s.pages[0].pending = false;
@@ -426,7 +472,7 @@ mod tests {
         page(&mut s, (190.0, 120.0), 50, 50_000);
         page(&mut s, (190.0, 120.0), 50, 30_000);
         doc::select(&mut s, 0);
-        combine(&mut s);
+        combine(&mut s, 1);
         s.pages[0].pending = false;
         assert!(allows(&s.pages[0], Change::Swap) && !allows(&s.pages[0], Change::Turn(0)));
     }
@@ -468,33 +514,76 @@ mod tests {
     }
 
     #[test]
-    fn only_neighbours_of_one_size_that_fit_are_offered() {
+    fn a_card_on_a_whole_scan_is_cut_out_and_joins() {
+        let mut s = crate::initial_state();
+        s.busy = crate::Busy::Idle;
+        let ids = [page(&mut s, (216.0, 297.0), 100, 60_000), page(&mut s, (125.0, 176.0), 100, 50_000), page(&mut s, CARD, 100, 30_000)];
+        let p = &mut s.pages[0];
+        (p.kind, p.opts, p.region) = (Kind::Raw, None, None);
+        doc::select(&mut s, 2);
+        assert!(partners(&s).is_empty(), "a page with nothing found on it");
+        // A tilted card, so its box is larger than the card.
+        (s.pages[0].suggested_kind, s.pages[0].detected_rect) = (Some(Kind::Id), Some([0.2, 0.2, 0.62, 0.41]));
+        assert_eq!(partners(&s), [0]);
+        combine(&mut s, 0);
+        assert_eq!((s.pages.len(), s.pages[0].kind), (3, Kind::Id), "it waits for the cut");
+        assert!(s.pages[0].opts.is_some_and(|o| o.crop && o.straighten) && s.pages[0].pending && !settle(&mut s));
+        // The cut arrives.
+        let cut = page(&mut s, CARD, 100, 60_000);
+        let cut = s.pages.iter().position(|p| p.id == cut).map(|n| s.pages.remove(n)).unwrap();
+        let p = &mut s.pages[0];
+        (p.rendered, p.rendered_size, p.pending) = (cut.rendered, cut.rendered_size, false);
+        assert!(settle(&mut s));
+        assert_eq!(s.pages[0].sides.iter().map(|p| p.id).collect::<Vec<_>>(), [ids[0], ids[2]]);
+        assert_eq!((s.pages.len(), s.pages[1].id), (2, ids[1]));
+    }
+
+    #[test]
+    fn pages_far_apart_share_a_sheet_and_the_others_keep_their_order() {
+        for (shown, other) in [(1, 3), (3, 1)] {
+            let mut s = crate::initial_state();
+            let ids: Vec<u64> = [(125.0, 176.0), CARD, CARD, CARD, (105.0, 148.0)].into_iter().map(|mm| page(&mut s, mm, 100, 50_000)).collect();
+            doc::select(&mut s, shown);
+            assert_eq!(partners(&s), [1, 2, 3].into_iter().filter(|&n| n != shown).collect::<Vec<_>>());
+            combine(&mut s, other);
+            assert_eq!(s.pages[1].sides.iter().map(|p| p.id).collect::<Vec<_>>(), [ids[1], ids[3]], "the first one on top");
+            assert_eq!([s.pages[0].id, s.pages[2].id, s.pages[3].id], [ids[0], ids[2], ids[4]]);
+            assert_eq!(doc::selected_index(&s), Some(1));
+            // A page of another size is refused.
+            doc::select(&mut s, 2);
+            combine(&mut s, 0);
+            assert_eq!(s.pages.len(), 4);
+        }
+    }
+
+    #[test]
+    fn any_page_of_one_size_that_fits_is_offered() {
         let offered = |a, b| {
             let mut s = crate::initial_state();
             page(&mut s, a, 100, 50_000);
             page(&mut s, b, 100, 50_000);
             doc::select(&mut s, 0);
-            pair(&s)
+            partners(&s)
         };
-        assert_eq!(offered(CARD, CARD), Some((0, 1)));
-        assert_eq!(offered(CARD, (53.98, 85.6)), Some((0, 1)), "a back printed the other way");
-        assert_eq!(offered((125.0, 88.0), (125.0, 88.0)), Some((0, 1)));
-        assert_eq!(offered(CARD, (105.0, 148.0)), None);
-        assert_eq!(offered((210.0, 297.0), (210.0, 297.0)), None);
+        assert_eq!(offered(CARD, CARD), [1]);
+        assert_eq!(offered(CARD, (53.98, 85.6)), [1], "a back printed the other way");
+        assert_eq!(offered((125.0, 88.0), (125.0, 88.0)), [1]);
+        assert!(offered(CARD, (105.0, 148.0)).is_empty());
+        assert!(offered((210.0, 297.0), (210.0, 297.0)).is_empty());
 
-        // The next page goes first; a page on its own, or one still rendering, offers nothing.
+        // Wherever they are; a page on its own, or one still rendering, offers nothing.
         let mut s = crate::initial_state();
         for _ in 0..3 {
             page(&mut s, CARD, 100, 50_000);
         }
         doc::select(&mut s, 1);
-        assert_eq!(pair(&s), Some((1, 2)));
+        assert_eq!(partners(&s), [0, 2]);
         s.pages[2].pending = true;
-        assert_eq!(pair(&s), Some((0, 1)));
+        assert_eq!(partners(&s), [0]);
         s.pages.truncate(1);
         doc::select(&mut s, 0);
-        assert_eq!(pair(&s), None);
-        combine(&mut s);
+        assert!(partners(&s).is_empty());
+        combine(&mut s, 1);
         assert_eq!(s.pages.len(), 1);
     }
 
@@ -504,7 +593,7 @@ mod tests {
         page(&mut s, a, 100, shades[0]);
         page(&mut s, b, 100, shades[1]);
         doc::select(&mut s, 0);
-        combine(&mut s);
+        combine(&mut s, 1);
         done(&mut s);
         s
     }
@@ -570,6 +659,19 @@ mod tests {
         let half = img.data.len() / 2;
         img.data[half..].fill(u16::MAX);
         assert_eq!(exported(&s, true, Default::default()).0, 1);
+    }
+
+    /// "Before" is put together from the two scans again; with nothing changed on them that must
+    /// give the very same picture, also with an item turned and the page turned as a whole.
+    #[test]
+    fn a_joined_page_before_its_changes_has_both_items_in_their_places() {
+        let mut s = joined((85.6, 54.0), (80.0, 50.0), [50_000, 40_000]);
+        change(&mut s, Change::Turn(1));
+        s.pages[0].turns = 1;
+        done(&mut s);
+        let before = crate::before::make_now(&mut s);
+        let after = s.pages[0].image().unwrap();
+        assert_eq!((before.size(), differing(&before, &after)), (after.size(), 0));
     }
 
     #[test]

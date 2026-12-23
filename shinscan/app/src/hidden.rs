@@ -3,11 +3,12 @@
 //! from such a PDF, a dialog says what is left out, per file, and offers to keep the harmless
 //! document info (title, author, subject, keywords) on purpose; all of it starts unticked.
 
+use crate::chrome::{Dress as _, Style};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use rune::{Tx, col, row};
-use rune_kit::{Button, ButtonVariant, Checkbox, Dialog, Kit};
+use rune::{col, row};
+use rune_kit::{Button, Checkbox, Dialog, Kit};
 
 use crate::page_state::{ActiveModal, open_modal};
 use crate::pdf::{Hidden, KEEPABLE};
@@ -23,6 +24,7 @@ fn sources(s: &State) -> Vec<(String, Arc<Hidden>)> {
     let mut out: Vec<(PathBuf, Arc<Hidden>)> = Vec::new();
     for p in crate::doc::export_targets(s).into_iter().flat_map(|p| std::iter::once(p).chain(&p.sides)) {
         let Some(path) = &p.original_file else { continue };
+        let path = s.opened_from.get(path).unwrap_or(path);
         if let Some(h) = s.pdf_hidden.get(path) {
             if !out.iter().any(|(q, _)| q == path) {
                 out.push((path.clone(), h.clone()));
@@ -54,10 +56,10 @@ pub(crate) fn chosen(c: &Check) -> Vec<(String, String)> {
     c.keep.iter().filter(|(_, _, on)| *on).map(|(k, v, _)| (k.to_string(), v.clone())).collect()
 }
 
-fn go(s: &mut State, tx: &mut Tx) {
+pub(crate) fn go(s: &mut State) {
     if let ActiveModal::ExportHidden(c) = std::mem::take(&mut s.modal) {
         s.export_keep = chosen(&c);
-        crate::doc::ask_where(s, tx);
+        crate::doc::export_now(s);
     }
 }
 
@@ -67,8 +69,7 @@ fn short(v: &str) -> String {
 
 fn cancel(s: &mut State) {
     s.modal = ActiveModal::None;
-    s.export_page_id = None;
-    s.export_keep.clear();
+    crate::doc::end_export(s);
 }
 
 pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<rune::El>) {
@@ -97,8 +98,8 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<rune::El>) {
         .w_full()
         .gap(8.0)
         .justify_end()
-        .child(Button::new("Cancel").variant(ButtonVariant::Ghost).shortcut("Esc").on_press(|s: &mut State| cancel(s)).build(k))
-        .child(Button::new("Choose where…").variant(ButtonVariant::Submit).shortcut("Enter").on_press(|s: &mut State, tx: &mut Tx| go(s, tx)).build(k));
+        .child(Button::new("Cancel").shortcut("Esc").on_press(|s: &mut State| cancel(s)).dress(k, Style::Quiet))
+        .child(Button::new("Export PDF").shortcut("Enter").on_press(go).dress(k, Style::Primary));
     Dialog::new("export-hidden", "Hidden data left out")
         .open(true)
         .fit()

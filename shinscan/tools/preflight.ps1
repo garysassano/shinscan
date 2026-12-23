@@ -8,18 +8,20 @@
     1. Static release sanity checks (GUI subsystem / no console popup, dxcompiler.dll).
     2. Full Rust unit + pipeline tests (paired do-no-harm filter tests, tilted receipt detection
        & upright orientation, staple removal, prefs round-trip, state invariants).
-    3. Page-state isolation suite (ui-page-state.ps1 across all 6 workspaces & 2 pages).
+    3. Page-state isolation suite (ui-page-state.ps1 across all 5 sections & 2 pages).
     4. All 3 inspector styles (Accordion / Tabs / Rail):
        - Zoomed A3 Embed + Red PDF Bounds + diagonal pan: mathematically asserts from --tree JSON
          that embed-sheet and pdf-bounds-overlay NEVER paint outside canvas-slot.
        - Asserts recipe-panel never overlaps canvas-stage.
-       - Asserts the top bar height and canvas top are identical in all three styles.
+       - Asserts the top bar height, canvas, page list and canvas tools are identical in all three styles.
        - Asserts tool-bounds lives on the canvas toolbar and remains visible on Clean up.
        - Asserts concise status bar (<= 75 chars) and Clean up Advanced collapsed by default.
     5. Startup loading silhouette checks (SHINSCAN_DEMO=loading).
-    6. Narrow-window (900x600) Split-compare & minimum-window (720x500) sanity checks.
+    6. Narrow-window (900x600) before/after & minimum-window (720x500) sanity checks.
     7. ExportDialog end-to-end flow (scope toggle, format/DPI/encoding matrix, disabled states,
        Escape cleanup, real file export) and Light-theme visual check.
+    8. A real window with several pages comes to rest (no endless repainting, which snapshots
+       can't show), and no picture is of Rune's GPU-only kind, which can cause it.
 
 .EXAMPLE
   pwsh -File shinscan\tools\preflight.ps1
@@ -78,6 +80,13 @@ Check (Test-Path (Join-Path $exeDir 'dxcompiler.dll')) 'dxcompiler.dll sits besi
 Write-Host '=== 3. Per-Page State Isolation Suite ==='
 & pwsh -File (Join-Path $PSScriptRoot 'ui-page-state.ps1')
 Check ($LASTEXITCODE -eq 0) 'ui-page-state.ps1 passed'
+foreach ($test in 'ui-test.ps1', 'ui-resize-test.ps1') {
+  # Their own lines only when something is wrong.
+  $said = & pwsh -NoProfile -File (Join-Path $PSScriptRoot $test) -Exe $Exe 2>&1 | ForEach-Object { "$_" }
+  $passed = $LASTEXITCODE -eq 0
+  if (!$passed) { $said | Where-Object { $_ -notlike '  ok *' } | Out-Host }
+  Check $passed "$test passed"
+}
 
 Write-Host '=== 4. Inspector Style Matrix ==='
 New-Item -ItemType Directory -Force $Out | Out-Null
@@ -161,7 +170,16 @@ foreach ($tag in $matrix) {
   $slot = (Find-Key $tZoom 'canvas-slot') | Select-Object -First 1
   $stage = (Find-Key $tZoom 'canvas-stage') | Select-Object -First 1
   $header = (Find-Key $tZoom 'top-header') | Select-Object -First 1
-  $headerRects[$tag] = if ($header -and $stage) { "bar $([math]::Round($header.rect[3], 1)), canvas top $([math]::Round($stage.rect[1], 1))" } else { 'missing' }
+  $toolsBar = (Find-Key $tZoom 'canvas-tools') | Select-Object -First 1
+  $pagesCol = (Find-Key $tZoom 'pages-panel') | Select-Object -First 1
+  $headerRects[$tag] = if ($header -and $stage -and $toolsBar -and $pagesCol) {
+    ($header, $stage, $toolsBar, $pagesCol | ForEach-Object { ($_.rect | ForEach-Object { [math]::Round($_, 1) }) -join ',' }) -join ' / '
+  } else { 'missing' }
+  if ($toolsBar -and $slot) {
+    Check ((Rect-Inside $toolsBar.rect $stage.rect 0.5)) "[$tag] canvas tools stay inside the canvas"
+    $picture = (Find-Key $tZoom 'image') | Select-Object -First 1
+    Check ($null -ne $picture -and (Rect-Disjoint $picture.rect $toolsBar.rect 0.5)) "[$tag] canvas tools never cover the page"
+  }
   Check ($null -ne $slot -and $slot.rect[2] -ge 260 -and $slot.rect[3] -ge 220) "[$tag] canvas-slot stays usable ($(if ($slot) { "$([math]::Round($slot.rect[2]))x$([math]::Round($slot.rect[3]))" } else { 'missing' }))"
 
   $embedSheet = (Find-Key $tZoom 'embed-sheet') | Select-Object -First 1
@@ -197,9 +215,9 @@ foreach ($tag in $matrix) {
   Check ($null -ne $boundsOnClean) "[$tag] pdf-bounds-overlay remains visible on Clean up tab"
 }
 
-# Switching the tools panel in Settings must not move the canvas or the panels.
+# Switching the adjustments panel in Settings must not move the canvas, the tools or the pages.
 $distinct = @($headerRects.Values | Select-Object -Unique)
-Check ($headerRects.Count -eq $matrix.Count -and $distinct.Count -eq 1 -and $distinct[0] -ne 'missing') "top bar height and canvas top are identical in all layouts ($($distinct -join ' | '))"
+Check ($headerRects.Count -eq $matrix.Count -and $distinct.Count -eq 1 -and $distinct[0] -ne 'missing') "top bar, canvas, canvas tools and page list are identical in all layouts ($($distinct -join ' | '))"
 
 Write-Host '=== 5. Startup Loading Silhouette Checks ==='
 $env:SHINSCAN_DEMO = 'loading'
@@ -220,33 +238,36 @@ if ($code -eq 0) {
   Check ($null -ne ((Find-Key $lt 'capture-skeleton') | Select-Object -First 1)) "[startup] capture control skeletons shown"
 }
 
-Write-Host '=== 6. Narrow (900x600) Split-Compare & Minimum (720x500) Window Checks ==='
-$splitEvents = @(
-  @{ t = 0.25; type = 'click'; key = 'tool-compare'; wait_s = 3 },
-  @{ t = 0.55; type = 'click'; key = 'compare-split'; wait_s = 3 },
-  @{ t = 0.85; type = 'click'; key = 'zoom-in'; wait_s = 3 },
-  @{ t = 1.00; type = 'click'; key = 'zoom-in'; wait_s = 3 },
-  @{ t = 1.20; type = 'move'; x = 10; y = 10 }
+Write-Host '=== 6. Narrow (900x600) Before/After & Minimum (720x500) Window Checks ==='
+$beforeEvents = @(
+  @{ t = 0.10; type = 'click'; key = 'ws-clean'; wait_s = 3 },
+  @{ t = 0.20; type = 'click'; key = 'page.clean'; wait_s = 3 },
+  @{ t = 0.90; type = 'click'; key = 'zoom-in'; wait_s = 3 },
+  @{ t = 1.10; type = 'click'; key = 'look-before'; wait_s = 3 },
+  @{ t = 1.30; type = 'click'; key = 'look-split'; wait_s = 3 },
+  @{ t = 1.50; type = 'move'; x = 10; y = 10 }
 )
-$splitScript = Join-Path $tmp 'narrow-split.json'
-ConvertTo-Json -InputObject $splitEvents -Depth 4 | Set-Content -Encoding utf8 $splitScript
+$beforeScript = Join-Path $tmp 'narrow-before.json'
+ConvertTo-Json -InputObject $beforeEvents -Depth 4 | Set-Content -Encoding utf8 $beforeScript
 $env:SHINSCAN_DEMO = 'glass'
 $env:SHINSCAN_FOLDER = Join-Path $tmp 'folder'
 $env:RUNE_PREFS_DIR = Join-Path $tmp 'prefs'
 $env:SHINSCAN_INSPECTOR = 'tabs'
 $env:SHINSCAN_REDUCED_MOTION = '1'
-$splitTree = Join-Path $tmp 'narrow-split.tree.json'
-$splitPng = Join-Path $Out 'stress-narrow-split.png'
-$log = & $Exe --script $splitScript --at 1.6 --snap $splitPng --tree $splitTree --size 900x600 --scale 1 --theme dark --text-scale 1 2>&1 | ForEach-Object { $_ }
+$beforeTree = Join-Path $tmp 'narrow-before.tree.json'
+$beforePng = Join-Path $Out 'stress-narrow-before.png'
+$log = & $Exe --script $beforeScript --realtime --at 4 --snap $beforePng --tree $beforeTree --size 900x600 --scale 1 --theme dark --text-scale 1 2>&1 | ForEach-Object { $_ }
 $code = $LASTEXITCODE
 Remove-Item Env:SHINSCAN_DEMO, Env:SHINSCAN_FOLDER, Env:RUNE_PREFS_DIR, Env:SHINSCAN_INSPECTOR, Env:SHINSCAN_REDUCED_MOTION -ErrorAction SilentlyContinue
-Check ($code -eq 0) "[narrow-split] ran cleanly (exit $code)"
+Check ($code -eq 0) "[narrow-before] ran cleanly (exit $code)"
 if ($code -eq 0) {
-  $st = Get-Content -Raw $splitTree | ConvertFrom-Json -Depth 200
-  Check-TreeWarnings $st 'narrow-split'
-  $div = (Find-Key $st 'compare-divider') | Select-Object -First 1
+  $st = Get-Content -Raw $beforeTree | ConvertFrom-Json -Depth 200
+  Check-TreeWarnings $st 'narrow-before'
+  Check ($null -ne ((Find-Key $st 'before-badge') | Select-Object -First 1)) '[narrow-before] the page before its changes is shown and labeled at 900x600'
+  Check ($null -ne ((Find-Key $st 'after-badge') | Select-Object -First 1) -and $null -ne ((Find-Key $st 'look-divider') | Select-Object -First 1)) '[narrow-before] Split shows both sides with the divider at 900x600'
   $slot = (Find-Key $st 'canvas-slot') | Select-Object -First 1
-  Check ($null -ne $div -and $null -ne $slot -and (Rect-Inside $div.rect $slot.rect 4.0)) '[narrow-split] compare-divider stays inside canvas-slot at 900x600'
+  $tools = (Find-Key $st 'canvas-tools') | Select-Object -First 1
+  Check ($null -ne $slot -and $null -ne $tools -and (Rect-Inside $tools.rect $slot.rect 4.0)) '[narrow-before] canvas tools stay inside canvas-slot at 900x600'
 }
 
 # Minimum window size (720x500) sanity check
@@ -267,7 +288,12 @@ if ($code -eq 0) {
   $bar = (Find-Key $mt 'status-bar') | Select-Object -First 1
   $zin = (Find-Key $mt 'zoom-in') | Select-Object -First 1
   $gear = (Find-Key $mt 'settings-trigger') | Select-Object -First 1
-  Check ($null -ne $win -and $null -ne $bar -and $null -ne $zin -and (Rect-Inside $zin.rect $bar.rect 2.0)) '[min-720x500] status bar & zoom fit cleanly inside 720x500'
+  $mstage = (Find-Key $mt 'canvas-stage') | Select-Object -First 1
+  $mslot = (Find-Key $mt 'canvas-slot') | Select-Object -First 1
+  $mtools = (Find-Key $mt 'canvas-tools') | Select-Object -First 1
+  Check ($null -ne $win -and $null -ne $bar -and (Rect-Inside $bar.rect $win.rect 0.5)) '[min-720x500] status bar fits inside 720x500'
+  Check ($null -ne $zin -and $null -ne $mtools -and (Rect-Inside $zin.rect $mtools.rect 0.5) -and (Rect-Inside $mtools.rect $mstage.rect 0.5)) '[min-720x500] canvas tools & zoom fit cleanly inside the canvas'
+  Check ($null -ne $mslot -and $mslot.rect[2] -ge 260 -and $mslot.rect[3] -ge 220) "[min-720x500] canvas-slot stays usable ($([math]::Round($mslot.rect[2]))x$([math]::Round($mslot.rect[3])))"
   Check ($null -ne $win -and $null -ne $gear -and (Rect-Inside $gear.rect $win.rect 2.0)) '[min-720x500] Settings gear stays inside window at 720x500'
 }
 
@@ -276,19 +302,20 @@ $exportOut = Join-Path $tmp 'preflight-export.png'
 $exportEvents = @(
   @{ t = 0.30; type = 'click'; key = 'duplicate-page'; wait_s = 3 },
   @{ t = 0.65; type = 'click'; key = 'export'; wait_s = 3 },
-  @{ t = 0.90; type = 'click'; key = 'export-all-menu'; wait_s = 3 },
-  # t=1.20 -> snapshot 0: default PDF, All 2 pages, 16-bit PDF disabled
+
+  # t=1.20 -> snapshot 0: default PDF, All 2 pages, three qualities
   @{ t = 1.40; type = 'click'; key = 'export-scope-page'; wait_s = 3 },
   @{ t = 1.65; type = 'click'; key = 'export-fmt-jpeg'; wait_s = 3 },
-  # t=1.95 -> snapshot 1: single page, JPEG, B&W1 / Gray16 / RGB16 disabled
-  @{ t = 2.15; type = 'click'; key = 'export-fmt-png'; wait_s = 3 },
-  @{ t = 2.40; type = 'click'; key = 'export-dpi-300'; wait_s = 3 },
+  # t=1.95 -> snapshot 1: single page, JPEG, still in the best quality
+  @{ t = 2.10; type = 'click'; key = 'export-fmt-png'; wait_s = 3 },
+  @{ t = 2.25; type = 'click'; key = 'export-exact-open'; wait_s = 3 },
+  @{ t = 2.45; type = 'click'; key = 'export-dpi-300'; wait_s = 3 },
   @{ t = 2.65; type = 'click'; key = 'export-enc-gray8'; wait_s = 3 },
-  # t=2.95 -> snapshot 2: PNG, 300 dpi, Gray 8, B&W1 enabled + dark dialog screenshot
+  # t=2.95 -> snapshot 2: PNG, 300 dpi, Gray, exact choices open + dark dialog screenshot
   @{ t = 3.20; type = 'key'; name = 'Escape' },
   # t=3.50 -> snapshot 3: dialog closed cleanly via Escape
   @{ t = 3.75; type = 'click'; key = 'export'; wait_s = 3 },
-  @{ t = 4.00; type = 'click'; key = 'export-page-menu'; wait_s = 3 },
+  @{ t = 4.00; type = 'click'; key = 'export-scope-page'; wait_s = 3 },
   @{ t = 4.30; type = 'click'; key = 'export-continue'; wait_s = 3 }
   # t=5.50 -> snapshot 4: dialog closed and exported PNG written to SHINSCAN_EXPORT_DEST
 )
@@ -324,23 +351,26 @@ if ($code -ne 0) {
   $continue0 = (Find-Key $e0 'export-continue') | Select-Object -First 1
   $scopeAll = (Find-Key $e0 'export-scope-all') | Select-Object -First 1
   $scopePage = (Find-Key $e0 'export-scope-page') | Select-Object -First 1
-  $pdfRgb16 = (Find-Key $e0 'export-enc-rgb16') | Select-Object -First 1
-  $pdfGray16 = (Find-Key $e0 'export-enc-gray16') | Select-Object -First 1
-  $sum0 = @($e0.elements | Where-Object { $_.path -like '*/export-summary/*' -and $_.text }) | Select-Object -First 1
+  $SumText = { param($t) (@($t.elements | Where-Object { $_.path -like '*/export-summary/*' -and $_.text }) | ForEach-Object { $_.text }) -join ' | ' }
+  $sum0 = & $SumText $e0
   Check ($null -ne $continue0 -and $null -ne $scopeAll -and $null -ne $scopePage) '[export-dialog] opened with multi-page scope controls'
-  Check ($null -ne $sum0 -and $sum0.text -like 'PDF *2 pages*') "[export-dialog] default summary shows PDF 2 pages ($($sum0.text))"
-  Check ($null -ne $pdfRgb16 -and $pdfRgb16.disabled -eq $true -and $null -ne $pdfGray16 -and $pdfGray16.disabled -eq $true) '[export-dialog] PDF disables unsupported 16-bit encodings'
+  Check ($sum0 -like '*.pdf | 2 pages*') "[export-dialog] default summary shows one PDF with 2 pages ($sum0)"
+  $cards = @('original', 'small', 'smallest' | ForEach-Object { (Find-Key $e0 "export-quality-$_") | Select-Object -First 1 })
+  Check ($cards.Count -eq 3 -and !(Find-Key $e0 'export-exact')) '[export-dialog] three quality choices, exact settings closed'
 
-  $jpgBw1 = (Find-Key $e1 'export-enc-bw1') | Select-Object -First 1
-  $jpgRgb16 = (Find-Key $e1 'export-enc-rgb16') | Select-Object -First 1
-  $sum1 = @($e1.elements | Where-Object { $_.path -like '*/export-summary/*' -and $_.text }) | Select-Object -First 1
-  Check ($null -ne $sum1 -and $sum1.text -like 'JPEG *' -and $sum1.text -notlike '*2 pages*') "[export-dialog] single-page JPEG scope updates summary ($($sum1.text))"
-  Check ($null -ne $jpgBw1 -and $jpgBw1.disabled -eq $true -and $null -ne $jpgRgb16 -and $jpgRgb16.disabled -eq $true) '[export-dialog] JPEG disables B&W 1 and 16-bit encodings'
+  $sum1 = & $SumText $e1
+  Check ($sum1 -like '*-p*.jpg | 1 page*') "[export-dialog] single-page JPEG scope updates summary ($sum1)"
 
-  $pngBw1 = (Find-Key $e2 'export-enc-bw1') | Select-Object -First 1
-  $sum2 = @($e2.elements | Where-Object { $_.path -like '*/export-summary/*' -and $_.text }) | Select-Object -First 1
-  Check ($null -ne $sum2 -and $sum2.text -like 'PNG *Gray 8*') "[export-dialog] PNG + Gray 8 updates summary ($($sum2.text))"
-  Check ($null -ne $pngBw1 -and $pngBw1.disabled -ne $true) '[export-dialog] PNG re-enables B&W 1 encoding'
+  $sum2 = & $SumText $e2
+  Check ($sum2 -like '*.png | 1 page*, gray') "[export-dialog] PNG + Gray updates summary ($sum2)"
+  $offered = @($e2.elements | Where-Object { $_.path -match '/export-enc-[a-z0-9]+$' }).Count
+  Check ($offered -eq 6) "[export-dialog] PNG offers all six ways to store color ($offered)"
+  $dlg = (Find-Key $e2 'export-body') | Select-Object -First 1
+  $rows = (Find-Key $e2 'export-exact') | Select-Object -First 1
+  $save0 = (Find-Key $e0 'export-change') | Select-Object -First 1
+  $save = (Find-Key $e2 'export-change') | Select-Object -First 1
+  Check ($null -ne $dlg -and $null -ne $rows -and (Rect-Inside $rows.rect $dlg.rect 0.5)) '[export-dialog] all advanced settings in view without scrolling'
+  Check ($null -ne $save0 -and $null -ne $save -and "$($save0.rect)" -eq "$($save.rect)") '[export-dialog] the folder stays in place when Advanced opens'
 
   Check (((Find-Key $e3 'export-continue').Count) -eq 0) '[export-dialog] Escape closes dialog cleanly'
   Check (((Find-Key $e4 'export-continue').Count) -eq 0) '[export-dialog] Continue closes dialog cleanly'
@@ -406,6 +436,33 @@ if ($code -eq 0) {
   $lt = Get-Content -Raw $lightTree | ConvertFrom-Json -Depth 200
   Check-TreeWarnings $lt 'light-theme'
   Check ((Test-Path $lightPng) -and (Get-Item $lightPng).Length -gt 10000) '[light-theme] screenshot written'
+}
+
+Write-Host '=== 8. Idle Window Check ==='
+$gpuOnly = @(Get-ChildItem (Join-Path $workspace 'app\src') -Recurse -Filter *.rs | Select-String -Pattern 'from_rgba_gpu_only|set_(shared_)?gpu_only')
+Check ($gpuOnly.Count -eq 0) '[idle] no GPU-only pictures, which Rune asks for again without end while the window is covered'
+$idlePages = @(1..8 | ForEach-Object {
+  $file = Join-Path $tmp "idle$_.png"
+  $bmp = [Drawing.Bitmap]::new(674, 425)
+  $g = [Drawing.Graphics]::FromImage($bmp)
+  $g.Clear([Drawing.Color]::FromArgb(40 * ($_ % 5) + 40, 120, 170))
+  $g.Dispose(); $bmp.SetResolution(200, 200); $bmp.Save($file); $bmp.Dispose()
+  $file
+})
+$env:SHINSCAN_DEMO = $idlePages -join ';'
+$env:SHINSCAN_FOLDER = Join-Path $tmp 'folder'
+$env:RUNE_PREFS_DIR = Join-Path $tmp 'prefs-idle'
+New-Item -ItemType Directory -Force $env:RUNE_PREFS_DIR | Out-Null
+$window = Start-Process -FilePath $Exe -PassThru
+Remove-Item Env:SHINSCAN_DEMO, Env:SHINSCAN_FOLDER, Env:RUNE_PREFS_DIR -ErrorAction SilentlyContinue
+try {
+  Start-Sleep 7
+  $window.Refresh(); $before = $window.TotalProcessorTime.TotalSeconds
+  Start-Sleep 3
+  $window.Refresh(); $busy = $window.TotalProcessorTime.TotalSeconds - $before
+  Check (-not $window.HasExited -and $busy -lt 0.6) "[idle] a window with 8 pages comes to rest ($([math]::Round($busy, 2)) s of work in 3 s)"
+} finally {
+  if (-not $window.HasExited) { Stop-Process -Id $window.Id -Confirm:$false; $window.WaitForExit(3000) | Out-Null }
 }
 
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue

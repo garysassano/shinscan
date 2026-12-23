@@ -569,10 +569,10 @@ fn a_hand_crop_turns_with_its_page() {
 }
 
 /// Clean-up strength: Gentle keeps light greys and leaves ink short of black, Normal makes
-/// paper white and ink black, Strong also whitens light greys and removes larger marks.
+/// paper white and ink black, Strong also whitens light greys.
 #[test]
 fn cleanup_strength_orders_its_effects() {
-    let (w, h, dpi) = (600usize, 800usize, 150.0);
+    let (w, h) = (600usize, 800usize);
     let mut px = vec![230u8; w * h * 3];
     let mut fill = |x0: usize, y0: usize, x1: usize, y1: usize, v: u8| {
         for y in y0..y1 {
@@ -587,24 +587,20 @@ fn cleanup_strength_orders_its_effects() {
         }
     }
     fill(300, 500, 310, 510, 200); // a light grey mark (pencil)
-    fill(300, 650, 305, 655, 60); // a dark 5 × 5 px mark: 0.72 mm² at 150 dpi, far from text
     let page = si::Image16::from_samples(w as u32, h as u32, 3, si::Samples::U8(&px)).unwrap();
     let at = |img: &si::Image16, x: usize, y: usize| img.data[(y * w + x) * 4] as f32 / 65535.0;
     let run = |s: si::Strength| {
         let mut img = page.clone();
         si::clean_document_at(&mut img, false, s).unwrap();
-        let specks = si::remove_specks_at(&mut img, dpi, s);
-        (at(&img, 63, 105), at(&img, 305, 505), at(&img, 302, 652), at(&img, 20, 20), specks)
+        (at(&img, 63, 105), at(&img, 305, 505), at(&img, 20, 20))
     };
     let (g, n, s) = (run(si::Strength::Gentle), run(si::Strength::Normal), run(si::Strength::Strong));
     // Paper is white at every strength.
-    assert!(g.3 > 0.99 && n.3 > 0.99 && s.3 > 0.99, "paper {g:?} {n:?} {s:?}");
+    assert!(g.2 > 0.99 && n.2 > 0.99 && s.2 > 0.99, "paper {g:?} {n:?} {s:?}");
     // Ink: black from Normal up, still grey at Gentle.
     assert!(g.0 > 0.08 && n.0 < 0.02 && s.0 < 0.02, "ink {} {} {}", g.0, n.0, s.0);
     // The light grey mark: kept at Gentle and Normal, white at Strong.
     assert!(g.1 < 0.95 && n.1 < 0.97 && s.1 > 0.99, "grey {} {} {}", g.1, n.1, s.1);
-    // The 0.72 mm² mark: only Strong takes it for dust.
-    assert!(g.2 <= g.0 + 0.01 && n.2 < 0.1 && s.2 > 0.99, "mark {} {} {} ({} {} {} removed)", g.2, n.2, s.2, g.4, n.4, s.4);
 }
 
 #[test]
@@ -673,9 +669,7 @@ fn two_lone_characters_in_a_corner_are_never_taken_for_staple_holes() {
                 }
             }
             let before = img.data.clone();
-            for strength in [si::Strength::Gentle, si::Strength::Normal, si::Strength::Strong] {
-                assert_eq!(si::remove_specks_at(&mut img, dpi, strength), 0, "{pw}×{ph} at {cx},{cy}, {strength:?}");
-            }
+            assert_eq!(si::remove_dust(&mut img, dpi), 0, "{pw}×{ph} at {cx},{cy}");
             assert!(img.data == before);
         }
     }

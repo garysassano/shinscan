@@ -249,6 +249,17 @@ impl SettingsPanel {
         }
         self.write(i, Value::Choice(pick));
     }
+    /// Whether one of the pickers has its list open.
+    pub fn picking(&self) -> bool {
+        self.open_select.is_some()
+    }
+    /// The names a choice option offers now.
+    pub fn choices(&self, id: &str) -> &[String] {
+        match self.schema.index_of(id).map(|i| &self.schema.settings[i].kind) {
+            Some(Kind::Choice(n)) => n,
+            _ => &[],
+        }
+    }
     /// The label of a choice option's current value.
     pub fn choice_label(&self, id: &str) -> Option<&str> {
         let i = self.schema.index_of(id)?;
@@ -560,9 +571,10 @@ fn setting_row<S: 'static>(p: &SettingsPanel, lens: Lens<S>, k: &Kit, i: usize, 
 
 /// One decoration follows the selected cell without moving the focus or hit targets.
 pub fn selection(k: &Kit) -> El {
-    el().key("indicator").radius(7.0)
-        .fill(if k.dark { k.c.layer_02 } else { k.c.bg_base })
-        .border(1.0, k.c.border_strong)
+    let hex = |c: &str| rune::color::hex(c).unwrap();
+    el().key("indicator").radius(k.text_size(6.5))
+        .fill(if k.dark { hex("#3a3a40") } else { k.c.bg_base })
+        .border(1.0, if k.dark { hex("#4a4a51") } else { k.c.border_strong })
         .lead(rune::Spring::new(0.19, 0.0), rune::Spring::new(0.23, 0.0))
         .inert().a11y_hidden()
 }
@@ -574,10 +586,19 @@ pub fn segments<S: 'static>(
     k: &Kit, title: &str, names: &[impl AsRef<str>], selected: Option<usize>,
     help: &[Option<&str>], pick: impl Fn(&mut S, usize) + 'static,
 ) -> El {
+    let ids: Vec<String> = (0..names.len()).map(|i| format!("segment{i}")).collect();
+    segments_with_ids(k, title, &ids, names, selected, help, pick)
+}
+
+/// [`segments`] whose choices have element keys of their own, for scripts.
+pub fn segments_with_ids<S: 'static>(
+    k: &Kit, title: &str, ids: &[String], names: &[impl AsRef<str>], selected: Option<usize>,
+    help: &[Option<&str>], pick: impl Fn(&mut S, usize) + 'static,
+) -> El {
     use rune_kit::headless::{Segmented, SegmentedItem};
-    let h = k.text_size(28.0);
-    let mut track = row().w_full().h(h).equal_columns(names.len().max(1))
-        .radius(8.0).fill(k.c.layer_01)
+    let (h, inset) = (k.text_size(29.0), k.text_size(3.0));
+    let mut track = row().w_full().h(h + 2.0 * inset).padding(inset).equal_columns(names.len().max(1))
+        .radius(k.text_size(8.5)).fill(k.c.layer_01)
         .box_shadow(rune::Shadow { spread: 0.5, color: k.c.border_base, ..Default::default() });
     if let Some(i) = selected.filter(|i| *i < names.len()) {
         track = track.child(selection(k).grid_cell(i).h(h));
@@ -585,8 +606,8 @@ pub fn segments<S: 'static>(
     let items = names.iter().enumerate().map(|(i, name)| {
         let active = selected == Some(i);
         let name = name.as_ref();
-        let id = format!("segment{i}");
-        let mut cell = row().key(id.clone()).grid_cell(i).min_w(0.0).h(h).px(3.0).center().radius(8.0).hover_group_pointer()
+        let id = ids[i].clone();
+        let mut cell = row().key(id.clone()).grid_cell(i).min_w(0.0).h(h).px(3.0).center().radius(k.text_size(6.5)).hover_group_pointer()
             .child(text(name).key("label").font(k.ty.ui).truncate()
                 .color(if active { k.c.text_base } else { k.c.text_muted })
                 .group_color(k.c.text_base).a11y_hidden());

@@ -31,6 +31,8 @@ pub struct DeliveredCapture {
 pub enum Event {
     /// A page's picture for the clipboard; `seq` is the request's number.
     PageCopied { number: usize, seq: u64, result: Result<rune::ClipboardImage, String> },
+    /// A page before its changes (`None`: it couldn't be made).
+    Before { id: u64, rev: u64, image: Option<Arc<Image16>> },
     Devices(Vec<Device>),
     Caps { identity: String, result: Result<Capabilities, Error> },
     /// The feeder's paper sensor changed (`None`: the device can't tell).
@@ -42,10 +44,9 @@ pub enum Event {
     ScanPage(usize),
     Live { image: Arc<Image16>, full: (u32, u32) },
     /// One completed page delivered incrementally during an active scan job.
-    ScanPageDelivered { preview: bool, req: ScanRequest, page: DeliveredCapture },
+    ScanPageDelivered { req: ScanRequest, page: DeliveredCapture },
     /// Scan job completion (or failure/cancellation after any partial deliveries).
     ScanFinished {
-        preview: bool,
         req: ScanRequest,
         result: Result<shinscan_devices::ScanCompletion, Error>,
         secs: f32,
@@ -64,61 +65,67 @@ pub enum Event {
     },
     Saved(Result<Vec<PathBuf>, String>),
     /// Page `index` of `count` of an opened PDF, rendered (image and its source facts), or why not.
-    PdfPage { path: PathBuf, index: usize, count: usize, result: Result<(Image16, shinscan_image::SourceFacts), String> },
+    /// `kept` is its picture among the originals.
+    PdfPage { path: PathBuf, kept: Option<PathBuf>, index: usize, count: usize, result: Result<(Image16, shinscan_image::SourceFacts), String> },
     /// What an opened PDF holds besides its pages' look (before its pages).
     PdfHidden { path: PathBuf, hidden: crate::pdf::Hidden },
     /// An opened PDF could not be read at all.
     PdfFailed { path: PathBuf, error: String },
     /// An ordinary image file (PNG, JPEG, BMP, TIFF) decoded off the UI thread in drop order.
-    FileOpened { path: PathBuf, name: String, result: Result<(Image16, shinscan_image::SourceFacts), String> },
+    /// `kept` is its copy among the originals.
+    FileOpened { path: PathBuf, kept: Option<PathBuf>, name: String, result: Result<(Image16, shinscan_image::SourceFacts), String> },
+    /// The folders with originals, for the Earlier scans dialog.
+    EarlierFound { turn: u64, folders: Vec<crate::earlier::Folder> },
+    /// A small picture of one page in that dialog.
+    EarlierPicture { turn: u64, index: usize, picture: Option<(u32, u32, Vec<u8>)> },
+    /// An original opened again.
+    EarlierLoaded { path: PathBuf, result: Result<(Image16, shinscan_image::SourceFacts), String> },
+    /// The edits beside the originals could not be written.
+    EditsNotKept(String),
+    /// An opened file could not be copied to the originals.
+    CopyNotKept(String),
     /// A queued background reload was superseded by a newer interactive page switch before decoding.
     CaptureReloadSuperseded { capture_id: u64, reload_gen: u64 },
 }
 
-/// Decodes a mixed list of image files and PDFs off the UI thread in exact drop order.
-pub fn open_files_ordered(paths: Vec<PathBuf>) {
+/// Decodes one image file.
+pub(crate) fn load_image(path: &Path) -> Result<(Image16, shinscan_image::SourceFacts), String> {
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff")) {
+        return shinscan_image::load_tiff_with_meta(path);
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    shinscan_devices::decode_with_meta(&bytes).map_err(|e| format!("{}: {}", path.display(), e.message))
+}
+
+/// Decodes a mixed list of image files and PDFs off the UI thread in exact drop order. With
+/// `originals`, a copy of each is kept in that folder.
+pub fn open_files_ordered(paths: Vec<PathBuf>, originals: Option<PathBuf>) {
     std::thread::spawn(move || {
+        let mut keeper = originals.and_then(|root| crate::earlier::Keeper::new(root, &paths, local_now()));
         for path in paths {
             if crate::doc::is_pdf(&path) {
                 let outcome = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| {
                     crate::pdf::render_pages(
                         bytes,
                         |hidden| send(Event::PdfHidden { path: path.clone(), hidden }),
-                        |index, count, result| send(Event::PdfPage { path: path.clone(), index, count, result }),
+                        |index, count, result| {
+                            let kept = result.as_ref().ok().zip(keeper.as_mut()).and_then(|((img, facts), k)| k.pdf_page(&path, index, count, img, facts));
+                            send(Event::PdfPage { path: path.clone(), kept, index, count, result });
+                        },
                     )
                 });
                 if let Err(error) = outcome {
                     send(Event::PdfFailed { path, error });
                 }
             } else {
-                let is_tiff = path
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff"));
-                let result = if is_tiff {
-                    shinscan_image::load_tiff_with_meta(&path)
-                } else {
-                    std::fs::read(&path)
-                        .map_err(|e| format!("{}: {e}", path.display()))
-                        .and_then(|bytes| {
-                            shinscan_devices::decode_with_meta(&bytes)
-                                .map_err(|e| format!("{}: {}", path.display(), e.message))
-                        })
-                };
+                let result = load_image(&path);
+                let kept = keeper.as_mut().filter(|_| result.is_ok()).and_then(|k| k.image(&path));
                 let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                send(Event::FileOpened { path, name, result });
+                send(Event::FileOpened { path, kept, name, result });
             }
         }
-    });
-}
-
-/// Renders a PDF's pages on a worker; each arrives as `Event::PdfPage`.
-pub fn open_pdf(path: PathBuf) {
-    std::thread::spawn(move || {
-        let outcome = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| {
-            crate::pdf::render_pages(bytes, |hidden| send(Event::PdfHidden { path: path.clone(), hidden }), |index, count, result| send(Event::PdfPage { path: path.clone(), index, count, result }))
-        });
-        if let Err(error) = outcome {
-            send(Event::PdfFailed { path, error });
+        if let Some(e) = keeper.and_then(|k| k.failed) {
+            send(Event::CopyNotKept(e));
         }
     });
 }
@@ -155,7 +162,7 @@ pub fn wake() {
 pub(crate) fn send(e: Event) {
     let mut inbox = INBOX.lock().unwrap();
     if matches!(e, Event::Live { .. }) {
-        // A stalled UI only needs the most recent reduced preview.
+        // A stalled UI only needs the most recent reduced picture.
         inbox.retain(|queued| !matches!(queued, Event::Live { .. }));
     }
     inbox.push(e);
@@ -228,7 +235,6 @@ fn inbox_has_pending_page_or_save_events() -> bool {
 pub fn scan(
     device: Device,
     req: ScanRequest,
-    preview: bool,
     cancel: Arc<AtomicBool>,
     policy: crate::capture::CaptureSavePolicy,
     cpu: Arc<crate::memory::CpuBudget>,
@@ -238,7 +244,7 @@ pub fn scan(
     use std::sync::atomic::{AtomicUsize, Ordering};
     SCANNING.store(true, Ordering::SeqCst);
 
-    let keep_originals = !preview && policy.keep_originals;
+    let keep_originals = policy.keep_originals;
     let in_flight_saves = Arc::new(AtomicUsize::new(0));
     let (orig_tx, originals_handle) = if keep_originals {
         let (tx, rx) = std::sync::mpsc::sync_channel::<OriginalJob>(ORIGINAL_QUEUE_CAPACITY);
@@ -315,8 +321,7 @@ pub fn scan(
                         let saves_active = in_flight_saves.load(Ordering::Acquire) > 0;
                         let ui_pending = inbox_has_pending_page_or_save_events();
                         if !saves_active && !ui_pending {
-                            if !preview
-                                && !policy.keep_originals
+                            if !policy.keep_originals
                                 && !policy.allow_session_cache
                                 && delivered.sequence > 1
                             {
@@ -373,7 +378,6 @@ pub fn scan(
                     }
 
                     send(Event::ScanPageDelivered {
-                        preview,
                         req: req.clone(),
                         page: DeliveredCapture {
                             job_id: delivered.job_id,
@@ -398,7 +402,6 @@ pub fn scan(
         let _ = live.join();
         SCANNING.store(false, Ordering::SeqCst);
         send(Event::ScanFinished {
-            preview,
             req,
             result,
             secs: t.elapsed().as_secs_f32(),
@@ -518,6 +521,45 @@ pub struct RenderJob {
     pub turns: u8,
     pub dpi: f32,
     pub axes: (f32, f32),
+}
+
+/// One item of a "before" picture: a page's own, or one of the two on a joined page, which is
+/// then cut by hand as it was and brought to `size`.
+pub struct BeforePart {
+    pub capture: Arc<crate::capture::ResidentCapture>,
+    pub region: Option<shinscan_image::Item>,
+    pub opts: Option<PageOptions>,
+    pub turns: u8,
+    pub dpi: f32,
+    pub axes: (f32, f32),
+    pub crop: Option<shinscan_image::CropRect>,
+    pub size: (u32, u32),
+}
+
+impl BeforePart {
+    fn picture(&self) -> Option<Image16> {
+        let original = self.capture.native.to_rgba16().ok()?;
+        Some(render_before(&original, self.region, self.opts, self.turns, self.dpi, self.axes))
+    }
+}
+
+/// The page `part` describes before its changes. For a joined page `sides` are its two items and
+/// the color and height of the picture they were laid on.
+pub fn before_picture(part: &BeforePart, sides: Option<&([BeforePart; 2], u16, u32)>) -> Option<Image16> {
+    let Some(([a, b], paper, height)) = sides else { return part.picture() };
+    let [a, b] = [a, b].map(|p| Some(crate::sides::sized(p.picture()?, p.crop, p.size)));
+    let (a, b) = (a?, b?);
+    let gap = height.checked_sub(a.height + b.height)?;
+    let joined = crate::sides::stack(&a, &b, gap, *paper);
+    Some(render_before(&joined, part.region, part.opts, part.turns, part.dpi, part.axes))
+}
+
+/// Makes a page's "before" picture beside the page renders, and posts [`Event::Before`].
+pub fn before(id: u64, rev: u64, part: BeforePart, sides: Option<([BeforePart; 2], u16, u32)>) {
+    std::thread::spawn(move || {
+        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| before_picture(&part, sides.as_ref())));
+        send(Event::Before { id, rev, image: made.ok().flatten().map(Arc::new) });
+    });
 }
 
 /// Reloads a capture synchronously from its verified [`crate::capture::BackingState`],
@@ -658,8 +700,8 @@ pub fn process(job: RenderJob) {
                     // A newly acquired page can share the expanded buffer when no fixes apply.
                     let (img, result) = if j.opts.is_none() && j.region.is_none() && j.turns == 0 {
                         let ink = shinscan_image::ink(&original);
-                        let (detected_rect, suggested_kind, cards) = recognize(&original, j.dpi, ink);
-                        (Arc::new(original), PageResult { ink, detected_rect, suggested_kind, cards, ..Default::default() })
+                        let (detected_rect, suggested_kind, apart) = recognize(&original, j.dpi, ink);
+                        (Arc::new(original), PageResult { ink, detected_rect, suggested_kind, apart, ..Default::default() })
                     } else {
                         let (img, result) = render_page_axes(&original, j.region, j.opts, j.turns, j.dpi, j.axes);
                         drop(original);
@@ -697,8 +739,8 @@ pub struct PageResult {
     pub detected_rect: Option<[f32; 4]>,
     /// Auto-detected document type from physical size, paper/color balance, and ink.
     pub(crate) suggested_kind: Option<crate::identify::Kind>,
-    /// Two or more cards with nothing else on the glass.
-    pub(crate) cards: Vec<shinscan_image::Item>,
+    /// Two or more things on the glass, each of a known type, and nothing else.
+    pub(crate) apart: Vec<(shinscan_image::Item, crate::identify::Kind)>,
 }
 
 fn normalize_fit_rect(crop: [f32; 4], (w, h): (u32, u32)) -> Option<[f32; 4]> {
@@ -715,26 +757,85 @@ fn normalize_fit_rect(crop: [f32; 4], (w, h): (u32, u32)) -> Option<[f32; 4]> {
     (area > 0.005 && area < 0.94).then_some(r)
 }
 
-/// The box around a card on the glass, as fractions of the scan.
-fn card_rect(card: &shinscan_image::Card, size: (u32, u32)) -> Option<[f32; 4]> {
-    let p = shinscan_image::item_corners(&card.item);
+/// The box around an item on the glass, as fractions of the scan.
+fn item_rect(item: &shinscan_image::Item, size: (u32, u32)) -> Option<[f32; 4]> {
+    let p = shinscan_image::item_corners(item);
     let range = |k: usize| p.iter().fold((f32::MAX, f32::MIN), |(a, b), c| (a.min(c[k]), b.max(c[k])));
     let ((x0, x1), (y0, y1)) = (range(0), range(1));
     normalize_fit_rect([x0, y0, x1, y1], size)
 }
 
 /// What a scan without settings of its own shows: where the item lies, its likely type, and
-/// the cards when there are several.
-fn recognize(img: &Image16, dpi: f32, ink: shinscan_image::Ink) -> (Option<[f32; 4]>, Option<crate::identify::Kind>, Vec<shinscan_image::Item>) {
-    let mut cards = shinscan_image::only_cards(img, dpi);
-    if cards.iter().any(|c| c.radius_mm <= 0.0) {
-        cards.clear();
+/// each thing with its type when there are several and every one of them is known.
+fn recognize(img: &Image16, dpi: f32, ink: shinscan_image::Ink) -> (Option<[f32; 4]>, Option<crate::identify::Kind>, Vec<(shinscan_image::Item, crate::identify::Kind)>) {
+    use crate::identify::Kind;
+    let cards = shinscan_image::find_cards(img, dpi);
+    let alone = cards.iter().all(|c| c.radius_mm > 0.0) && shinscan_image::nothing_else(img, dpi, &cards);
+    if let ([card], true) = (&cards[..], alone) {
+        return (item_rect(&card.item, img.size()), Some(Kind::Id), Vec::new());
     }
-    if let [card] = cards[..] {
-        return (card_rect(&card, img.size()), Some(crate::identify::Kind::Id), Vec::new());
+    let mut apart: Vec<_> = cards.iter().filter(|_| alone).map(|c| (c.item, Kind::Id)).collect();
+    if apart.is_empty() {
+        let things = shinscan_image::things(img, dpi, &cards);
+        if let [t] = &things[..] && thing_kind(img, dpi, t) == Some(Kind::Passport) {
+            return (item_rect(&t.item, img.size()), Some(Kind::Passport), Vec::new());
+        }
+        // Something without edges of its own may be a page that the others are printed on.
+        if things.len() >= 2 && things.iter().all(|t| t.sure) {
+            apart = things.iter().map(|t| (t.item, thing_kind(img, dpi, t).unwrap_or(Kind::Raw))).collect();
+        }
     }
-    let rect = detect_glass_rect(img, dpi, shinscan_image::ItemProfile::Automatic);
-    (rect, crate::identify::classify(img, dpi, rect, ink), cards.iter().map(|c| c.item).collect())
+    // A plain cover has no grain to be found by.
+    let lone = shinscan_image::lone_photo(img, dpi);
+    if let Some(it) = lone.filter(|it| apart.is_empty() && is_passport(img, dpi, it)) {
+        return (item_rect(&it, img.size()), Some(Kind::Passport), Vec::new());
+    }
+    // What lifts the lid leaves a dark strip along the glass, and the whole glass looks like the page.
+    let rect = detect_glass_rect(img, dpi, shinscan_image::ItemProfile::Automatic)
+        .or_else(|| lone.and_then(|it| item_rect(&it, img.size())));
+    (rect, crate::identify::classify(img, dpi, rect, ink), apart)
+}
+
+/// The type of one thing among others, when its own edges leave no doubt.
+pub(crate) fn thing_kind(img: &Image16, dpi: f32, t: &shinscan_image::Thing) -> Option<crate::identify::Kind> {
+    use crate::identify::Kind;
+    let mm = |v: f32| v * 25.4 / dpi;
+    let (short, long) = (mm(t.item.size[0].min(t.item.size[1])), mm(t.item.size[0].max(t.item.size[1])));
+    if !t.sure {
+        None
+    } else if t.look == shinscan_image::Look::Card {
+        Some(Kind::Id)
+    } else if is_passport(img, dpi, &t.item) {
+        Some(Kind::Passport)
+    } else if (54.0..=60.0).contains(&short) && long >= 92.0 || (76.5..=82.0).contains(&short) && long >= 95.0 {
+        // The usual rolls; shorter ones could be a business card.
+        Some(Kind::Receipt).filter(|_| t.look == shinscan_image::Look::Paper)
+    } else {
+        None
+    }
+}
+
+/// A passport by its size: 125 × 88 mm closed (a cover is up to 1.5 mm longer), where a 9 × 13 cm
+/// photo is 89 × 127 mm. Open it is as large as a B6 page and a 13 × 18 cm photo hardly larger,
+/// so it must also have light pages and the fold between them.
+fn is_passport(img: &Image16, dpi: f32, it: &shinscan_image::Item) -> bool {
+    let mm = |v: f32| v * 25.4 / dpi;
+    let (short, long) = (mm(it.size[0].min(it.size[1])), mm(it.size[0].max(it.size[1])));
+    if (85.5..=88.2).contains(&short) && (123.5..=127.2).contains(&long) {
+        return true;
+    }
+    if !(122.5..=127.0).contains(&short) || !(171.0..=179.0).contains(&long) {
+        return false;
+    }
+    let (s, c) = it.angle_deg.to_radians().sin_cos();
+    let light = (0..2500).filter(|i| {
+        let (u, v) = (((i % 50) as f32 / 49.0 - 0.5) * 0.9 * it.size[0], ((i / 50) as f32 / 49.0 - 0.5) * 0.9 * it.size[1]);
+        let (x, y) = (it.center[0] + u * c - v * s, it.center[1] + u * s + v * c);
+        let (x, y) = (x.clamp(0.0, img.width as f32 - 1.0) as usize, y.clamp(0.0, img.height as f32 - 1.0) as usize);
+        let p = &img.data[(y * img.width as usize + x) * 4..];
+        p[0] as u32 + 2 * p[1] as u32 + p[2] as u32 > 4 * 165 * 257
+    }).count();
+    light >= 1500 && shinscan_image::fold(img, dpi, it) >= 8.0
 }
 
 fn detect_glass_rect(img: &Image16, dpi: f32, profile: shinscan_image::ItemProfile) -> Option<[f32; 4]> {
@@ -772,6 +873,25 @@ pub fn render_page_axes(
     original: &Image16, region: Option<shinscan_image::Item>, opts: Option<PageOptions>,
     turns: u8, dpi: f32, axes: (f32, f32),
 ) -> (Image16, PageResult) {
+    render_with(original, region, opts, turns, dpi, axes, &mut None)
+}
+
+/// The page before cleaning, filters and color changes: cut, straightened, turned and placed
+/// exactly as [`render_page_axes`] does it, so the two lie on each other pixel for pixel.
+pub fn render_before(
+    original: &Image16, region: Option<shinscan_image::Item>, opts: Option<PageOptions>,
+    turns: u8, dpi: f32, axes: (f32, f32),
+) -> Image16 {
+    let mut before = Some(None);
+    let (img, _) = render_with(original, region, opts, turns, dpi, axes, &mut before);
+    before.flatten().unwrap_or(img)
+}
+
+/// `before` is `Some` when the page without its changes is wanted as well.
+fn render_with(
+    original: &Image16, region: Option<shinscan_image::Item>, opts: Option<PageOptions>,
+    turns: u8, dpi: f32, axes: (f32, f32), before: &mut Option<Option<Image16>>,
+) -> (Image16, PageResult) {
     let is_card = opts.is_some_and(|o| o.profile == shinscan_image::ItemProfile::Card);
     // Copied when it is first written to: a straightened page needs no copy before.
     let mut img = match region {
@@ -785,13 +905,19 @@ pub fn render_page_axes(
     let mut item_hint: Option<[usize; 4]> = None;
     let mut result = match opts.filter(|o| o.fixes()) {
         Some(o) => {
-            let (r, was_fitted, hint) = fix_item(&mut img, o, dpi, region.is_some());
+            let (r, was_fitted, hint) = fix_item(&mut img, o, dpi, region.is_some(), before);
             fitted = was_fitted;
             item_hint = hint;
             r
         }
-        None => PageResult::default(),
+        None => {
+            if let Some(b) = before {
+                *b = Some(img.clone().into_owned());
+            }
+            PageResult::default()
+        }
     };
+    let mut before = before.as_mut().and_then(|b| b.as_mut());
     let plain = (region.is_none() && opts.is_none()).then(|| recognize(original, dpi, result.ink));
     let mut detected_rect = if let Some((rect, ..)) = plain {
         rect
@@ -810,6 +936,8 @@ pub fn render_page_axes(
     if opts.is_some_and(|o| o.upright) {
         result.upright = if is_card {
             crate::ocr::card_turns(&img, dpi).unwrap_or(0)
+        } else if let Some(turns) = opts.filter(|o| o.profile == shinscan_image::ItemProfile::Passport).and_then(|_| crate::ocr::passport_turns(&img, dpi)) {
+            turns
         } else {
             shinscan_image::upright(&img, dpi).map_or(0, |u| u.turns)
         };
@@ -818,17 +946,23 @@ pub fn render_page_axes(
     if total_turns != 0 {
         let (ow, oh) = (img.width as usize, img.height as usize);
         img = Cow::Owned(shinscan_image::rotate_quarters(&img, total_turns));
+        if let Some(b) = &mut before {
+            **b = shinscan_image::rotate_quarters(b, total_turns);
+        }
         item_hint = item_hint.map(|r| rotate_rect(r, ow, oh, total_turns));
         detected_rect = detected_rect.map(|r| rotate_frac_rect(r, total_turns));
     }
     result.detected_rect = detected_rect;
-    result.suggested_kind = if let Some((_, kind, cards)) = plain {
-        result.cards = cards;
+    result.suggested_kind = if let Some((_, kind, apart)) = plain {
+        result.apart = apart;
         kind
-    } else if is_card && result.matched_profile == Some(true) {
+    } else if is_card && (region.is_some() || result.matched_profile == Some(true)) {
         Some(crate::identify::Kind::Id)
+    } else if region.is_some_and(|it| is_passport(original, dpi, &it)) || (opts.is_some_and(|o| o.profile == shinscan_image::ItemProfile::Passport) && result.matched_profile == Some(true)) {
+        Some(crate::identify::Kind::Passport)
     } else {
-        crate::identify::classify(original, dpi, detected_rect, result.ink)
+        // A part of the scan is judged by itself.
+        crate::identify::classify(original, dpi, region.and_then(|it| item_rect(&it, original.size())).or(detected_rect), result.ink)
     };
     if let Some(o) = opts {
         if let Some(paper) = o.paper {
@@ -837,7 +971,11 @@ pub fn render_page_axes(
             if !fitted && !o.fed && o.sheet_mode == shinscan_image::SheetMode::Embed {
                 if let Some([x0, y0, x1, y1]) = item_hint.filter(|r| r[2] > r[0] && r[3] > r[1]) {
                     let (w, h) = (img.width as f32, img.height as f32);
-                    img = Cow::Owned(shinscan_image::crop_fraction(&img, [x0 as f32 / w, y0 as f32 / h, x1 as f32 / w, y1 as f32 / h]));
+                    let part = [x0 as f32 / w, y0 as f32 / h, x1 as f32 / w, y1 as f32 / h];
+                    img = Cow::Owned(shinscan_image::crop_fraction(&img, part));
+                    if let Some(b) = &mut before {
+                        **b = shinscan_image::crop_fraction(b, part);
+                    }
                     fitted = true;
                 }
             }
@@ -853,14 +991,14 @@ pub fn render_page_axes(
                 }
                 shinscan_image::SheetMode::Blend => {
                     if fitted {
-                        shinscan_image::place_on_sheet_axes(img.to_mut(), (dx, dy), sheet_mm, o.sheet_align)
+                        shinscan_image::place_on_sheet_axes(img.to_mut(), (dx, dy), sheet_mm, o.sheet_align, before)
                     } else {
-                        shinscan_image::place_on_paper_axes(img.to_mut(), (dx, dy), sheet_mm, item_hint, o.fed)
+                        shinscan_image::place_on_paper_axes(img.to_mut(), (dx, dy), sheet_mm, item_hint, o.fed, before)
                     }
                 }
             });
         } else if o.center {
-            result.moved = shinscan_image::center_content(img.to_mut(), dpi);
+            result.moved = shinscan_image::center_content_with(img.to_mut(), dpi, before);
         }
     }
     (img.into_owned(), result)
@@ -888,27 +1026,43 @@ fn fix_pages(pages: &mut [Image16], opts: PageOptions, dpi: f32) -> Vec<PageResu
         .collect()
 }
 
-fn fix_item(img: &mut Cow<Image16>, opts: PageOptions, dpi: f32, separate_item: bool) -> (PageResult, bool, Option<[usize; 4]>) {
+fn fix_item(
+    img: &mut Cow<Image16>, opts: PageOptions, dpi: f32, separate_item: bool, before: &mut Option<Option<Image16>>,
+) -> (PageResult, bool, Option<[usize; 4]>) {
     let mut r = PageResult::default();
     r.ink = shinscan_image::ink(img);
     if let Some((_, h_mm)) = opts.paper.filter(|_| opts.fed) {
         trim_padding(img, (h_mm / 25.4 * dpi).round() as u32);
     }
-    let card = (opts.profile == shinscan_image::ItemProfile::Card && opts.crop && opts.straighten && !separate_item)
+    let card = (opts.profile == shinscan_image::ItemProfile::Card && opts.crop && !separate_item)
         .then(|| shinscan_image::find_cards(img, dpi))
         .and_then(|cards| if let [card] = cards[..] { Some(card) } else { None });
     let (fit, outlined) = match card {
-        Some(card) => (card.fit(img.size()), true),
+        Some(card) if opts.straighten => (card.fit(img.size()), true),
+        // As it lies: the box around it.
+        Some(card) => {
+            let (w, h) = (img.width as f32, img.height as f32);
+            let [l, t, r, b] = item_rect(&card.item, img.size()).unwrap_or([0.0, 0.0, 1.0, 1.0]);
+            (shinscan_image::PageFit { angle_deg: 0.0, crop: [l * w, t * h, r * w, b * h], ..card.fit(img.size()) }, true)
+        }
         None => shinscan_image::fit_scan(img, dpi, opts),
     };
-    let guided = opts.crop && !opts.fed && opts.profile != shinscan_image::ItemProfile::Automatic;
+    // A photo has no size of its own to miss.
+    let guided = opts.crop && !opts.fed && match opts.profile {
+        shinscan_image::ItemProfile::Automatic => false,
+        shinscan_image::ItemProfile::Photo => outlined,
+        _ => true,
+    };
     r.matched_profile = guided.then_some(outlined);
-    if let Some(card) = card {
+    if let Some(card) = card.filter(|_| opts.straighten) {
         *img = Cow::Owned(shinscan_image::cut_card(img, dpi, &card));
     } else if !fit.is_noop(img) {
         *img = Cow::Owned(shinscan_image::straighten(img, &fit));
     }
     r.fit = Some(fit);
+    if let Some(b) = before {
+        *b = Some(img.clone().into_owned());
+    }
     // A small item's edges are measured before cleaning whitens their faint shadows.
     let fitted = separate_item || outlined;
     let item = opts.paper.filter(|_| !fitted).and_then(|_| shinscan_image::find_item(img, dpi)).map(|i| i.rect);
@@ -925,7 +1079,7 @@ fn fix_item(img: &mut Cow<Image16>, opts: PageOptions, dpi: f32, separate_item: 
         r.cleaned = shinscan_image::clean_document_at(img.to_mut(), r.faded, opts.strength).is_some();
     }
     if opts.despeckle {
-        r.specks = shinscan_image::remove_specks_at(img.to_mut(), dpi, opts.strength);
+        r.specks = shinscan_image::remove_dust(img.to_mut(), dpi);
     }
     match opts.color {
         shinscan_image::OutputColor::Color => {}
@@ -945,7 +1099,7 @@ fn fix_item(img: &mut Cow<Image16>, opts: PageOptions, dpi: f32, separate_item: 
 pub struct SavePlan {
     pub folder: PathBuf,
     pub originals_folder: PathBuf,
-    /// Session subfolder under `originals_folder` (e.g. `2026/12/21/session-1234`), created lazily.
+    /// Session subfolder under `originals_folder` (e.g. `2026-12-22 09.37.23`), created lazily.
     pub session_id: String,
     pub pattern: String,
 }
@@ -976,13 +1130,50 @@ struct CaptureIndexEntry {
     crc32: u32,
 }
 
-/// Generates a session path component `YYYY/MM/DD/s<unix>-<pid>` without external date crates.
+/// The folder name for this run's originals: when ShinScan was opened, in the computer's own
+/// time. Names in order are in order of time, and hold no character Windows forbids.
 pub fn new_session_id() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let (y, m, d) = civil_from_days((secs / 86_400) as i64);
-    format!("{y:04}/{m:02}/{d:02}/s{secs}-{}", std::process::id())
+    let (y, mo, d, h, mi, s) = local_now();
+    format!("{y:04}-{mo:02}-{d:02} {h:02}.{mi:02}.{s:02}")
+}
+
+#[cfg(windows)]
+pub(crate) fn local_now() -> (i64, u32, u32, u32, u32, u32) {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    (t.wYear.into(), t.wMonth.into(), t.wDay.into(), t.wHour.into(), t.wMinute.into(), t.wSecond.into())
+}
+
+/// UTC: the standard library knows no time zones.
+#[cfg(not(windows))]
+pub(crate) fn local_now() -> (i64, u32, u32, u32, u32, u32) {
+    clock(unix_seconds(std::time::SystemTime::now()))
+}
+
+/// `at` in the computer's own time, as far from universal time as now.
+pub(crate) fn local_time(at: std::time::SystemTime) -> (i64, u32, u32, u32, u32, u32) {
+    let (y, mo, d, h, mi, s) = local_now();
+    let here = day_number(y, mo, d) * 86_400 + i64::from(h * 3600 + mi * 60 + s);
+    let quarters = ((here - unix_seconds(std::time::SystemTime::now())) as f64 / 900.0).round() as i64;
+    clock(unix_seconds(at) + quarters * 900)
+}
+
+fn unix_seconds(t: std::time::SystemTime) -> i64 {
+    t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+fn clock(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
+    let s = secs.rem_euclid(86_400) as u32;
+    (y, m, d, s / 3600, s / 60 % 60, s % 60)
+}
+
+/// Days since 1970-01-01 (Howard Hinnant's days-from-civil).
+pub(crate) fn day_number(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * i64::from(if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(d) - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
 }
 
 /// Howard Hinnant's civil-from-days algorithm (UTC calendar date from Unix day count).
@@ -1584,7 +1775,7 @@ pub(crate) fn write_export_protected(
         Some(ext) if ext.to_str().and_then(|e| ExportFormat::from_key(&e.to_ascii_lowercase())) == Some(opts.format) => path.to_owned(),
         _ => return Err(format!("Choose a .{} filename for this export.", opts.format.ext())),
     };
-    let planned_files: Vec<PathBuf> = if opts.format == ExportFormat::Pdf || pages.len() == 1 {
+    let planned_files: Vec<PathBuf> = if opts.files(pages.len()) == 1 {
         vec![path.clone()]
     } else {
         let stem = path.file_stem().unwrap_or_default().to_string_lossy();
@@ -1607,119 +1798,121 @@ pub(crate) fn write_export_protected(
     std::thread::scope(|scope| {
         let mut ahead = Ahead { scope, pages: pages.iter(), memory: policy.memory.as_ref(), coming: None };
         if opts.format == ExportFormat::Pdf {
-            let mut writer = shinscan_image::PdfStreamWriter::new(&staged[0].0)?;
-            writer.set_jpeg_quality(opts.pdf_jpeg.then_some(shinscan_image::PDF_JPEG_QUALITY));
-            for p in pages {
-                writer.check_cancel(cancel)?;
-                let (resolved, _memory) = ahead.next()?;
-                let base = resolved.as_ref();
-                if let Some(parts) = separate_parts(base, p) {
-                    write_pdf_parts(&mut writer, base, p, &parts, opts, cancel)?;
-                    continue;
-                }
-                let crop_px = p.crop.map_or([0, 0, base.width, base.height], |c| shinscan_image::crop_pixels(c, base.width, base.height));
-                let (cw, ch) = (crop_px[2] - crop_px[0], crop_px[3] - crop_px[1]);
-                let ((dst_w, dst_h), phys_mm, out_dpi) =
-                    opts.dpi.target_geometry(cw, ch, p.dpi_x, p.dpi_y, p.blended_sheet_mm);
-                match opts.encoding {
-                    ExportEncoding::MatchPage | ExportEncoding::Rgb8 | ExportEncoding::Gray8 => {
-                        let force_gray = opts.encoding == ExportEncoding::Gray8;
-                        let analysis = shinscan_image::analyze_developed_crop_8bit(
-                            base,
-                            crop_px,
-                            &p.tone,
-                            &p.redactions,
-                            force_gray,
-                        );
-                        let gray = match opts.encoding {
-                            ExportEncoding::Gray8 => true,
-                            ExportEncoding::Rgb8 => false,
-                            ExportEncoding::MatchPage => analysis.is_gray8,
-                            _ => unreachable!(),
-                        };
-                        if analysis.non_white_bounds.is_none() {
-                            // Exact all-white page: omit image XObject while preserving exact MediaBox.
-                            writer.write_page_blank(phys_mm, p.sheet)?;
-                        } else if let Some([tx0, ty0, tx1, ty1]) = analysis.non_white_bounds.filter(|&[x0, y0, x1, y1]| {
-                            // Sparse Blend / white-margin omission at 1:1 (exact pixel identity,
-                            // preserves MediaBox and physical offsets via PDF `cm` matrix).
-                            dst_w == cw
-                                && dst_h == ch
-                                && (x1 - x0) as u64 * (y1 - y0) as u64 * 10 < cw as u64 * ch as u64 * 9
-                        }) {
-                            let sub_px = [crop_px[0] + tx0, crop_px[1] + ty0, crop_px[0] + tx1, crop_px[1] + ty1];
-                            let sub_w = tx1 - tx0;
-                            let sub_h = ty1 - ty0;
-                            let item_mm = (
-                                phys_mm.0 * (sub_w as f32 / cw as f32),
-                                phys_mm.1 * (sub_h as f32 / ch as f32),
+            for (pages, stage) in pages.chunks(pages.len().div_ceil(staged.len())).zip(&staged) {
+                let mut writer = shinscan_image::PdfStreamWriter::new(&stage.0)?;
+                writer.set_jpeg_quality(opts.pdf_jpeg.then_some(opts.jpeg_quality));
+                for p in pages {
+                    writer.check_cancel(cancel)?;
+                    let (resolved, _memory) = ahead.next()?;
+                    let base = resolved.as_ref();
+                    if let Some(parts) = separate_parts(base, p) {
+                        write_pdf_parts(&mut writer, base, p, &parts, opts, cancel)?;
+                        continue;
+                    }
+                    let crop_px = p.crop.map_or([0, 0, base.width, base.height], |c| shinscan_image::crop_pixels(c, base.width, base.height));
+                    let (cw, ch) = (crop_px[2] - crop_px[0], crop_px[3] - crop_px[1]);
+                    let ((dst_w, dst_h), phys_mm, out_dpi) =
+                        opts.dpi.target_geometry(cw, ch, p.dpi_x, p.dpi_y, p.blended_sheet_mm);
+                    match opts.encoding {
+                        ExportEncoding::MatchPage | ExportEncoding::Rgb8 | ExportEncoding::Gray8 => {
+                            let force_gray = opts.encoding == ExportEncoding::Gray8;
+                            let analysis = shinscan_image::analyze_developed_crop_8bit(
+                                base,
+                                crop_px,
+                                &p.tone,
+                                &p.redactions,
+                                force_gray,
                             );
-                            let dx_mm = phys_mm.0 * (tx0 as f32 / cw as f32);
-                            let dy_mm = phys_mm.1 * (ty0 as f32 / ch as f32);
-                            let sheet = match p.sheet {
-                                Some(sh) => shinscan_image::PdfSheet {
-                                    size_mm: sh.size_mm,
-                                    offset_mm: (sh.offset_mm.0 + dx_mm, sh.offset_mm.1 + dy_mm),
-                                },
-                                None => shinscan_image::PdfSheet { size_mm: phys_mm, offset_mm: (dx_mm, dy_mm) },
+                            let gray = match opts.encoding {
+                                ExportEncoding::Gray8 => true,
+                                ExportEncoding::Rgb8 => false,
+                                ExportEncoding::MatchPage => analysis.is_gray8,
+                                _ => unreachable!(),
                             };
-                            writer.write_page_rgb16_streamed(
-                                sub_w,
-                                sub_h,
-                                item_mm,
-                                Some(sheet),
-                                gray,
-                                |sink| {
-                                    shinscan_image::stream_export_rgb16_bands_exact_px(
-                                        base,
-                                        sub_px,
-                                        &p.tone,
-                                        &p.redactions,
-                                        force_gray,
-                                        cancel,
-                                        sink,
-                                    )
-                                },
-                            )?;
-                        } else {
-                            writer.write_page_rgb16_streamed(
-                                dst_w,
-                                dst_h,
-                                phys_mm,
-                                p.sheet,
-                                gray,
-                                |sink| {
-                                    shinscan_image::stream_export_rgb16_bands(
-                                        base,
-                                        p.crop,
-                                        &p.tone,
-                                        dst_w,
-                                        dst_h,
-                                        shinscan_image::ResampleMethod::Lanczos3AntiRing,
-                                        &p.redactions,
-                                        force_gray,
-                                        cancel,
-                                        sink,
-                                    )
-                                },
-                            )?;
+                            if analysis.non_white_bounds.is_none() {
+                                // Exact all-white page: omit image XObject while preserving exact MediaBox.
+                                writer.write_page_blank(phys_mm, p.sheet)?;
+                            } else if let Some([tx0, ty0, tx1, ty1]) = analysis.non_white_bounds.filter(|&[x0, y0, x1, y1]| {
+                                // Sparse Blend / white-margin omission at 1:1 (exact pixel identity,
+                                // preserves MediaBox and physical offsets via PDF `cm` matrix).
+                                dst_w == cw
+                                    && dst_h == ch
+                                    && (x1 - x0) as u64 * (y1 - y0) as u64 * 10 < cw as u64 * ch as u64 * 9
+                            }) {
+                                let sub_px = [crop_px[0] + tx0, crop_px[1] + ty0, crop_px[0] + tx1, crop_px[1] + ty1];
+                                let sub_w = tx1 - tx0;
+                                let sub_h = ty1 - ty0;
+                                let item_mm = (
+                                    phys_mm.0 * (sub_w as f32 / cw as f32),
+                                    phys_mm.1 * (sub_h as f32 / ch as f32),
+                                );
+                                let dx_mm = phys_mm.0 * (tx0 as f32 / cw as f32);
+                                let dy_mm = phys_mm.1 * (ty0 as f32 / ch as f32);
+                                let sheet = match p.sheet {
+                                    Some(sh) => shinscan_image::PdfSheet {
+                                        size_mm: sh.size_mm,
+                                        offset_mm: (sh.offset_mm.0 + dx_mm, sh.offset_mm.1 + dy_mm),
+                                    },
+                                    None => shinscan_image::PdfSheet { size_mm: phys_mm, offset_mm: (dx_mm, dy_mm) },
+                                };
+                                writer.write_page_rgb16_streamed(
+                                    sub_w,
+                                    sub_h,
+                                    item_mm,
+                                    Some(sheet),
+                                    gray,
+                                    |sink| {
+                                        shinscan_image::stream_export_rgb16_bands_exact_px(
+                                            base,
+                                            sub_px,
+                                            &p.tone,
+                                            &p.redactions,
+                                            force_gray,
+                                            cancel,
+                                            sink,
+                                        )
+                                    },
+                                )?;
+                            } else {
+                                writer.write_page_rgb16_streamed(
+                                    dst_w,
+                                    dst_h,
+                                    phys_mm,
+                                    p.sheet,
+                                    gray,
+                                    |sink| {
+                                        shinscan_image::stream_export_rgb16_bands(
+                                            base,
+                                            p.crop,
+                                            &p.tone,
+                                            dst_w,
+                                            dst_h,
+                                            shinscan_image::ResampleMethod::Lanczos3AntiRing,
+                                            &p.redactions,
+                                            force_gray,
+                                            cancel,
+                                            sink,
+                                        )
+                                    },
+                                )?;
+                            }
+                        }
+                        ExportEncoding::Bw1 => {
+                            let (dw, dh, rgb16, phys, _) = prepare_export_page_materialized(base, p, opts, cancel)?;
+                            let eff_dpi = out_dpi.0.min(out_dpi.1);
+                            let packed = shinscan_image::threshold_to_bw1_packed(&rgb16, dw, dh, eff_dpi, opts.bw_threshold);
+                            drop(rgb16);
+                            writer.write_page_bw1(dw, dh, &packed, phys, p.sheet)?;
+                        }
+                        ExportEncoding::Rgb16 | ExportEncoding::Gray16 => {
+                            return Err("16-bit PDF image streams are not enabled in this release".into());
                         }
                     }
-                    ExportEncoding::Bw1 => {
-                        let (dw, dh, rgb16, phys, _) = prepare_export_page_materialized(base, p, opts, cancel)?;
-                        let eff_dpi = out_dpi.0.min(out_dpi.1);
-                        let packed = shinscan_image::threshold_to_bw1_packed(&rgb16, dw, dh, eff_dpi, opts.bw_threshold);
-                        drop(rgb16);
-                        writer.write_page_bw1(dw, dh, &packed, phys, p.sheet)?;
-                    }
-                    ExportEncoding::Rgb16 | ExportEncoding::Gray16 => {
-                        return Err("16-bit PDF image streams are not enabled in this release".into());
-                    }
                 }
+                writer.check_cancel(cancel)?;
+                let info_refs: Vec<(&str, &str)> = info.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                writer.finish(&info_refs)?;
             }
-            writer.check_cancel(cancel)?;
-            let info_refs: Vec<(&str, &str)> = info.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-            writer.finish(&info_refs)?;
         } else {
             for (p, stage) in pages.iter().zip(&staged) {
                 let file = &stage.0;
@@ -1872,7 +2065,8 @@ pub(crate) fn write_export_protected(
     Ok(planned_files)
 }
 
-/// The first unused stem: a run of `#` becomes a zero-padded counter (`scan####` → `scan0001`);
+/// The next unused stem: a run of `#` becomes a zero-padded counter (`scan####` → `scan0001`)
+/// that goes on after the highest number there, so newer files never sort before older ones;
 /// without one, `-2`, `-3`… are appended. A stem is taken when any file of that scan exists
 /// (`stem.*` or `stem-*`).
 pub fn next_stem(folder: &Path, pattern: &str) -> String {
@@ -1882,7 +2076,17 @@ pub fn next_stem(folder: &Path, pattern: &str) -> String {
     match (pattern.find('#'), pattern.rfind('#')) {
         (Some(a), Some(b)) => {
             let width = b - a + 1;
-            (1..).map(|n| format!("{}{n:0width$}{}", &pattern[..a], &pattern[b + 1..])).find(|s| !taken(s)).unwrap()
+            let (before, after) = (&pattern[..a], &pattern[b + 1..]);
+            // A much longer number is something else, such as a date.
+            let number = |name: &str| {
+                let rest = name.strip_prefix(before)?;
+                let len = rest.bytes().take_while(u8::is_ascii_digit).count();
+                let end = rest[len..].strip_prefix(after)?;
+                let ours = len == width || (len == width + 1 && !rest.starts_with('0'));
+                (ours && end.starts_with(['.', '-'])).then(|| rest[..len].parse::<u64>().ok()).flatten()
+            };
+            let next = names.iter().filter_map(|n| number(n)).max().unwrap_or(0) + 1;
+            (next..).map(|n| format!("{before}{n:0width$}{after}")).find(|s| !taken(s)).unwrap()
         }
         _ if !taken(pattern) => pattern.to_owned(),
         _ => (2..).map(|n| format!("{pattern}-{n}")).find(|s| !taken(s)).unwrap(),
@@ -1928,6 +2132,62 @@ mod tests {
         assert_eq!(run(1, "batch-2.png", vec![]).unwrap(), [second.clone()]);
         assert!(fs::read(&second).unwrap().starts_with(b"\x89PNG"));
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_pdf_holds_all_pages_or_each_page_gets_its_own() {
+        use super::{ExportPage, ExportPolicy, write_export_protected};
+        use std::{fs, sync::atomic::AtomicBool};
+        let dir = std::env::temp_dir().join(format!("shinscan-separate-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // Three pages of different widths, so that each can be told by its size.
+        let pages: Vec<ExportPage> = [30u32, 60, 90].iter().map(|&w| ExportPage {
+            source: super::ExportSource::Ready(Arc::new(Image16 { width: w, height: 20, data: vec![12336; w as usize * 80], srgb: true })),
+            crop: None, tone: Default::default(), dpi_x: 72., dpi_y: 72.,
+            blended_sheet_mm: None, sheet: None, redactions: Vec::new(), parts: Vec::new(), source_path: None,
+        }).collect();
+        let export = |pages: &[ExportPage], name: &str, separate: bool| {
+            let opts = shinscan_image::ExportOptions { separate, ..Default::default() };
+            write_export_protected(pages, &dir.join(name), opts, &[], &AtomicBool::new(false), &ExportPolicy::default())
+        };
+        let widths = |path: &std::path::Path| -> Vec<u32> {
+            let text = String::from_utf8_lossy(&fs::read(path).unwrap()).into_owned();
+            text.split("/MediaBox").skip(1).map(|t| t.trim_start_matches([' ', '[']).split_whitespace().nth(2).unwrap().trim_end_matches(']').parse::<f32>().unwrap().round() as u32).collect()
+        };
+        let one = export(&pages, "all.pdf", false).unwrap();
+        assert_eq!((one.len(), widths(&one[0])), (1, vec![30, 60, 90]));
+        let each = export(&pages, "each.pdf", true).unwrap();
+        assert_eq!(each, ["each-1.pdf", "each-2.pdf", "each-3.pdf"].map(|n| dir.join(n)));
+        assert_eq!(each.iter().map(|p| widths(p)).collect::<Vec<_>>(), [[30], [60], [90]]);
+        // The JPEG quality chosen counts, and only for a PDF with JPEG images.
+        let mut seed = 1u32;
+        let noise = Image16 { width: 300, height: 200, srgb: true, data: (0..240_000).map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 16) as u16
+        }).collect() };
+        let noisy = [ExportPage {
+            source: super::ExportSource::Ready(Arc::new(noise)),
+            crop: None, tone: Default::default(), dpi_x: 72., dpi_y: 72.,
+            blended_sheet_mm: None, sheet: None, redactions: Vec::new(), parts: Vec::new(), source_path: None,
+        }];
+        let size = |name: &str, pdf_jpeg: bool, jpeg_quality: u8| {
+            let opts = shinscan_image::ExportOptions { pdf_jpeg, jpeg_quality, ..Default::default() };
+            let files = write_export_protected(&noisy, &dir.join(name), opts, &[], &AtomicBool::new(false), &ExportPolicy::default()).unwrap();
+            fs::metadata(&files[0]).unwrap().len()
+        };
+        let (low, high) = (size("low.pdf", true, 50), size("high.pdf", true, 75));
+        let plain = size("plain.pdf", false, 50);
+        assert!(low * 5 < high * 4 && high < plain, "{low}, {high} and {plain} bytes");
+        assert_eq!(plain, size("plain-too.pdf", false, 95));
+        // A single page needs no number.
+        assert_eq!(export(&pages[..1], "single.pdf", true).unwrap(), [dir.join("single.pdf")]);
+        // One name that is taken stops them all.
+        fs::write(dir.join("again-2.pdf"), b"mine").unwrap();
+        assert!(export(&pages, "again.pdf", true).is_err());
+        assert!(!dir.join("again-1.pdf").exists() && fs::read(dir.join("again-2.pdf")).unwrap() == b"mine");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2088,7 +2348,7 @@ mod tests {
         let both = glass(true);
         let seen = super::render_page(&both, None, None, 0, dpi).1;
         assert_ne!(seen.suggested_kind, Some(Kind::Id));
-        assert_eq!(seen.cards.len(), 2);
+        assert_eq!(seen.apart.len(), 2);
         for card in shinscan_image::find_cards(&both, dpi) {
             let part = shinscan_image::PageOptions { crop: false, straighten: false, ..opts };
             let (page, _) = super::render_page(&both, Some(card.item), Some(part), 0, dpi);
@@ -2098,7 +2358,174 @@ mod tests {
         // A page of print stays what it was.
         let print = shinscan_image::synthetic_print(1700, 2338);
         let seen = super::render_page(&print, None, None, 0, dpi).1;
-        assert!(seen.suggested_kind != Some(Kind::Id) && seen.cards.is_empty());
+        assert!(seen.suggested_kind != Some(Kind::Id) && seen.apart.is_empty());
+    }
+
+    /// Measured on a real passport: the booklet lifts the lid, so the lid is gray and the edge
+    /// of the glass dark.
+    #[test]
+    fn a_closed_passport_is_recognized_under_a_lifted_lid_and_a_photo_stays_a_photo() {
+        use crate::identify::Kind;
+        let mm = 200.0 / 25.4;
+        let glass = |w_mm: f32, h_mm: f32, tilt: f32| {
+            let mut img = Image16 { width: 1700, height: 2338, data: vec![65535; 1700 * 2338 * 4], srgb: true };
+            let (s, c) = tilt.to_radians().sin_cos();
+            for (i, p) in img.data.chunks_exact_mut(4).enumerate() {
+                let (col, row) = (i % 1700, i / 1700);
+                let edge = (col as f32 / mm).min((2338 - row) as f32 / mm);
+                // Softer and wider at the right, most where the item lies.
+                let far = (1699 - col) as f32 / mm + (row as f32 / mm - 110.0).abs() / 12.0;
+                let (x, y) = (col as f32 + 0.5 - 830.0, row as f32 + 0.5 - 950.0);
+                let (u, v) = ((x * c + y * s).abs() / mm, (y * c - x * s).abs() / mm);
+                let noise = ((i * 7919) % 5) as u16;
+                let color = if u < w_mm / 2.0 && v < h_mm / 2.0 {
+                    if u < 18.0 && v < 14.0 && (u + v) % 5.0 < 1.5 { [190, 160, 90] } else { [90 + noise, 42, 62] }
+                } else {
+                    [if edge < 1.5 { 30 + (edge * 60.0) as u16 } else { 225 + (row / 90) as u16 + noise - (45.0 * (1.0 - far / 9.0).clamp(0.0, 1.0)) as u16 }; 3]
+                };
+                p[..3].copy_from_slice(&color.map(|v| v * 257));
+            }
+            img
+        };
+        for (w, h, tilt, kind) in [
+            (87.0, 126.2, 0.1, Kind::Passport), (126.2, 87.0, 3.0, Kind::Passport), (125.0, 88.0, 0.0, Kind::Passport),
+            (88.9, 127.0, 0.0, Kind::Photo), (100.0, 150.0, 2.0, Kind::Photo),
+        ] {
+            let img = glass(w, h, tilt);
+            let (_, seen) = super::render_page(&img, None, None, 0, 200.0);
+            assert_eq!(seen.suggested_kind, Some(kind), "{w} × {h} mm, tilt {tilt}: {:?}", seen.detected_rect);
+            let opts = shinscan_image::PageOptions { profile: kind.profile(), crop: true, straighten: true, ..Default::default() };
+            let (page, seen) = super::render_page(&img, None, Some(opts), 0, 200.0);
+            assert_eq!(seen.suggested_kind, Some(kind), "the same once it is cut");
+            assert!((page.width as f32 / mm - w).abs() < 0.8 && (page.height as f32 / mm - h).abs() < 0.8, "{:?}", page.size());
+        }
+    }
+
+    /// Laid out as measured on a real glass: an open passport close to the edge under a lifted
+    /// lid, a white slip on the white lid, and two cards lying a little askew.
+    #[test]
+    fn a_passport_a_slip_and_two_cards_come_apart_and_a_page_stays_whole() {
+        use crate::identify::Kind;
+        const DPI: f32 = 200.0;
+        let mm = DPI / 25.4;
+        type Paint = fn(f32, f32) -> Option<[u16; 3]>;
+        // Center, size, tilt, corner radius (mm), and the print at a place from the center.
+        type Thing = ([f32; 2], [f32; 2], f32, f32, Paint);
+        /// 0–1, the same for every place within one cell.
+        fn any(u: f32, v: f32, cell: [f32; 2]) -> f32 {
+            let (a, b) = ((u / cell[0]).floor() as i32, (v / cell[1]).floor() as i32);
+            ((a.wrapping_mul(73_856_093) ^ b.wrapping_mul(19_349_663)).wrapping_mul(83_492_791) as u32 >> 16) as f32 / 65535.0
+        }
+        let booklet: Paint = |u, v| Some(if v.abs() < 0.4 { [150, 150, 145] } else {
+            let wave = (any(u, v, [0.4, 0.4]) * 30.0 - 15.0) as i32;
+            [(212 + wave) as u16, (206 + wave) as u16, 196]
+        });
+        // With a ruled line across, close to where its print ends.
+        let slip: Paint = |u, v| Some(if u.abs() < 26.5 && (v - 46.0).abs() < 0.4 { [60; 3] } else if u.abs() < 21.0 && v.abs() < 48.0 && v.rem_euclid(4.0) < 2.0 && any(u, v, [1.5, 4.0]) > 0.4 { [70; 3] } else { [253; 3] });
+        let card: Paint = |u, v| Some([(120.0 + 40.0 * (u * 0.9).sin()) as u16, (130.0 + 30.0 * (v * 1.1).sin()) as u16, 170]);
+        let photo: Paint = |u, v| Some([(150.0 + 70.0 * (u * 0.8).sin()) as u16, (120.0 + 60.0 * (v * 0.6).sin()) as u16, 90]);
+        // Print alone: the paper around it is the page's.
+        let text: Paint = |u, v| (v.rem_euclid(5.0) < 2.2 && any(u, v, [1.7, 5.0]) > 0.3).then_some([50; 3]);
+        // `page`: everything is printed on one white sheet that fills the glass.
+        let glass = |things: &[Thing], page: bool| {
+            let mut img = Image16 { width: 1700, height: 2338, data: vec![65535; 1700 * 2338 * 4], srgb: true };
+            for (i, p) in img.data.chunks_exact_mut(4).enumerate() {
+                let (x, y) = (((i % 1700) as f32 + 0.5) / mm, ((i / 1700) as f32 + 0.5) / mm);
+                // The dark end of the glass, then shadows next to whatever lies there.
+                let edge = x.min(y).min(215.9 - x).min(296.9 - y);
+                let mut lid = 249.0 - if page { 0.0 } else { (190.0 - 70.0 * edge).max(0.0) };
+                let mut on = None;
+                for &([cx, cy], [w, h], tilt, radius, paint) in things {
+                    let (s, c) = tilt.to_radians().sin_cos();
+                    let (u, v) = ((x - cx) * c + (y - cy) * s, (y - cy) * c - (x - cx) * s);
+                    let (a, b) = (u.abs() - w / 2.0 + radius, v.abs() - h / 2.0 + radius);
+                    let out = a.max(0.0).hypot(b.max(0.0)) + a.max(b).min(0.0) - radius;
+                    if out <= 0.0 {
+                        on = on.or(paint(u, v));
+                    } else if !page {
+                        lid -= 32.0 * (-out / 3.0).exp();
+                    }
+                }
+                let color = on.unwrap_or([if page { 253 } else { lid.max(12.0) as u16 }; 3]);
+                p[..3].copy_from_slice(&color.map(|v| v * 257));
+            }
+            img
+        };
+        let first = |img: &Image16| super::render_page(img, None, None, 0, DPI).1;
+        let four: [Thing; 4] = [
+            ([67.5, 105.5], [125.0, 177.0], 0.2, 0.0, booklet), ([173.8, 95.4], [56.5, 117.0], 0.0, 0.0, slip),
+            ([59.0, 228.0], [85.6, 53.98], 1.0, 3.18, card), ([156.0, 229.0], [85.6, 53.98], 1.1, 3.18, card),
+        ];
+        let all = glass(&four, false);
+        let seen = first(&all).apart;
+        assert_eq!(seen.iter().map(|t| t.1).collect::<Vec<_>>(), [Kind::Passport, Kind::Receipt, Kind::Id, Kind::Id], "{seen:?}");
+        for ((it, kind), (at, size, tilt, ..)) in seen.iter().zip(four) {
+            let off = (0..2).map(|k| (it.size[k] / mm - size[k]).abs().max((it.center[k] / mm - at[k]).abs())).fold(0.0, f32::max);
+            assert!(off < 0.8 && (it.angle_deg - tilt).abs() < 0.3, "{kind:?} {it:?}");
+        }
+        // A loose box around the slip ends at the slip, and not at the line printed across it.
+        let [l, t, r, b] = [143.0, 35.5, 206.5, 158.0].map(|v| v * mm);
+        let own = shinscan_image::thing_in(&all, DPI, [l, t, r, b]);
+        assert!(own.sure && (own.item.size[1] / mm - 117.0).abs() < 0.8, "{own:?}");
+
+        // The same things printed on a page are left as they are.
+        let words: Thing = ([105.0, 150.0], [170.0, 230.0], 0.0, 0.0, text);
+        for (what, things, page) in [
+            ("a copy of them on one sheet", &[four[0], four[1], ([105.0, 270.0], [150.0, 30.0], 0.0, 0.0, text)][..], true),
+            ("a letter with two pictures", &[([60.0, 60.0], [80.0, 60.0], 0.0, 0.0, photo), ([150.0, 200.0], [60.0, 90.0], 0.0, 0.0, photo), words], true),
+        ] {
+            assert!(first(&glass(things, page)).apart.is_empty(), "{what}");
+        }
+        // Something unknown beside them is shown too, without a type, and never left out.
+        for (things, kinds) in [
+            (&[([110.0, 90.0], [150.0, 110.0], 0.0, 0.0, (|_, _| Some([60, 66, 90])) as Paint), four[2], four[3]][..], &[Kind::Raw, Kind::Id, Kind::Id][..]),
+            (&[four[0], ([170.0, 100.0], [70.0, 100.0], 0.0, 0.0, photo)], &[Kind::Passport, Kind::Raw]),
+        ] {
+            let seen = first(&glass(things, false)).apart;
+            assert_eq!(seen.iter().map(|t| t.1).collect::<Vec<_>>(), kinds, "{seen:?}");
+        }
+        // As large as an open passport, but no fold, or no light pages.
+        for paint in [photo, |u, v| Some([(215.0 + 12.0 * (u * 1.9).sin()) as u16, (205.0 + 12.0 * (v * 2.1).sin()) as u16, 200])] {
+            let seen = first(&glass(&[([90.0, 120.0], [126.0, 177.0], 0.0, 0.0, paint)], false));
+            assert_ne!(seen.suggested_kind, Some(Kind::Passport));
+        }
+        assert_eq!(first(&glass(&[([90.0, 120.0], [125.0, 177.0], 0.0, 0.0, booklet)], false)).suggested_kind, Some(Kind::Passport));
+    }
+
+    #[test]
+    fn a_lone_photo_is_cropped_and_a_page_typed_as_photo_is_not() {
+        use shinscan_image::{ItemProfile, PageOptions};
+        let mm = 200.0 / 25.4;
+        // 150 × 100 mm, turned 3°, on a light lid.
+        let mut glass = Image16 { width: 1700, height: 2338, data: vec![60_000; 1700 * 2338 * 4], srgb: true };
+        let (s, c) = 3f32.to_radians().sin_cos();
+        for (i, p) in glass.data.chunks_exact_mut(4).enumerate() {
+            let (x, y) = ((i % 1700) as f32 + 0.5 - 800.0, (i / 1700) as f32 + 0.5 - 900.0);
+            let (u, v) = (x * c + y * s, y * c - x * s);
+            if u.abs() < 75.0 * mm && v.abs() < 50.0 * mm {
+                p[..3].copy_from_slice(&[50_000 - (v + 400.0) as u16 * 30, 30_000, 20_000 + (u + 600.0) as u16 * 10]);
+            }
+        }
+        let photo = |straighten| PageOptions { profile: ItemProfile::Photo, crop: true, straighten, ..Default::default() };
+        let near = |(w, h): (u32, u32), want: (f32, f32)| (w as f32 / mm - want.0).abs() < 1.0 && (h as f32 / mm - want.1).abs() < 1.0;
+        let (page, result) = super::render_page(&glass, None, Some(photo(true)), 0, 200.0);
+        assert!(near(page.size(), (150.0, 100.0)) && result.matched_profile == Some(true), "{:?}", page.size());
+        // No lid along any side.
+        let lid = |x: u32, y: u32| page.data[((y * page.width + x) * 4 + 1) as usize] > 45_000;
+        let (w, h) = page.size();
+        assert!((0..w).all(|x| !lid(x, 1) && !lid(x, h - 2)) && (0..h).all(|y| !lid(1, y) && !lid(w - 2, y)));
+        // Left as it lies, it is cut around its corners.
+        let (page, _) = super::render_page(&glass, None, Some(photo(false)), 0, 200.0);
+        assert!(near(page.size(), (155.0, 107.7)), "{:?}", page.size());
+        // As a postcard, which has a size.
+        let (page, _) = super::render_page(&glass, None, Some(PageOptions { profile: ItemProfile::Fixed(1000, 1500), ..photo(true) }), 0, 200.0);
+        assert!(near(page.size(), (150.0, 100.0)), "{:?}", page.size());
+
+        // A page of print keeps everything, whichever of the two types it has.
+        let print = shinscan_image::synthetic_print(1700, 2338);
+        let (page, result) = super::render_page(&print, None, Some(photo(true)), 0, 200.0);
+        let (plain, _) = super::render_page(&print, None, Some(PageOptions { profile: ItemProfile::Automatic, ..photo(true) }), 0, 200.0);
+        assert_eq!((page.size(), page.data == plain.data, result.matched_profile), (plain.size(), true, None));
     }
 
     /// Optional local regression with a single 300 dpi flatbed receipt. No copies written.
@@ -2137,8 +2564,9 @@ mod tests {
         }
     }
 
-    /// A real scan through the pipeline: `SHINSCAN_PAGE=file.png cargo test -p shinscan -- --nocapture real_page`.
+    /// A real scan through the pipeline: `SHINSCAN_PAGE=file.png cargo test -p shinscan -- --ignored --nocapture real_page`.
     #[test]
+    #[ignore = "prints a report on a scan of your own"]
     fn real_page_report() {
         let Some(path) = std::env::var_os("SHINSCAN_PAGE") else { return };
         let bytes = std::fs::read(&path).unwrap();
@@ -2158,8 +2586,9 @@ mod tests {
     }
 
     /// Re-renders a folder of feeder originals as the app would (Document on A4, fed) and
-    /// exports one PDF: `SHINSCAN_RERENDER=dir cargo test -p shinscan -- --nocapture rerender`.
+    /// exports one PDF: `SHINSCAN_RERENDER=dir cargo test -p shinscan -- --ignored --nocapture rerender`.
     #[test]
+    #[ignore = "prints a report on scans of your own"]
     fn rerender_feeder_originals() {
         let Some(dir) = std::env::var_os("SHINSCAN_RERENDER").map(std::path::PathBuf::from) else { return };
         let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.to_string_lossy().ends_with("-original.png")).collect();
@@ -2303,12 +2732,35 @@ mod tests {
     }
 
     #[test]
+    fn originals_are_filed_under_a_plain_date_and_time() {
+        let id = super::new_session_id();
+        assert_eq!(id.len(), "2026-12-22 09.37.23".len(), "{id}");
+        assert!(id.chars().all(|c| c.is_ascii_digit() || "-. ".contains(c)), "one folder with a name Windows allows: {id}");
+        assert_eq!(id.matches('-').count() + id.matches('.').count() + id.matches(' ').count(), 5, "{id}");
+    }
+
+    #[test]
     fn numbers_files() {
         let dir = std::env::temp_dir().join(format!("shinscan-names-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(super::next_stem(&dir, "scan####"), "scan0001");
         std::fs::write(dir.join("scan0001-original.png"), b"").unwrap();
         assert_eq!(super::next_stem(&dir, "scan####"), "scan0002");
+        // After the highest number, whatever is missing before it.
+        std::fs::write(dir.join("scan0060.pdf"), b"").unwrap();
+        assert_eq!(super::next_stem(&dir, "scan####"), "scan0061");
+        // Names that only look alike don't count.
+        for other in ["scan20261222.pdf", "scan0099b.pdf", "myscan0098.pdf", "scan97.pdf", "scan-0096.pdf"] {
+            std::fs::write(dir.join(other), b"").unwrap();
+        }
+        assert_eq!(super::next_stem(&dir, "scan####"), "scan0061");
+        std::fs::write(dir.join("scan9999-p2.pdf"), b"").unwrap();
+        assert_eq!(super::next_stem(&dir, "scan####"), "scan10000");
+        std::fs::write(dir.join("scan10000.pdf"), b"").unwrap();
+        assert_eq!(super::next_stem(&dir, "scan####"), "scan10001");
+        assert_eq!(super::next_stem(&dir, "#-bill"), "1-bill");
+        std::fs::write(dir.join("7-bill.pdf"), b"").unwrap();
+        assert_eq!(super::next_stem(&dir, "#-bill"), "8-bill");
         assert_eq!(super::next_stem(&dir, "photo"), "photo");
         std::fs::write(dir.join("photo.tif"), b"").unwrap();
         assert_eq!(super::next_stem(&dir, "photo"), "photo-2");
