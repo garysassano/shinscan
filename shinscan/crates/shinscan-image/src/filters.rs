@@ -27,7 +27,8 @@ use crate::wide::{to_u16, wide};
 
 /// The filters a page asks for. `sharpen` and `grain`: 0 off, 1 light, 2 medium, 3 strong.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Filters {
     pub descreen: bool,
     pub grain: u8,

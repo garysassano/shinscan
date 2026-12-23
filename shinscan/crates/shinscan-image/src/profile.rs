@@ -27,21 +27,39 @@ pub fn deepen_receipt(img: &mut Image16, strength: Strength) {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum ItemProfile {
     #[default]
     Automatic,
+    /// A roll 57–58 or 80 mm wide. Earlier versions had a profile for each width.
+    #[serde(alias = "NarrowReceipt", alias = "WideReceipt")]
     Receipt,
     Card,
-    NarrowReceipt,
-    WideReceipt,
+    /// Printed card of the European or the American size.
+    BusinessCard,
+    /// The photo page alone (ISO/IEC 7810 ID-3), or the booklet lying open.
+    Passport,
     /// Dimensions in tenths of a millimetre. Either orientation is valid.
     Fixed(u16, u16),
+    /// A photo print of any size. Alone on the glass it is cut at its edges; otherwise it is
+    /// found like any page.
+    Photo,
 }
 
 impl ItemProfile {
+    /// The sizes an item of this kind can have, short side first, in mm. None for the others.
+    pub(crate) fn sizes(self) -> Vec<(f32, f32)> {
+        match self {
+            Self::Card => vec![(53.98, 85.6)],
+            Self::BusinessCard => vec![(55.0, 85.0), (50.8, 88.9)],
+            Self::Passport => vec![(88.0, 125.0), (125.0, 176.0)],
+            Self::Fixed(a, b) => vec![(a.min(b) as f32 / 10.0, a.max(b) as f32 / 10.0)],
+            Self::Automatic | Self::Receipt | Self::Photo => Vec::new(),
+        }
+    }
+
     pub fn receipt(self) -> bool {
-        matches!(self, Self::Receipt | Self::NarrowReceipt | Self::WideReceipt)
+        self == Self::Receipt
     }
 }
 
@@ -339,8 +357,23 @@ fn trace_step(
 /// Fit one page, returning whether a physical outline was found. A missed
 /// outline must not discard the angle of the print in favour of the glass.
 pub fn fit_scan(img: &Image16, dpi: f32, opts: page::PageOptions) -> (PageFit, bool) {
+    let outline = |it: crate::Item| {
+        let mut fit = it.fit(img.size());
+        if !opts.straighten || fit.angle_deg == 0.0 {
+            // As it lies, whole pixels are copied, and only ones the scan has.
+            let corners = crate::item_corners(&it);
+            let bound = |k: usize, end: u32| corners.iter().map(|p| p[k].clamp(0.0, end as f32)).fold((f32::MAX, f32::MIN), |(a, b), v| (a.min(v), b.max(v)));
+            let ((x0, x1), (y0, y1)) = (bound(0, img.width), bound(1, img.height));
+            fit = PageFit { angle_deg: 0.0, crop: [x0, y0, x1, y1], ..fit };
+        }
+        (fit, true)
+    };
+    let outlines = opts.crop && !opts.fed && (50.0..=4800.0).contains(&dpi);
+    if outlines && let Some(it) = lone_photo_like(img, dpi, opts.profile) {
+        return outline(it);
+    }
     let mut local_angle = None;
-    let guided = opts.profile != ItemProfile::Automatic;
+    let guided = !matches!(opts.profile, ItemProfile::Automatic | ItemProfile::Photo);
     if !opts.fed && (opts.straighten || opts.crop) && (50.0..=4800.0).contains(&dpi)
         && let Some(ink @ [l, t, r, b]) = content_bounds(img, dpi)
     {
@@ -361,9 +394,39 @@ pub fn fit_scan(img: &Image16, dpi: f32, opts: page::PageOptions) -> (PageFit, b
             }
         }
     }
+    if outlines && opts.profile == ItemProfile::Passport && let Some(it) = rising_passport(img, dpi) {
+        return outline(it);
+    }
     let mut fit = page::find_page_at(img, opts, local_angle);
     crate::keep_printing(&mut fit, img, dpi);
     (fit, false)
+}
+
+/// The photo that lies alone on the glass, when that is what the type is about and it has the
+/// type's size.
+fn lone_photo_like(img: &Image16, dpi: f32, profile: ItemProfile) -> Option<crate::Item> {
+    let sizes = profile.sizes();
+    if profile == ItemProfile::Card || (sizes.is_empty() && profile != ItemProfile::Photo) {
+        return None;
+    }
+    // A booklet lifts the lid, and its shadow is no part of it.
+    let booklet = (profile == ItemProfile::Passport).then(|| crate::apart::lone_solid(img, dpi)).flatten();
+    booklet.into_iter().chain(crate::items::lone_photo(img, dpi)).find(|it| {
+        let mm = |v: f32| v * 25.4 / dpi;
+        let (short, long) = (mm(it.size[0].min(it.size[1])), mm(it.size[0].max(it.size[1])));
+        sizes.is_empty() || sizes.iter().any(|(a, b)| (short - a).abs() <= 3.0 && (long - b).abs() <= 3.0)
+    })
+}
+
+/// A passport's photo page with the other half standing up from the glass: it fades out where
+/// that half rises, so it looks deeper than it is. The soft strip stays, rather than guess
+/// where the page ends and cut into it.
+fn rising_passport(img: &Image16, dpi: f32) -> Option<crate::Item> {
+    crate::items::lone_photo(img, dpi).filter(|it| {
+        let mm = |v: f32| v * 25.4 / dpi;
+        let (depth, width) = (mm(it.size[0].min(it.size[1])), mm(it.size[0].max(it.size[1])));
+        (width - 125.0).abs() <= 3.0 && (85.0..=110.0).contains(&depth)
+    })
 }
 
 pub fn fit_profile(img: &Image16, dpi: f32, profile: ItemProfile, straighten: bool) -> Option<PageFit> {
@@ -508,8 +571,6 @@ fn fit_outline(
     let near = |n: usize, target: f32, tol: f32| (n as f32 / scale - target).abs() <= tol;
     let matches_roll = |n: usize| match profile {
         ItemProfile::Receipt => near(n, 57.5, 2.5) || near(n, 79.5, 2.5),
-        ItemProfile::NarrowReceipt => near(n, 57.5, 2.5),
-        ItemProfile::WideReceipt => near(n, 79.5, 2.5),
         _ => false,
     };
 
@@ -638,24 +699,17 @@ fn fit_outline(
         let depth = last.pos - first.pos;
         let (width, height) = match profile {
             ItemProfile::Receipt if near(span, 57.5, 2.5) || near(span, 79.5, 2.5) => (span, depth),
-            ItemProfile::NarrowReceipt if near(span, 57.5, 2.5) => (span, depth),
-            ItemProfile::WideReceipt if near(span, 79.5, 2.5) => (span, depth),
-            ItemProfile::Card | ItemProfile::Fixed(..) => {
-                let (short, long) = match profile {
-                    ItemProfile::Fixed(x, y) => (x.min(y) as f32 / 10., x.max(y) as f32 / 10.),
-                    _ => (53.98, 85.6),
-                };
-                let (x, y) = if span < depth {
-                    (short, long)
-                } else {
-                    (long, short)
-                };
+            ItemProfile::Card | ItemProfile::BusinessCard | ItemProfile::Passport | ItemProfile::Fixed(..) => {
                 // Rounded card corners can shorten each straight run by a few mm.
-                if !near(depth, y, 2.)
-                    || !near(span, x, if profile == ItemProfile::Card { 8. } else { 3. })
-                {
+                let run = if profile == ItemProfile::Card { 8. } else { 3. };
+                let off = |n: usize, mm: f32| (n as f32 / scale - mm).abs();
+                let Some((x, y)) = profile.sizes().into_iter()
+                    .map(|(short, long)| if span < depth { (short, long) } else { (long, short) })
+                    .filter(|&(x, y)| near(depth, y, 2.) && near(span, x, run))
+                    .min_by(|p, q| (off(span, p.0) + off(depth, p.1)).total_cmp(&(off(span, q.0) + off(depth, q.1))))
+                else {
                     continue;
-                }
+                };
                 ((x * scale).round() as usize, (y * scale).round() as usize)
             }
             _ => continue,
@@ -802,6 +856,11 @@ mod tests {
             (ItemProfile::Card, 342, 216, 12),
             (ItemProfile::Fixed(1400, 2100), 560, 840, 0),
             (ItemProfile::Fixed(1720, 1250), 688, 500, 0),
+            (ItemProfile::Fixed(1480, 2150), 592, 860, 0),
+            (ItemProfile::BusinessCard, 340, 220, 0),
+            (ItemProfile::BusinessCard, 356, 203, 0),
+            (ItemProfile::Passport, 500, 704, 0),
+            (ItemProfile::Passport, 500, 352, 0),
         ] {
             let img = paper(w, h, corner);
             for turns in 0..2 {
@@ -816,17 +875,72 @@ mod tests {
         }
     }
 
+    /// A passport's photo page, 125 × 88 mm, in the middle of the glass. Behind its upper edge
+    /// the other half rises, fading out over `rise` mm.
+    fn passport(lid: u16, rise: f32, tilt: f32) -> Image16 {
+        let (w, h) = (864usize, 1188usize);
+        let (sin, cos) = tilt.to_radians().sin_cos();
+        let mut data = vec![65535u16; w * h * 4];
+        for (i, p) in data.chunks_exact_mut(4).enumerate() {
+            let (x, y) = ((i % w) as f32 / 4.0 - 100.0, (i / w) as f32 / 4.0 - 130.0);
+            let (x, y) = (x * cos + y * sin, y * cos - x * sin);
+            let noise = ((i * 7919) % 5) as u16;
+            let tint = [214, 222, 208].map(|t| t + noise);
+            let on = |x0: f32, x1: f32, y0: f32, y1: f32| (x0..x1).contains(&x) && (y0..y1).contains(&y);
+            let color = if on(-55.0, -22.0, -30.0, 12.0) {
+                [120, 96, 84]
+            } else if on(-15.0, 50.0, -32.0, 10.0) && (y + 40.0) % 6.0 < 1.5 || on(-58.0, 58.0, 24.0, 38.0) && y % 7.0 < 2.5 {
+                [36; 3]
+            } else if on(-62.5, 62.5, -44.0, 44.0) {
+                tint
+            } else if on(-62.5, 62.5, -44.0 - rise, -44.0) {
+                let lit = 1.0 - (-44.0 - y) / rise;
+                tint.map(|t| (lid as f32 + (t as f32 - lid as f32) * lit * lit * 0.92) as u16)
+            } else {
+                [lid + noise; 3]
+            };
+            p[..3].copy_from_slice(&color.map(|c| c * 257));
+        }
+        Image16 { width: w as u32, height: h as u32, srgb: true, data }
+    }
+
+    #[test]
+    fn a_passport_page_is_cut_whole_while_the_other_half_stands_up() {
+        for (lid, rise) in [(14, 0.0), (14, 6.0), (14, 18.0), (244, 0.0), (244, 18.0)] {
+            for tilt in [0.0, 2.0] {
+                let opts = page::PageOptions { crop: true, straighten: true, profile: ItemProfile::Passport, ..Default::default() };
+                let (fit, found) = fit_scan(&passport(lid, rise, tilt), DPI, opts);
+                let [l, t, r, b] = fit.crop.map(|v| v / 4.0);
+                let what = format!("lid {lid}, rising over {rise} mm, tilt {tilt}: {fit:?}");
+                assert!(found && (fit.angle_deg - tilt).abs() < 0.3, "{what}");
+                assert!((r - l - 125.0).abs() < 1.0 && (87.0..=88.0 + rise).contains(&(b - t)), "{what}");
+                // Of the soft edge only extra is allowed, never less.
+                assert!(rise == 0.0 || b - t >= 87.9, "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn choosing_passport_for_something_else_does_not_cut_it_to_size() {
+        for (w, h) in [(420, 592), (592, 840)] {
+            assert!(!fit_scan(&paper(w, h, 0), DPI, page::PageOptions { crop: true, profile: ItemProfile::Passport, ..Default::default() }).1);
+        }
+    }
+
     #[test]
     fn wrong_profile_and_missing_edge_do_not_force_a_crop() {
         let mut img = paper(228, 420, 0);
         for profile in [
             ItemProfile::Automatic,
-            ItemProfile::WideReceipt,
             ItemProfile::Card,
+            ItemProfile::BusinessCard,
+            ItemProfile::Passport,
             ItemProfile::Fixed(1400, 2100),
         ] {
             assert!(fit_profile(&img, DPI, profile, true).is_none());
         }
+        // Between the two roll widths there is no receipt.
+        assert!(fit_profile(&paper(270, 420, 0), DPI, ItemProfile::Receipt, true).is_none());
         let row = img.width as usize * 4;
         img.data[80 * row..81 * row].fill(253 * 257);
         assert!(fit_profile(&img, DPI, ItemProfile::Receipt, true).is_none());

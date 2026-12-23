@@ -347,7 +347,7 @@ fn memory(mode: &str) {
         "sharpen" => f.sharpen = 1,
         "grain" => f.grain = 1,
         "specks" => {
-            si::remove_specks_at(&mut img, 600., si::Strength::Normal);
+            si::remove_dust(&mut img, 600.);
         }
         "clean" => {
             si::clean_document(&mut img);

@@ -7,8 +7,9 @@
 //! The Adjust tab lists a page's boxes (`list`): size and place in millimetres, a button to take
 //! each back, and the box outlined on the page while its row is hovered.
 
+use crate::chrome::{Dress as _, Style};
 use rune::{Drag, El, Phase, col, el::el, row, text};
-use rune_kit::{Button, ButtonVariant, IconButton, Kit, glyphs};
+use rune_kit::{Button, IconButton, Kit, glyphs};
 
 use crate::page_state::CanvasTool;
 use crate::{State, doc};
@@ -124,8 +125,19 @@ pub fn overlay(s: &State) -> Option<El> {
     Some(frame().child(el().absolute(a[0] - 3.0, a[1] - 3.0).w(b[0] - a[0] + 6.0).h(b[1] - a[1] + 6.0).radius(3.0).border(2.0, red)))
 }
 
-/// The page's boxes, for the Adjust tab; `None` when it has none.
-pub fn list(s: &State, k: &Kit) -> Option<El> {
+/// Opens the tool, with the page's boxes under it. The controls live in Clean up.
+pub fn controls(s: &State, k: &Kit) -> El {
+    let open = matches!(s.tool, CanvasTool::Redact(_));
+    let start = Button::new("Black out an area").icon(&crate::icons::REDACT).pressed(open)
+        .help("Drag over what others should not read").on_press(toggle)
+        .dress(k, Style::Quiet).key("tool-redact").w_full().h(crate::chrome::px(36.0))
+        .radius(crate::chrome::px(8.0)).border(1.0, crate::chrome::look(k).edge);
+    let below = list(s, k).unwrap_or_else(|| crate::ui::hint(k, "Hides private text in every export of this page."));
+    col().w_full().gap(8.0).child(start).child(below)
+}
+
+/// The page's boxes; `None` when it has none.
+fn list(s: &State, k: &Kit) -> Option<El> {
     let p = doc::shown(s)?;
     if p.redactions.is_empty() {
         return None;
@@ -182,22 +194,22 @@ pub fn bar(s: &State, k: &Kit, available: f32) -> Option<El> {
                 .gap(6.0)
                 .padding(6.0)
                 .center_y()
-                .radius(10.0)
+                .radius(crate::chrome::px(11.0))
                 .fill(k.c.bg_base)
-                .border(1.0, k.c.border_base)
+                .border(1.0, crate::chrome::look(k).edge_strong)
                 .role("toolbar")
                 .label("Redact")
                 .help("Drag to black out an area. Exports are redacted. The saved original is unchanged.")
                 .children((available >= crate::ui::sz(525.0)).then(|| text("Redacts exports only. The original stays intact.")
                     .font(k.ty.text_small).color(k.c.text_muted).px(6.0)))
-                .child(Button::new("Undo").control_size(rune_kit::ControlSize::Small).variant(ButtonVariant::Ghost).shortcut("Ctrl+Z").disabled(n == 0).help("Take the last box back").on_press(|s: &mut State| {
+                .child(Button::new("Undo").shortcut("Ctrl+Z").disabled(n == 0).help("Take the last box back").on_press(|s: &mut State| {
                     undo(s);
-                }).build(k))
+                }).dress_small(k, Style::Quiet))
                 .child(if narrow {
                     IconButton::new(&crate::icons::TRASH).label("Clear all").disabled(n == 0)
                         .help("Take back every box on this page").on_press(clear).build(k)
-                } else { Button::new("Clear all").variant(ButtonVariant::Ghost).disabled(n == 0).help("Take back every box on this page").on_press(clear).build(k) })
-                .child(Button::new("Done").variant(ButtonVariant::Submit).shortcut("Esc").on_press(end).build(k)),
+                } else { Button::new("Clear all").disabled(n == 0).help("Take back every box on this page").on_press(clear).dress(k, Style::Quiet) })
+                .child(Button::new("Done").shortcut("Esc").on_press(end).dress(k, Style::Primary)),
         ),
     )
 }

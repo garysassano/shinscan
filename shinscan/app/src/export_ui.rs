@@ -1,334 +1,513 @@
-//! Compact Export dialog: format, output resolution (independent of capture DPI),
-//! sample encoding compatibility matrix, and live per-page output summary.
+//! The Export dialog: pages, file type, three quality choices and where the file goes, beside a
+//! picture of the first page. Advanced holds every setting the three choices stand for.
 
-use rune::{Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, Dialog, Kit};
+use rune::{El, ScrollSpec, Tx, col, el, row, text};
+use rune_kit::{Button, Dialog, Kit, Slider};
 use shinscan_image::{ExportDpi, ExportEncoding, ExportFormat, ExportOptions, OutputColor, SourceColorModel};
+use shinscan_settings as settings;
 
-use crate::page_state::ActiveModal;
-use crate::{State, doc, options};
+use crate::chrome::{Style, button, disclosure, font, hline, look, px};
+use crate::page_state::{ActiveModal, Selection};
+use crate::{State, doc, jobs, options};
 
-/// The colors a page is stored in, and whether a PDF holds it as JPEG.
-fn stored_as(opts: ExportOptions) -> String {
-    let jpeg = opts.format == ExportFormat::Pdf && opts.pdf_jpeg && opts.encoding != ExportEncoding::Bw1;
-    format!("{}{}", opts.encoding.label(), if jpeg { " · JPEG" } else { "" })
+/// What the open dialog knows besides the export options.
+#[derive(Default)]
+pub(crate) struct Flow {
+    /// The next free name in the folder for scans.
+    pub stem: String,
+    /// The file picked with Change…, and whether it exists and may be replaced.
+    pub picked: Option<(std::path::PathBuf, bool)>,
+    /// Advanced is open.
+    exact: bool,
+    /// It was just opened: a small window scrolls to it.
+    pub reveal: bool,
+    /// The first page, in color or gray as it will be stored.
+    picture: Option<(u64, bool, rune::Pixels)>,
 }
 
-/// Builds a concise, human-readable summary of the exact output geometry & encoding
-/// for the targeted pages under `opts`.
-pub(crate) fn export_summary(targets: &[&doc::Page], opts: ExportOptions) -> String {
-    if targets.is_empty() {
-        return "No pages selected.".into();
-    }
-    if targets.len() == 1 {
-        let p = targets[0];
-        let (sw, sh) = p.output_pixels().unwrap_or(p.original_size);
-        let (sx, sy) = p.rendered_dpi();
-        let blended = crate::page_state::blended_sheet_mm_for(p);
-        let ((dw, dh), phys_mm, (ox, _oy)) = opts.dpi.target_geometry(sw, sh, sx, sy, blended);
-        let dpi_part = if (ox - sx).abs() >= 0.5 {
-            format!("{sx:.0} → {ox:.0} dpi")
-        } else if p.source_meta.dpi_provenance == shinscan_image::DpiProvenance::Assumed {
-            format!("{ox:.0} dpi (assumed)")
-        } else {
-            format!("{ox:.0} dpi")
-        };
-        let phys_part = if let Some(sh) = crate::page_state::pdf_sheet_for(p).filter(|_| opts.format == ExportFormat::Pdf) {
-            let name = options::PAPERS[options::paper_index(Some(sh.size_mm))];
-            format!("{name} sheet")
-        } else if let Some(mm) = blended {
-            let name = options::PAPERS[options::paper_index(Some(mm))];
-            if name == "Custom" {
-                format!("{:.0} × {:.0} mm", mm.0, mm.1)
-            } else {
-                name.to_owned()
-            }
-        } else {
-            format!("{:.0} × {:.0} mm", phys_mm.0, phys_mm.1)
-        };
-        return format!(
-            "{} · {dpi_part} · {dw} × {dh} px · {phys_part} · {}",
-            opts.format.label(),
-            stored_as(opts)
-        );
-    }
+/// The choices that set resolution and color together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Quality {
+    Original,
+    Small,
+    Smallest,
+}
 
-    let mut min_dpi = f32::MAX;
-    let mut max_dpi = 0.0f32;
-    let mut reduced = 0usize;
-    let mut unchanged = 0usize;
-    for p in targets {
-        let (sw, sh) = p.output_pixels().unwrap_or(p.original_size);
-        let (sx, sy) = p.rendered_dpi();
-        let blended = crate::page_state::blended_sheet_mm_for(p);
-        let ((dw, dh), _, (ox, _)) = opts.dpi.target_geometry(sw, sh, sx, sy, blended);
-        min_dpi = min_dpi.min(ox);
-        max_dpi = max_dpi.max(ox);
-        if (dw, dh) != (sw, sh) {
-            reduced += 1;
-        } else {
-            unchanged += 1;
+impl Quality {
+    const ALL: [Quality; 3] = [Self::Original, Self::Small, Self::Smallest];
+
+    /// Only a PDF is sure to get smaller at 300 dpi, because its images become JPEG too.
+    fn name(self, format: ExportFormat) -> &'static str {
+        match self {
+            Self::Original => "Full quality",
+            Self::Small if format == ExportFormat::Pdf => "Small file",
+            Self::Small => "Up to 300 dpi",
+            Self::Smallest => "Smallest file",
         }
     }
-    let dpi_range = if (max_dpi - min_dpi).abs() < 0.5 {
-        format!("{min_dpi:.0} dpi")
-    } else {
-        format!("{min_dpi:.0}–{max_dpi:.0} dpi")
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Original => "export-quality-original",
+            Self::Small => "export-quality-small",
+            Self::Smallest => "export-quality-smallest",
+        }
+    }
+
+    fn note(self, format: ExportFormat) -> &'static str {
+        match self {
+            Self::Original if format == ExportFormat::Jpeg => "Full scan resolution",
+            Self::Original => "Lossless, full scan resolution",
+            Self::Small if format == ExportFormat::Pdf => "JPEG at up to 300 dpi, good for email",
+            Self::Small => "Shrinks scans above 300 dpi",
+            Self::Smallest if format.check_encoding(ExportEncoding::Bw1).is_ok() => "200 dpi, black and white",
+            Self::Smallest => "200 dpi, gray",
+        }
+    }
+
+    fn apply(self, o: ExportOptions) -> ExportOptions {
+        let (dpi, encoding, pdf_jpeg) = match self {
+            Self::Original => (ExportDpi::Original, ExportEncoding::MatchPage, false),
+            Self::Small => (ExportDpi::Max(300), ExportEncoding::MatchPage, true),
+            Self::Smallest if o.format.check_encoding(ExportEncoding::Bw1).is_ok() => (ExportDpi::Max(200), ExportEncoding::Bw1, true),
+            Self::Smallest => (ExportDpi::Max(200), ExportEncoding::Gray8, true),
+        };
+        ExportOptions { dpi, encoding, pdf_jpeg, jpeg_quality: o.format.jpeg_quality(), bw_threshold: ExportOptions::BW_THRESHOLD, ..o }
+    }
+
+    /// The choice these options amount to. A setting matters only where it is used.
+    fn of(o: ExportOptions) -> Option<Self> {
+        Self::ALL.into_iter().find(|q| {
+            let want = q.apply(o);
+            want.dpi == o.dpi && want.encoding == o.encoding
+                && (!has_pdf_images(o) || want.pdf_jpeg == o.pdf_jpeg)
+                && (!makes_jpeg(o) || want.jpeg_quality == o.jpeg_quality)
+                && (o.encoding != ExportEncoding::Bw1 || want.bw_threshold == o.bw_threshold)
+        })
+    }
+}
+
+/// Which pages go out, and whether together.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Together,
+    Separate,
+    Page,
+}
+
+impl Scope {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Together => "export-scope-all",
+            Self::Separate => "export-scope-separate",
+            Self::Page => "export-scope-page",
+        }
+    }
+}
+
+/// Whether the images of a PDF can be lossless or JPEG: black and white has its own small form.
+fn has_pdf_images(o: ExportOptions) -> bool {
+    o.format == ExportFormat::Pdf && o.encoding != ExportEncoding::Bw1
+}
+
+/// Whether the JPEG quality matters.
+fn makes_jpeg(o: ExportOptions) -> bool {
+    o.format == ExportFormat::Jpeg || has_pdf_images(o) && o.pdf_jpeg
+}
+
+/// The settings in a few words, beside Advanced.
+fn in_short(o: ExportOptions) -> String {
+    let dpi = match o.dpi {
+        ExportDpi::Original => "Full resolution".to_owned(),
+        ExportDpi::Max(d) => format!("Up to {d} dpi"),
     };
-    let change_note = if reduced > 0 && unchanged > 0 {
-        format!(" ({reduced} reduced, {unchanged} unchanged)")
-    } else if reduced > 0 {
-        format!(" ({reduced} reduced)")
-    } else {
-        String::new()
+    let mut parts = vec![dpi, color_name(o.encoding).0.to_owned()];
+    if makes_jpeg(o) {
+        parts.push(format!("JPEG {}", o.jpeg_quality));
+    } else if o.encoding != ExportEncoding::Bw1 {
+        parts.push("Lossless".into());
+    } else if o.bw_threshold != ExportOptions::BW_THRESHOLD {
+        parts.push(format!("Darkness {:.0}%", o.bw_threshold * 100.0));
+    }
+    parts.join(" · ")
+}
+
+fn set_format(s: &mut State, format: ExportFormat) {
+    let quality = Quality::of(s.export_opts);
+    s.export_opts.format = format;
+    if let Some(q) = quality {
+        s.export_opts = q.apply(s.export_opts);
+    } else if format.check_encoding(s.export_opts.encoding).is_err() {
+        s.export_opts.encoding = ExportEncoding::MatchPage;
+    }
+}
+
+/// Prepares the dialog for the pages chosen.
+pub(crate) fn begin(s: &mut State) {
+    let plan = crate::save_plan(s);
+    s.export_flow = Flow {
+        stem: jobs::next_stem(&plan.folder, &plan.pattern),
+        exact: Quality::of(s.export_opts).is_none(),
+        ..Default::default()
     };
-    format!(
-        "{} · {} pages · {dpi_range}{change_note} · {}",
-        opts.format.label(),
-        targets.len(),
-        stored_as(opts)
-    )
+    refresh_picture(s);
+}
+
+/// Longest side of the picture, in pixels: twice its size in the design.
+const PICTURE_PX: u32 = 640;
+
+fn refresh_picture(s: &mut State) {
+    let gray = s.export_opts.encoding.is_monochrome();
+    let targets = doc::export_targets(s);
+    let Some(p) = targets.first() else { return };
+    if s.export_flow.picture.as_ref().is_some_and(|(id, g, _)| (*id, *g) == (p.id, gray)) {
+        return;
+    }
+    let picture = doc::picture(p, PICTURE_PX, gray).map(|px| (p.id, gray, px));
+    s.export_flow.picture = picture;
+}
+
+/// What the file will hold: pages, sheet, resolution and colors.
+pub(crate) fn export_summary(targets: &[&doc::Page], opts: ExportOptions) -> String {
+    let Some(first) = targets.first() else { return "No pages selected".into() };
+    // Per page: resolution before and after, pixels after, and the paper it lies on.
+    let facts = |p: &doc::Page| {
+        let (sw, sh) = p.output_pixels().unwrap_or(p.original_size);
+        let (sx, sy) = p.rendered_dpi();
+        let blended = crate::page_state::blended_sheet_mm_for(p);
+        let (size, mm, (ox, _)) = opts.dpi.target_geometry(sw, sh, sx, sy, blended);
+        let sheet = crate::page_state::pdf_sheet_for(p).filter(|_| opts.format == ExportFormat::Pdf).map(|s| s.size_mm).or(blended);
+        let paper = match sheet.map(|mm| (mm, options::PAPERS[options::paper_index(Some(mm))])) {
+            Some((_, name)) if name != "Custom" => name.to_owned(),
+            Some((mm, _)) => format!("{:.0} × {:.0} mm", mm.0, mm.1),
+            None => format!("{:.0} × {:.0} mm", mm.0, mm.1),
+        };
+        (sx, ox, size, paper)
+    };
+    let (sx, ox, size, paper) = facts(first);
+    let mut parts = vec![format!("{} page{}", targets.len(), if targets.len() == 1 { "" } else { "s" })];
+    if targets.iter().all(|p| facts(p).3 == paper) {
+        parts.push(paper);
+    }
+    if targets.len() == 1 {
+        parts.push(if (ox - sx).abs() >= 0.5 { format!("{sx:.0} → {ox:.0} dpi") } else { format!("{ox:.0} dpi") });
+        parts.push(format!("{} × {} pixels", size.0, size.1));
+    } else {
+        let all: Vec<f32> = targets.iter().map(|p| facts(p).1).collect();
+        let (lo, hi) = all.iter().fold((f32::MAX, 0.0f32), |(lo, hi), &d| (lo.min(d), hi.max(d)));
+        parts.push(if hi - lo < 0.5 { format!("{lo:.0} dpi") } else { format!("{lo:.0}–{hi:.0} dpi") });
+    }
+    match color_name(opts.encoding) {
+        ("As edited", _) => {}
+        (_, long) => parts.push(long.to_lowercase()),
+    }
+    parts.join(", ")
+}
+
+/// Short and full name of a way to store color.
+fn color_name(e: ExportEncoding) -> (&'static str, &'static str) {
+    match e {
+        ExportEncoding::MatchPage => ("As edited", "Color or gray, as each page looks now"),
+        ExportEncoding::Gray8 => ("Gray", "Gray"),
+        ExportEncoding::Gray16 => ("Gray 16", "Gray, 16 bits"),
+        ExportEncoding::Bw1 => ("B&W", "Black and white"),
+        ExportEncoding::Rgb8 => ("Color", "Color"),
+        ExportEncoding::Rgb16 => ("Color 16", "Color, 16 bits"),
+    }
 }
 
 fn color_discard_warning(targets: &[&doc::Page], opts: ExportOptions) -> Option<&'static str> {
-    if !opts.encoding.is_monochrome() {
-        return None;
-    }
     let has_color = targets.iter().any(|p| {
-        p.effective_opts().color == OutputColor::Color
-            && p.source_meta.color_model == SourceColorModel::Rgb
+        p.effective_opts().color == OutputColor::Color && p.source_meta.color_model == SourceColorModel::Rgb
     });
-    has_color.then_some("This encoding converts color content to monochrome in the exported copy; your originals remain untouched.")
+    match opts.encoding {
+        ExportEncoding::Bw1 if has_color => Some("Colors and shades become pure black or white. Your pages keep them."),
+        e if e.is_monochrome() && has_color => Some("Colors become gray in the file. Your pages keep them."),
+        _ => None,
+    }
 }
 
 fn cancel(s: &mut State) {
     s.modal = ActiveModal::None;
-    s.export_page_id = None;
-    s.export_keep.clear();
+    doc::end_export(s);
 }
 
-fn proceed(s: &mut State, tx: &mut Tx) {
+pub(crate) fn proceed(s: &mut State) {
     if let Err(err) = s.export_opts.validate() {
         s.status = err;
         return;
     }
     s.modal = ActiveModal::None;
-    // Hidden PDF metadata check only applies when exporting to PDF.
+    // What a PDF held besides its look matters only when exporting to PDF.
     if s.export_opts.format == ExportFormat::Pdf && crate::hidden::start(s) {
         return;
     }
-    doc::ask_where(s, tx);
+    doc::export_now(s);
 }
 
-pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<rune::El>) {
+/// The first page on its sheet, with the edges of the pages behind it.
+fn stack(s: &State, p: &doc::Page, count: usize) -> El {
+    let sheet = crate::page_state::embed_sheet_px(p).filter(|_| s.export_opts.format == ExportFormat::Pdf);
+    let aspect = sheet.map_or_else(|| crate::panels::aspect(p), |g| g.sheet_mm.0 / g.sheet_mm.1).max(0.02);
+    let w = px(224.0).min(px(283.0) * aspect);
+    let h = w / aspect;
+    let image = |w: f32, h: f32| match (&s.export_flow.picture, &p.thumb) {
+        (Some((id, _, px)), _) if *id == p.id => el().pixels(px).w(w).h(h),
+        (_, Some((_, px))) => el().pixels(px).w(w).h(h),
+        _ => el().w(w).h(h),
+    };
+    let front = match sheet {
+        Some(g) => {
+            let f = w / g.sheet_px.0;
+            el().w(w).h(h).fill(rune::Color::WHITE)
+                .child(image(g.item_px.0 * f, g.item_px.1 * f).absolute(g.offset_px.0 * f, g.offset_px.1 * f))
+        }
+        None => image(w, h),
+    };
+    let behind = count.saturating_sub(1).min(2);
+    let step = px(7.0);
+    let mut all = el().w(w + step * behind as f32).h(h + step * behind as f32);
+    for i in (1..=behind).rev() {
+        let shade = rune::color::hex(if i == 1 { "#d4d4d8" } else { "#a1a1aa" }).unwrap();
+        all = all.child(el().w(w).h(h).fill(shade).absolute(step * i as f32, step * i as f32));
+    }
+    all.child(front.absolute(0.0, 0.0)).role("img").label("First page of the export")
+}
+
+fn group(k: &Kit, name: &str, control: El) -> El {
+    col().w_full().gap(px(8.0)).child(text(name.to_owned()).font(font(14.0, 500.0)).color(k.c.text_base)).child(control)
+}
+
+/// A name with its choices beside it.
+fn exact_row(k: &Kit, name: &str, control: El) -> El {
+    row().w_full().gap(px(12.0)).center_y()
+        .child(text(name.to_owned()).font(font(13.0, 400.0)).color(look(k).soft).w(px(84.0)))
+        .child(col().w(0.0).grow(1.0).child(control))
+}
+
+fn quality_card(k: &Kit, q: Quality, format: ExportFormat, on: bool) -> El {
+    let l = look(k);
+    let card = col().key(q.key()).w(0.0).grow(1.0).padding(px(13.0)).gap(px(2.0)).radius(px(11.0))
+        .border(1.5, if on { k.c.text_base } else { l.edge_strong })
+        .fill(if on { l.raised } else { rune::Color::TRANSPARENT })
+        .hover_fill(l.raised)
+        .focusable(true)
+        .role("radio")
+        .checked(on)
+        .label(format!("{}: {}", q.name(format), q.note(format)))
+        .on_press(move |s: &mut State| {
+            s.export_opts = q.apply(s.export_opts);
+            refresh_picture(s);
+        })
+        .child(text(q.name(format)).font(font(14.0, 600.0)).color(k.c.text_base).a11y_hidden())
+        .child(text(q.note(format)).font(font(13.0, 400.0)).color(k.c.text_muted).wrap().w_full().a11y_hidden());
+    k.focus_ring(k.apply_interaction_motion(card), 2.0, 2.0)
+}
+
+/// A slider with its value at the right.
+fn level(k: &Kit, key: &'static str, name: &str, v: f32, range: std::ops::RangeInclusive<f32>, shown: String, set: fn(&mut State, f32)) -> El {
+    let s = Slider::new(key, v).range(range).label(name.to_owned()).hide_label().value_text(shown.clone()).fill().on_change(move |s: &mut State, v, _| set(s, v)).build(k);
+    row().w_full().h(px(35.0)).gap(px(12.0)).center_y()
+        .child(col().w(0.0).grow(1.0).child(s))
+        .child(text(shown).font(font(13.0, 400.0)).color(k.c.text_muted).a11y_hidden())
+}
+
+fn jpeg_level(k: &Kit, opts: ExportOptions, shown: String) -> El {
+    let range = ExportOptions::JPEG_QUALITIES;
+    level(k, "export-jpeg-quality", "JPEG quality", f32::from(opts.jpeg_quality), f32::from(*range.start())..=f32::from(*range.end()), shown, |s, v| {
+        s.export_opts.jpeg_quality = v.round() as u8;
+    })
+    .help("Higher looks better, lower makes a smaller file")
+}
+
+/// Resolution, color and how it is stored, one row each.
+fn exact(k: &Kit, opts: ExportOptions) -> El {
+    let ids: Vec<String> = ExportDpi::PRESETS.iter().map(|d| format!("export-dpi-{}", d.key())).collect();
+    let names: Vec<String> = ExportDpi::PRESETS.iter().map(|d| match d {
+        ExportDpi::Original => "Full".to_owned(),
+        ExportDpi::Max(d) => d.to_string(),
+    }).collect();
+    let dpi = settings::segments_with_ids(k, "Highest resolution in dpi", &ids, &names, ExportDpi::PRESETS.iter().position(|d| *d == opts.dpi), &[], |s: &mut State, i| {
+        s.export_opts.dpi = ExportDpi::PRESETS[i];
+    });
+    let colors: Vec<ExportEncoding> = ExportEncoding::ALL.into_iter().filter(|e| opts.format.check_encoding(*e).is_ok()).collect();
+    let ids: Vec<String> = colors.iter().map(|e| format!("export-enc-{}", e.key())).collect();
+    let names: Vec<&str> = colors.iter().map(|e| color_name(*e).0).collect();
+    let tips: Vec<Option<&str>> = colors.iter().map(|e| Some(color_name(*e).1)).collect();
+    let at = colors.iter().position(|e| *e == opts.encoding);
+    let color = settings::segments_with_ids(k, "Color", &ids, &names, at, &tips, move |s: &mut State, i| {
+        s.export_opts.encoding = colors[i];
+        refresh_picture(s);
+    });
+    let mut rows = col().key("export-exact").w_full().gap(px(8.0))
+        .child(exact_row(k, "Up to dpi", dpi))
+        .child(exact_row(k, "Color", color));
+    if has_pdf_images(opts) {
+        let ids = ["export-pdf-lossless".to_owned(), "export-pdf-jpeg".to_owned()];
+        let tips = [Some("Every pixel exactly as you see it"), Some("Often about a quarter of the size")];
+        let kind = settings::segments_with_ids(k, "Images in the PDF", &ids, &["Lossless", "JPEG"], Some(usize::from(opts.pdf_jpeg)), &tips, |s: &mut State, i| {
+            s.export_opts.pdf_jpeg = i == 1;
+        });
+        let mut images = row().w_full().gap(px(16.0)).center_y().child(col().w(0.0).grow(1.0).child(kind));
+        // The place stays taken, so the two buttons keep their size.
+        let mut quality = col().w(0.0).grow(1.0);
+        if opts.pdf_jpeg {
+            quality = quality.child(jpeg_level(k, opts, format!("Quality {}", opts.jpeg_quality)));
+        }
+        images = images.child(quality);
+        rows = rows.child(exact_row(k, "Images", images));
+    }
+    if opts.format == ExportFormat::Jpeg {
+        rows = rows.child(exact_row(k, "Quality", jpeg_level(k, opts, opts.jpeg_quality.to_string())));
+    }
+    if opts.encoding == ExportEncoding::Bw1 {
+        let dark = level(k, "export-bw-darkness", "Darkness", opts.bw_threshold * 100.0, 40.0..=85.0, format!("{:.0}%", opts.bw_threshold * 100.0), |s, v| {
+            s.export_opts.bw_threshold = v.round() / 100.0;
+        });
+        rows = rows.child(exact_row(k, "Darkness", dark.help("Higher keeps faint print, lower drops smudges and shadows")));
+    }
+    rows
+}
+
+pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height: f32) {
     if !matches!(s.modal, ActiveModal::ExportDialog) {
         return;
     }
+    let l = look(k);
     let targets = doc::export_targets(s);
     let opts = s.export_opts;
-    let mut body = col().w_full().gap(12.0);
+    let w = px(900.0).min(width - 32.0);
+    // Tall enough for Advanced to open without anything else moving.
+    let h = px(736.0).min(height - 32.0);
+    let pinned = h >= px(600.0);
+    let narrow = w < px(780.0);
 
-    // Scope selector when binder has multiple pages.
+    // The file, or the files when every page gets its own.
+    let dest = doc::export_dest(s);
+    let files = opts.files(targets.len());
+    let name = dest.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let name = match (files, name.rsplit_once('.')) {
+        (2.., Some((stem, ext))) => format!("{stem}-1.{ext} to {stem}-{files}.{ext}"),
+        _ => name,
+    };
+    let folder = dest.parent().map(|d| d.display().to_string()).unwrap_or_default();
+    let summary = |center: bool| {
+        let words = |t: String, weight: f32, size: f32, c| {
+            let t = text(t).font(font(size, weight)).color(c).wrap().w_full();
+            if center { t.align(rune::Align::Center) } else { t }
+        };
+        // Numbers stay with their units, and two lines have room, so the picture keeps its place.
+        let facts = export_summary(&targets, opts).replace(" × ", "\u{a0}×\u{a0}").replace(" mm", "\u{a0}mm").replace(" dpi", "\u{a0}dpi").replace(" pixels", "\u{a0}pixels");
+        col().key("export-summary").w_full().gap(px(2.0)).min_h(px(if center { 58.0 } else { 0.0 }))
+            .child(words(name.clone(), 600.0, 14.0, k.c.text_base))
+            .child(words(facts, 400.0, 13.0, l.soft))
+    };
+
+    let mut body = col().w_full().gap(px(20.0))
+        .child(text("Export").font(font(19.0, 600.0)).color(k.c.text_base).role("heading"));
     if s.pages.len() > 1 {
-        let selected_id = match s.selection {
-            crate::page_state::Selection::Page(id) => Some(id),
+        let one = match s.selection {
+            Selection::Page(id) => Some(id),
             _ => s.export_page_id,
+        }.or(s.pages.first().map(|p| p.id));
+        let number = s.pages.iter().position(|p| Some(p.id) == one).map_or(1, |i| i + 1);
+        let n = s.pages.len();
+        // Only a PDF can hold several pages; the other types make a file for each anyway.
+        let scopes = if opts.format == ExportFormat::Pdf {
+            vec![(Scope::Together, "All in one PDF".to_owned()), (Scope::Separate, format!("{n} separate PDFs")), (Scope::Page, format!("Page {number} only"))]
+        } else {
+            vec![(Scope::Together, format!("All {n} pages")), (Scope::Page, format!("Page {number} only"))]
         };
-        let page_num = selected_id.and_then(|id| s.pages.iter().position(|p| p.id == id).map(|i| i + 1));
-        let single_active = s.export_page_id.is_some();
-        let scope_row = row()
-            .w_full()
-            .gap(6.0)
-            .child(
-                Button::new(format!("All {} pages", s.pages.len()))
-                    .control_size(rune_kit::ControlSize::Small)
-                    .variant(if !single_active { ButtonVariant::Contrast } else { ButtonVariant::Neutral })
-                    .on_press(|s: &mut State| s.export_page_id = None)
-                    .build(k)
-                    .key("export-scope-all"),
-            )
-            .child(
-                Button::new(match page_num {
-                    Some(n) => format!("Page {n} only"),
-                    None => "Current page".into(),
-                })
-                .control_size(rune_kit::ControlSize::Small)
-                .variant(if single_active { ButtonVariant::Contrast } else { ButtonVariant::Neutral })
-                .disabled(selected_id.is_none())
-                .on_press(move |s: &mut State| {
-                    if let Some(id) = selected_id {
-                        s.export_page_id = Some(id);
-                    }
-                })
-                .build(k)
-                .key("export-scope-page"),
-            );
-        body = body.child(col().w_full().gap(6.0).child(crate::ui::label(k, "Scope")).child(scope_row));
-    }
-
-    // Format row.
-    let mut fmt_row = row().gap(6.0);
-    for fmt in ExportFormat::ALL {
-        let active = opts.format == fmt;
-        fmt_row = fmt_row.child(
-            Button::new(fmt.label())
-                .control_size(rune_kit::ControlSize::Small)
-                .variant(if active { ButtonVariant::Contrast } else { ButtonVariant::Neutral })
-                .on_press(move |s: &mut State| {
-                    s.export_opts.format = fmt;
-                    if fmt.check_encoding(s.export_opts.encoding).is_err() {
-                        s.export_opts.encoding = ExportEncoding::MatchPage;
-                    }
-                })
-                .build(k)
-                .key(format!("export-fmt-{}", fmt.key())),
-        );
-    }
-    let mut formats = row().w_full().gap(24.0).wrap().child(col().key("export-format").gap(6.0).child(crate::ui::label(k, "Format")).child(fmt_row));
-
-    // Beside the formats, so the dialog is no taller and still fits the smallest window.
-    if opts.format == ExportFormat::Pdf {
-        // Black and white pages have a lossless form of their own that is smaller still.
-        let bw = opts.encoding == ExportEncoding::Bw1;
-        let mut size_row = row().gap(6.0);
-        for (jpeg, name, key, tip) in [
-            (false, "Lossless", "lossless", "Every pixel exactly as you see it"),
-            (true, "Smaller file", "jpeg", "Stores images as high-quality JPEG, often about a quarter of the size"),
-        ] {
-            size_row = size_row.child(
-                Button::new(name)
-                    .control_size(rune_kit::ControlSize::Small)
-                    .variant(if (opts.pdf_jpeg && !bw) == jpeg { ButtonVariant::Contrast } else { ButtonVariant::Neutral })
-                    .disabled(bw && jpeg)
-                    .help(if bw && jpeg { "B&W 1 is already small without loss" } else { tip })
-                    .on_press(move |s: &mut State| s.export_opts.pdf_jpeg = jpeg)
-                    .build(k)
-                    .key(format!("export-pdf-{key}")),
-            );
-        }
-        formats = formats.child(col().key("export-pdf-images").gap(6.0).child(crate::ui::label(k, "PDF images")).child(size_row));
-    }
-    body = body.child(formats);
-
-    // Output resolution row (independent of capture resolution; never upscales).
-    let mut dpi_row = row().w_full().gap(6.0).wrap();
-    for preset in ExportDpi::PRESETS {
-        let active = opts.dpi == preset;
-        let tip = match preset {
-            ExportDpi::Original => "Keep each page's exact scan resolution (no resampling)",
-            ExportDpi::Max(_) => "Downsample higher-DPI pages to this cap without upscaling lower-DPI pages",
+        let now = match s.export_page_id {
+            Some(_) => Scope::Page,
+            None if opts.format == ExportFormat::Pdf && opts.separate => Scope::Separate,
+            None => Scope::Together,
         };
-        dpi_row = dpi_row.child(
-            Button::new(preset.short_label())
-                .control_size(rune_kit::ControlSize::Small)
-                .variant(if active { ButtonVariant::Contrast } else { ButtonVariant::Neutral })
-                .help(tip)
-                .on_press(move |s: &mut State| s.export_opts.dpi = preset)
-                .build(k)
-                .key(format!("export-dpi-{}", preset.key())),
-        );
-    }
-    body = body.child(
-        col()
-            .w_full()
-            .gap(6.0)
-            .child(crate::ui::label(k, "Output resolution"))
-            .child(dpi_row)
-            .child(crate::ui::hint(k, "Caps pages independently without upscaling; your originals are never changed.")),
-    );
-
-    // Sample encoding row with compatibility matrix enforcement.
-    let mut enc_row = row().w_full().gap(6.0).wrap();
-    let mut disabled_notes: Vec<&'static str> = Vec::new();
-    for enc in ExportEncoding::ALL {
-        let active = opts.encoding == enc;
-        let check = opts.format.check_encoding(enc);
-        let disabled = check.is_err();
-        let help = match check {
-            Ok(()) => match enc {
-                ExportEncoding::MatchPage => "Preserve each page's edited color or grayscale automatically",
-                ExportEncoding::Gray8 => "Single-channel 8-bit grayscale (256 levels)",
-                ExportEncoding::Gray16 => "Single-channel 16-bit grayscale (65,536 levels)",
-                ExportEncoding::Bw1 => "1-bit black & white thresholded at output DPI (smallest text files)",
-                ExportEncoding::Rgb8 => "8-bit RGB color",
-                ExportEncoding::Rgb16 => "16-bit lossless RGB color",
-            },
-            Err(reason) => {
-                if !disabled_notes.contains(&reason) {
-                    disabled_notes.push(reason);
-                }
-                reason
+        let ids: Vec<String> = scopes.iter().map(|(c, _)| c.key().to_owned()).collect();
+        let names: Vec<String> = scopes.iter().map(|(_, name)| name.clone()).collect();
+        let at = scopes.iter().position(|(c, _)| *c == now);
+        body = body.child(group(k, "Pages", settings::segments_with_ids(k, "Pages", &ids, &names, at, &[], move |s: &mut State, i| {
+            let scope = scopes[i].0;
+            s.export_page_id = if scope == Scope::Page { one } else { None };
+            if s.export_opts.format == ExportFormat::Pdf && scope != Scope::Page {
+                s.export_opts.separate = scope == Scope::Separate;
             }
-        };
-        enc_row = enc_row.child(
-            Button::new(enc.label())
-                .control_size(rune_kit::ControlSize::Small)
-                .variant(if active { ButtonVariant::Contrast } else { ButtonVariant::Neutral })
-                .disabled(disabled)
-                .help(help)
-                .on_press(move |s: &mut State| {
-                    if s.export_opts.format.check_encoding(enc).is_ok() {
-                        s.export_opts.encoding = enc;
-                    }
-                })
-                .build(k)
-                .key(format!("export-enc-{}", enc.key())),
-        );
+            refresh_picture(s);
+        })));
     }
-    let mut enc_block = col().w_full().gap(6.0).child(crate::ui::label(k, "Color & depth")).child(enc_row);
-    if let Some(first_reason) = disabled_notes.first() {
-        enc_block = enc_block.child(crate::ui::hint(k, format!("Unavailable options for {}: {first_reason}.", opts.format.label())));
+    let ids: Vec<String> = ExportFormat::ALL.iter().map(|f| format!("export-fmt-{}", f.key())).collect();
+    let names: Vec<&str> = ExportFormat::ALL.iter().map(|f| f.label()).collect();
+    body = body.child(group(k, "File type", settings::segments_with_ids(k, "File type", &ids, &names, ExportFormat::ALL.iter().position(|f| *f == opts.format), &[], |s: &mut State, i| {
+        set_format(s, ExportFormat::ALL[i]);
+        refresh_picture(s);
+    })));
+
+    let quality = Quality::of(opts);
+    let mut cards = row().w_full().gap(px(10.0)).role("radiogroup").label("Quality");
+    for q in Quality::ALL {
+        cards = cards.child(quality_card(k, q, opts.format, quality == Some(q)));
     }
+    let mut choices = col().w_full().gap(px(10.0)).child(cards);
     if let Some(warn) = color_discard_warning(&targets, opts) {
-        enc_block = enc_block.child(text(warn.to_owned()).font(k.caption()).color(k.c.text_base).wrap().w_full());
+        choices = choices.child(text(warn).key("export-warning").font(font(13.0, 400.0)).color(l.soft).wrap().w_full());
     }
-    body = body.child(enc_block);
+    let short = if quality.is_none() { format!("Custom: {}", in_short(opts)) } else { in_short(opts) };
+    choices = choices.child(disclosure(k, "export-exact-open", "Advanced", short, s.export_flow.exact, |s| {
+        s.export_flow.exact = !s.export_flow.exact;
+        s.export_flow.reveal = s.export_flow.exact;
+    }));
+    if s.export_flow.exact {
+        choices = choices.child(exact(k, opts));
+    }
+    body = body.child(group(k, "Quality", choices));
 
-    // Live output summary strip.
-    let summary = export_summary(&targets, opts);
-    let summary_box = col()
-        .key("export-summary")
-        .w_full()
-        .padding(10.0)
-        .radius(8.0)
-        .fill(k.c.bg_deep)
-        .border(1.0, k.c.border_muted)
-        .child(text(summary).font(k.ty.text_small_medium).color(k.c.text_base).wrap().w_full());
-    body = body.child(summary_box);
-
-    let footer = row()
-        .w_full()
-        .gap(8.0)
-        .justify_end()
+    let place = row().w_full().gap(px(8.0)).center_y()
         .child(
-            Button::new("Cancel")
-                .variant(ButtonVariant::Ghost)
-                .shortcut("Esc")
-                .on_press(|s: &mut State| cancel(s))
-                .build(k)
-                .key("export-cancel"),
+            row().key("export-folder").w(0.0).grow(1.0).h(px(36.0)).px(px(11.0)).center_y().radius(px(8.0)).fill(k.c.layer_01).border(1.0, l.edge)
+                .child(text(folder.clone()).font(font(13.0, 400.0)).color(l.soft).truncate().w(0.0).grow(1.0))
+                .help(folder),
         )
-        .child(
-            Button::new("Choose where…")
-                .variant(ButtonVariant::Submit)
-                .shortcut("Enter")
-                .disabled(targets.is_empty() || opts.validate().is_err())
-                .on_press(|s: &mut State, tx: &mut Tx| proceed(s, tx))
-                .build(k)
-                .key("export-continue"),
-        );
+        .child(button(k, Button::new("Change…").help("Choose another folder or name for this export").on_press(|s: &mut State, tx: &mut Tx| doc::pick_export_dest(s, tx)), Style::Bordered, 36.0, 14.0).key("export-change"));
+    let place = group(k, "Save to", place);
+    let mut pin = None;
+    if pinned {
+        pin = Some(col().w_full().px(px(28.0)).pt(px(4.0)).pb(px(20.0)).child(place));
+    } else {
+        body = body.child(place);
+    }
+    if narrow {
+        body = body.child(summary(false));
+    }
 
+    let go = if files > 1 { format!("Export {files} {}", if opts.format == ExportFormat::Pdf { "PDFs" } else { "files" }) } else { format!("Export {}", opts.format.label()) };
+    let footer = row().w_full().h(px(64.0)).px(px(28.0)).gap(px(8.0)).center_y().justify_end()
+        .child(button(k, Button::new("Cancel").on_press(cancel), Style::Quiet, 40.0, 16.0).key("export-cancel"))
+        .child(button(k, Button::new(go).disabled(targets.is_empty() || opts.validate().is_err()).on_press(proceed), Style::Primary, 40.0, 20.0).key("export-continue"));
+    let mut main = col().w(0.0).grow(1.0).h_full().min_h(0.0)
+        .child(col().key("export-body").w_full().grow(1.0).min_h(0.0).px(px(28.0)).pt(px(24.0)).pb(px(if pinned { 12.0 } else { 24.0 })).scroll(ScrollSpec::default()).child(body));
+    if let Some(pin) = pin {
+        main = main.child(pin);
+    }
+    let main = main.child(hline(k)).child(footer);
+    let mut content = row().w_full().h(h).min_h(0.0).clip_corners([15.0; 4]).fill(l.popover);
+    if let Some(p) = targets.first().filter(|_| !narrow) {
+        content = content.child(
+            col().w(px(320.0)).h_full().padding(px(24.0)).fill(crate::ui::canvas_grey(k.dark))
+                .child(col().w_full().grow(1.0).min_h(0.0).center().child(stack(s, p, targets.len())))
+                .child(summary(true)),
+        );
+    }
     Dialog::new("export-dialog", "Export")
         .open(true)
-        .fit()
-        .width(crate::ui::sz(480.0))
-        .body_padded(true)
-        .child(body)
-        .footer(footer)
-        .on_close(|s: &mut State| cancel(s))
+        .header(false)
+        .body_padded(false)
+        .body_scrollable(false)
+        .width(w)
+        .height(h)
+        .child(content.child(main))
+        .on_close(cancel)
         .build(k, layer);
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,19 +546,84 @@ mod tests {
         let opts = ExportOptions { format: ExportFormat::Pdf, dpi: ExportDpi::Max(300), encoding: ExportEncoding::MatchPage, ..Default::default() };
         let one = export_summary(&[&p1], opts);
         assert!(one.contains("600 → 300 dpi"), "got: {one}");
-        assert!(one.contains("2480 × 3508 px"), "got: {one}");
-        assert!(one.contains("A4"), "got: {one}");
-
-        assert!(!one.contains("JPEG"), "got: {one}");
-        let jpeg = ExportOptions { pdf_jpeg: true, ..opts };
-        assert!(export_summary(&[&p1], jpeg).ends_with("· JPEG") && export_summary(&[&p1, &p2], jpeg).ends_with("· JPEG"));
-        for other in [ExportOptions { encoding: ExportEncoding::Bw1, ..jpeg }, ExportOptions { format: ExportFormat::Png, ..jpeg }] {
-            assert!(!export_summary(&[&p1], other).contains("JPEG"));
-        }
+        assert!(one.contains("2480 × 3508 pixels"), "got: {one}");
+        assert!(one.starts_with("1 page, A4, "), "got: {one}");
+        assert!(export_summary(&[&p1], ExportOptions { encoding: ExportEncoding::Bw1, ..opts }).ends_with(", black and white"));
 
         let mixed = export_summary(&[&p1, &p2], opts);
         assert!(mixed.contains("2 pages"), "got: {mixed}");
         assert!(mixed.contains("150–300 dpi"), "got: {mixed}");
-        assert!(mixed.contains("1 reduced, 1 unchanged"), "got: {mixed}");
+    }
+
+    #[test]
+    fn every_quality_fits_every_format_and_is_recognized_again() {
+        for format in ExportFormat::ALL {
+            for q in Quality::ALL {
+                let o = q.apply(ExportOptions { format, ..Default::default() });
+                assert_eq!(o.validate(), Ok(()), "{q:?} as {format:?}");
+                assert_eq!(Quality::of(o), Some(q), "{q:?} as {format:?}");
+            }
+        }
+        let own = ExportOptions { dpi: ExportDpi::Max(150), ..Default::default() };
+        assert_eq!(Quality::of(own), None);
+        assert_eq!(Quality::of(ExportOptions { pdf_jpeg: true, ..Default::default() }), None, "full resolution as JPEG is a choice of one's own");
+        assert_eq!(Quality::of(ExportOptions { pdf_jpeg: true, format: ExportFormat::Png, ..Default::default() }), Some(Quality::Original), "a PNG has no such setting");
+        assert_eq!(Quality::of(ExportOptions::default()), Some(Quality::Original), "lossless unless asked otherwise");
+    }
+
+    #[test]
+    fn advanced_settings_make_a_choice_of_ones_own_only_where_they_are_used() {
+        let small = Quality::Small.apply(ExportOptions::default());
+        assert_eq!(in_short(small), "Up to 300 dpi · As edited · JPEG 90");
+        let own = ExportOptions { jpeg_quality: 70, ..small };
+        assert_eq!((Quality::of(own), in_short(own).as_str()), (None, "Up to 300 dpi · As edited · JPEG 70"));
+        assert_eq!(Quality::of(ExportOptions { pdf_jpeg: false, dpi: ExportDpi::Original, ..own }), Some(Quality::Original), "a lossless file has no JPEG quality");
+        let bw = Quality::Smallest.apply(ExportOptions::default());
+        assert_eq!(in_short(bw), "Up to 200 dpi · B&W");
+        let faint = ExportOptions { bw_threshold: 0.5, ..bw };
+        assert_eq!((Quality::of(faint), in_short(faint).as_str()), (None, "Up to 200 dpi · B&W · Darkness 50%"));
+        assert_eq!(Quality::of(ExportOptions { bw_threshold: 0.5, ..small }), Some(Quality::Small), "color has no darkness");
+
+        // Another file type keeps the quality of one's own, and a choice takes the one that suits.
+        let mut s = crate::initial_state();
+        s.export_opts = own;
+        set_format(&mut s, ExportFormat::Jpeg);
+        assert_eq!(s.export_opts.jpeg_quality, 70);
+        s.export_opts = small;
+        set_format(&mut s, ExportFormat::Jpeg);
+        assert_eq!((Quality::of(s.export_opts), s.export_opts.jpeg_quality), (Some(Quality::Small), 92));
+    }
+
+    #[test]
+    fn another_file_type_keeps_the_quality_and_own_choices_it_can() {
+        let mut s = crate::initial_state();
+        s.export_opts = Quality::Smallest.apply(s.export_opts);
+        set_format(&mut s, ExportFormat::Jpeg);
+        assert_eq!((Quality::of(s.export_opts), s.export_opts.encoding), (Some(Quality::Smallest), ExportEncoding::Gray8));
+        set_format(&mut s, ExportFormat::Pdf);
+        assert_eq!(s.export_opts.encoding, ExportEncoding::Bw1);
+
+        s.export_opts = ExportOptions { format: ExportFormat::Png, dpi: ExportDpi::Max(400), encoding: ExportEncoding::Gray16, ..s.export_opts };
+        set_format(&mut s, ExportFormat::Tiff);
+        assert_eq!((s.export_opts.dpi, s.export_opts.encoding), (ExportDpi::Max(400), ExportEncoding::Gray16));
+        set_format(&mut s, ExportFormat::Pdf);
+        assert_eq!((s.export_opts.dpi, s.export_opts.encoding), (ExportDpi::Max(400), ExportEncoding::MatchPage));
+    }
+
+    #[test]
+    fn the_file_is_the_next_free_name_or_the_picked_one() {
+        let mut s = crate::initial_state();
+        s.export_flow.stem = "scan0007".into();
+        let name = |s: &State| doc::export_dest(s).file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(name(&s), "scan0007.pdf");
+        assert_eq!(doc::export_dest(&s).parent().unwrap(), crate::save_plan(&s).folder);
+
+        let picked = std::path::Path::new("elsewhere").join("invoice 3.2024.pdf");
+        s.export_flow.picked = Some((picked.clone(), true));
+        assert_eq!(doc::export_dest(&s), picked);
+        s.export_opts.format = ExportFormat::Png;
+        assert_eq!(name(&s), "invoice 3.2024.png");
+        s.export_flow.picked = Some((std::path::Path::new("elsewhere").join("invoice 3.2024"), false));
+        assert_eq!(name(&s), "invoice 3.2024.png", "the dot belongs to the name");
     }
 }

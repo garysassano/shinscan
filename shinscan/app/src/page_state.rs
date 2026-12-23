@@ -2,25 +2,12 @@
 //! and overlays. Every edit mutates the owning page synchronously — there is no
 //! shadow `SettingsPanel`, no `State::tone` mirror, and no deferred commit step.
 
-use crate::{Sampler, State, brush, crop, doc, hidden, identify, redact, tone_for};
+use crate::{Sampler, State, brush, crop, doc, hidden, identify, redact, tone_for, workspace};
 use shinscan_devices::Source;
 use shinscan_image::{Curve, Filters, ItemProfile, Levels, PageOptions, PdfSheet, SheetAlign, SheetMode, SheetOrientation, Strength};
 
 /// Smallest allowed gap between black and white points (shared by markers and sliders).
 pub(crate) const LEVELS_GAP: f32 = 0.02;
-
-/// Canvas A/B comparison mode.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum CompareMode {
-    #[default]
-    Off,
-    /// Single-canvas A/B blink showing the untouched Original.
-    Flip,
-    /// Single-canvas A/B blink showing the Edited result while keeping the compare pill open.
-    Edited,
-    Split,
-    SideBySide,
-}
 
 /// Geometry for live `SheetMode::Embed` preview (in pixels at the page's DPI, plus mm).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -70,7 +57,6 @@ pub(crate) fn pdf_sheet_for(page: &doc::Page) -> Option<PdfSheet> {
 pub(crate) enum Selection {
     #[default]
     None,
-    Preview,
     Page(u64),
 }
 
@@ -116,9 +102,23 @@ pub(crate) enum ActiveModal {
     TypePicker(identify::Picker),
     SizeGallery { group: usize },
     CustomSize([rune::TextEdit; 2]),
-    SavePreset(rune::TextEdit),
+
     ExportDialog,
     ExportHidden(hidden::Check),
+    Settings(SettingsPage),
+    /// Earlier scans, to open again.
+    Earlier,
+}
+
+/// A page of the Settings dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettingsPage {
+    Appearance,
+    Saving,
+    Originals,
+    NewPages,
+    Shortcuts,
+    About,
 }
 
 impl Default for ActiveModal {
@@ -132,28 +132,41 @@ impl Default for ActiveModal {
 pub(crate) enum OpenMenu {
     #[default]
     None,
-    Settings,
-    Export,
+    /// The scanner button's settings, and the lists that open from inside it.
+    Scan,
     Device,
-    Purpose,
 }
 
 /// Typed identifier for every page-level setting that can override a document-type default.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize)]
 pub(crate) enum PageField {
+    #[serde(rename = "page.paper")]
     Paper,
+    #[serde(rename = "page.sheet_mode")]
     SheetMode,
+    #[serde(rename = "page.upright")]
     Upright,
+    #[serde(rename = "page.crop")]
     Crop,
+    #[serde(rename = "page.straighten")]
     Straighten,
+    #[serde(rename = "page.center")]
     Center,
+    #[serde(rename = "page.clean")]
     Clean,
+    #[serde(rename = "page.stains")]
     Stains,
+    #[serde(rename = "page.specks")]
     Despeckle,
+    #[serde(rename = "page.strength")]
     Strength,
+    #[serde(rename = "page.color")]
     ColorMode,
+    #[serde(rename = "page.descreen")]
     Descreen,
+    #[serde(rename = "page.grain")]
     Grain,
+    #[serde(rename = "page.sharpen")]
     Sharpen,
 }
 
@@ -188,24 +201,24 @@ impl serde::Serialize for PageField {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum PageEdit {
     SetPaper(Option<(f32, f32)>),
-    ApplyPaperToAll,
+    /// Back to what the page's type sets, for one section of the right panel.
+    ResetSection(usize),
+    /// This page's settings of one section, on every page.
+    CopySection(usize),
     SetSheetMode(SheetMode),
     SetSheetOrientation(SheetOrientation),
     SetSheetAlign(SheetAlign),
     ToggleUpright,
     ToggleCrop,
     ToggleStraighten,
-    ToggleCenter,
     ToggleClean,
     ToggleStains,
     ToggleDespeckle,
-    SetStrength(Strength),
     SetColor(shinscan_image::OutputColor),
     ToggleDescreen,
     SetGrain(u8),
     SetSharpen(u8),
     ApplyKind(identify::Kind),
-    RestoreTypeDefaults,
 }
 
 /// Synchronous edits to a page's live GPU tone parameters.
@@ -217,6 +230,8 @@ pub(crate) enum ToneEdit {
     Gamma(f32),
     Dmax(f32),
     ToggleInvert,
+    /// Switches the light and color settings off, or back on as they were.
+    Toggle,
     ResetLevels,
     ResetAll,
     CopyToAll,
@@ -251,26 +266,100 @@ pub(crate) fn blank_options(source: Source, profile: ItemProfile) -> PageOptions
     }
 }
 
+fn copy_field(field: PageField, from: &PageOptions, to: &mut PageOptions) {
+    match field {
+        PageField::Paper => to.paper = from.paper,
+        PageField::SheetMode => to.sheet_mode = from.sheet_mode,
+        PageField::Upright => to.upright = from.upright,
+        PageField::Crop => to.crop = from.crop,
+        PageField::Straighten => to.straighten = from.straighten,
+        PageField::Center => to.center = from.center,
+        PageField::Clean => to.clean = from.clean,
+        PageField::Stains => to.stains = from.stains,
+        PageField::Despeckle => to.despeckle = from.despeckle,
+        PageField::Strength => to.strength = from.strength,
+        PageField::ColorMode => to.color = from.color,
+        PageField::Grain => to.filters.grain = from.filters.grain,
+        PageField::Sharpen => to.filters.sharpen = from.filters.sharpen,
+        PageField::Descreen => to.filters.descreen = from.filters.descreen,
+    }
+}
+
 pub(crate) fn preserve_manual(p: &doc::Page, next: &mut PageOptions) {
     let old = p.effective_opts();
     for &field in &p.manual {
-        match field {
-            PageField::Paper => next.paper = old.paper,
-            PageField::SheetMode => next.sheet_mode = old.sheet_mode,
-            PageField::Upright => next.upright = old.upright,
-            PageField::Crop => next.crop = old.crop,
-            PageField::Straighten => next.straighten = old.straighten,
-            PageField::Center => next.center = old.center,
-            PageField::Clean => next.clean = old.clean,
-            PageField::Stains => next.stains = old.stains,
-            PageField::Despeckle => next.despeckle = old.despeckle,
-            PageField::Strength => next.strength = old.strength,
-            PageField::ColorMode => next.color = old.color,
-            PageField::Grain => next.filters.grain = old.filters.grain,
-            PageField::Sharpen => next.filters.sharpen = old.filters.sharpen,
-            PageField::Descreen => next.filters.descreen = old.filters.descreen,
+        copy_field(field, &old, next);
+    }
+}
+
+/// The page settings each section of the right panel owns. Light and color also has the page's tone.
+fn section_fields(section: usize) -> &'static [PageField] {
+    use PageField::*;
+    match section {
+        workspace::CROP => &[Upright, Crop, Straighten, Center],
+        workspace::CLEAN => &[Clean, Stains, Despeckle, Strength, Descreen, Grain, Sharpen],
+        workspace::LIGHT => &[ColorMode],
+        workspace::LAYOUT => &[Paper, SheetMode],
+        _ => &[],
+    }
+}
+
+/// Whether the user changed something in this section on this page.
+pub(crate) fn section_changed(p: &doc::Page, section: usize) -> bool {
+    let o = p.effective_opts();
+    section_fields(section).iter().any(|f| p.manual.contains(f))
+        || match section {
+            workspace::CROP => p.crop.or(p.crop_aside).is_some(),
+            workspace::LIGHT => p.tone != tone_for(Some(p.req.source)) || p.tone_aside.is_some(),
+            workspace::LAYOUT => o.sheet_orientation != SheetOrientation::Auto || o.sheet_align != SheetAlign::Center,
+            _ => false,
+        }
+}
+
+pub(crate) fn reset_section(s: &mut State, section: usize) {
+    if section == workspace::LIGHT {
+        edit_tone(s, ToneEdit::ResetAll);
+    }
+    edit_page(s, PageEdit::ResetSection(section));
+}
+
+pub(crate) fn use_on_all_pages(s: &mut State, section: usize) {
+    if section == workspace::LIGHT {
+        edit_tone(s, ToneEdit::CopyToAll);
+    }
+    edit_page(s, PageEdit::CopySection(section));
+}
+
+/// Gives every other page this page's settings of one section. A crop drawn by hand stays on
+/// its own page, and each page keeps its way of filling the sheet unless it was chosen here.
+fn copy_section(s: &mut State, section: usize) -> bool {
+    let Some((id, film, from, manual)) = doc::shown(s).map(|p| (p.id, p.film(), p.effective_opts(), p.manual.clone())) else {
+        return false;
+    };
+    let mut changed = Vec::new();
+    for p in s.pages.iter_mut().filter(|p| p.id != id && p.film() == film) {
+        let mut o = p.effective_opts();
+        for &f in section_fields(section) {
+            if f != PageField::SheetMode || manual.contains(&f) {
+                copy_field(f, &from, &mut o);
+                p.manual.insert(f);
+            }
+        }
+        if section == workspace::LAYOUT {
+            o.sheet_orientation = from.sheet_orientation;
+            o.sheet_align = from.sheet_align;
+        }
+        let next = normalize_opts(o, p.kind, film);
+        if p.opts != next {
+            p.opts = next;
+            changed.push(p.id);
         }
     }
+    for id in &changed {
+        doc::render(s, *id);
+    }
+    s.status = format!("{} is now the same on all {} pages.", workspace::get(section).name, s.pages.len());
+    !changed.is_empty()
 }
 
 fn normalize_opts(o: PageOptions, kind: identify::Kind, film: bool) -> Option<PageOptions> {
@@ -288,38 +377,17 @@ pub(crate) fn set_tool(s: &mut State, next: CanvasTool) {
     match prev {
         CanvasTool::Crop(e) => {
             s.tool = CanvasTool::Crop(e);
-            crop::finish(s, true);
+            crop::finish(s, !e.item);
         }
         CanvasTool::Brush(b) => {
             s.brush_size = b.size;
         }
         CanvasTool::Move | CanvasTool::Redact(_) | CanvasTool::Sample(_) => {}
     }
-    if !matches!(next, CanvasTool::Move) && s.compare != CompareMode::Off {
-        s.compare = CompareMode::Off;
-        doc::refresh_image(s, false);
+    if !matches!(next, CanvasTool::Move) {
+        crate::before::off(s);
     }
     s.tool = next;
-}
-
-/// Switches Compare mode cleanly (closing any active canvas editing tool).
-pub(crate) fn set_compare(s: &mut State, mode: CompareMode) {
-    if matches!(mode, CompareMode::Split | CompareMode::SideBySide) {
-        s.last_compare = mode;
-    }
-    if mode != CompareMode::Off {
-        set_tool(s, CanvasTool::Move);
-    }
-    if s.compare != mode {
-        s.compare = mode;
-        doc::refresh_image(s, true);
-    }
-}
-
-/// Toggles Compare mode on/off (restoring the last used mode, default Split).
-pub(crate) fn toggle_compare(s: &mut State) {
-    let next = if s.compare == CompareMode::Off { s.last_compare } else { CompareMode::Off };
-    set_compare(s, next);
 }
 
 /// Toggles an eyedropper sampler through the single `CanvasTool` state machine.
@@ -339,7 +407,7 @@ pub(crate) fn open_modal(s: &mut State, modal: ActiveModal) {
 
 /// Closes page-scoped transient UI when changing selection.
 pub(crate) fn close_page_overlays(s: &mut State) {
-    s.multi_items = None;
+    crate::multi::put_away(s);
     if matches!(
         s.modal,
         ActiveModal::TypePicker(_) | ActiveModal::SizeGallery { .. } | ActiveModal::CustomSize(_)
@@ -351,30 +419,8 @@ pub(crate) fn close_page_overlays(s: &mut State) {
 /// Applies a page recipe edit synchronously to the currently shown page and triggers
 /// a background re-render if its processing options changed.
 pub(crate) fn edit_page(s: &mut State, edit: PageEdit) -> bool {
-    if let PageEdit::ApplyPaperToAll = edit {
-        let Some(paper) = doc::shown(s).map(|p| p.effective_opts().paper) else {
-            return false;
-        };
-        let mut changed_ids = Vec::new();
-        for p in &mut s.pages {
-            let mut o = p.effective_opts();
-            o.paper = paper;
-            p.manual.insert(PageField::Paper);
-            let next = normalize_opts(o, p.kind, p.film());
-            if p.opts != next {
-                p.opts = next;
-                changed_ids.push(p.id);
-            }
-        }
-        for id in &changed_ids {
-            doc::render(s, *id);
-        }
-        let label = match paper {
-            Some(mm) => crate::options::PAPERS[crate::options::paper_index(Some(mm))],
-            None => "No frame",
-        };
-        s.status = format!("Output size ({label}) applied to all {} pages.", s.pages.len());
-        return !changed_ids.is_empty();
+    if let PageEdit::CopySection(section) = edit {
+        return copy_section(s, section);
     }
     let shown_id = doc::shown(s).map(|p| p.id);
     let binder_paper = shown_id.and_then(|id| doc::binder_paper(s, id));
@@ -385,20 +431,47 @@ pub(crate) fn edit_page(s: &mut State, edit: PageEdit) -> bool {
     let film = page.film();
     let changed = match edit {
         PageEdit::ApplyKind(kind) => {
+            let before = page.opts;
+            // Without a type a scan is as it came: the type's sheet goes with it.
+            if kind == identify::Kind::Raw && page.region.is_none() && !page.manual.contains(&PageField::Paper) {
+                page.opts = page.opts.map(|o| PageOptions { paper: None, ..o });
+            }
             let next = kind.recipe_in(page, binder_paper);
-            let diff = page.kind != kind || page.opts != next;
+            let diff = page.kind != kind || before != next;
             page.kind = kind;
             page.auto_detected = false;
             page.opts = next;
             diff
         }
-        PageEdit::RestoreTypeDefaults => {
-            page.manual.retain(|&f| f == PageField::Paper);
-            let kind = page.kind;
-            let next = kind.recipe_in(page, None);
-            let diff = page.opts != next;
-            page.opts = next;
-            diff
+        PageEdit::ResetSection(section) => {
+            let fields = section_fields(section);
+            page.manual.retain(|f| !fields.contains(f));
+            let (before, old) = (page.opts, page.effective_opts());
+            if section == workspace::LAYOUT {
+                // The type keeps a chosen sheet, so take it away before asking for its own.
+                page.opts = Some(PageOptions {
+                    paper: None,
+                    sheet_mode: SheetMode::Embed,
+                    sheet_orientation: SheetOrientation::Auto,
+                    sheet_align: SheetAlign::Center,
+                    ..old
+                });
+            }
+            let defaults = page.kind.recipe_in(page, binder_paper).unwrap_or_else(|| blank_options(page.req.source, old.profile));
+            let mut next = old;
+            for &f in fields {
+                copy_field(f, &defaults, &mut next);
+            }
+            if section == workspace::LAYOUT {
+                next.sheet_orientation = SheetOrientation::Auto;
+                next.sheet_align = SheetAlign::Center;
+            }
+            let hand_crop = section == workspace::CROP && page.crop.take().or(page.crop_aside.take()).is_some();
+            if hand_crop {
+                page.stale_thumb();
+            }
+            page.opts = normalize_opts(next, page.kind, film);
+            page.opts != before || hand_crop
         }
         other => {
             let mut o = page.effective_opts();
@@ -425,15 +498,15 @@ pub(crate) fn edit_page(s: &mut State, edit: PageEdit) -> bool {
                 }
                 PageEdit::ToggleCrop => {
                     o.crop = !o.crop;
+                    // Without a type, what was recognized tells which edges to cut at.
+                    if page.kind == identify::Kind::Raw {
+                        o.profile = page.suggested_kind.filter(|_| o.crop).map_or(ItemProfile::Automatic, identify::Kind::profile);
+                    }
                     Some(PageField::Crop)
                 }
                 PageEdit::ToggleStraighten => {
                     o.straighten = !o.straighten;
                     Some(PageField::Straighten)
-                }
-                PageEdit::ToggleCenter => {
-                    o.center = !o.center;
-                    Some(PageField::Center)
                 }
                 PageEdit::ToggleClean => {
                     o.clean = !o.clean;
@@ -446,10 +519,6 @@ pub(crate) fn edit_page(s: &mut State, edit: PageEdit) -> bool {
                 PageEdit::ToggleDespeckle => {
                     o.despeckle = !o.despeckle;
                     Some(PageField::Despeckle)
-                }
-                PageEdit::SetStrength(st) => {
-                    o.strength = st;
-                    Some(PageField::Strength)
                 }
                 PageEdit::SetColor(color) => {
                     o.color = color;
@@ -467,7 +536,7 @@ pub(crate) fn edit_page(s: &mut State, edit: PageEdit) -> bool {
                     o.filters.sharpen = v.min(3);
                     Some(PageField::Sharpen)
                 }
-                PageEdit::ApplyKind(_) | PageEdit::RestoreTypeDefaults | PageEdit::ApplyPaperToAll => unreachable!(),
+                PageEdit::ApplyKind(_) | PageEdit::ResetSection(_) | PageEdit::CopySection(_) => unreachable!(),
             };
             if let Some(field) = manual {
                 page.manual.insert(field);
@@ -478,10 +547,7 @@ pub(crate) fn edit_page(s: &mut State, edit: PageEdit) -> bool {
             diff
         }
     };
-    if s.compare == CompareMode::Flip {
-        s.compare = CompareMode::Off;
-        doc::refresh_image(s, false);
-    }
+    crate::before::edited(s);
     if changed {
         doc::render(s, id);
     }
@@ -492,11 +558,11 @@ pub(crate) fn edit_page(s: &mut State, edit: PageEdit) -> bool {
 /// Enforces consistent clamping (`black <= white - LEVELS_GAP`) across both markers and sliders.
 pub(crate) fn edit_tone(s: &mut State, edit: ToneEdit) -> bool {
     if let ToneEdit::CopyToAll = edit {
-        let Some(t) = doc::shown(s).map(|p| p.tone) else {
+        let Some(t) = doc::shown(s).map(|p| (p.tone, p.tone_aside)) else {
             return false;
         };
         for p in &mut s.pages {
-            p.tone = t;
+            (p.tone, p.tone_aside) = t;
         }
         s.status = "Color and tone copied to every page.".into();
         return true;
@@ -504,10 +570,20 @@ pub(crate) fn edit_tone(s: &mut State, edit: ToneEdit) -> bool {
     let Some(page) = doc::shown_mut(s) else {
         return false;
     };
-    let prev = page.tone;
+    let prev = (page.tone, page.tone_aside);
     let source = page.req.source;
+    match page.tone_aside.take() {
+        // Any other change works on the settings, so it brings them back.
+        Some(t) => page.tone = t,
+        None if edit == ToneEdit::Toggle => {
+            let plain = page.plain_tone();
+            page.tone_aside = Some(std::mem::replace(&mut page.tone, plain)).filter(|t| *t != plain);
+        }
+        None => {}
+    }
     let t = &mut page.tone;
     match edit {
+        ToneEdit::Toggle => {}
         ToneEdit::Exposure(v) => t.exposure = v.clamp(-2.0, 2.0),
         ToneEdit::Black(v) => t.black = v.clamp(0.0, 0.5_f32.min(t.white - LEVELS_GAP)),
         ToneEdit::White(v) => t.white = v.clamp(0.5_f32.max(t.black + LEVELS_GAP), 1.0),
@@ -532,10 +608,9 @@ pub(crate) fn edit_tone(s: &mut State, edit: ToneEdit) -> bool {
         }
         ToneEdit::CopyToAll => unreachable!(),
     }
-    let changed = page.tone != prev;
-    if changed && s.compare == CompareMode::Flip {
-        s.compare = CompareMode::Off;
-        doc::refresh_image(s, false);
+    let changed = (page.tone, page.tone_aside) != prev;
+    if changed {
+        crate::before::edited(s);
     }
     changed
 }
@@ -562,7 +637,6 @@ pub(crate) fn record(s: &State) {
     let pages: Vec<_> = s
         .pages
         .iter()
-        .chain(s.preview.iter())
         .map(|p| {
             json!({
                 "id": p.id, "capture": p.capture_id, "input_px": p.original_size, "dpi": p.req.resolution,
@@ -578,7 +652,7 @@ pub(crate) fn record(s: &State) {
         .collect();
     let selected = doc::shown(s).map(|p| p.id);
     let row = json!({
-        "tab": crate::workspace::get(s.panel_tab).name, "before": s.compare != CompareMode::Off,
+        "tab": crate::workspace::get(s.panel_tab).name, "before": s.compare == crate::before::Look::Before,
         "selected": selected, "owner": selected,
         "pages": pages
     });
@@ -595,6 +669,7 @@ pub(crate) fn record(s: &State) {
 #[cfg(test)]
 mod state_machine_tests {
     use super::*;
+    use crate::before::Look;
     use crate::identify::Kind;
     use shinscan_devices::{ColorMode, ScanRequest};
     use shinscan_image::Image16;
@@ -637,7 +712,6 @@ mod state_machine_tests {
     fn snap_all(s: &State) -> BTreeMap<u64, Snapshot> {
         s.pages
             .iter()
-            .chain(s.preview.iter())
             .map(|p| (p.id, (p.kind, p.opts, p.manual.clone(), p.tone, p.turns, p.crop)))
             .collect()
     }
@@ -646,12 +720,11 @@ mod state_machine_tests {
         // Selection is never dangling.
         match s.selection {
             Selection::None => assert!(doc::shown(s).is_none()),
-            Selection::Preview => assert!(s.preview.is_some()),
             Selection::Page(id) => assert!(s.pages.iter().any(|p| p.id == id), "dangling page selection {id}"),
         }
         // Every page has unique ID, immutable original, and valid tone bounds.
         let mut seen = std::collections::BTreeSet::new();
-        for p in s.pages.iter().chain(s.preview.iter()) {
+        for p in s.pages.iter() {
             assert!(seen.insert(p.id), "duplicate page id {}", p.id);
             if let Some(orig) = originals.get(&p.capture_id) {
                 let res = s.captures.get(p.capture_id).and_then(|c| c.resident.as_ref()).expect("capture resident");
@@ -665,6 +738,51 @@ mod state_machine_tests {
             assert!((0.3..=3.0).contains(&t.gamma));
             assert!((1.0..=8.0).contains(&t.dmax));
         }
+    }
+
+    #[test]
+    fn a_section_resets_and_copies_only_its_own_settings() {
+        let mut s = crate::initial_state();
+        for n in 1..=2 {
+            let p = make_page(&mut s, n * 257);
+            s.pages.push(p);
+            doc::select(&mut s, usize::from(n) - 1);
+            edit_page(&mut s, PageEdit::ApplyKind(Kind::Document));
+        }
+        doc::select(&mut s, 0);
+        let fresh = s.pages[0].effective_opts();
+        edit_page(&mut s, PageEdit::ToggleClean);
+        edit_page(&mut s, PageEdit::ToggleStraighten);
+        edit_page(&mut s, PageEdit::SetPaper(Some((148.0, 210.0))));
+        edit_page(&mut s, PageEdit::SetSheetAlign(SheetAlign::TopLeft));
+        for section in [workspace::CROP, workspace::CLEAN, workspace::LAYOUT] {
+            assert!(section_changed(&s.pages[0], section) && !section_changed(&s.pages[1], section));
+        }
+        assert!(!section_changed(&s.pages[0], workspace::LIGHT));
+
+        // Copying the clean-up leaves the other page's crop and sheet alone.
+        use_on_all_pages(&mut s, workspace::CLEAN);
+        let other = s.pages[1].effective_opts();
+        assert_eq!((other.clean, other.straighten, other.paper), (!fresh.clean, fresh.straighten, fresh.paper));
+
+        // Resetting the clean-up leaves this page's crop and sheet alone.
+        reset_section(&mut s, workspace::CLEAN);
+        let o = s.pages[0].effective_opts();
+        assert_eq!((o.clean, o.straighten, o.paper), (fresh.clean, !fresh.straighten, Some((148.0, 210.0))));
+        assert!(!section_changed(&s.pages[0], workspace::CLEAN) && section_changed(&s.pages[0], workspace::CROP));
+
+        s.pages[0].crop = Some([0.1, 0.1, 0.9, 0.9]);
+        for section in [workspace::CROP, workspace::LAYOUT] {
+            reset_section(&mut s, section);
+            assert!(!section_changed(&s.pages[0], section));
+        }
+        assert_eq!(s.pages[0].effective_opts(), fresh);
+        assert_eq!(s.pages[0].crop, None);
+
+        edit_tone(&mut s, ToneEdit::Exposure(1.0));
+        assert!(section_changed(&s.pages[0], workspace::LIGHT));
+        reset_section(&mut s, workspace::LIGHT);
+        assert!(!section_changed(&s.pages[0], workspace::LIGHT));
     }
 
     #[test]
@@ -690,14 +808,6 @@ mod state_machine_tests {
                     s.pages.push(p);
                     doc::select_id(&mut s, id);
                 }
-                // Add or replace preview.
-                1 => {
-                    let p = make_page(&mut s, (step as u16).wrapping_mul(131));
-                    let res = s.captures.get(p.capture_id).unwrap().resident.clone().unwrap();
-                    originals.insert(p.capture_id, res);
-                    s.preview = Some(p);
-                    doc::show_preview(&mut s);
-                }
                 // Select random page.
                 2 if !s.pages.is_empty() => {
                     let i = rng.range(s.pages.len());
@@ -712,28 +822,26 @@ mod state_machine_tests {
                 }
                 // Apply random PageEdit to selected page only.
                 4 | 5 | 6 => {
-                    let edit = match rng.range(15) {
+                    let edit = match rng.range(14) {
                         0 => PageEdit::SetPaper(papers[rng.range(papers.len())]),
                         1 => PageEdit::ToggleUpright,
                         2 => PageEdit::ToggleCrop,
                         3 => PageEdit::ToggleStraighten,
-                        4 => PageEdit::ToggleCenter,
+                        4 => PageEdit::ToggleDescreen,
                         5 => PageEdit::ToggleClean,
                         6 => PageEdit::ToggleStains,
                         7 => PageEdit::ToggleDespeckle,
-                        8 => PageEdit::SetStrength([Strength::Gentle, Strength::Normal, Strength::Strong][rng.range(3)]),
                         9 => PageEdit::SetColor([
                             shinscan_image::OutputColor::Color,
                             shinscan_image::OutputColor::Gray,
                             shinscan_image::OutputColor::BlackAndWhite,
                         ][rng.range(3)]),
-                        10 => PageEdit::ToggleDescreen,
+                        10 => PageEdit::ApplyKind(kinds[rng.range(kinds.len())]),
                         11 => PageEdit::SetGrain(rng.range(4) as u8),
                         12 => PageEdit::SetSharpen(rng.range(4) as u8),
-                        13 => PageEdit::ApplyKind(kinds[rng.range(kinds.len())]),
-                        _ => PageEdit::RestoreTypeDefaults,
+                        _ => PageEdit::ResetSection(rng.range(workspace::ALL.len())),
                     };
-                    s.compare = if rng.range(2) == 0 { CompareMode::Flip } else { CompareMode::Off };
+                    s.compare = [Look::After, Look::Split, Look::Before][rng.range(3)];
                     let changed = edit_page(&mut s, edit);
                     let after = snap_all(&s);
                     for (id, prev) in &before {
@@ -742,7 +850,7 @@ mod state_machine_tests {
                         }
                     }
                     if changed {
-                        assert_ne!(s.compare, CompareMode::Flip, "step {step}: edit should leave flip-before mode");
+                        assert_ne!(s.compare, Look::Before, "step {step}: an edit must be seen");
                     }
                 }
                 // Apply random ToneEdit (including extreme out-of-range values to test clamping).
@@ -787,7 +895,7 @@ mod state_machine_tests {
                     doc::move_selected(&mut s, if rng.range(2) == 0 { -1 } else { 1 });
                     assert_eq!(doc::shown(&s).map(|p| p.id), shown_before, "move_selected changed selected page");
                 }
-                // Delete selected page or preview.
+                // Delete selected page.
                 13 => {
                     doc::delete_selected(&mut s);
                     assert_eq!(s.tool, CanvasTool::Move);

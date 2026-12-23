@@ -76,8 +76,13 @@ pub fn lone_card(img: &Image16, dpi: f32) -> Option<Card> {
 /// The cards on the glass when nothing else lies there; none when they are part of a page.
 pub fn only_cards(img: &Image16, dpi: f32) -> Vec<Card> {
     let cards = find_cards(img, dpi);
+    if nothing_else(img, dpi, &cards) { cards } else { Vec::new() }
+}
+
+/// Whether these cards are all that lies on the glass.
+pub fn nothing_else(img: &Image16, dpi: f32, cards: &[Card]) -> bool {
     if cards.is_empty() {
-        return cards;
+        return false;
     }
     let mm = dpi / 25.4;
     let cell = (mm.round() as usize).max(1);
@@ -118,19 +123,13 @@ pub fn only_cards(img: &Image16, dpi: f32) -> Vec<Card> {
     let print = (0..cw * ch)
         .filter(|&i| marked[i] && [1, cw - 1, cw, cw + 1].iter().filter(|&&d| marked[i - d] || marked[i + d]).count() >= 2)
         .count();
-    if print < 12 { cards } else { Vec::new() }
+    print < 12
 }
 
 impl Card {
     /// The cut as a turn about the scan's center and a crop, as pages are described.
     pub fn fit(&self, size: (u32, u32)) -> crate::PageFit {
-        let it = &self.item;
-        let (cx, cy) = (size.0 as f32 / 2.0, size.1 as f32 / 2.0);
-        let (s, c) = it.angle_deg.to_radians().sin_cos();
-        let (dx, dy) = (it.center[0] - cx, it.center[1] - cy);
-        let (u, v) = (cx + dx * c + dy * s, cy - dx * s + dy * c);
-        let (hw, hh) = (it.size[0] / 2.0, it.size[1] / 2.0);
-        crate::PageFit { measured_deg: it.angle_deg, angle_deg: it.angle_deg, crop: [u - hw, v - hh, u + hw, v + hh], edges: [true; 4] }
+        self.item.fit(size)
     }
 }
 
@@ -406,19 +405,21 @@ fn radius(img: &Image16, mm: f32, it: &Item) -> f32 {
     }
 }
 
-/// The card cut out straight, at its exact standard size, with white outside its round corners.
-/// A scanner's small size error is taken out. The outermost 0.3 mm mirrors the strip just inside
-/// it, so neither shadow nor the scanner's own sharpening leaves a line along the edge, and the
-/// grain of the card goes on to its rim (one repeated color would turn each speck into a dash).
+/// The card cut out straight, in a frame of the standard size, with white outside its round
+/// corners. What is on the card keeps the size it was scanned at: nothing is stretched to fit.
+/// The outermost 0.3 mm, and what a card measured a little small lacks, mirrors the strip just
+/// inside it, so neither shadow nor the scanner's own sharpening leaves a line along the edge,
+/// and the grain of the card goes on to its rim (one repeated color would turn each speck into a
+/// dash).
 pub fn cut_card(img: &Image16, dpi: f32, card: &Card) -> Image16 {
     let mm = dpi / 25.4;
     let it = &card.item;
     let std = if it.size[0] < it.size[1] { [CARD_MM[1], CARD_MM[0]] } else { CARD_MM };
     let (w, h) = ((std[0] * mm).round() as usize, (std[1] * mm).round() as usize);
     let (hw, hh) = (w as f32 / 2.0, h as f32 / 2.0);
-    let scale = [it.size[0] / w as f32, it.size[1] / h as f32];
     let r = card.radius_mm * mm;
-    let inset = (0.3 * mm).max(1.0);
+    let short = (hw - it.size[0] / 2.0).max(hh - it.size[1] / 2.0).max(0.0);
+    let inset = (0.3 * mm).max(1.0) + short;
     let mirror = |out: f32, edge: f32| out.min(2.0 * (edge - inset) - out);
     let (s, c) = it.angle_deg.to_radians().sin_cos();
     let mut data = vec![u16::MAX; w * h * 4];
@@ -438,7 +439,7 @@ pub fn cut_card(img: &Image16, dpi: f32, card: &Card) -> Image16 {
                 let k = mirror(far, r) / far;
                 (pu, pv) = (hw - r + cx * k, hh - r + cy * k);
             }
-            let (pu, pv) = (pu.copysign(u) * scale[0], pv.copysign(v) * scale[1]);
+            let (pu, pv) = (pu.copysign(u), pv.copysign(v));
             let p = sharp(img, it.center[0] + pu * c - pv * s, it.center[1] + pu * s + pv * c);
             for ch in 0..3 {
                 o[ch] = (65535.0 + (p[ch] - 65535.0) * cover).round() as u16;
@@ -703,6 +704,39 @@ mod tests {
         }
     }
 
+    /// Whatever size a card measures, by its own tolerance or the scanner's, its print stays as
+    /// large as it was scanned.
+    #[test]
+    fn a_card_is_never_stretched() {
+        for size in [[85.2, 53.6], CARD_MM, [85.9, 54.3]] {
+            let mut img = glass(300.0, &[Laid { size, ..CARD }]);
+            let (mm, w) = (300.0 / 25.4, img.width as usize);
+            // Two upright and two level lines, 70 and 40 mm apart.
+            for (i, p) in img.data.chunks_exact_mut(4).enumerate() {
+                let (a, b) = (((i % w) as f32 + 0.5) / mm - 75.0, ((i / w) as f32 + 0.5) / mm - 60.0);
+                let on = |v: f32, half: f32| (v.abs() - half).abs() < 0.15;
+                if on(a, 35.0) && b.abs() < 24.0 || on(b, 20.0) && a.abs() < 39.0 {
+                    p[..3].fill(1000);
+                } else if a.abs() < 39.0 && b.abs() < 24.0 {
+                    p[..3].fill(228 * 257);
+                }
+            }
+            let cut = cut_card(&img, 300.0, &lone_card(&img, 300.0).unwrap());
+            assert_eq!(cut.size(), (1011, 638));
+            let dark = |x: usize, y: usize| 1.0 - cut.data[(y * cut.width as usize + x) * 4] as f32 / (228.0 * 257.0);
+            let apart = |n: usize, at: &dyn Fn(usize) -> f32| {
+                let middle = |r: std::ops::Range<usize>| {
+                    let (s, m) = r.fold((0.0, 0.0), |(s, m), i| { let d = at(i).max(0.0); (s + d, m + d * i as f32) });
+                    m / s
+                };
+                (middle(n * 3 / 5..n - 40) - middle(40..n * 2 / 5)) / mm
+            };
+            let wide = apart(1011, &|x| dark(x, 319));
+            let high = apart(638, &|y| dark(505, y));
+            assert!((wide - 70.0).abs() < 0.05 && (high - 40.0).abs() < 0.05, "{size:?}: {wide} × {high} mm");
+        }
+    }
+
     #[test]
     fn only_the_rim_of_a_card_is_made_up() {
         for turn in [0.0, -4.0] {
@@ -713,12 +747,14 @@ mod tests {
             let (w, h) = (cut.width as f32, cut.height as f32);
             let (s, c) = it.angle_deg.to_radians().sin_cos();
             let mut same = 0;
+            // The rim, and what the card measures short of the standard.
+            let rim = 0.31 * mm + ((w - it.size[0]) / 2.0).max((h - it.size[1]) / 2.0).max(0.0);
+            assert!(rim < 0.45 * mm, "{rim} pixels");
             for (i, p) in cut.data.chunks_exact(4).enumerate() {
                 let (u, v) = ((i % cut.width as usize) as f32 + 0.5 - w / 2.0, (i / cut.width as usize) as f32 + 0.5 - h / 2.0);
-                if outside(u, v, [w, h], card.radius_mm * mm) > -0.31 * mm {
+                if outside(u, v, [w, h], card.radius_mm * mm) > -rim {
                     continue;
                 }
-                let (u, v) = (u * it.size[0] / w, v * it.size[1] / h);
                 let scan = sharp(&img, it.center[0] + u * c - v * s, it.center[1] + u * s + v * c);
                 assert!((0..3).all(|ch| (p[ch] as f32 - scan[ch]).abs() < 26.0), "{turn}°, {u},{v}: {p:?} {scan:?}");
                 same += 1;

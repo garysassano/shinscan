@@ -4,17 +4,20 @@
 //! shown page on the canvas, its recipe on the right. Devices, scans, renders and saving run on
 //! worker threads (`jobs`); the page is developed live on the GPU (`gpu`).
 //!
-//! `SHINSCAN_DEMO=1` opens with a preview from the built-in test scanner already loaded, so a
+//! `SHINSCAN_DEMO=1` opens with a scan from the built-in test scanner already loaded, so a
 //! headless `--snap` shows the whole window working; `SHINSCAN_DEMO=device` does the same with
-//! the first real scanner found (it really scans); `SHINSCAN_DEMO=preview` loads the test
-//! scan as the preview instead of a page; `SHINSCAN_DEMO=live` shows the test
+//! the first real scanner found (it really scans); `SHINSCAN_DEMO=live` shows the test
 //! scanner's page half read, as the live view draws it mid-scan; `SHINSCAN_DEMO=glass` is `1`
 //! with the test scanner's glass (a printed page) instead of its film, so the paper settings
-//! show (used by `tools/ui-test.ps1`).
+//! show (used by `tools/ui-test.ps1`); one or more files, separated by `;`, open as pages with
+//! the test scanner ready (`SHINSCAN_DPI` when they don't say their resolution).
 
 mod capture;
+mod chrome;
 mod desktop;
 mod doc;
+mod earlier;
+mod earlier_ui;
 mod export_ui;
 mod gpu;
 mod icons;
@@ -24,18 +27,20 @@ mod memory;
 mod ocr;
 mod options;
 mod page_state;
+mod before;
 mod brush;
 mod multi;
-mod area_hint;
 mod hidden;
 mod identify;
 mod levels;
-mod purposes;
+
 mod window_frame;
 mod crop;
 mod curves;
 mod panels;
 mod redact;
+mod scan_ui;
+mod settings_ui;
 mod sides;
 mod pdf;
 mod prefs;
@@ -56,7 +61,7 @@ use shinscan_image::{Image16, SYNTH_BASE, SYNTH_DMAX, Tone, View};
 use shinscan_settings::{Lens, SettingsPanel};
 
 use jobs::Event;
-use page_state::{ActiveModal, CanvasTool, CompareMode, EmbedSheetPx, OpenMenu, Selection};
+use page_state::{ActiveModal, CanvasTool, EmbedSheetPx, OpenMenu, Selection};
 
 static READY: OnceLock<Ready> = OnceLock::new();
 /// What was saved last run, read in `main` before the window opens.
@@ -144,14 +149,6 @@ impl PaperSensor {
     }
 }
 
-#[test]
-fn the_feeder_says_nothing_until_the_first_reading() {
-    assert_eq!(PaperSensor::Pending.label(), None);
-    assert_eq!(PaperSensor::reading(None).label(), Some("Check paper"));
-    assert_eq!(PaperSensor::reading(Some(true)).label(), Some("Paper loaded"));
-    assert_eq!(PaperSensor::reading(Some(false)).label(), Some("Load paper"));
-}
-
 /// Delivery state of an immutable original save, tracked per `capture_id`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum OriginalSaveState {
@@ -167,7 +164,7 @@ pub(crate) enum Busy {
     Idle,
     Discovering,
     Opening,
-    Scanning { preview: bool, fraction: Option<f32> },
+    Scanning { fraction: Option<f32> },
     /// A feeder scan asked for with the feeder empty: starts when its sensor sees paper.
     WaitingForPaper,
     Saving,
@@ -192,23 +189,23 @@ pub struct State {
     pub(crate) copy_ready: Option<(usize, rune::ClipboardImage)>,
     /// Scanner capture and output preferences only. Never holds per-page edits.
     panel: SettingsPanel,
-    /// The document: pages in order, optional preview, and stable-ID selection.
+    /// The document: pages in order, and stable-ID selection.
     pub(crate) pages: Vec<doc::Page>,
-    pub(crate) preview: Option<doc::Page>,
     pub(crate) selection: Selection,
     next_id: Arc<std::sync::atomic::AtomicU64>,
     /// Number of pages accepted so far in the currently active scan job.
     active_scan_delivered: usize,
     /// Bumped per render request; older results are dropped.
     render_rev: u64,
-    /// Canvas A/B comparison mode (Off, Flip, Split, SideBySide) + remembered mode and split fraction.
-    pub(crate) compare: CompareMode,
-    pub(crate) last_compare: CompareMode,
-    pub(crate) compare_split: f32,
+    /// The canvas shows the page before its changes (see `before.rs`), and that picture.
+    pub(crate) compare: before::Look,
+    /// Left of the divider in Split: the page before its changes, and the revision to upload it by.
+    pub(crate) split: Option<(u64, Arc<Image16>)>,
+    /// Where the divider stands, as a part of the canvas width.
+    pub(crate) divider: f32,
+    pub(crate) before: Option<before::Before>,
     /// Show red outline of the embedded raster image bounds inside the PDF/sheet.
     pub(crate) show_bounds: bool,
-    /// Show the detected document boundary rectangle on uncropped flatbed scans.
-    pub(crate) show_detected: bool,
     /// When switching from auto-crop to "Adjust boundary on full glass", open the Crop tool
     /// with this rectangle as soon as the uncropped render arrives.
     pub(crate) pending_crop_edit: Option<(u64, shinscan_image::CropRect)>,
@@ -220,6 +217,8 @@ pub struct State {
     pub(crate) capture_open: bool,
     /// Clean up tab: whether the collapsible Advanced filters & switches section is expanded.
     pub(crate) clean_advanced: bool,
+    /// The same in Light and color.
+    pub(crate) light_advanced: bool,
     /// User's saved whole-app default scan recipe (applied to newly scanned or opened pages).
     pub(crate) default_recipe: Option<prefs::DefaultRecipe>,
     /// Technical tooltip detail for the status line (kept out of the main bar for calm readability).
@@ -227,14 +226,13 @@ pub struct State {
     /// Live Embed-sheet geometry when the shown page uses `SheetMode::Embed`.
     pub(crate) embed_sheet: Option<EmbedSheetPx>,
     /// Original scan for Split / Side-by-side GPU comparison.
-    pub(crate) before_image: Option<Arc<Image16>>,
-    pub(crate) before_rev: u64,
-    /// Index into `options::PURPOSES` + `own_purposes`.
-    pub(crate) purpose: usize,
+
     /// Test hook (SHINSCAN_AUTO): export here once every page is ready.
     auto_export: Option<PathBuf>,
     /// What each opened PDF held besides its look (only those that held something).
     pdf_hidden: std::collections::HashMap<PathBuf, Arc<pdf::Hidden>>,
+    /// Where the kept copies of opened files came from.
+    pub(crate) opened_from: std::collections::HashMap<PathBuf, PathBuf>,
     /// The app's own text size, times the system's (`ui::TEXT_SIZES`).
     pub(crate) text_size: f32,
     /// Info fields chosen to keep in the exported PDF.
@@ -243,6 +241,10 @@ pub struct State {
     pub(crate) export_opts: shinscan_image::ExportOptions,
     /// When `Some(id)`, the active Export flow saves only that single page instead of all pages.
     pub(crate) export_page_id: Option<u64>,
+    /// What the Export dialog shows besides the options.
+    pub(crate) export_flow: export_ui::Flow,
+    /// The edits kept beside the originals, and the dialog that opens them again.
+    pub(crate) earlier: earlier::Earlier,
     auto_started: bool,
     /// Index of the active workspace.
     pub(crate) panel_tab: usize,
@@ -261,14 +263,11 @@ pub struct State {
     /// Original-save lifecycle per `capture_id` so UI never falsely claims "originals kept".
     pub(crate) original_saves: std::collections::HashMap<u64, OriginalSaveState>,
     feeder: PaperSensor,
-    /// The user's own capture presets.
-    pub(crate) own_purposes: Vec<prefs::OwnPurpose>,
+
     /// The levels marker last dragged (arrows move it).
     pub(crate) levels_marker: levels::Marker,
     /// The listed redaction under the pointer (outlined on the page).
     pub(crate) redaction_hover: Option<usize>,
-    /// The scan area suggested for the current preview.
-    pub(crate) area_hint: Option<area_hint::Hint>,
     /// The window's frame to save at quit (as loaded, then as read at quit).
     pub(crate) window_frame: Option<window_frame::Frame>,
     /// Exclusive active canvas tool, modal dialog, and dropdown menu.
@@ -277,7 +276,11 @@ pub struct State {
     pub(crate) menu: OpenMenu,
     /// Width of the right inspector panel, in points.
     pub(crate) reveal_page: bool,
+    /// The next opened file is the first of its batch: it is shown when it arrives.
+    pub(crate) show_opened: bool,
     pub(crate) recipe_w: f32,
+    /// Width of the page list as dragged; `None` is the default.
+    pub(crate) pages_w: Option<f32>,
     pub(crate) drag_w: f32,
     devices: Vec<Device>,
     device: Option<usize>,
@@ -296,8 +299,8 @@ pub struct State {
     /// Light, dark, or following the system (also drives the native title bar).
     appearance: rune::ColorScheme,
     applied_appearance: rune::ColorScheme,
-    /// Seconds per megapixel measured per scanner (identity), refined by every scan.
-    scan_rate: std::collections::HashMap<String, f32>,
+    /// Per scanner (identity), the megapixels and seconds of a page for each size it scanned.
+    scan_times: std::collections::HashMap<String, Vec<[f32; 2]>>,
     /// A failed scan, shown on the canvas with Try again.
     error: Option<String>,
     last_saved: Option<PathBuf>,
@@ -305,8 +308,6 @@ pub struct State {
     pub(crate) page_drag: Option<PageDrag>,
     /// Files from another app are being dragged over the window.
     pub(crate) drop_over: bool,
-    /// The part of the glass to scan, drawn on the preview with the crop tool.
-    pub(crate) scan_area: Option<crop::ScanArea>,
     /// Proposed regions and page types for the selected full scan.
     pub(crate) multi_items: Option<(u64, Vec<multi::Candidate>)>,
     pub(crate) other_side: Option<sides::OtherSide>,
@@ -319,6 +320,11 @@ pub struct State {
     /// Target pixels per layout point.
     scale: f32,
     drag_center: [f32; 2],
+    /// The pointer is over the canvas, Space is held there (dragging moves the page whatever
+    /// tool is open), and the page is being moved.
+    pub(crate) over_canvas: bool,
+    pub(crate) hand: bool,
+    pub(crate) panning: bool,
     /// The GPU widgets' resources exist (placeholders until then, then a fade-in).
     gpu_ready: bool,
     /// Remembered between runs (`prefs`).
@@ -337,33 +343,34 @@ fn initial_state() -> State {
         copy_ready: None,
         panel: SettingsPanel::new(options::schema()),
         pages: Vec::new(),
-        preview: None,
         selection: Selection::None,
         next_id: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         active_scan_delivered: 0,
         render_rev: 0,
-        compare: CompareMode::Off,
-        last_compare: CompareMode::Split,
-        compare_split: 0.5,
+        compare: before::Look::After,
+        split: None,
+        divider: 0.5,
+        before: None,
         show_bounds: true,
-        show_detected: true,
         pending_crop_edit: None,
         inspector_style: layouts::InspectorStyle::from_env(),
         accordion: [true, false, false, false, false],
         capture_open: true,
         clean_advanced: false,
+        light_advanced: false,
         default_recipe: None,
         status_detail: String::new(),
         embed_sheet: None,
-        before_image: None,
-        before_rev: 0,
-        purpose: 0,
+
         auto_export: None,
         pdf_hidden: std::collections::HashMap::new(),
+        opened_from: std::collections::HashMap::new(),
         text_size: 1.0,
         export_keep: Vec::new(),
         export_opts: shinscan_image::ExportOptions::default(),
         export_page_id: None,
+        export_flow: export_ui::Flow::default(),
+        earlier: earlier::Earlier::default(),
         auto_started: false,
         panel_tab: 0,
         blanks_left_out: 0,
@@ -374,16 +381,17 @@ fn initial_state() -> State {
         allow_session_cache: false,
         original_saves: std::collections::HashMap::new(),
         feeder: PaperSensor::Pending,
-        own_purposes: Vec::new(),
+
         levels_marker: levels::Marker::Black,
         redaction_hover: None,
-        area_hint: None,
         window_frame: None,
         tool: CanvasTool::Move,
         modal: ActiveModal::None,
         menu: OpenMenu::None,
         reveal_page: false,
+        show_opened: false,
         recipe_w: RECIPE_W,
+        pages_w: None,
         drag_w: 0.0,
         devices: Vec::new(),
         device: None,
@@ -398,13 +406,12 @@ fn initial_state() -> State {
         view: View::default(),
         appearance: rune::ColorScheme::System,
         applied_appearance: rune::ColorScheme::System,
-        scan_rate: std::collections::HashMap::new(),
+        scan_times: std::collections::HashMap::new(),
         error: None,
         last_saved: None,
         toast: None,
         page_drag: None,
         drop_over: false,
-        scan_area: None,
         multi_items: None,
         other_side: None,
         brush_size: brush::SIZE,
@@ -413,6 +420,9 @@ fn initial_state() -> State {
         fit_changed: false,
         scale: 1.0,
         drag_center: [0.0; 2],
+        over_canvas: false,
+        hand: false,
+        panning: false,
         gpu_ready: gw::starts_ready(),
         last_device: None,
         capture: Default::default(),
@@ -435,12 +445,16 @@ fn init() -> State {
             // Headless startup-silhouette demo: stays in Discovering with no scanner yet.
             s.busy = Busy::Discovering;
             s.status = "Looking for scanners…".into();
-        } else if std::path::Path::new(&d).is_file() {
+        } else if std::env::split_paths(&d).all(|p| p.is_file()) {
+            demo_scanner(&mut s, false, Source::Flatbed);
             s.busy = Busy::Idle;
             let dpi = std::env::var("SHINSCAN_DPI").ok().and_then(|v| v.parse().ok());
-            if let Err(e) = doc::open_file(&mut s, std::path::Path::new(&d), dpi, true) {
-                s.status = e;
+            for path in std::env::split_paths(&d) {
+                if let Err(e) = doc::open_file(&mut s, &path, dpi, true) {
+                    s.status = e;
+                }
             }
+            doc::update_thumbs(&mut s);
         } else {
             demo(&mut s, d == "device", d == "glass");
             if d == "live" {
@@ -466,7 +480,7 @@ fn demo_live(s: &mut State) {
     let rows = page.height * 6 / 10;
     let strip = Image16 { width: page.width, height: rows, data: page.data[..(page.width * rows * 4) as usize].to_vec(), srgb: page.srgb };
     v.add(0, &strip);
-    s.busy = Busy::Scanning { preview: false, fraction: Some(0.6) };
+    s.busy = Busy::Scanning { fraction: Some(0.6) };
     s.live_tone = s.shown_tone();
     s.live_size = Some(v.size());
     s.embed_sheet = None;
@@ -476,31 +490,37 @@ fn demo_live(s: &mut State) {
     s.status = "Scanning…".into();
 }
 
-/// Synchronous, for headless checks: discover, open and preview. `real` uses the first real
-/// scanner (flatbed); otherwise the test scanner's film source, or its glass when `glass`.
-fn demo(s: &mut State, real: bool, glass: bool) {
+/// Selects the test scanner, or the first real one, with its settings for `source`.
+fn demo_scanner(s: &mut State, real: bool, source: Source) -> Option<(Device, Capabilities)> {
     let all = jobs::registry().discover(std::time::Duration::from_secs(2));
     s.devices = all.into_iter().filter(|d| d.identity.starts_with("test:") != real).collect();
     let Some(dev) = s.devices.first().cloned() else {
         s.status = "Demo: no scanner found.".into();
-        return;
+        return None;
     };
     s.device = Some(0);
     let caps = match jobs::registry().capabilities(&dev) {
         Ok((c, _)) => c,
         Err(e) => {
             s.status = format!("Demo: {}", e.message);
-            return;
+            return None;
         }
     };
     options::apply_caps(&mut s.panel, &caps);
-    let source = if real || glass { Source::Flatbed } else { Source::Film };
     s.panel.set_choice_label(options::SOURCE, source.label());
     options::apply_source(&mut s.panel, &caps);
     s.panel.take_changes();
     s.caps = Some(caps.clone());
     s.busy = Busy::Idle;
-    let req = options::preview_request(&s.panel, &caps).unwrap();
+    Some((dev, caps))
+}
+
+/// Synchronous, for headless checks: discover, open and scan. `real` uses the first real
+/// scanner (flatbed); otherwise the test scanner's film source, or its glass when `glass`.
+fn demo(s: &mut State, real: bool, glass: bool) {
+    let source = if real || glass { Source::Flatbed } else { Source::Film };
+    let Some((dev, caps)) = demo_scanner(s, real, source) else { return };
+    let req = options::demo_request(&s.panel, &caps).unwrap();
     match jobs::registry().scan(&dev, &req, &AtomicBool::new(false), &mut |_| {}) {
         Ok(out) => {
             let original = out.pages.into_iter().next().unwrap();
@@ -509,13 +529,6 @@ fn demo(s: &mut State, real: bool, glass: bool) {
             });
             let page = doc::new_page_with_meta(s, original, req, meta, String::new());
             let id = page.id;
-            // SHINSCAN_DEMO=preview: the scan is the preview (for preview-only tools).
-            if std::env::var_os("SHINSCAN_DEMO").is_some_and(|d| d == "preview") {
-                s.preview = Some(page);
-                doc::render_now(s, id);
-                doc::show_preview(s);
-                return;
-            }
             s.pages.push(page);
             doc::render_now(s, id);
             doc::select(s, 0);
@@ -568,7 +581,7 @@ pub(crate) fn fit_note(r: &jobs::PageResult) -> Option<String> {
         parts.push(if r.faded { "faded ink restored".into() } else { "cleaned".into() });
     }
     if r.specks > 0 {
-        parts.push(format!("{} speck{} removed", r.specks, if r.specks == 1 { "" } else { "s" }));
+        parts.push(format!("{} dust mark{} removed", r.specks, if r.specks == 1 { "" } else { "s" }));
     }
     if r.moved.is_some() {
         parts.push("centred".into());
@@ -583,7 +596,6 @@ pub(crate) fn device(s: &State) -> Option<&Device> {
 pub(crate) fn select_device(s: &mut State, i: usize) {
     s.device = Some(i);
     s.caps = None;
-    s.scan_area = None;
     s.busy = Busy::Opening;
     s.status = format!("Opening {}…", s.devices[i].name());
     jobs::open(s.devices[i].clone());
@@ -600,7 +612,7 @@ fn feeder_chosen(s: &State) -> bool {
     matches!(current_source(s), Some(Source::Adf | Source::AdfDuplex))
 }
 
-/// A purpose sets capture defaults together. Preserve its resolution and the selected page.
+/// After a change in the scan settings: a feeder's paper sensor is watched while it is chosen.
 pub(crate) fn settle_settings(s: &mut State) {
     let changes = s.panel.take_changes();
     if changes.iter().any(|&i| s.panel.schema().settings[i].id == options::SOURCE) {
@@ -614,13 +626,9 @@ fn watch_feeder(s: &mut State) {
     jobs::watch_feeder(device(s).cloned().filter(|_| feeder_chosen(s)));
 }
 
-/// The scan the panel describes, limited to the scan area drawn on the preview.
+/// The scan the panel describes.
 pub(crate) fn scan_request(s: &State, caps: &shinscan_devices::Capabilities) -> Option<shinscan_devices::ScanRequest> {
-    let mut req = options::request(&s.panel, caps)?;
-    if let Some(a) = crop::area_for(s, req.source) {
-        req.area_mm = Some(a.mm);
-    }
-    Some(req)
+    options::request(&s.panel, caps)
 }
 
 /// The resolution chosen for the next scan.
@@ -628,25 +636,13 @@ pub(crate) fn chosen_dpi(s: &State) -> Option<u32> {
     s.panel.choice_label(options::RES).and_then(|l| l.split_whitespace().next()?.parse().ok())
 }
 
-/// Whether a preview saves time, so the Preview button is offered: for film, and when the scan
-/// has at least 8 times the preview's pixels (about 600 dpi and up on a document). Below that,
-/// scanning and cropping the page afterwards is quicker: on the HP a 150 dpi preview of the glass
-/// takes 13 s and the 300 dpi scan itself 22 s. Never for the feeder (it would pull a sheet).
-pub(crate) fn preview_pays(s: &State) -> bool {
-    if feeder_chosen(s) {
-        return false;
-    }
-    let Some(caps) = &s.caps else { return false };
-    let (Some(scan), Some(pre)) = (options::request(&s.panel, caps), options::preview_request(&s.panel, caps)) else { return false };
-    scan.source == Source::Film || (scan.resolution as f32 / pre.resolution as f32).powi(2) >= 8.0
-}
-
-pub(crate) fn start_scan(s: &mut State, preview: bool) {
-    if s.workers.closing || s.busy != Busy::Idle || (preview && !preview_pays(s)) {
+pub(crate) fn start_scan(s: &mut State) {
+    if s.workers.closing || s.busy != Busy::Idle {
         return;
     }
     s.blanks_left_out = 0;
-    if !preview && feeder_chosen(s) && s.feeder == PaperSensor::Empty {
+    s.menu = page_state::OpenMenu::None;
+    if feeder_chosen(s) && s.feeder == PaperSensor::Empty {
         s.busy = Busy::WaitingForPaper;
         s.error = None;
         s.status = "Waiting for paper: load the pages printed side up, first page on top. Scanning starts by itself.".into();
@@ -659,26 +655,19 @@ pub(crate) fn start_scan(s: &mut State, preview: bool) {
         s.status = "Choose a scanner first.".into();
         return;
     };
-    let req = if preview { options::preview_request(&s.panel, caps) } else { scan_request(s, caps) };
-    let Some(req) = req else { return };
+    let Some(req) = scan_request(s, caps) else { return };
     s.cancel = Arc::new(AtomicBool::new(false));
     s.error = None;
     page_state::set_tool(s, CanvasTool::Move);
-    s.busy = Busy::Scanning { preview, fraction: None };
+    s.busy = Busy::Scanning { fraction: None };
     let feeder = req.source == Source::Adf || req.source == Source::AdfDuplex;
-    if preview && feeder {
-        s.busy = Busy::Idle;
-        s.status = "Preview uses the glass: the feeder would pull the page through. Scan directly.".into();
-        return;
-    }
     s.live_tone = tone_for(Some(req.source));
     s.active_scan_delivered = 0;
-    s.status = format!("{} at {} dpi…", if preview { "Previewing" } else if feeder { "Scanning the feeder" } else { "Scanning" }, req.resolution);
+    s.status = format!("{} at {} dpi…", if feeder { "Scanning the feeder" } else { "Scanning" }, req.resolution);
     let policy = s.capture_policy();
     let (scan_h, orig_h) = jobs::scan(
         dev,
         req,
-        preview,
         s.cancel.clone(),
         policy,
         s.budgets.cpu.clone(),
@@ -689,28 +678,46 @@ pub(crate) fn start_scan(s: &mut State, preview: bool) {
     s.workers.originals = orig_h;
 }
 
-/// A scan's fixed setup time; the rest grows with the pixel count (an HP OfficeJet 5200 over
-/// WIA: 300 dpi 8.9 MP in 18.8 s, 600 dpi 35.8 MP in 71 s, i.e. 1.5 s + 1.94 s/MP).
-pub(crate) const SCAN_SETUP_SECS: f32 = 1.5;
-
 /// Default and allowed width of the inspector panel, in points.
-pub(crate) const RECIPE_W: f32 = 340.0;
+pub(crate) const RECIPE_W: f32 = 328.0;
 pub(crate) const RECIPE_W_RANGE: (f32, f32) = (270.0, 560.0);
+/// The same for the page list. The default grows with the text.
+pub(crate) const PAGES_W: f32 = 216.0;
+pub(crate) const PAGES_W_RANGE: (f32, f32) = (132.0, 400.0);
 
-/// About how long a scan of `mp` megapixels takes on the current scanner, from its own
-/// measured speed (the first scan measures it; previews do not). `None` until measured: speeds differ
-/// too much between scanners and connections to guess.
-pub(crate) fn scan_estimate(s: &State, mp: f32) -> Option<f32> {
-    let rate = device(s).and_then(|d| s.scan_rate.get(&d.identity)).copied()?;
-    Some(SCAN_SETUP_SECS + mp * rate)
+/// How long the current scanner takes for a page of `mp` megapixels, from its own scans: between
+/// two sizes it has scanned in proportion, above the largest as that one grown, and below the
+/// smallest only an upper limit, since scanners are slower at coarse detail than their other
+/// times suggest (an HP OfficeJet 5200 needs 13 s at 150 dpi and 19 s at 300). `None` until it has
+/// scanned once: speeds differ too much between scanners and connections to guess.
+pub(crate) fn scan_time(s: &State, mp: f32) -> Option<String> {
+    device(s).and_then(|d| s.scan_times.get(&d.identity)).and_then(|known| scan_time_of(known, mp))
+}
+
+fn scan_time_of(known: &[[f32; 2]], mp: f32) -> Option<String> {
+    let words = |secs: f32| if secs < 90.0 { format!("{:.0} s", secs.max(1.0)) } else { format!("{:.0} min", secs / 60.0) };
+    let i = known.partition_point(|k| k[0] < mp * 0.8);
+    match (i.checked_sub(1).map(|i| known[i]), known.get(i)) {
+        (_, Some(k)) if k[0] <= mp * 1.25 => Some(words(k[1])),
+        (Some(a), Some(b)) => Some(words(a[1] + (b[1] - a[1]) * (mp - a[0]) / (b[0] - a[0]))),
+        (Some(a), None) => Some(words(a[1] * mp / a[0])),
+        (None, Some(b)) => Some(format!("< {}", words(b[1]))),
+        (None, None) => None,
+    }
+}
+
+/// Remembers that a page of `mp` megapixels took `secs`, averaged with the time known for its size.
+fn learn_scan_time(known: &mut Vec<[f32; 2]>, mp: f32, secs: f32) {
+    match known.iter_mut().find(|k| (0.8..=1.25).contains(&(k[0] / mp))) {
+        Some(k) => *k = [(k[0] + mp) / 2.0, (k[1] + secs) / 2.0],
+        None => known.push([mp, secs]),
+    }
+    known.sort_by(|a, b| a[0].total_cmp(&b[0]));
 }
 
 /// Applies the armed sampler at image point `p` (only the recipe changes, never the pixels).
 pub(crate) fn sample_at(s: &mut State, p: [f32; 2]) {
-    if s.compare == CompareMode::Flip {
-        s.compare = CompareMode::Off;
-        doc::refresh_image(s, false);
-    }
+    before::off(s);
     let CanvasTool::Sample(which) = s.tool else { return };
     let Some(img) = s.image.clone() else { return };
     let off = s.embed_sheet.map_or([0.0, 0.0], |sh| [sh.offset_px.0, sh.offset_px.1]);
@@ -729,7 +736,7 @@ pub(crate) fn sample_at(s: &mut State, p: [f32; 2]) {
         }
         Sampler::Grey => {
             shinscan_image::sampler::set_grey(&mut page.tone.levels, c);
-            format!("Grey set from {} — click another spot to refine, or press Esc when done.", rgb(c))
+            format!("Gray set from {} — click another spot to refine, or press Esc when done.", rgb(c))
         }
         Sampler::Black => {
             shinscan_image::sampler::set_black(&mut page.tone.levels, c);
@@ -740,7 +747,7 @@ pub(crate) fn sample_at(s: &mut State, p: [f32; 2]) {
             "Film base set — click another spot to refine, or press Esc when done.".into()
         }
     };
-    page.thumb = None;
+    page.stale_thumb();
     s.status = msg;
     // Stay in Sampler tool across multiple clicks (like Photoshop Levels/Curves eyedroppers)
     // until the user presses Esc, clicks Done, or toggles the sampler button off.
@@ -748,6 +755,7 @@ pub(crate) fn sample_at(s: &mut State, p: [f32; 2]) {
 
 /// Auto white and black, from the paper and the darkest text.
 pub(crate) fn auto_levels(s: &mut State) {
+    before::edited(s);
     let Some(img) = s.image.clone() else { return };
     let Some(page) = doc::shown_mut(s) else { return };
     let msg = match shinscan_image::auto_levels(&img, &page.tone) {
@@ -757,22 +765,18 @@ pub(crate) fn auto_levels(s: &mut State) {
         }
         None => "Auto found no clear paper and text here; use the samplers instead.".into(),
     };
-    if s.compare == CompareMode::Flip {
-        s.compare = CompareMode::Off;
-        doc::refresh_image(s, false);
-    }
     s.status = msg;
 }
 
 /// Film is inverted against its base; prints and documents are not.
 impl State {
-    /// The tone the canvas develops with: the live scan's while one shows, raw tone in Flip
-    /// before mode, else the shown page's tone.
+    /// The tone the canvas develops with: the live scan's while one shows, the untouched
+    /// one for the page before its changes, else the shown page's tone.
     pub(crate) fn shown_tone(&self) -> Tone {
         if self.live_size.is_some() {
             self.live_tone
-        } else if self.compare == CompareMode::Flip {
-            tone_for(doc::shown(self).map(|p| p.req.source))
+        } else if before::showing(self).is_some() {
+            doc::shown(self).map_or_else(Tone::default, |p| p.plain_tone())
         } else {
             doc::shown(self).map_or_else(Tone::default, |p| p.tone)
         }
@@ -803,7 +807,6 @@ impl State {
     pub(crate) fn evict_to_budget(&mut self, needed_bytes: u64) -> capture::EvictionReport {
         let active_page_id = match self.selection {
             Selection::Page(id) => Some(id),
-            Selection::Preview => self.preview.as_ref().map(|p| p.id),
             Selection::None => None,
         };
         let active_capture_id = doc::shown(self).map(|p| p.capture_id);
@@ -878,13 +881,12 @@ impl State {
         }
     }
 
-    /// Removes capture records no longer referenced by any page, preview, or skipped blank.
+    /// Removes capture records no longer referenced by any page or skipped blank.
     pub(crate) fn prune_unreferenced_captures(&mut self) {
         let live: std::collections::HashSet<u64> = self
             .pages
             .iter()
             .chain(self.skipped_blanks.iter())
-            .chain(self.preview.iter())
             .flat_map(|p| std::iter::once(p).chain(&p.sides))
             .map(|p| p.capture_id)
             .collect();
@@ -976,7 +978,6 @@ fn handle(s: &mut State, e: Event) {
             s.device = previous.as_ref().and_then(|id| s.devices.iter().position(|d| &d.identity == id));
             if s.device.is_none() {
                 s.caps = None;
-                s.scan_area = None;
                 watch_feeder(s);
             }
             s.busy = Busy::Idle;
@@ -1000,9 +1001,8 @@ fn handle(s: &mut State, e: Event) {
                     options::apply_caps(&mut s.panel, &caps);
                     s.panel.take_changes();
                     s.caps = Some(caps);
-                    purposes::apply(s, s.purpose);
-                    // Then what was saved: the page options once (the purpose just reset them), and
-                    // this scanner's own source, colour, resolution and depth every time it opens.
+                    // What was saved: the options once, and this scanner's own source, colour,
+                    // resolution and depth every time it opens.
                     if let Some(r) = s.restore.take() {
                         prefs::apply_settings(&mut s.panel, &r);
                     }
@@ -1022,7 +1022,7 @@ fn handle(s: &mut State, e: Event) {
                         options::apply_source(&mut s.panel, s.caps.as_ref().unwrap());
                         s.panel.take_changes();
                         s.auto_export = Some(std::env::var_os("SHINSCAN_AUTO_EXPORT").map(PathBuf::from).unwrap_or_else(|| save_plan(s).folder.join(name)));
-                        start_scan(s, false);
+                        start_scan(s);
                     }
                     watch_feeder(s);
                 }
@@ -1039,7 +1039,7 @@ fn handle(s: &mut State, e: Event) {
                 match loaded {
                     Some(true) => {
                         s.busy = Busy::Idle;
-                        start_scan(s, false);
+                        start_scan(s);
                     }
                     Some(false) => {}
                     None => {
@@ -1055,7 +1055,7 @@ fn handle(s: &mut State, e: Event) {
             match loaded {
                 Some(true) if s.panel.get::<bool>(options::AUTO_FEED).unwrap_or(false) && was == PaperSensor::Empty => {
                     s.status = "Paper loaded: scanning.".into();
-                    start_scan(s, false);
+                    start_scan(s);
                 }
                 Some(true) if was == PaperSensor::Empty => s.status = "Paper loaded in the feeder: ready to scan.".into(),
                 Some(false) if was == PaperSensor::Loaded => s.status = "The feeder is empty.".into(),
@@ -1086,47 +1086,39 @@ fn handle(s: &mut State, e: Event) {
             s.image = Some(image);
             s.image_rev += 1;
         }
-        Event::ScanPageDelivered { preview, req, page: delivered } => {
+        Event::ScanPageDelivered { req, page: delivered } => {
             let capture_id = delivered.capture_id;
             let save_queued = delivered.save_queued;
             let sequence = delivered.sequence;
-            if preview {
-                let page = doc::new_page_from_delivered(s, delivered, req);
-                let id = page.id;
-                s.preview = Some(page);
-                doc::render(s, id);
-                doc::show_preview(s);
+            let mut page = doc::new_page_from_delivered(s, delivered, req.clone());
+            page.auto_identify = req.source != Source::Film;
+            let id = page.id;
+            if save_queued {
+                s.original_saves.insert(capture_id, OriginalSaveState::Queued);
             } else {
-                let mut page = doc::new_page_from_delivered(s, delivered, req.clone());
-                page.auto_identify = req.source != Source::Film;
-                let id = page.id;
-                if save_queued {
-                    s.original_saves.insert(capture_id, OriginalSaveState::Queued);
-                } else {
-                    s.original_saves.insert(capture_id, OriginalSaveState::Disabled);
+                s.original_saves.insert(capture_id, OriginalSaveState::Disabled);
+            }
+            let is_first = s.active_scan_delivered == 0;
+            if let Some(o) = s.other_side.as_mut().filter(|o| o.back.is_none()) {
+                o.back = Some(id);
+            }
+            s.active_scan_delivered += 1;
+            let idx = s.pages.len();
+            s.pages.push(page);
+            doc::render(s, id);
+            if is_first {
+                if s.live_size.take().is_some() {
+                    // First completed page supersedes the live picture.
                 }
-                let is_first = s.active_scan_delivered == 0;
-                if let Some(o) = s.other_side.as_mut().filter(|o| o.back.is_none()) {
-                    o.back = Some(id);
-                }
-                s.active_scan_delivered += 1;
-                let idx = s.pages.len();
-                s.pages.push(page);
-                doc::render(s, id);
-                if is_first {
-                    if s.live_size.take().is_some() {
-                        // First completed page supersedes the streaming preview.
-                    }
-                    doc::select(s, idx);
-                    s.panel_tab = workspace::IDENTIFY;
-                }
-                if sequence > 1 {
-                    s.status = format!("Scanning… {sequence} pages received.");
-                }
+                doc::select(s, idx);
+                s.panel_tab = workspace::IDENTIFY;
+            }
+            if sequence > 1 {
+                s.status = format!("Scanning… {sequence} pages received.");
             }
             s.evict_to_budget(0);
         }
-        Event::ScanFinished { preview, req: _, result, secs, total_mp } => {
+        Event::ScanFinished { req: _, result, secs, total_mp } => {
             s.workers.scan.take();
             s.busy = Busy::Idle;
             let delivered_in_job = std::mem::take(&mut s.active_scan_delivered);
@@ -1141,11 +1133,10 @@ fn handle(s: &mut State, e: Event) {
             }
             match result {
                 Ok(comp) => {
-                    if total_mp > 1.0 && !preview && comp.pages_delivered > 0 {
+                    if total_mp > 0.3 && comp.pages_delivered > 0 {
                         if let Some(id) = device(s).map(|d| d.identity.clone()) {
-                            let rate = ((secs - SCAN_SETUP_SECS * comp.pages_delivered as f32) / total_mp).clamp(0.05, 30.0);
-                            let e = s.scan_rate.entry(id).or_insert(rate);
-                            *e = 0.5 * *e + 0.5 * rate;
+                            let n = comp.pages_delivered as f32;
+                            learn_scan_time(s.scan_times.entry(id).or_default(), total_mp / n, secs / n);
                         }
                     }
                     let mut failover = String::new();
@@ -1158,15 +1149,9 @@ fn handle(s: &mut State, e: Event) {
                         ));
                     }
                     if !failover.is_empty() {
-                        if preview {
-                            if let Some(p) = &mut s.preview {
-                                p.failover = failover.clone();
-                            }
-                        } else {
-                            let start = s.pages.len().saturating_sub(delivered_in_job);
-                            for p in &mut s.pages[start..] {
-                                p.failover = failover.clone();
-                            }
+                        let start = s.pages.len().saturating_sub(delivered_in_job);
+                        for p in &mut s.pages[start..] {
+                            p.failover = failover.clone();
                         }
                     }
                     if let Some(err) = comp.interrupted {
@@ -1187,11 +1172,11 @@ fn handle(s: &mut State, e: Event) {
                         }
                     } else if comp.pages_delivered == 0 {
                         s.status = "The scanner sent no pages (is the feeder empty?).".into();
-                    } else if !preview && comp.pages_delivered > 1 {
+                    } else if comp.pages_delivered > 1 {
                         s.status = format!("{} pages scanned. Choose a type for each page.", comp.pages_delivered);
                     }
                 }
-                Err(e) if e.kind == shinscan_devices::ErrorKind::NoDocument && !preview => {
+                Err(e) if e.kind == shinscan_devices::ErrorKind::NoDocument => {
                     s.busy = Busy::WaitingForPaper;
                     s.status = "Waiting for paper: load the pages printed side up, first page on top. Scanning starts by itself.".into();
                 }
@@ -1211,6 +1196,7 @@ fn handle(s: &mut State, e: Event) {
             }
             s.evict_to_budget(0);
         }
+        Event::Before { id, rev, image } => before::made(s, id, rev, image),
         Event::Processed { id, rev, image, small, result } => {
             let skip = s.panel.get::<bool>(options::SKIP_BLANK).unwrap_or(false);
             let shown_id = doc::shown(s).map(|p| p.id);
@@ -1219,6 +1205,10 @@ fn handle(s: &mut State, e: Event) {
             let tick = s.captures.next_tick();
             let Some(p) = doc::find_mut(s, id) else { return };
             if p.rev != rev {
+                return;
+            }
+            if p.keep_turn(result.upright) {
+                doc::render(s, id);
                 return;
             }
             let first = p.rendered_size.is_none();
@@ -1253,10 +1243,9 @@ fn handle(s: &mut State, e: Event) {
                     s.skipped_blanks.push(removed);
                     if s.selection == Selection::Page(id) {
                         s.selection = Selection::None;
-                        match (s.pages.len().checked_sub(1).map(|last| pos.min(last)), s.preview.is_some()) {
-                            (Some(j), _) => doc::select(s, j),
-                            (None, true) => doc::show_preview(s),
-                            (None, false) => doc::refresh_image(s, true),
+                        match s.pages.len().checked_sub(1).map(|last| pos.min(last)) {
+                            Some(j) => doc::select(s, j),
+                            None => doc::refresh_image(s, true),
                         }
                     }
                 }
@@ -1275,15 +1264,15 @@ fn handle(s: &mut State, e: Event) {
                 s.evict_to_budget(0);
                 return;
             }
-            if first && p.auto_identify {
+            let several = first && (p.auto_identify || p.offer.is_some()) && result.apart.len() >= 2 && multi::available(p);
+            if first {
+                p.offer = several.then(|| multi::Offer::new(&result.apart));
+            }
+            if several && p.auto_identify {
+                // Which of them would be the other side is anyone's guess.
+                s.other_side = None;
+            } else if first && p.auto_identify {
                 p.auto_identify = false;
-                if multi::split_cards(s, id, &result.cards) {
-                    // Which of them would be the other side is anyone's guess.
-                    s.other_side = None;
-                    s.evict_to_budget(0);
-                    return;
-                }
-                let Some(p) = doc::find_mut(s, id) else { return };
                 if let Some(kind) = result.suggested_kind {
                     p.kind = kind;
                     p.auto_detected = true;
@@ -1304,6 +1293,9 @@ fn handle(s: &mut State, e: Event) {
                 } else {
                     doc::refresh_image(s, first);
                 }
+            }
+            if several {
+                multi::offer(s);
             }
             if back {
                 let n = s.pages.iter().position(|q| q.id == id).map_or(0, |i| i + 1);
@@ -1361,7 +1353,7 @@ fn handle(s: &mut State, e: Event) {
                     rec.reloading = false;
                 }
             }
-            for p in s.pages.iter_mut().chain(s.preview.iter_mut()) {
+            for p in s.pages.iter_mut() {
                 if p.capture_id == capture_id && p.rendered.is_none() {
                     p.pending = false;
                 }
@@ -1387,21 +1379,20 @@ fn handle(s: &mut State, e: Event) {
                     let waiting: Vec<u64> = s
                         .pages
                         .iter()
-                        .chain(s.preview.iter())
                         .filter(|p| p.capture_id == capture_id && (p.pending || p.rendered.is_none()))
                         .map(|p| p.id)
                         .collect();
                     for pid in waiting {
                         doc::render(s, pid);
                     }
-                    if doc::shown(s).is_some_and(|p| p.capture_id == capture_id) && s.live_size.is_none() {
+                    if doc::shown(s).is_some_and(|p| p.capture_id == capture_id || p.sides.iter().any(|q| q.capture_id == capture_id)) && s.live_size.is_none() {
                         doc::refresh_image(s, false);
                     }
                     s.evict_to_budget(0);
                 }
                 Err(err) => {
                     rec.backing_error = Some(err.clone());
-                    for p in s.pages.iter_mut().chain(s.preview.iter_mut()) {
+                    for p in s.pages.iter_mut() {
                         if p.capture_id == capture_id {
                             p.pending = false;
                         }
@@ -1418,12 +1409,14 @@ fn handle(s: &mut State, e: Event) {
                 }
             }
         }
-        Event::PdfPage { path, index, count, result } => {
+        Event::PdfPage { path, kept, index, count, result } => {
             let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
             match result {
                 Ok((img, meta)) => {
                     let name = if count == 1 { file.clone() } else { format!("{file} · page {} of {count}", index + 1) };
+                    let path = earlier::note_kept(s, path, kept);
                     doc::add_opened_with_meta(s, img, meta, &path, name, false);
+                    s.evict_to_budget(0);
                     s.status = if index + 1 == count { format!("Opened {file}: {count} page{}.", if count == 1 { "" } else { "s" }) } else { format!("Opening {file}: page {} of {count}…", index + 1) };
                 }
                 Err(e) => s.status = format!("{file}: {e}"),
@@ -1439,13 +1432,20 @@ fn handle(s: &mut State, e: Event) {
         Event::PdfFailed { path, error } => {
             s.status = format!("Couldn't open {}: {error}.", path.file_name().unwrap_or_default().to_string_lossy());
         }
-        Event::FileOpened { path, name, result } => match result {
+        Event::FileOpened { path, kept, name, result } => match result {
             Ok((img, meta)) => {
+                let path = earlier::note_kept(s, path, kept);
+                earlier::opened_file(s, &path);
                 doc::add_opened_with_meta(s, img, meta, &path, name, false);
                 s.evict_to_budget(0);
             }
             Err(e) => s.status = e,
         },
+        Event::EarlierFound { turn, folders } => earlier::found(s, turn, folders),
+        Event::EarlierPicture { turn, index, picture } => earlier::drawn(s, turn, index, picture),
+        Event::EarlierLoaded { path, result } => earlier::loaded(s, path, result),
+        Event::CopyNotKept(e) => s.status = format!("Opened, but no copy could be kept with your earlier scans: {e}"),
+        Event::EditsNotKept(e) => s.status = format!("Couldn't keep your edits beside the original: {e}"),
         Event::PageCopied { number, seq, result } if seq == s.copy_seq => match result {
             Ok(image) => s.copy_ready = Some((number, image)),
             Err(e) => s.status = format!("Couldn't copy page {number}: {e}"),
@@ -1523,6 +1523,13 @@ fn finish_saves(s: &mut State) {
     for worker in [s.workers.originals.take(), s.workers.export.take()].into_iter().flatten() {
         let _ = worker.join();
     }
+    // The originals just written have a place for their edits now.
+    for event in jobs::drain() {
+        if matches!(event, Event::SavedOriginal { .. }) {
+            handle(s, event);
+        }
+    }
+    earlier::finish(s);
     s.captures.cleanup_session_cache(&s.budgets.scratch_disk);
 }
 
@@ -1564,7 +1571,8 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
-    changed |= sides::settle(s);
+    changed |= sides::settle(s) | earlier::settle(s);
+    earlier::track(s, t, tx);
     if s.auto_export.is_some() && s.busy == Busy::Idle && !s.pages.is_empty() && s.pages.iter().all(|p| !p.pending && p.rendered.is_some()) {
         let path = s.auto_export.take().unwrap();
         let mut opts = s.export_opts;
@@ -1579,9 +1587,11 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         doc::export_to(s, path, opts);
     }
     changed |= doc::update_thumbs(s);
+    if std::mem::take(&mut s.export_flow.reveal) {
+        tx.scroll_into_view("export-exact");
+    }
     if std::mem::take(&mut s.reveal_page) {
         match s.selection {
-            Selection::Preview => tx.scroll_into_view("page-preview"),
             Selection::Page(id) => tx.scroll_into_view(format!("page-{id}")),
             Selection::None => {}
         }
@@ -1701,7 +1711,6 @@ pub mod bench_api {
         let (scan_h, orig_h) = crate::jobs::scan(
             device,
             req,
-            false,
             cancel,
             policy,
             s.budgets.cpu.clone(),
@@ -1745,13 +1754,8 @@ pub mod bench_api {
         }
     }
 
-    pub fn set_split_compare(s: &mut State, split: bool) {
-        let mode = if split {
-            crate::page_state::CompareMode::Split
-        } else {
-            crate::page_state::CompareMode::Off
-        };
-        crate::page_state::set_compare(s, mode);
+    pub fn show_before(s: &mut State, on: bool) {
+        crate::before::show(s, if on { crate::before::Look::Before } else { crate::before::Look::After });
     }
 
     pub fn set_view(s: &mut State, v: shinscan_image::View) {
@@ -1772,7 +1776,6 @@ pub mod bench_api {
             .sum();
         crate::gpu::estimate_residency_breakdown(
             s.image.as_ref().map(|i| i.size()),
-            s.before_image.as_ref().map(|i| i.size()),
             (1200.0, 840.0),
             s.view,
             max_dim,
@@ -1833,13 +1836,13 @@ pub mod bench_api {
             .pages
             .iter()
             .chain(&s.skipped_blanks)
-            .chain(&s.preview)
             .flat_map(|p| std::iter::once(p).chain(&p.sides))
             .filter_map(|p| p.original_file.clone())
             .chain(s.original_saves.values().filter_map(|state| match state {
                 crate::OriginalSaveState::Verified(receipt) => Some(receipt.path.clone()),
                 _ => None,
             }))
+            .chain(s.opened_from.values().cloned())
             .collect();
         let policy = crate::jobs::ExportPolicy { protected, confirmed: None, memory: Some(s.budgets.cpu.clone()) };
         crate::jobs::write_export_protected(&pages, dest, opts, &[], &AtomicBool::new(false), &policy)
@@ -1975,7 +1978,7 @@ pub mod bench_api {
         let snap = s.budgets.cpu.snapshot();
         let mut seen_rend: HashSet<usize> = HashSet::new();
         let mut seen_mark: HashSet<usize> = HashSet::new();
-        for p in s.pages.iter().chain(&s.skipped_blanks).chain(&s.preview) {
+        for p in s.pages.iter().chain(&s.skipped_blanks) {
             if let Some(r) = &p.rendered {
                 seen_rend.insert(Arc::as_ptr(r) as usize);
             }
@@ -2034,7 +2037,6 @@ pub fn run() {
         .widget(gpu::IMAGE_SLOT, gpu::ImageWidget)
         .widget(gpu::HIST_SLOT, gpu::HistWidget(0))
         .widget(gpu::CURVE_SLOT, gpu::HistWidget(1))
-        .widget(gpu::BEFORE_SLOT, gpu::BeforeWidget)
         .wake(app.handle());
     READY.set(host.ready()).ok();
     app.gpu_limits(|adapter, limits| {
@@ -2049,8 +2051,15 @@ mod tests {
     use super::*;
     use shinscan_devices::{ColorMode, Error, ErrorKind, ScanRequest, Source};
 
+    /// Tests that empty the workers' queue take turns, or one takes what another waits for.
+    fn queue() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        ONE.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     #[test]
     fn close_waits_for_the_batch_and_surfaces_a_failed_final_save() {
+        let _queue = queue();
         for fail in [false, true] {
             let mut s = initial_state();
             let dir = std::env::temp_dir().join(format!("shinscan-close-{}-{fail}", std::process::id()));
@@ -2090,6 +2099,23 @@ mod tests {
             assert_eq!(Arc::strong_count(&capture), 1);
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn scan_times_come_from_scans_of_that_size_and_are_never_made_up_below_the_smallest() {
+        // As measured on an HP OfficeJet 5200: far from in proportion to the pixels.
+        let mut known = Vec::new();
+        learn_scan_time(&mut known, 8.9, 18.8);
+        assert_eq!(scan_time_of(&known, 2.2).unwrap(), "< 19 s");
+        assert_eq!(scan_time_of(&known, 35.6).unwrap(), "75 s");
+        learn_scan_time(&mut known, 35.6, 71.0);
+        learn_scan_time(&mut known, 2.2, 13.4);
+        assert_eq!(["2.2", "8.9", "35.6"].map(|mp| scan_time_of(&known, mp.parse().unwrap()).unwrap()), ["13 s", "19 s", "71 s"]);
+        assert_eq!(scan_time_of(&known, 142.0).unwrap(), "5 min");
+        // A second scan of a size is averaged in, not added.
+        learn_scan_time(&mut known, 8.8, 22.8);
+        assert_eq!((known.len(), scan_time_of(&known, 8.9).unwrap()), (3, "21 s".into()));
+        assert_eq!(scan_time_of(&[], 8.9), None);
     }
 
     #[test]
@@ -2158,7 +2184,7 @@ mod tests {
         s.view = View { center: [1240.0, 1754.0], zoom: 0.24 };
 
         // Start a second scan and stream its first live strip.
-        s.busy = Busy::Scanning { preview: false, fraction: Some(0.15) };
+        s.busy = Busy::Scanning { fraction: Some(0.15) };
         let live_strip = Arc::new(Image16 { width: 1455, height: 300, data: vec![60000; 1455 * 300 * 4], srgb: true });
         handle(&mut s, Event::Live { image: live_strip.clone(), full: (1455, 2000) });
 
@@ -2188,7 +2214,6 @@ mod tests {
         handle(
             &mut s,
             Event::ScanFinished {
-                preview: false,
                 req,
                 result: Err(Error::new(ErrorKind::Cancelled, "cancelled")),
                 secs: 2.0,
@@ -2372,6 +2397,7 @@ mod tests {
 
     #[test]
     fn stage1_failed_save_stays_pinned_and_recovers_via_retry_or_save_elsewhere() {
+        let _queue = queue();
         let dir = std::env::temp_dir().join(format!("shinscan-stage1-fail-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -2424,6 +2450,7 @@ mod tests {
 
     #[test]
     fn stage1_keep_originals_off_and_session_cache_and_stale_or_corrupt_reload() {
+        let _queue = queue();
         let dir = std::env::temp_dir().join(format!("shinscan-stage1-policy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -2534,7 +2561,6 @@ mod tests {
             handle(
                 &mut s,
                 Event::ScanPageDelivered {
-                    preview: false,
                     req: req.clone(),
                     page: jobs::DeliveredCapture {
                         job_id: 42,
@@ -2556,7 +2582,6 @@ mod tests {
         handle(
             &mut s,
             Event::ScanFinished {
-                preview: false,
                 req: req.clone(),
                 result: Ok(shinscan_devices::ScanCompletion {
                     job_id: 42,
@@ -2591,7 +2616,6 @@ mod tests {
             handle(
                 &mut s50,
                 Event::ScanPageDelivered {
-                    preview: false,
                     req: req.clone(),
                     page: jobs::DeliveredCapture {
                         job_id: 99,

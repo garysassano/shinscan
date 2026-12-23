@@ -6,6 +6,8 @@ members = ["crates/*", "app"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+authors = ["Gary Sassano"]
+repository = "https://github.com/garysassano/shinscan"
 
 [workspace.dependencies]
 shinscan-image = { path = "crates/shinscan-image" }

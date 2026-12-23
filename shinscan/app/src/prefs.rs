@@ -1,4 +1,4 @@
-//! What the app remembers between runs (DESIGN §7c): appearance, purpose, panel widths, the last
+//! What the app remembers between runs (DESIGN §7c): appearance, panel widths, the last
 //! scanner and its measured speed, and every scan and page option as last left.
 //!
 //! Kept with `rune::prefs` as `prefs.json` in `%APPDATA%\ShinScan` (`RUNE_PREFS_DIR` moves it, for
@@ -41,13 +41,6 @@ pub enum Saved1 {
     Text(String),
 }
 
-/// A purpose of the user's own: a name and the settings it sets (choices by label).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct OwnPurpose {
-    pub name: String,
-    pub settings: BTreeMap<String, Saved1>,
-}
 
 /// Saved whole-app default recipe applied to newly scanned or opened pages,
 /// covering Crop & rotate, Clean up, Light & color, and Page layout together.
@@ -77,7 +70,7 @@ pub struct DefaultRecipe {
     pub white: f32,
     pub gamma: f32,
     // Page layout
-    /// Output sheet size in mm (`None`: No frame).
+    /// Output sheet size in mm (`None`: Item size).
     pub paper: Option<[f32; 2]>,
     /// "embed" or "blend".
     pub sheet_mode: String,
@@ -90,6 +83,14 @@ pub struct DefaultRecipe {
 impl DefaultRecipe {
     pub fn from_page(o: &shinscan_image::PageOptions, tone: &shinscan_image::Tone) -> Self {
         use shinscan_image::{SheetAlign, SheetMode, SheetOrientation, Strength};
+        let name = |s: Strength| {
+            match s {
+                Strength::Gentle => "gentle",
+                Strength::Normal => "normal",
+                Strength::Strong => "strong",
+            }
+            .to_owned()
+        };
         Self {
             upright: o.upright,
             crop: o.crop,
@@ -104,12 +105,7 @@ impl DefaultRecipe {
             }
             .into(),
             grayscale: o.color != shinscan_image::OutputColor::Color,
-            strength: match o.strength {
-                Strength::Gentle => "gentle",
-                Strength::Normal => "normal",
-                Strength::Strong => "strong",
-            }
-            .into(),
+            strength: name(o.strength),
             descreen: o.filters.descreen,
             grain: o.filters.grain,
             sharpen: o.filters.sharpen,
@@ -140,11 +136,17 @@ impl DefaultRecipe {
 
     pub fn to_page_options(&self) -> Option<shinscan_image::PageOptions> {
         use shinscan_image::{Filters, PageOptions, SheetAlign, SheetMode, SheetOrientation, Strength};
+        let strength = |s: &str| match s {
+            "gentle" => Strength::Gentle,
+            "strong" => Strength::Strong,
+            _ => Strength::Normal,
+        };
         let o = PageOptions {
             upright: self.upright,
             crop: self.crop,
             straighten: self.straighten,
-            center: self.center,
+            // It has no switch any more; saved pages that use it keep it.
+            center: false,
             clean: self.clean,
             despeckle: self.despeckle,
             stains: self.stains,
@@ -154,11 +156,7 @@ impl DefaultRecipe {
                 _ if self.grayscale => shinscan_image::OutputColor::Gray,
                 _ => shinscan_image::OutputColor::Color,
             },
-            strength: match self.strength.as_str() {
-                "gentle" => Strength::Gentle,
-                "strong" => Strength::Strong,
-                _ => Strength::Normal,
-            },
+            strength: strength(&self.strength),
             filters: Filters {
                 descreen: self.descreen,
                 grain: self.grain,
@@ -244,18 +242,21 @@ impl FromPrefsValue for Saved {
 pub struct Saved {
     /// "system", "light" or "dark".
     pub appearance: String,
-    pub purpose: String,
     pub recipe_w: Option<f32>,
+    /// Width of the page list, if it was changed.
+    pub pages_w: Option<f32>,
     /// The scanner last used (its identity).
     pub device: Option<String>,
     /// Option id → value (all but the capture options).
     pub settings: BTreeMap<String, Saved1>,
     /// Per scanner identity: capture option id → label.
     pub capture: BTreeMap<String, BTreeMap<String, String>>,
-    /// Seconds per megapixel per scanner identity.
-    pub scan_rate: BTreeMap<String, f32>,
-    /// The user's own purposes, in menu order.
-    pub own_purposes: Vec<OwnPurpose>,
+    /// Per scanner identity: the megapixels and seconds of a page, for each size it has scanned.
+    pub scan_times: BTreeMap<String, Vec<[f32; 2]>>,
+    /// Older versions kept one speed (seconds per megapixel).
+    #[serde(skip_serializing)]
+    scan_rate: BTreeMap<String, f32>,
+
     /// The main window's size and place at the last quit.
     pub window: Option<crate::window_frame::Frame>,
     /// Routes that failed, so the next run tries them last (DESIGN §5; kept two weeks).
@@ -266,12 +267,11 @@ pub struct Saved {
     pub inspector_style: String,
     /// Show red PDF image-bounds outline across all pages (`None` defaults to `true`).
     pub show_bounds: Option<bool>,
-    /// Show detected document boundary on uncropped flatbed scans (`None` defaults to `true`).
-    pub show_detected: Option<bool>,
     /// Collapsible capture drawer open state (`None` defaults to `true`).
     pub capture_open: Option<bool>,
     /// Clean up Advanced disclosure expanded state.
     pub clean_advanced: bool,
+    pub light_advanced: bool,
     /// Saved whole-app default scan recipe applied to newly scanned or opened pages.
     pub default_recipe: Option<DefaultRecipe>,
     /// Export format preference ("pdf", "tiff", "png", "jpeg"); empty defaults to "pdf".
@@ -282,6 +282,12 @@ pub struct Saved {
     pub export_encoding: String,
     /// PDF images as JPEG for a smaller file; off by default.
     pub export_pdf_jpeg: bool,
+    /// A PDF for each page instead of one for all.
+    pub export_separate: bool,
+    /// JPEG quality of one's own; `None` is what suits the file type.
+    pub export_jpeg_quality: Option<u8>,
+    /// Darkness of black and white of one's own.
+    pub export_bw_threshold: Option<f32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -379,34 +385,6 @@ fn saved_value(p: &SettingsPanel, st: &shinscan_settings::Setting) -> Option<Sav
     })
 }
 
-/// A capture preset only records scanner settings.
-pub fn purpose_settings(s: &State) -> BTreeMap<String, Saved1> {
-    let p = &s.panel;
-    // The Scan panel always describes the next capture, even with an edited page open.
-    p.schema()
-        .settings
-        .iter()
-        .filter(|st| st.id.starts_with("input."))
-        .filter_map(|st| {
-            Some((st.id.clone(), saved_value(p, st)?))
-        })
-        .collect()
-}
-
-/// Sets an own purpose's options: the source first (it decides what else is on offer).
-pub fn apply_purpose(s: &mut State, settings: &BTreeMap<String, Saved1>) {
-    let Some(caps) = s.caps.clone() else { return };
-    if let Some(Saved1::Text(src)) = settings.get(options::SOURCE) {
-        if s.panel.set_choice_label(options::SOURCE, src) {
-            options::apply_source(&mut s.panel, &caps);
-        }
-    }
-    for (id, v) in settings {
-        if id.starts_with("input.") && id != options::SOURCE {
-            set_one(&mut s.panel, id, v);
-        }
-    }
-}
 
 pub fn snapshot(s: &State) -> Saved {
     let p = &s.panel;
@@ -426,25 +404,30 @@ pub fn snapshot(s: &State) -> Saved {
     }
     Saved {
         appearance: scheme_name(s.appearance).into(),
-        purpose: crate::purposes::current_name(s),
+
         recipe_w: Some(s.recipe_w),
+        pages_w: s.pages_w,
         device: s.last_device.clone(),
         settings,
         capture,
-        scan_rate: s.scan_rate.iter().map(|(k, v)| (k.clone(), *v)).collect(),
-        own_purposes: s.own_purposes.clone(),
+        scan_times: s.scan_times.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        scan_rate: BTreeMap::new(),
+
         window: s.window_frame,
         text_size: (s.text_size != 1.0).then_some(s.text_size),
         inspector_style: s.inspector_style.key().into(),
         show_bounds: Some(s.show_bounds),
-        show_detected: Some(s.show_detected),
         capture_open: Some(s.capture_open),
         clean_advanced: s.clean_advanced,
+        light_advanced: s.light_advanced,
         default_recipe: s.default_recipe.clone(),
         export_format: s.export_opts.format.key().into(),
         export_dpi: s.export_opts.dpi.key(),
         export_encoding: s.export_opts.encoding.key().into(),
         export_pdf_jpeg: s.export_opts.pdf_jpeg,
+        export_separate: s.export_opts.separate,
+        export_jpeg_quality: Some(s.export_opts.jpeg_quality).filter(|q| *q != s.export_opts.format.jpeg_quality()),
+        export_bw_threshold: Some(s.export_opts.bw_threshold).filter(|t| *t != shinscan_image::ExportOptions::BW_THRESHOLD),
         failed_routes: match crate::jobs::registry_if_ready() {
             Some(r) => r.failures().iter().map(FailedRoute::from).collect(),
             None => s.saved.as_ref().map_or(Vec::new(), |p| p.failed_routes.clone()),
@@ -455,32 +438,30 @@ pub fn snapshot(s: &State) -> Saved {
 /// Applies the parts that need no scanner, before the first frame.
 pub fn apply_start(s: &mut State, saved: &Saved) {
     s.appearance = scheme(saved);
-    s.own_purposes = saved.own_purposes.clone();
+
     s.window_frame = saved.window;
     if let Some(f) = saved.text_size.filter(|f| crate::ui::TEXT_SIZES.iter().any(|(_, g)| (f - g).abs() < 0.01)) {
         s.text_size = f;
     }
-    if let Some(i) = crate::purposes::index_of(s, &saved.purpose) {
-        s.purpose = i;
-    }
+
     if let Some(w) = saved.recipe_w {
         s.recipe_w = w.clamp(crate::RECIPE_W_RANGE.0, crate::RECIPE_W_RANGE.1);
     }
+    s.pages_w = saved.pages_w.map(|w| w.clamp(crate::PAGES_W_RANGE.0, crate::PAGES_W_RANGE.1));
     if crate::layouts::InspectorStyle::from_env_override().is_none() && !saved.inspector_style.is_empty() {
         s.inspector_style = crate::layouts::InspectorStyle::from_name(&saved.inspector_style);
     }
     if let Some(b) = saved.show_bounds {
         s.show_bounds = b;
     }
-    if let Some(b) = saved.show_detected {
-        s.show_detected = b;
-    }
     if let Some(b) = saved.capture_open {
         s.capture_open = b;
     }
     s.clean_advanced = saved.clean_advanced;
+    s.light_advanced = saved.light_advanced;
     s.default_recipe = saved.default_recipe.clone();
     let export_format = shinscan_image::ExportFormat::from_key(&saved.export_format).unwrap_or(shinscan_image::ExportFormat::Pdf);
+    use shinscan_image::ExportOptions;
     let export_dpi = shinscan_image::ExportDpi::from_key(&saved.export_dpi);
     let mut export_encoding = shinscan_image::ExportEncoding::from_key(&saved.export_encoding);
     if export_format.check_encoding(export_encoding).is_err() {
@@ -491,9 +472,13 @@ pub fn apply_start(s: &mut State, saved: &Saved) {
         dpi: export_dpi,
         encoding: export_encoding,
         pdf_jpeg: saved.export_pdf_jpeg,
-        ..Default::default()
+        separate: saved.export_separate,
+        jpeg_quality: saved.export_jpeg_quality.filter(|q| ExportOptions::JPEG_QUALITIES.contains(q)).unwrap_or(export_format.jpeg_quality()),
+        bw_threshold: saved.export_bw_threshold.filter(|t| ExportOptions::BW_THRESHOLDS.contains(t)).unwrap_or(ExportOptions::BW_THRESHOLD),
     };
-    s.scan_rate = saved.scan_rate.iter().map(|(k, v)| (k.clone(), *v)).collect();
+    // An old speed was mostly measured on whole pages at 300 dpi.
+    let old = saved.scan_rate.iter().map(|(k, v)| (k.clone(), vec![[8.9, 1.5 + 8.9 * v]]));
+    s.scan_times = old.chain(saved.scan_times.iter().map(|(k, v)| (k.clone(), v.clone()))).collect();
     s.capture = saved.capture.clone();
     s.last_device = saved.device.clone();
     apply_settings(&mut s.panel, saved);
@@ -607,17 +592,19 @@ mod tests {
     }
 
     #[test]
-    fn capture_presets_exclude_framing() {
+    fn saved_scan_settings_exclude_framing() {
         let mut s = crate::initial_state();
         let mut saved = Saved::default();
         saved.settings.insert("page.paper".into(), Saved1::Text("A4".into()));
         apply_start(&mut s, &saved);
         assert!(s.panel.value("page.paper").is_none());
-        for purpose in [0, 1] {
-            s.purpose = purpose;
-            assert!(!snapshot(&s).settings.keys().any(|k| k.starts_with("page.")));
-            assert!(purpose_settings(&s).keys().all(|k| k.starts_with("input.")));
-        }
+        assert!(!snapshot(&s).settings.keys().any(|k| k.starts_with("page.")));
+    }
+
+    #[test]
+    fn a_file_from_before_with_scan_presets_still_opens() {
+        let back: Saved = serde_json::from_str(r#"{"appearance":"dark","purpose":"Mine","own_purposes":[{"name":"Mine","settings":{"input.resolution":"600 dpi"}}],"pages_w":250.0}"#).unwrap();
+        assert_eq!(back, Saved { appearance: "dark".into(), pages_w: Some(250.0), ..Default::default() });
     }
 
     #[test]
@@ -627,7 +614,7 @@ mod tests {
         let mut p = SettingsPanel::new(options::schema());
         p.set(options::SKIP_BLANK, Value::Bool(true));
         p.set(options::NAME, Value::Text("receipt####".into()));
-        let mut saved = Saved { appearance: "dark".into(), recipe_w: Some(360.0), ..Saved::default() };
+        let mut saved = Saved { appearance: "dark".into(), recipe_w: Some(360.0), pages_w: Some(250.0), ..Saved::default() };
         for id in [options::SKIP_BLANK, options::NAME] {
             let v = match p.value(id).unwrap() {
                 Value::Bool(b) => Saved1::Bool(*b),
@@ -674,19 +661,14 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_scanner_sidebar_is_ignored_and_the_tools_panel_kept() {
-        let back: Saved = serde_json::from_str(r#"{"appearance":"light","inspector_style":"rail","capture_place":"dock"}"#).unwrap();
-        assert_eq!(back.appearance, "light");
-        assert_eq!(crate::layouts::InspectorStyle::from_name(&back.inspector_style), crate::layouts::InspectorStyle::Rail);
-    }
-
-    #[test]
     fn export_prefs_round_trip_and_sanitize_incompatible_combinations() {
         let mut s = crate::initial_state();
         s.export_opts.format = shinscan_image::ExportFormat::Png;
         s.export_opts.dpi = shinscan_image::ExportDpi::Max(300);
         s.export_opts.encoding = shinscan_image::ExportEncoding::Gray16;
         s.export_opts.pdf_jpeg = true;
+        s.export_opts.separate = true;
+        (s.export_opts.jpeg_quality, s.export_opts.bw_threshold) = (75, 0.5);
         let snap = snapshot(&s);
         assert_eq!(snap.export_format, "png");
         assert_eq!(snap.export_dpi, "300");
@@ -697,12 +679,14 @@ mod tests {
         assert_eq!(s2.export_opts.format, shinscan_image::ExportFormat::Png);
         assert_eq!(s2.export_opts.dpi, shinscan_image::ExportDpi::Max(300));
         assert_eq!(s2.export_opts.encoding, shinscan_image::ExportEncoding::Gray16);
-        assert!(s2.export_opts.pdf_jpeg);
+        assert!(s2.export_opts.pdf_jpeg && s2.export_opts.separate);
+        assert_eq!((s2.export_opts.jpeg_quality, s2.export_opts.bw_threshold), (75, 0.5));
 
         // Incompatible saved pair (e.g. JPEG + B&W 1) falls back cleanly to MatchPage.
-        let bad = Saved { export_format: "jpeg".into(), export_dpi: "300".into(), export_encoding: "bw1".into(), ..Default::default() };
+        let bad = Saved { export_format: "jpeg".into(), export_dpi: "300".into(), export_encoding: "bw1".into(), export_jpeg_quality: Some(3), export_bw_threshold: Some(7.0), ..Default::default() };
         apply_start(&mut s2, &bad);
         assert_eq!(s2.export_opts.format, shinscan_image::ExportFormat::Jpeg);
+        assert_eq!((s2.export_opts.jpeg_quality, s2.export_opts.bw_threshold), (shinscan_image::JPEG_QUALITY, 0.64));
         assert_eq!(s2.export_opts.dpi, shinscan_image::ExportDpi::Max(300));
         assert_eq!(s2.export_opts.encoding, shinscan_image::ExportEncoding::MatchPage);
     }
@@ -732,9 +716,9 @@ mod tests {
         let saved = Saved {
             inspector_style: "tabs".into(),
             show_bounds: Some(false),
-            show_detected: Some(true),
             capture_open: Some(false),
             clean_advanced: true,
+            light_advanced: true,
             default_recipe: Some(def.clone()),
             ..Default::default()
         };

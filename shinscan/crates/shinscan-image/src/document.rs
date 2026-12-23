@@ -26,19 +26,18 @@ pub struct Cleanup {
     pub black: f32,
 }
 
-/// How hard clean-up works: how far paper is pushed to white and ink to black, and how large a
-/// mark counts as dust.
+/// How hard clean-up works: how far paper is pushed to white and ink to black.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum Strength {
     /// Keeps paper texture, pencil and light greys: only near-white paper becomes white, ink is
-    /// darkened halfway, and only tiny specks (0.2 mm²) are removed.
+    /// darkened halfway.
     Gentle,
-    /// Paper white, the darkest ink black, specks up to 0.5 mm² removed.
+    /// Paper white, the darkest ink black.
     #[default]
     Normal,
     /// For poor copies and faxes: light greys become white, ink a little lighter than the darkest
-    /// becomes black too (bolder text), marks up to 1.2 mm² removed.
+    /// becomes black too (bolder text).
     Strong,
 }
 
@@ -58,15 +57,6 @@ impl Strength {
             Strength::Gentle => darkest * 0.5,
             Strength::Normal => darkest.max((darkest + 0.055).min(self.white() - 0.35)),
             Strength::Strong => darkest.max((darkest + 0.12).min(self.white() - 0.3)),
-        }
-    }
-
-    /// Largest mark removed as dust, in mm², and how near (mm) larger ink keeps a mark.
-    fn speck(self) -> (f32, f32) {
-        match self {
-            Strength::Gentle => (0.2, 1.5),
-            Strength::Normal => (0.5, 1.2),
-            Strength::Strong => (1.2, 0.8),
         }
     }
 }
@@ -339,6 +329,11 @@ fn box_blur(m: &mut [[f32; 3]], w: usize, h: usize, r: usize) {
 /// Moves everything printed to the middle of the page. `dpi` sizes the dust filter and the
 /// ignored border; returns the shift in pixels, or `None` when there is nothing to move.
 pub fn center_content(img: &mut Image16, dpi: f32) -> Option<(i64, i64)> {
+    center_content_with(img, dpi, None)
+}
+
+/// [`center_content`], moving `also` (the same page in another state) exactly as far.
+pub fn center_content_with(img: &mut Image16, dpi: f32, also: Option<&mut Image16>) -> Option<(i64, i64)> {
     let (fw, fh) = (img.width as usize, img.height as usize);
     let cell = ((dpi / 25.4).round() as usize).max(1);
     let [cx0, cy0, cx1, cy1] = content_bounds(img, dpi)?;
@@ -350,7 +345,9 @@ pub fn center_content(img: &mut Image16, dpi: f32) -> Option<(i64, i64)> {
     // The new page is paper everywhere, with the content rectangle copied into place.
     let fill = paper_rgb(img);
     let to = ((cx0 as i64 + dx) as usize, (cy0 as i64 + dy) as usize);
-    *img = laid_on(img, (fw, fh), fill, (cx0, cy0), to, (cx1 - cx0, cy1 - cy0));
+    for img in [Some(img), also].into_iter().flatten() {
+        *img = laid_on(img, (fw, fh), fill, (cx0, cy0), to, (cx1 - cx0, cy1 - cy0));
+    }
     Some((dx, dy))
 }
 
@@ -442,138 +439,6 @@ pub(crate) fn paper(img: &Image16) -> (f32, [u16; 3]) {
 
 pub(crate) fn paper_rgb(img: &Image16) -> [u16; 3] {
     paper(img).1
-}
-
-wide! {
-    /// Sets where a row is darker than `t`.
-    fn darker(rgba: &[u16], t: f32, out: &mut [u8]) {
-        for (p, out) in rgba.as_chunks::<4>().0.iter().zip(out) {
-            *out = ((0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0 < t) as u8;
-        }
-    }
-}
-
-/// Whitens dust and specks: small dark marks (under 0.5 mm²) with no larger ink within
-/// 1.2 mm, so dots on letters and full stops next to words stay. Run after
-/// [`clean_document`] (paper is then white). Returns how many marks were removed. The holes of a
-/// pulled staple stay: nothing tells them from two small characters, so they are for the brush.
-pub fn remove_specks(img: &mut Image16, dpi: f32) -> usize {
-    remove_specks_at(img, dpi, Strength::Normal)
-}
-
-/// [`remove_specks`] at a chosen [`Strength`] (the largest mark and the distance to text).
-pub fn remove_specks_at(img: &mut Image16, dpi: f32, strength: Strength) -> usize {
-    let (w, h) = (img.width as usize, img.height as usize);
-    let ppmm = dpi / 25.4;
-    let (area_mm2, reach_mm) = strength.speck();
-    let max_area = (area_mm2 * ppmm * ppmm).max(2.0) as usize;
-    let reach = (reach_mm * ppmm).ceil().max(2.0) as usize;
-    let (paper, fill) = paper(img);
-    let lum = |p: &[u16]| (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0;
-    let ink_thresh = paper * 0.55;
-    let runs = Runs::new(w, h, |y, out| darker(&img.data[y * w * 4..][..w * 4], ink_thresh, out), |_| ());
-    let marks = runs.marks();
-
-    // Marks in the order of their first pixel: how large, and where. Those too large for a speck
-    // are text or pictures.
-    let cell = reach.max(1);
-    let (gw, gh) = (w.div_ceil(cell), h.div_ceil(cell));
-    let mut area = vec![0u32; marks.len()];
-    marks.iter().zip(&runs.runs).for_each(|(&m, r)| area[m as usize] += r.to - r.from);
-    let mut big = vec![false; gw * gh];
-    // For the first run of a small mark, its number.
-    let mut number = vec![u32::MAX; marks.len()];
-    let mut specks: Vec<(Vec<(usize, crate::runs::Run)>, [usize; 4])> = Vec::new();
-    for y in 0..h {
-        for i in runs.row(y) {
-            let (run, m) = (runs.runs[i], marks[i] as usize);
-            let (x0, x1) = (run.from as usize, run.to as usize - 1);
-            if area[m] as usize > max_area {
-                big[y / cell * gw + x0 / cell..=y / cell * gw + x1 / cell].fill(true);
-                continue;
-            }
-            if m == i {
-                number[m] = specks.len() as u32;
-                specks.push((Vec::new(), [usize::MAX, usize::MAX, 0, 0]));
-            }
-            let (pixels, b) = &mut specks[number[m] as usize];
-            pixels.push((y, run));
-            *b = [b[0].min(x0), b[1].min(y), b[2].max(x1), b[3].max(y)];
-        }
-    }
-    drop((runs, marks, area, number));
-    // A speck sits on clean paper: nearly all of a margin around it is paper-bright. Halftone
-    // dots in printed greys and colours, and texture in photos, have darker surroundings.
-    let light_thresh = paper * 0.85;
-    let margin = (0.4 * ppmm).ceil().max(2.0) as usize;
-    let on_clean_paper = |data: &[u16], b: [usize; 4]| {
-        let (x0, y0) = (b[0].saturating_sub(margin), b[1].saturating_sub(margin));
-        let (x1, y1) = ((b[2] + margin).min(w - 1), (b[3] + margin).min(h - 1));
-        let (mut n, mut bright) = (0usize, 0usize);
-        for y in y0..=y1 {
-            for x in x0..=x1 {
-                if x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3] {
-                    continue;
-                }
-                n += 1;
-                let px = &data[(y * w + x) * 4..][..4];
-                bright += (lum(px) >= light_thresh) as usize;
-            }
-        }
-        n > 0 && bright * 100 >= n * 95
-    };
-    // Dust is scattered; dashes, dotted lines and dot leaders repeat at close spacing. A mark
-    // with two or more other small marks within 2 mm is part of a pattern and stays.
-    let near = 2.0 * ppmm;
-    let centres: Vec<(f32, f32)> = specks.iter().map(|(_, b)| ((b[0] + b[2]) as f32 / 2.0, (b[1] + b[3]) as f32 / 2.0)).collect();
-    let hcell = near.ceil().max(1.0) as usize;
-    let mut grid: std::collections::HashMap<(usize, usize), Vec<usize>> = std::collections::HashMap::new();
-    for (i, c) in centres.iter().enumerate() {
-        grid.entry((c.0 as usize / hcell, c.1 as usize / hcell)).or_default().push(i);
-    }
-    let neighbours = |i: usize| -> Vec<usize> {
-        let c = centres[i];
-        let (gx, gy) = (c.0 as usize / hcell, c.1 as usize / hcell);
-        let mut out = Vec::new();
-        for yy in gy.saturating_sub(1)..=gy + 1 {
-            for xx in gx.saturating_sub(1)..=gx + 1 {
-                for &j in grid.get(&(xx, yy)).map(Vec::as_slice).unwrap_or(&[]) {
-                    let d = centres[j];
-                    if j != i && (d.0 - c.0).hypot(d.1 - c.1) <= near {
-                        out.push(j);
-                    }
-                }
-            }
-        }
-        out
-    };
-    let near_count: Vec<usize> = (0..centres.len()).into_par_iter().with_min_len(256).map(|i| neighbours(i).len()).collect();
-    // In a pattern: two neighbours, or the end of a run (its neighbour has two). A lone pair of
-    // dust specks is not a pattern.
-    let in_pattern = |i: usize| near_count[i] >= 2 || neighbours(i).iter().any(|&j| near_count[j] >= 2);
-    let pattern: Vec<bool> = (0..centres.len()).into_par_iter().with_min_len(256).map(in_pattern).collect();
-    let mut removed = 0;
-    for ((pixels, b), pattern) in specks.into_iter().zip(pattern) {
-        if pattern {
-            continue;
-        }
-        // Any big ink in the cells within `reach` of the speck keeps it.
-        let (cx0, cy0) = (b[0].saturating_sub(reach) / cell, b[1].saturating_sub(reach) / cell);
-        let (cx1, cy1) = (((b[2] + reach) / cell).min(gw - 1), ((b[3] + reach) / cell).min(gh - 1));
-        let near_text = (cy0..=cy1).any(|cy| (cx0..=cx1).any(|cx| big[cy * gw + cx]));
-        if near_text || !on_clean_paper(&img.data, b) {
-            continue;
-        }
-        removed += 1;
-        // The mark and its soft edge (one pixel around it).
-        for (y, run) in pixels {
-            for y in y.saturating_sub(1)..(y + 2).min(h) {
-                let (x0, x1) = ((run.from as usize).saturating_sub(1), (run.to as usize + 1).min(w));
-                img.data[(y * w + x0) * 4..(y * w + x1) * 4].as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[..3].copy_from_slice(&fill));
-            }
-        }
-    }
-    removed
 }
 
 /// Removes brown stains (rust, foxing, coffee): marks whose pixels are mostly a muted warm
@@ -1000,7 +865,7 @@ pub fn place_on_paper(img: &mut Image16, dpi: f32, paper_mm: (f32, f32), item: O
 /// window starts centred instead of at the glass corner, and still moves only as far as needed
 /// to keep every printed mark.
 pub fn place_on_paper_fed(img: &mut Image16, dpi: f32, paper_mm: (f32, f32), item: Option<[usize; 4]>, fed: bool) -> Placement {
-    place_on_paper_axes(img, (dpi, dpi), paper_mm, item, fed)
+    place_on_paper_axes(img, (dpi, dpi), paper_mm, item, fed, None)
 }
 
 /// Keep the entire detected outline, even if its ink spans most of the sheet.
@@ -1011,15 +876,18 @@ pub fn place_fitted(img: &mut Image16, dpi: f32, paper_mm: (f32, f32)) -> Placem
     let (w, h) = paper_mm;
     let px = |mm: f32| (mm / 25.4 * dpi).round() as u32;
     let paper_mm = if img.width > px(w) && img.width <= px(h) && img.height <= px(w) { (h, w) } else { paper_mm };
-    place(img, (dpi, dpi), paper_mm, Some(full), false, true)
+    place(img, (dpi, dpi), paper_mm, Some(full), false, true, None)
 }
 
 /// Blends the whole item image onto a resolved white sheet buffer at `align`.
 pub fn place_on_sheet_aligned(img: &mut Image16, dpi: f32, sheet_mm: (f32, f32), align: crate::SheetAlign) -> Placement {
-    place_on_sheet_axes(img, (dpi, dpi), sheet_mm, align)
+    place_on_sheet_axes(img, (dpi, dpi), sheet_mm, align, None)
 }
 
-pub fn place_on_sheet_axes(img: &mut Image16, axes: (f32, f32), sheet_mm: (f32, f32), align: crate::SheetAlign) -> Placement {
+/// `also` is the same item in another state: it is laid on exactly the same spot.
+pub fn place_on_sheet_axes(
+    img: &mut Image16, axes: (f32, f32), sheet_mm: (f32, f32), align: crate::SheetAlign, also: Option<&mut Image16>,
+) -> Placement {
     let (px, py) = (axes.0 / 25.4, axes.1 / 25.4);
     let (iw, ih) = (img.width as usize, img.height as usize);
     let item_mm = (iw as f32 / px, ih as f32 / py);
@@ -1031,17 +899,22 @@ pub fn place_on_sheet_axes(img: &mut Image16, axes: (f32, f32), sheet_mm: (f32, 
     let dx = (ox_mm * px).round().clamp(0.0, (pw - iw) as f32) as usize;
     let dy = (oy_mm * py).round().clamp(0.0, (ph - ih) as f32) as usize;
     let fill = paper_rgb(img);
-    *img = laid_on(img, (pw, ph), fill, (0, 0), (dx, dy), (iw, ih));
+    for img in [Some(img), also].into_iter().flatten() {
+        *img = laid_on(img, (pw, ph), fill, (0, 0), (dx, dy), (iw, ih));
+    }
     Placement::Placed { item_mm }
 }
 
+/// `also` is the same page in another state: it gets exactly the same place.
 pub fn place_on_paper_axes(
-    img: &mut Image16, axes: (f32, f32), paper_mm: (f32, f32), item: Option<[usize; 4]>, fed: bool,
+    img: &mut Image16, axes: (f32, f32), paper_mm: (f32, f32), item: Option<[usize; 4]>, fed: bool, also: Option<&mut Image16>,
 ) -> Placement {
-    place(img, axes, paper_mm, item, fed, false)
+    place(img, axes, paper_mm, item, fed, false, also)
 }
 
-fn place(img: &mut Image16, axes: (f32, f32), paper_mm: (f32, f32), item: Option<[usize; 4]>, fed: bool, fitted: bool) -> Placement {
+fn place(
+    img: &mut Image16, axes: (f32, f32), paper_mm: (f32, f32), item: Option<[usize; 4]>, fed: bool, fitted: bool, also: Option<&mut Image16>,
+) -> Placement {
     let (px, py) = (axes.0 / 25.4, axes.1 / 25.4);
     let dpi = (axes.0 + axes.1) / 2.0;
     let (fw, fh) = (img.width as usize, img.height as usize);
@@ -1086,7 +959,9 @@ fn place(img: &mut Image16, axes: (f32, f32), paper_mm: (f32, f32), item: Option
         }
         ((x0, y0), ((pw - iw) / 2, (ph - ih) / 2), (iw, ih))
     };
-    *img = laid_on(img, (pw, ph), fill, src, dst, size);
+    for img in [Some(img), also].into_iter().flatten() {
+        *img = laid_on(img, (pw, ph), fill, src, dst, size);
+    }
     if page_sized {
         Placement::Framed { offset_mm: (src.0 as f32 / px, src.1 as f32 / py) }
     } else {
@@ -1693,67 +1568,5 @@ mod item_edge_tests {
             let [a, b] = if e.rect[2] - e.rect[0] < e.rect[3] - e.rect[1] { [[260, 440], [300, 600]] } else { [[300, 600], [260, 440]] };
             assert!(e.rect[0] <= a[0] && e.rect[2] >= a[1] - 3 && e.rect[1] <= b[0] && e.rect[3] >= b[1] - 12, "{e:?}");
         }
-    }
-}
-
-#[cfg(test)]
-mod speck_scanline_tests {
-    use super::*;
-
-    fn white_page(w: u32, h: u32) -> Image16 {
-        Image16 { width: w, height: h, data: vec![u16::MAX; (w * h * 4) as usize], srgb: true }
-    }
-
-    fn set_px(img: &mut Image16, x: u32, y: u32, v: u16) {
-        let i = ((y * img.width + x) * 4) as usize;
-        img.data[i] = v;
-        img.data[i + 1] = v;
-        img.data[i + 2] = v;
-    }
-
-    #[test]
-    fn scanline_speck_detector_handles_checkerboards_solid_black_and_preserves_decimals() {
-        // 1. Positive test: isolated 2×2 dust speck on clean white paper is removed.
-        let mut img = white_page(200, 200);
-        for y in 100..102 {
-            for x in 100..102 {
-                set_px(&mut img, x, y, 2000);
-            }
-        }
-        // Preservation: tiny decimal point right beside a digit ("3.14") must stay untouched.
-        for y in 40..60 {
-            for x in 40..48 {
-                set_px(&mut img, x, y, 1000);
-            }
-            for x in 56..64 {
-                set_px(&mut img, x, y, 1000);
-            }
-        }
-        // Decimal point 2×2 px at (51..53, 57..59) within reach of the digits.
-        for y in 57..59 {
-            for x in 51..53 {
-                set_px(&mut img, x, y, 1000);
-            }
-        }
-        // Preservation: 1-px checkerboard region (8-connected single large component) must not be erased.
-        for y in 140..170 {
-            for x in 20..50 {
-                if (x + y) % 2 == 0 {
-                    set_px(&mut img, x, y, 1000);
-                }
-            }
-        }
-        // Preservation: solid black block must not blow up stack or be erased.
-        for y in 140..180 {
-            for x in 140..180 {
-                set_px(&mut img, x, y, 0);
-            }
-        }
-        let removed = remove_specks_at(&mut img, 300.0, Strength::Normal);
-        assert_eq!(removed, 1, "only the isolated dust speck should be removed");
-        assert_eq!(img.data[(100 * 200 + 100) * 4], u16::MAX, "isolated speck must be whitened");
-        assert_eq!(img.data[(57 * 200 + 51) * 4], 1000, "decimal point next to digits must stay");
-        assert_eq!(img.data[(150 * 200 + 30) * 4], 1000, "8-connected checkerboard must stay");
-        assert_eq!(img.data[(160 * 200 + 160) * 4], 0, "solid black region must stay");
     }
 }

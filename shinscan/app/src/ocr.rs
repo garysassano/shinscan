@@ -57,20 +57,35 @@ fn telling(word: &str) -> bool {
 }
 
 /// Quarter turns clockwise that put a cut card the right way up, or `None` when nothing on it
-/// tells. Text decides first, together with the chip or stripe; a card already upright is only
-/// turned on clear evidence.
+/// tells. Text decides first, together with the chip or stripe. A card lies on its long side
+/// unless its text clearly stands on the short one.
 pub(crate) fn card_turns(img: &Image16, dpi: f32) -> Option<u8> {
-    use std::sync::Mutex;
-    // Every edit renders the page again: remember the last few cards.
-    static SEEN: Mutex<Vec<(u32, Option<u8>)>> = Mutex::new(Vec::new());
+    static SEEN: Seen = Seen::new(Vec::new());
+    remembered(&SEEN, img, || decide(texts(img, dpi), shinscan_image::card_marks(img, dpi), img.height > img.width))
+}
+
+/// Quarter turns clockwise that put a passport the right way up, or `None` when too little of it
+/// can be read, as on its cover. It lies on either side: open it stands, closed it can do both.
+pub(crate) fn passport_turns(img: &Image16, dpi: f32) -> Option<u8> {
+    static SEEN: Seen = Seen::new(Vec::new());
+    remembered(&SEEN, img, || clear_best(texts(img, dpi), &[0, 1, 2, 3]))
+}
+
+/// What can be read at each quarter turn.
+fn texts(img: &Image16, dpi: f32) -> [f32; 4] {
+    std::array::from_fn(|q| readable(&shinscan_image::rotate_quarters(img, q as u8), dpi).unwrap_or(0.0))
+}
+
+type Seen = std::sync::Mutex<Vec<(u32, Option<u8>)>>;
+
+/// Every edit renders the page again: the answers for the last few pictures are kept.
+fn remembered(seen: &Seen, img: &Image16, find: impl FnOnce() -> Option<u8>) -> Option<u8> {
     let key = shinscan_image::crc32_bytes(img.bytes()) ^ img.width;
-    if let Some(&(_, t)) = SEEN.lock().ok()?.iter().find(|(k, _)| *k == key) {
+    if let Some(&(_, t)) = seen.lock().ok()?.iter().find(|(k, _)| *k == key) {
         return t;
     }
-    let marks = shinscan_image::card_marks(img, dpi);
-    let text: [f32; 4] = std::array::from_fn(|q| readable(&shinscan_image::rotate_quarters(img, q as u8), dpi).unwrap_or(0.0));
-    let turns = decide(text, marks);
-    let mut seen = SEEN.lock().ok()?;
+    let turns = find();
+    let mut seen = seen.lock().ok()?;
     if seen.len() >= 16 {
         seen.remove(0);
     }
@@ -78,15 +93,37 @@ pub(crate) fn card_turns(img: &Image16, dpi: f32) -> Option<u8> {
     turns
 }
 
-fn decide(text: [f32; 4], marks: [f32; 4]) -> Option<u8> {
+/// Least worth of the text or marks that say how a card lies, in letters.
+const ENOUGH: f32 = 25.0;
+
+/// The turn with clearly the most, among some of them.
+fn clear_best(total: [f32; 4], among: &[usize]) -> Option<u8> {
+    let best = *among.iter().max_by(|&&a, &&b| total[a].total_cmp(&total[b]))?;
+    let second = among.iter().filter(|&&q| q != best).map(|&q| total[q]).fold(0.0, f32::max);
+    (total[best] >= ENOUGH && total[best] >= second * 1.3 + 10.0).then_some(best as u8)
+}
+
+fn decide(text: [f32; 4], marks: [f32; 4], tall: bool) -> Option<u8> {
     let total: [f32; 4] = std::array::from_fn(|q| {
         // A mark counts by how much clearer it is than in the opposite place.
         let mark = if marks[q] > 0.3 { (marks[q] - marks[(q + 2) % 4]).max(0.0) } else { 0.0 };
         text[q] + 2.0 * TELLING * mark
     });
-    let best = (0..4).max_by(|&a, &b| total[a].total_cmp(&total[b]))?;
-    let second = (0..4).filter(|&q| q != best).map(|q| total[q]).fold(0.0, f32::max);
-    (total[best] >= 25.0 && total[best] >= second * 1.3 + 10.0).then_some(best as u8)
+    let clear = |among: &[usize]| clear_best(total, among);
+    let (long, short) = if tall { ([1, 3], [0, 2]) } else { ([0, 2], [1, 3]) };
+    let most = |of: [usize; 2]| text[of[0]].max(text[of[1]]);
+    // A driving licence has its legend along the short side, with more words than the rest of
+    // the back. Across the lines almost nothing can be read, so real text along the long side
+    // means the card lies on it, whatever stands beside. A single word there is a brand's name.
+    if most(long) >= ENOUGH && most(long) >= 0.2 * most(short) {
+        if let Some(turns) = clear(&long) {
+            return Some(turns);
+        }
+    } else if let Some(turns) = clear(&[0, 1, 2, 3]) {
+        return Some(turns);
+    }
+    // Nothing tells which way is up, but a card still belongs on its long side.
+    (tall && most(short) <= most(long)).then_some(if total[3] > total[1] { 3 } else { 1 })
 }
 
 /// The letters and digits in readable words, or `None` without text recognition. Words that can
@@ -156,11 +193,45 @@ mod tests {
 
     #[test]
     fn a_card_is_turned_only_on_clear_evidence() {
-        assert_eq!(decide([998.0, 10.0, 147.0, 3.0], [0.5, 0.0, 0.42, 0.0]), Some(0));
-        assert_eq!(decide([147.0, 3.0, 998.0, 10.0], [0.0; 4]), Some(2));
-        assert_eq!(decide([0.0; 4], [0.0, 0.0, 0.0, 1.0]), Some(3), "the stripe alone");
-        assert_eq!(decide([60.0, 5.0, 58.0, 0.0], [0.0; 4]), None, "too close");
-        assert_eq!(decide([12.0, 0.0, 0.0, 0.0], [0.0; 4]), None, "too little text");
-        assert_eq!(decide([0.0; 4], [0.0; 4]), None);
+        assert_eq!(decide([998.0, 10.0, 147.0, 3.0], [0.5, 0.0, 0.42, 0.0], false), Some(0));
+        assert_eq!(decide([147.0, 3.0, 998.0, 10.0], [0.0; 4], false), Some(2));
+        assert_eq!(decide([0.0; 4], [0.0, 0.0, 0.0, 1.0], true), Some(3), "the stripe alone");
+        assert_eq!(decide([60.0, 5.0, 58.0, 0.0], [0.0; 4], false), None, "too close");
+        assert_eq!(decide([12.0, 0.0, 0.0, 0.0], [0.0; 4], false), None, "too little text");
+        assert_eq!(decide([0.0; 4], [0.0; 4], false), None);
+    }
+
+    /// The same card laid a number of quarter turns further clockwise.
+    fn laid(values: [f32; 4], turns: usize) -> [f32; 4] {
+        std::array::from_fn(|q| values[(q + turns) % 4])
+    }
+
+    #[test]
+    fn a_legend_along_the_short_side_does_not_stand_a_card_up() {
+        // Measured on the back of a driving licence.
+        let (text, marks) = ([145.0, 491.0, 0.0, 77.0], [0.48, 0.0, 0.51, 0.0]);
+        for turns in 0..4 {
+            let want = (4 - turns as u8) % 4;
+            assert_eq!(decide(laid(text, turns), laid(marks, turns), turns % 2 == 1), Some(want), "laid {turns} quarters round");
+        }
+    }
+
+    #[test]
+    fn a_card_printed_upright_keeps_standing() {
+        // Its chip is where a lying card has one; its brand's name may run along the long side.
+        for text in [[320.0, 4.0, 60.0, 0.0], [320.0, 44.0, 60.0, 0.0]] {
+            for turns in 0..4 {
+                let want = (4 - turns as u8) % 4;
+                assert_eq!(decide(laid(text, turns), laid([0.0, 0.6, 0.0, 0.1], turns), turns % 2 == 0), Some(want), "laid {turns} quarters round");
+            }
+        }
+        assert_eq!(decide([18.0, 0.0, 0.0, 0.0], [0.0; 4], true), None, "a little text the right way up");
+    }
+
+    #[test]
+    fn a_card_that_says_nothing_lies_on_its_long_side() {
+        assert_eq!(decide([0.0; 4], [0.0; 4], true), Some(1));
+        assert_eq!(decide([0.0, 0.0, 0.0, 14.0], [0.0; 4], true), Some(3), "the likelier way up");
+        assert_eq!(decide([0.0; 4], [0.0; 4], false), None, "already on it");
     }
 }
