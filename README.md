@@ -5,18 +5,14 @@
 <h1 align="center">ShinScan</h1>
 
 <p align="center">
-  Scan paper, receipts, cards and photos on Windows, and get clean, straight files out.
-</p>
-
-<p align="center">
-  <a href="https://github.com/garysassano/shinscan/releases/latest"><b>Download for Windows</b></a>
+  Scan paper, receipts, cards and photos, and get clean, straight files out.
 </p>
 
 ![A letter in ShinScan after clean-up: white paper, dark text, straightened](docs/images/cleaned-letter.png)
 
 ## What it does
 
-- **Works with the scanner you have.** ShinScan finds USB and network scanners by itself, flatbed or with a document feeder. It speaks eSCL (AirScan), WIA and TWAIN, including older 32-bit drivers.
+- **Works with the scanner you have.** ShinScan finds USB and network scanners by itself, flatbed or with a document feeder. It speaks eSCL (AirScan), and on Windows also WIA and TWAIN, including older 32-bit drivers.
 - **Tidies up each page.** It straightens, crops, turns text upright, whitens the paper, darkens the ink and removes dust and hairs.
 - **Knows what you scanned.** Letters, receipts, cards and photos each get settings that suit them. A bank card or ID is cut out along its rounded corners, at its exact size.
 - **Puts front and back on one sheet.** Scan a card, turn it over, scan again. Both sides go on one A4 page at real size.
@@ -29,17 +25,9 @@
 |---|---|
 | ![The same receipt before and after: gray paper on the left, clean and white on the right](docs/images/before-after.png) | ![The scan settings: scanner, source, detail and bit depth](docs/images/scan-settings.png) |
 
-## Install
+## Get ShinScan
 
-You need Windows 10 or 11 (64-bit) and a scanner whose driver is installed. Many network scanners work without a driver.
-
-1. Download the `.zip` from the [latest release](https://github.com/garysassano/shinscan/releases/latest).
-2. Unpack it to any folder. Keep the files in it together.
-3. Start `ShinScan.exe`.
-
-Windows may warn that it doesn't know the app, because ShinScan isn't signed yet. Choose **More info**, then **Run anyway**.
-
-To remove ShinScan, delete the folder. Your settings are in `%APPDATA%\ShinScan`, and you can delete that too.
+There is no release to download yet. Until then you can [build it yourself](docs/BUILDING.md). So far ShinScan runs on Windows. Versions for other systems are planned.
 
 ## Use
 
@@ -62,17 +50,6 @@ To remove ShinScan, delete the folder. Your settings are in `%APPDATA%\ShinScan`
 
 **Settings**, at the bottom left, has the light and dark theme, the text size, the export folder and three styles for the panel on the right. **About** shows which version you have.
 
-## Build it yourself
+## More
 
-You need [Rust](https://rustup.rs) with the MSVC toolchain, the Visual Studio C++ build tools, the Windows 11 SDK and PowerShell 7.
-
-```powershell
-git clone --recurse-submodules https://github.com/garysassano/shinscan.git
-cd shinscan
-rustup target add i686-pc-windows-msvc
-pwsh -File shinscan/tools/package.ps1
-```
-
-The app is then in `shinscan/target/package`. The window is drawn with [Rune](https://github.com/anomalyco/rune), which the clone brings along.
-
-How ShinScan works inside: [spec](docs/SPEC.md) and [list of controls](docs/CONTROLS.md).
+[Build it yourself](docs/BUILDING.md) · [How it works inside](docs/SPEC.md) · [List of controls](docs/CONTROLS.md)
