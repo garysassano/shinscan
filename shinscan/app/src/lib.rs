@@ -78,6 +78,19 @@ pub enum Sampler {
     FilmBase,
 }
 
+impl Sampler {
+    /// An eyedropper filled with what it picks. It picks at its tip.
+    fn pointer(self) -> rune::CursorImage {
+        let png: &'static [u8] = match self {
+            Sampler::White => include_bytes!("../assets/pointer-white.png"),
+            Sampler::Grey => include_bytes!("../assets/pointer-gray.png"),
+            Sampler::Black => include_bytes!("../assets/pointer-black.png"),
+            Sampler::FilmBase => include_bytes!("../assets/pointer-film.png"),
+        };
+        rune::CursorImage::png(png, [2.9, 18.7])
+    }
+}
+
 /// A toast in the bottom-right corner after an export (DESIGN §7a): what happened, and the file.
 #[derive(Clone, Debug)]
 pub(crate) struct Toast {
@@ -1294,7 +1307,8 @@ fn handle(s: &mut State, e: Event) {
                 s.evict_to_budget(0);
                 return;
             }
-            let several = first && (p.auto_identify || p.offer.is_some()) && result.apart.len() >= 2 && multi::available(p);
+            let known = if first { p.known_kind.take() } else { None };
+            let several = first && known.is_none() && (p.auto_identify || p.offer.is_some()) && result.apart.len() >= 2 && multi::available(p);
             if first {
                 p.offer = several.then(|| multi::Offer::new(&result.apart));
             }
@@ -1303,7 +1317,7 @@ fn handle(s: &mut State, e: Event) {
                 s.other_side = None;
             } else if first && p.auto_identify {
                 p.auto_identify = false;
-                if let Some(kind) = result.suggested_kind {
+                if let Some(kind) = known.or(result.suggested_kind) {
                     p.kind = kind;
                     p.auto_detected = true;
                     p.opts = kind.recipe_in(p, binder_paper);
@@ -1446,7 +1460,7 @@ fn handle(s: &mut State, e: Event) {
                 Ok((img, meta)) => {
                     let name = if count == 1 { file.clone() } else { format!("{file} · page {} of {count}", index + 1) };
                     let path = earlier::note_kept(s, path, kept);
-                    doc::add_opened_with_meta(s, img, meta, &path, name, false);
+                    doc::add_opened_with_meta(s, img, meta, &path, name, false, false);
                     s.evict_to_budget(0);
                     s.status = if index + 1 == count { format!("Opened {file}: {count} page{}.", if count == 1 { "" } else { "s" }) } else { format!("Opening {file}: page {} of {count}…", index + 1) };
                 }
@@ -1466,8 +1480,13 @@ fn handle(s: &mut State, e: Event) {
         Event::FileOpened { path, kept, name, result } => match result {
             Ok((img, meta)) => {
                 let path = earlier::note_kept(s, path, kept);
-                earlier::opened_file(s, &path);
-                doc::add_opened_with_meta(s, img, meta, &path, name, false);
+                match earlier::opened_file(s, &path) {
+                    Some(left) => earlier::as_left(s, img, meta, &path, left),
+                    None => {
+                        let scan = doc::is_scan(&path, img.size(), &meta);
+                        doc::add_opened_with_meta(s, img, meta, &path, name, scan, false);
+                    }
+                }
                 s.evict_to_budget(0);
             }
             Err(e) => s.status = e,

@@ -25,7 +25,7 @@ Rule: **Every setting or action has ONE canonical UI home and ONE state mutation
 | The image covers (`Just the item` / `The whole sheet`), Orientation, Position | `Page.opts.sheet_mode`, `sheet_orientation`, `sheet_align` | **Page layout** | Synchronous `PageEdit` |
 | Manual cleanup tools (Heal, Eraser, Rectangle, 4 corners, Radius, Undo, Clear) | `CanvasTool::Brush`, `Page.marks` | **Clean up** | `Ctrl+Z`, `[`, `]`, `Esc` |
 | Redact: Black out an area, list (hover highlight, remove) | `CanvasTool::Redact`, `Page.redactions` | **Clean up** | `Ctrl+Z`, `Esc` |
-| Clean paper, Remove dust and hairs, Rust & stains | `Page.opts` + `Page.manual` | **Clean up**. Clean paper never changes ink or colors | Synchronous `PageEdit` |
+| Whiten paper, Remove dust and hairs, Rust & stains | `Page.opts` + `Page.manual` | **Clean up**. Whiten paper never changes ink or colors | Synchronous `PageEdit` |
 | Darken text | `Page.opts` + `Page.manual` | **Light and color** | Synchronous `PageEdit` |
 | Filters: Descreen, Grain & noise, Sharpen | `Page.opts.filters` + `Page.manual` | **Clean up** | Synchronous `PageEdit` |
 | Histogram + draggable Black/Grey/White markers | `Page.tone` (`black`, `gamma`, `white`) | **Light and color** → Advanced | Shares `ToneEdit` with Tone sliders |
@@ -34,7 +34,7 @@ Rule: **Every setting or action has ONE canonical UI home and ONE state mutation
 | Edits by hand on / off | `Page.marks`, `Page.marks_aside` | **Clean up** | Only there once something was healed or erased; keeps them while off. Black boxes have no switch on purpose: they are only removed one by one |
 | Brightness and tint on / off | `Page.tone_aside` | **Light and color** | Only there once something is changed. Keeps the settings while off; also exported off |
 | Auto, Clear, Brightness | `Page.tone.levels`, `Page.tone.exposure` | **Light and color** | All that shows at first; the histogram, samplers, tone sliders and curve are under its **Advanced** |
-| Black / Gray / White samplers | `Page.tone.levels`, `CanvasTool::Sample` | **Light and color** → Advanced | **Only** home for samplers |
+| Black / Gray / White samplers | `Page.tone.levels`, `CanvasTool::Sample` | **Light and color** → Advanced | **Only** home for samplers. Over the page the pointer is an eyedropper filled with the shade it picks (`Sampler::pointer`) |
 | Tone sliders: Black point, White point, Midtones | `Page.tone` | **Light and color** → Advanced | Enforces `black <= white - 0.02` via `ToneEdit` |
 | Tone curve (RGB / R / G / B + Reset) | `Page.tone.curve`, `channel_curves` | **Light and color** → Advanced | Synchronous `ToneEdit` |
 | Film: Negative invert, Pick film base, Density range | `Page.tone` | **Light and color** | Shown for film or inverted pages |
@@ -45,6 +45,6 @@ Rule: **Every setting or action has ONE canonical UI home and ONE state mutation
 | Default recipe for new pages | `prefs.rs` | **Settings** → New pages | — |
 | Version, author, project page | `Cargo.toml` (`version`, `authors`, `repository`) | **Settings** → About | The only place in the window with the logo |
 | Restore a skipped blank page | `State.skipped_blanks` | **Pages panel**, under the list | Shown only when there is one |
-| Open: **Choose files** (images and PDFs from anywhere), and the earlier scans: folders of originals, their raw scans (what **Open scan** opens), the pages made from them, Show in folder | `State.earlier`, `earlier.rs`, `jobs` | **Pages panel** (+) → `ActiveModal::Earlier` | `Ctrl+O`, again in the dialog for **Choose files**; `Enter` (open, in the dialog); also in the first-scan block, or drop files on the window |
+| Open: **Choose files** (images and PDFs from anywhere), and the earlier scans: folders of originals, their raw scans, the pages made from them (**Open scan** opens a scan as it was left, or like a new one), Show in folder | `State.earlier`, `earlier.rs`, `jobs` | **Pages panel** (+) → `ActiveModal::Earlier` | `Ctrl+O`, again in the dialog for **Choose files**; `Enter` (open, in the dialog); also in the first-scan block, or drop files on the window |
 | Width of the page list | `State.pages_w` (saved; `None` is the default, 216 pt) | **Edge of the Pages panel** (`pages-grip`) | Drag, double-click for the default; 132 to 400 pt, less in a small window |
 | Zoom (− / % / + / Fit) | `State.view` | **Canvas tool bar** | `Ctrl+0`, `Ctrl+1`, `Ctrl+=`, `Ctrl+-`; in a narrow canvas % and Fit give way |

@@ -857,11 +857,11 @@ fn clean_group(s: &State, k: &Kit) -> El {
     // How hard it works comes with the page's type; how light or dark is up to Light and color.
     let clean = match o.strength {
         Strength::Gentle if o.clean => "Gently, so light gray stays",
-        Strength::Strong if o.clean => "Strongly, for dark or gray copies",
-        _ => "Makes gray or shaded paper white",
+        Strength::Strong if o.clean => "Strongly, for gray copies",
+        _ => "Removes gray, shadows and yellowing",
     };
     let body = col().w_full()
-        .child(page_switch(k, PageField::Clean, "Clean paper", clean, o.clean, PageEdit::ToggleClean))
+        .child(page_switch(k, PageField::Clean, "Whiten paper", clean, o.clean, PageEdit::ToggleClean))
         .child(page_switch(k, PageField::Despeckle, "Remove dust and hairs", "Leaves marks that could be content", o.despeckle, PageEdit::ToggleDespeckle));
     body
 }
@@ -1091,7 +1091,7 @@ pub(crate) fn adjust_tab(s: &State, k: &Kit, width: f32) -> El {
     if let Some(p) = page.filter(|p| !p.film()) {
         let on = p.effective_opts().darken;
         c = c.child(color_mode(k, p))
-            .child(page_switch(k, PageField::Darken, "Darken text", "Makes the darkest ink black. Colors get stronger too", on, PageEdit::ToggleDarken));
+            .child(page_switch(k, PageField::Darken, "Darken text", "Makes ink black and colors stronger", on, PageEdit::ToggleDarken));
     }
     c = c.child(if off { light.opacity(0.45).inert() } else { light });
     if changed {

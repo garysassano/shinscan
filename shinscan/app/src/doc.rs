@@ -84,8 +84,10 @@ pub struct Page {
     pub(crate) detected_rect: Option<[f32; 4]>,
     /// Fast heuristic suggestion for document type (shown in Identify / auto-applied on live scans).
     pub(crate) suggested_kind: Option<crate::identify::Kind>,
-    /// Live scanner captures auto-apply `suggested_kind` once on first render.
+    /// New scans, and scans opened again, auto-apply their type once on first render.
     pub(crate) auto_identify: bool,
+    /// The type an earlier scan had when it was last open. It is used instead of `suggested_kind`.
+    pub(crate) known_kind: Option<crate::identify::Kind>,
     /// What lies on the glass when that is several things, until the scan is split or kept as one
     /// item. Empty while an opened scan waits to be looked at.
     pub(crate) offer: Option<crate::multi::Offer>,
@@ -424,6 +426,7 @@ pub fn new_page_for_capture(
         detected_rect: None,
         suggested_kind: None,
         auto_identify: false,
+        known_kind: None,
         offer: None,
         auto_detected: false,
         failover: String::new(),
@@ -851,6 +854,7 @@ pub fn duplicate_selected(s: &mut State) {
         detected_rect: p.detected_rect,
         suggested_kind: p.suggested_kind,
         auto_identify: false,
+        known_kind: None,
         offer: None,
         auto_detected: p.auto_detected,
         failover: p.failover.clone(),
@@ -1407,7 +1411,7 @@ pub fn open_file(s: &mut State, path: &Path, override_dpi: Option<u32>, now: boo
         meta.dpi_provenance = shinscan_image::DpiProvenance::Confirmed;
     }
     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    add_opened_with_meta(s, original, meta, path, name, now);
+    add_opened_with_meta(s, original, meta, path, name, false, now);
     Ok(())
 }
 
@@ -1435,8 +1439,30 @@ pub fn open_files(s: &mut State, paths: &[std::path::PathBuf]) {
     jobs::open_files_ordered(paths.to_vec(), keep.then(|| crate::options::resolved_originals_folder(&s.panel)));
 }
 
+/// Whether an image file is a raw scan, to be set up like a new one: an original ShinScan kept, or
+/// a whole sheet or scanner glass at a resolution the file states. Photos, cut-out items and
+/// pictures of unknown size open as they are.
+pub(crate) fn is_scan(path: &Path, size: (u32, u32), meta: &shinscan_image::SourceFacts) -> bool {
+    if path.file_stem().is_some_and(|n| n.to_string_lossy().ends_with("-original")) {
+        return true;
+    }
+    let known = meta.dpi_provenance != shinscan_image::DpiProvenance::Assumed && meta.dpi() >= 100.0;
+    let (w, h) = (size.0 as f32 / meta.dpi_x * 25.4, size.1 as f32 / meta.dpi_y * 25.4);
+    let (short, long) = (w.min(h), w.max(h));
+    // A4, Letter and Legal with the glass around them, then A3 and Tabloid.
+    known && ((205.0..222.0).contains(&short) && (270.0..362.0).contains(&long) || (275.0..310.0).contains(&short) && (415.0..440.0).contains(&long))
+}
+
+/// Has `page` set up like a new scan by its first render, as the type it had before if that is known.
+pub(crate) fn like_a_new_scan(page: &mut Page, known: Option<crate::identify::Kind>) {
+    page.auto_identify = page.req.source != Source::Film;
+    page.look_up = page.auto_identify;
+    page.known_kind = known;
+}
+
 /// Adds an opened image (a file, or a rendered PDF page) with its trustworthy [`SourceFacts`].
-pub fn add_opened_with_meta(s: &mut State, original: NativeImage, meta: shinscan_image::SourceFacts, path: &Path, name: String, now: bool) {
+/// `scan` sets it up like a new scan.
+pub fn add_opened_with_meta(s: &mut State, original: NativeImage, meta: shinscan_image::SourceFacts, path: &Path, name: String, scan: bool, now: bool) {
     let color_mode = match meta.color_model {
         shinscan_image::SourceColorModel::Rgb => shinscan_devices::ColorMode::Color,
         shinscan_image::SourceColorModel::Gray => shinscan_devices::ColorMode::Gray,
@@ -1452,6 +1478,9 @@ pub fn add_opened_with_meta(s: &mut State, original: NativeImage, meta: shinscan
     let mut page = new_page_of(s, original, req, Arc::new(meta), name);
     page.original_file = Some(path.to_path_buf());
     page.offer = Some(Default::default());
+    if scan {
+        like_a_new_scan(&mut page, None);
+    }
     if !is_pdf(path) {
         if let Some(rec) = s.captures.get_mut(page.capture_id) {
             let bytes = std::fs::metadata(path).map_or(0, |m| m.len());

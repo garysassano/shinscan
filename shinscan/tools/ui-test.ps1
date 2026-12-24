@@ -83,8 +83,9 @@ $results = 'rail', 'tabs', 'accordion' | ForEach-Object -ThrottleLimit 3 -Parall
       Press 'look-split' 'split'
       Press 'look-before' 'before'
       Press 'look-after' 'after'
-      # In a small window the list puts it below the fold.
-      if ($list) { $events.Add(@{ t = [math]::Round($script:t, 2); type = 'wheel'; key = 'adjustments-scroll'; dy = -400 }); $script:t += 0.3 }
+      # In a small window it is below the fold.
+      $scroll = if ($list) { 'adjustments-scroll' } else { 'recipe-scroll' }
+      $events.Add(@{ t = [math]::Round($script:t, 2); type = 'wheel'; key = $scroll; dy = -400 }); $script:t += 0.3
       Press 'light-advanced-toggle' 'light-more'
       Press 'light-advanced-toggle'
     }

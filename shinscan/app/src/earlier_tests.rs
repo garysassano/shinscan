@@ -52,7 +52,7 @@ fn write_scan(folder: &Path, name: &str, img: &Image16) -> PathBuf {
 /// Opens every file as a plain page and renders it.
 fn scan(s: &mut State, path: &Path) -> u64 {
     let (img, meta) = jobs::load_image(path).unwrap();
-    let (ids, changed) = add(s, img, meta, path, vec![None]);
+    let (ids, changed) = add(s, img, meta, path, vec![None], false, None);
     assert!(!changed);
     doc::render_now(s, ids[0]);
     s.pages.iter_mut().find(|p| p.id == ids[0]).unwrap().pending = false;
@@ -361,12 +361,12 @@ fn pictures_show_the_edits_and_never_what_was_blacked_out() {
     let file = write_scan(&dir.0, "scan0001-original.tif", &image(600, 800, 1));
     let mut s = state(&dir.0);
     let id = scan(&mut s, &file);
-    let plain = picture(&Entry { files: vec![file.clone()], saved: None, raw: true, removed: false }, &mut None).unwrap();
+    let plain = picture(&Entry { files: vec![file.clone()], saved: None, raw: true, kind: None, removed: false }, &mut None).unwrap();
     assert!(plain.0 < plain.1 && plain.1 <= 280);
     let p = page(&mut s, id);
     (p.turns, p.redactions) = (1, vec![[0.0, 0.0, 1.0, 1.0]]);
     let saved = snapshot(&s, page_ref(&s, id), &dir.0);
-    let (w, h, rgba) = picture(&Entry { files: vec![file], saved, raw: false, removed: false }, &mut None).unwrap();
+    let (w, h, rgba) = picture(&Entry { files: vec![file], saved, raw: false, kind: None, removed: false }, &mut None).unwrap();
     assert!(w > h, "turned");
     assert!(rgba.chunks_exact(4).all(|p| p[..3] == [0, 0, 0]), "blacked out");
 }
@@ -401,7 +401,7 @@ fn a_page_keeps_the_way_up_it_was_found_in() {
     assert_eq!((kept[0].turns, kept[0].upright), (2, Some(1)));
 }
 
-/// Clean paper once darkened the ink too, without a switch of its own.
+/// Whiten paper once darkened the ink too, without a switch of its own.
 #[test]
 fn a_page_cleaned_before_ink_had_its_own_switch_looks_the_same() {
     for clean in [true, false] {
@@ -500,6 +500,61 @@ fn the_raw_scan_stays_and_opens_first_whatever_was_made_from_it() {
     let mut s = state(&dir.0);
     open_entries(&mut s, &dir.0, 0, None);
     assert!(s.pages.len() == 1 && s.pages[0].region.is_none());
+}
+
+/// Edits win. The raw scan stays there to start over from, as the type it had.
+#[test]
+fn an_edited_scan_opens_as_it_was_left_and_a_raw_one_like_a_new_scan() {
+    let dir = Dir::new("as-left");
+    let folder = dir.0.join("2026-12-23 09.00.00");
+    let edited = write_scan(&folder, "scan0001-original.tif", &image(620, 860, 1));
+    let raw = write_scan(&folder, "scan0002-original.tif", &image(620, 860, 2));
+    let mut s = state(&dir.0);
+    let id = scan(&mut s, &edited);
+    let p = page(&mut s, id);
+    p.kind = Kind::Receipt;
+    p.opts = Some(PageOptions { straighten: true, ..Default::default() });
+    p.redactions = vec![[0.3, 0.3, 0.5, 0.4]];
+    close_app(&mut s);
+
+    // The main button.
+    let mut s = state(&dir.0);
+    open_entries(&mut s, &dir.0, 0, None);
+    assert_eq!(s.pages.len(), 2);
+    let find = |s: &State, f: &Path| s.pages.iter().position(|p| p.original_file.as_deref() == Some(f)).unwrap();
+    let (a, b) = (find(&s, &edited), find(&s, &raw));
+    assert!(s.pages[a].kind == Kind::Receipt && s.pages[a].redactions.len() == 1 && !s.pages[a].auto_identify);
+    assert!(s.pages[b].opts.is_none() && s.pages[b].auto_identify && s.pages[b].known_kind.is_none());
+
+    // The raw scan, picked.
+    let mut s = state(&dir.0);
+    open_entries(&mut s, &dir.0, 0, Some(&[0]));
+    let p = &s.pages[0];
+    assert!(p.opts.is_none() && p.redactions.is_empty() && p.auto_identify && p.known_kind == Some(Kind::Receipt));
+
+    // The same files from the file dialog.
+    let mut s = state(&dir.0);
+    let left = opened_file(&mut s, &edited).unwrap();
+    let (img, meta) = jobs::load_image(&edited).unwrap();
+    as_left(&mut s, img, meta, &edited, left);
+    assert!(s.pages[0].kind == Kind::Receipt && s.pages[0].redactions.len() == 1 && !s.pages[0].auto_identify);
+    assert!(opened_file(&mut s, &raw).is_none());
+    close_app(&mut s);
+    assert_eq!(read(&folder).unwrap().iter().filter(|p| p.redactions.len() == 1).count(), 1, "kept once");
+}
+
+#[test]
+fn only_scans_are_set_up_by_themselves() {
+    let facts = |dpi, provenance| SourceFacts { dpi_x: dpi, dpi_y: dpi, dpi_provenance: provenance, ..Default::default() };
+    use shinscan_image::DpiProvenance::{Assumed, Header};
+    let is = |name: &str, size, f: &SourceFacts| doc::is_scan(Path::new(name), size, f);
+    let header = facts(300.0, Header);
+    // ShinScan's own, of any size, and a whole glass, Letter sheet or A3 from another program.
+    assert!(is("scan0001-original.png", (900, 500), &header));
+    assert!(is("doc.png", (2550, 3507), &header) && is("doc.png", (3300, 2550), &header) && is("doc.png", (3508, 4961), &header));
+    // A phone photo, a cut-out card, a screen picture, and a sheet of unknown size.
+    assert!(!is("photo.jpg", (3024, 4032), &header) && !is("card.png", (1011, 638), &header));
+    assert!(!is("screen.png", (816, 1056), &facts(96.0, Header)) && !is("doc.png", (2550, 3507), &facts(300.0, Assumed)));
 }
 
 #[test]

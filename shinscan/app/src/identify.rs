@@ -67,7 +67,7 @@ impl Kind {
     fn info(self) -> (&'static str, &'static str, &'static str, &'static str) {
         match self {
             Raw => ("raw", "Unspecified", "Choose settings manually", "No type defaults"),
-            Document => ("document", "Document", "Letters, forms and reports", "Clean paper · color"),
+            Document => ("document", "Document", "Letters, forms and reports", "White paper · color"),
             Invoice(..) => ("invoice", "Invoice", "Choose or enter a size", "Custom dimensions"),
             Text => ("text", "Text page", "Books and contracts", "Grayscale · sharpen"),
             Faded => ("faded", "Faded copy", "Light ink and old faxes", "Strong cleanup"),
@@ -615,7 +615,7 @@ fn steps(kind: Kind, o: Option<&PageOptions>) -> String {
         does.push("turns it upright".into());
     }
     if o.clean {
-        does.push("cleans the paper".into());
+        does.push("whitens the paper".into());
     }
     if o.darken {
         does.push("darkens the text".into());
@@ -1304,6 +1304,12 @@ mod tests {
             assert!(s.pages.len() == 1 && !multi::reviewing(&s) && !multi::can_join(&s));
             assert_eq!(s.pages[0].kind, if fresh { Document } else { Raw });
         }
+
+        // An earlier scan has the type it was given, whatever it looks like.
+        let mut s = two_items();
+        s.pages[0].known_kind = Some(Receipt);
+        render(&mut s, true, vec![card(150.), card(450.)]);
+        assert!(s.pages[0].kind == Receipt && s.pages[0].opts.is_some() && !multi::reviewing(&s));
 
         let mut s = two_items();
         s.panel_tab = crate::workspace::CLEAN;

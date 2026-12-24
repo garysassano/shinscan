@@ -46,7 +46,7 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
     let total = shown.map_or(0, |f| f.entries.len());
     let raws = shown.map_or(0, |f| f.entries.iter().filter(|e| e.raw).count());
     let here = shown.map_or(0, |f| chosen.iter().filter(|&&i| earlier::open_page(s, &f.path, &f.entries[i]).is_some()).count());
-    let go = go_label(chosen.len(), here, raws, shown.map_or("scan", |f| earlier::noun(chosen.iter().map(|&i| &f.entries[i]))));
+    let go = go_label(chosen.len(), here, raws, if s.earlier.picked.is_empty() && raws > 0 { "scan" } else { shown.map_or("scan", |f| earlier::noun(chosen.iter().map(|&i| &f.entries[i]))) });
     let exists = folder_path.exists();
     let mut footer = row().w_full().h(px(64.0)).pl(px(12.0)).pr(px(20.0)).gap(px(8.0)).center_y()
         .child(button(k, Button::new("Show in folder").help("Pictures you put in the Originals folder show up here too").disabled(!exists).on_press(move |_: &mut State, tx: &mut Tx| {
@@ -128,6 +128,7 @@ fn pages(s: &State, k: &Kit, f: &Folder, width: f32) -> El {
     let (pad, gap) = (px(24.0), px(12.0));
     let raws = f.entries.iter().filter(|e| e.raw).count();
     let one = raws == 1;
+    let left = (0..raws).any(|i| earlier::left_as(f, i).is_some());
     let about = if f.unreadable {
         "The edits of these scans can't be read. They will open as they were scanned."
     } else if raws == 0 {
@@ -135,9 +136,11 @@ fn pages(s: &State, k: &Kit, f: &Folder, width: f32) -> El {
     } else if f.entries[..raws].iter().all(|e| earlier::open_page(s, &f.path, e).is_some()) {
         if one { "This scan is already open." } else { "These scans are already open." }
     } else if one {
-        "The raw scan, before any changes."
+        if left { "Opens as you left it. Pick the raw scan to start over." } else { "Opens like a new scan." }
+    } else if left {
+        "Scans you edited open as you left them. Pick a raw one to start over."
     } else {
-        "The raw scans, before any changes. Pick some to open only those."
+        "They open like new scans. Pick some to open only those."
     };
     let head = col().w_full().px(pad).pt(px(20.0)).pb(px(14.0)).gap(px(2.0))
         .child(text(f.title.clone()).font(font(20.0, 600.0)).color(k.c.text_base).truncate().w_full().role("heading"))
@@ -162,7 +165,7 @@ fn pages(s: &State, k: &Kit, f: &Folder, width: f32) -> El {
         let words = if one { "Pages made from it" } else { "Pages made from them" };
         body = body
             .child(text(words).font(font(14.0, 600.0)).color(k.c.text_base).pt(px(if raws > 0 { 24.0 } else { 0.0 })).role("heading"))
-            .child(text("Pick one to open it with your edits instead.").font(font(13.0, 400.0)).color(k.c.text_muted).wrap().w_full().pt(px(2.0)).pb(px(10.0)))
+            .child(text(if left { "Pick one to open only that." } else { "Pick one to open it with your edits instead." }).font(font(13.0, 400.0)).color(k.c.text_muted).wrap().w_full().pt(px(2.0)).pb(px(10.0)))
             .child(grid(raws..f.entries.len(), 118.0, 112.0));
     }
     col().w_full().grow(1.0).min_h(0.0).child(head)

@@ -202,7 +202,7 @@ impl DefaultRecipe {
             parts.push(if self.crop { "Auto-crop".into() } else { "Straighten".into() });
         }
         if self.clean {
-            parts.push("Clean paper".into());
+            parts.push("Whiten paper".into());
         }
         if self.darken.unwrap_or(self.clean) {
             parts.push("Darker text".into());

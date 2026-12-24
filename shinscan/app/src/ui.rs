@@ -548,6 +548,8 @@ fn attach_canvas_input(el: El, s: &State) -> El {
         rune::Cursor::Grabbing
     } else if s.hand || matches!(s.tool, CanvasTool::Move) {
         rune::Cursor::Grab
+    } else if let CanvasTool::Sample(which) = s.tool {
+        rune::Cursor::Image(which.pointer())
     } else {
         rune::Cursor::Crosshair
     })
