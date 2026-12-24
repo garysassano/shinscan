@@ -58,6 +58,7 @@ pub fn remove_dust(img: &mut Image16, dpi: f32) -> usize {
     if paper < 0.2 || w == 0 || h == 0 {
         return 0;
     }
+    let faint = if dpi >= 190.0 { remove_faint(img, mm, paper, &fill) } else { 0 };
     let lum = |p: &[u16]| (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0;
     // With their soft edges, so that a faint thin line stays in one piece.
     let runs = Runs::new(w, h, |y, out| {
@@ -141,9 +142,9 @@ pub fn remove_dust(img: &mut Image16, dpi: f32) -> usize {
     let mut thin = Vec::new();
     for (i, m) in marks.iter().enumerate() {
         match shapes[i] {
-            Shape::Speck { .. } => grid.entry(middle(m).map(|v| (v / near) as usize)).or_default().push(i),
+            Shape::Speck { .. } | Shape::Faint { .. } => grid.entry(middle(m).map(|v| (v / near) as usize)).or_default().push(i),
             Shape::Hair { .. } | Shape::Line => thin.push(i),
-            Shape::Faint | Shape::Other => {}
+            Shape::Other => {}
         }
     }
     // Three others close by, or two of its size in an even row with it: at both sides, or one
@@ -151,27 +152,28 @@ pub fn remove_dust(img: &mut Image16, dpi: f32) -> usize {
     let specks_repeat = |i: usize| {
         let [x, y] = middle(&marks[i]);
         let (gx, gy) = ((x / near) as usize, (y / near) as usize);
-        let size = |i: usize| if let Shape::Speck { size, .. } = shapes[i] { size } else { 0.0 };
+        let size = |i: usize| if let Shape::Speck { size, .. } | Shape::Faint { size } = shapes[i] { size } else { 0.0 };
         let (mut close, mut row) = (0, Vec::new());
         for cy in gy.saturating_sub(3)..=gy + 3 {
             for cx in gx.saturating_sub(3)..=gx + 3 {
                 for &j in grid.get(&[cx, cy]).map_or(&[][..], Vec::as_slice).iter().filter(|j| **j != i) {
                     let o = middle(&marks[j]);
                     let far = [o[0] - x, o[1] - y];
-                    close += (far[0].hypot(far[1]) <= near) as usize;
+                    close += (matches!(shapes[j], Shape::Speck { .. }) && far[0].hypot(far[1]) <= near) as usize;
                     if close > 2 {
                         return true;
                     }
                     if (0.65..1.55).contains(&(size(j) / size(i))) {
-                        row.push(far);
+                        row.push((far, matches!(shapes[j], Shape::Faint { .. })));
                     }
                 }
             }
         }
-        row.iter().enumerate().any(|(n, a)| {
+        // One of the two may be hardly darker than the paper; two are just its grain.
+        row.iter().enumerate().any(|(n, (a, pale))| {
             let long = a[0].hypot(a[1]);
             let even = |b: &[f32; 2], k: f32| long <= 3.0 * mm && (b[0] - k * a[0]).hypot(b[1] - k * a[1]) <= (0.12 * long).max(1.5);
-            row.iter().enumerate().any(|(m, b)| m != n && (even(b, -1.0) || even(b, 2.0)))
+            row.iter().enumerate().any(|(m, (b, too))| m != n && !(*pale && *too) && (even(b, -1.0) || even(b, 2.0)))
         })
     };
     let gap = |a: [usize; 4], b: [usize; 4]| {
@@ -194,7 +196,7 @@ pub fn remove_dust(img: &mut Image16, dpi: f32) -> usize {
         }
     }).collect();
     let edge = (0.05 * mm).ceil().max(1.0) as usize;
-    let mut removed = 0;
+    let mut removed = faint;
     for (m, _) in marks.iter().zip(dirt).filter(|(_, d)| *d) {
         removed += 1;
         for &(y, r) in &m.rows {
@@ -205,6 +207,115 @@ pub fn remove_dust(img: &mut Image16, dpi: f32) -> usize {
         }
     }
     removed
+}
+
+/// Hairs and specks clearly fainter than the page's ink. At any one darkness they fall into pieces, of
+/// which some would look like a hair and some like nothing, so here all that lies close together is
+/// one mark, and goes or stays as a whole.
+fn remove_faint(img: &mut Image16, mm: f32, paper: f32, fill: &[u16; 3]) -> usize {
+    let (w, h) = (img.width as usize, img.height as usize);
+    let page = Page { data: &img.data, w, h, paper, mm };
+    // What is darker than the grain of the paper.
+    let step = (w * h / 100_000).max(1);
+    let mut grain: Vec<f32> = (0..w * h).step_by(step).map(|i| page.dark(i % w, i / w)).filter(|d| *d < 0.15).collect();
+    if grain.len() < 1000 {
+        return 0;
+    }
+    grain.sort_unstable_by(f32::total_cmp);
+    let (half, most) = (grain[grain.len() / 2], grain[grain.len() * 3 / 4]);
+    let limit = (half + 7.0 * (most - half)).max(0.035);
+    if limit > 0.1 {
+        return 0;
+    }
+    let cell = (mm / 3.0).ceil() as usize;
+    let (cw, ch) = (w.div_ceil(cell), h.div_ceil(cell));
+    let mut peaks = vec![0f32; cw * ch];
+    peaks.par_chunks_mut(cw).enumerate().for_each(|(cy, row)| {
+        for y in cy * cell..((cy + 1) * cell).min(h) {
+            for (cx, peak) in row.iter_mut().enumerate() {
+                for x in cx * cell..((cx + 1) * cell).min(w) {
+                    *peak = peak.max(page.dark(x, y));
+                }
+            }
+        }
+    });
+    let runs = Runs::new(cw, ch, |y, out| out.iter_mut().zip(&peaks[y * cw..]).for_each(|(o, p)| *o = (*p > limit) as u8), |_| ());
+    let first = runs.marks();
+    let mut number = vec![usize::MAX; first.len()];
+    let mut marks: Vec<(Mark, f32, usize)> = Vec::new();
+    for y in 0..ch {
+        for i in runs.row(y) {
+            let (r, m) = (runs.runs[i], first[i] as usize);
+            let (from, to) = (r.from as usize, r.to as usize);
+            if m == i {
+                number[m] = marks.len();
+                marks.push((Mark { b: [from, y, to - 1, y], rows: Vec::new() }, 0.0, 0));
+            }
+            let (mark, peak, n) = &mut marks[number[m]];
+            mark.b = [mark.b[0].min(from), mark.b[1], mark.b[2].max(to - 1), y];
+            mark.rows.push((y, r));
+            *peak = peaks[y * cw + from..y * cw + to].iter().copied().fold(*peak, f32::max);
+            *n += to - from;
+        }
+    }
+    let small = |m: &Mark| m.sides().0.max(m.sides().1) * cell as f32 <= 8.0 * mm;
+    // How dark the page's own ink is. Where all of it is faint, as in pencil or on an old receipt,
+    // a faint mark is no different from it.
+    let mut ink: Vec<(f32, usize)> = marks.iter().filter(|(m, p, n)| !small(m) || *p > 0.4 && *n > 6).map(|(_, p, n)| (*p, *n)).collect();
+    ink.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let (all, mut seen) = (ink.iter().map(|i| i.1).sum::<usize>(), 0);
+    let usual = ink.iter().find(|i| { seen += i.1; seen * 2 >= all }).map_or(1.0, |i| i.0);
+    let maybe: Vec<bool> = marks.par_iter().with_min_len(64).map(|(m, peak, _)| small(m) && *peak < 0.7 * usual && page.wispy(m, cell, limit)).collect();
+    let mut content = vec![false; cw * ch];
+    for ((m, ..), _) in marks.iter().zip(&maybe).filter(|(_, maybe)| !**maybe) {
+        m.rows.iter().for_each(|&(y, r)| content[y * cw + r.from as usize..y * cw + r.to as usize].fill(true));
+    }
+    // Alone on the paper. What lies in a row or a field is a pattern: it stays, to its last mark.
+    let reach = (1.8 * mm / cell as f32) as usize;
+    let alone = |m: &Mark| (m.b[1].saturating_sub(reach)..=(m.b[3] + reach).min(ch - 1)).all(|y| !content[y * cw + m.b[0].saturating_sub(reach)..=y * cw + (m.b[2] + reach).min(cw - 1)].contains(&true));
+    let left: Vec<usize> = (0..marks.len()).filter(|&i| maybe[i] && marks[i].1 > limit * 1.5 && alone(&marks[i].0)).collect();
+    let apart = (2.5 * mm / cell as f32) as usize;
+    let mut grid: std::collections::HashMap<[usize; 2], Vec<usize>> = std::collections::HashMap::new();
+    let block = (8.0 * mm / cell as f32) as usize + apart;
+    for &i in &left {
+        grid.entry([marks[i].0.b[0] / block, marks[i].0.b[1] / block]).or_default().push(i);
+    }
+    let mut done = vec![false; marks.len()];
+    let mut gone = Vec::new();
+    for &start in &left {
+        if std::mem::replace(&mut done[start], true) {
+            continue;
+        }
+        let mut group = vec![start];
+        let mut next = 0;
+        while let Some(&i) = group.get(next) {
+            next += 1;
+            let a = marks[i].0.b;
+            for by in (a[1] / block).saturating_sub(1)..=a[1] / block + 1 {
+                for bx in (a[0] / block).saturating_sub(1)..=a[0] / block + 1 {
+                    for &j in grid.get(&[bx, by]).map_or(&[][..], Vec::as_slice) {
+                        let b = marks[j].0.b;
+                        let near = a[0] <= b[2] + apart && b[0] <= a[2] + apart && a[1] <= b[3] + apart && b[1] <= a[3] + apart;
+                        if near && !std::mem::replace(&mut done[j], true) {
+                            group.push(j);
+                        }
+                    }
+                }
+            }
+        }
+        if group.len() <= 4 {
+            gone.extend(group);
+        }
+    }
+    for &i in &gone {
+        for &(cy, r) in &marks[i].0.rows {
+            for y in (cy * cell).saturating_sub(1)..((cy + 1) * cell + 1).min(h) {
+                let (x0, x1) = ((r.from as usize * cell).saturating_sub(1), (r.to as usize * cell + 1).min(w));
+                img.data[(y * w + x0) * 4..(y * w + x1) * 4].as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[..3].copy_from_slice(fill));
+            }
+        }
+    }
+    gone.len()
 }
 
 /// Has ink level with it, within 3 mm to the left or right.
@@ -228,8 +339,8 @@ enum Shape {
     Speck { size: f32, dot: bool },
     /// Curved, thin, of one width and without branches.
     Hair { width: f32 },
-    /// The grain of the paper: hardly darker than it.
-    Faint,
+    /// The grain of the paper: hardly darker than it. `size` as for a speck.
+    Faint { size: f32 },
     /// Thin, but straight, bent like a letter or branching.
     Line,
     Other,
@@ -274,10 +385,46 @@ impl Page<'_> {
         n > 0 && bright * 100 >= n * 96
     }
 
+    /// Whether a faint mark, given in cells, is made of threads or crumbs only: gray, never as wide
+    /// as the thinnest pen or pencil, and no straight line along the page.
+    fn wispy(&self, m: &Mark, cell: usize, limit: f32) -> bool {
+        let (x0, y0) = (m.b[0] * cell, m.b[1] * cell);
+        let (w, h) = (((m.b[2] + 1) * cell).min(self.w) - x0, ((m.b[3] + 1) * cell).min(self.h) - y0);
+        // Sums over all above and to the left, so that any box takes four of them.
+        let mut sums = vec![0f32; (w + 1) * (h + 1)];
+        let (mut b, mut mass, mut colour) = ([usize::MAX, usize::MAX, 0, 0], 0.0, [0f32; 3]);
+        for y in 0..h {
+            let mut row = 0.0;
+            for x in 0..w {
+                let d = self.dark(x0 + x, y0 + y);
+                if d > limit {
+                    row += d;
+                    mass += d;
+                    b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+                    let p = &self.data[((y0 + y) * self.w + x0 + x) * 4..][..3];
+                    (0..3).for_each(|c| colour[c] += d * p[c] as f32 / 65535.0);
+                }
+                sums[(y + 1) * (w + 1) + x + 1] = sums[y * (w + 1) + x + 1] + row;
+            }
+        }
+        let tint = colour.iter().fold(0.0f32, |a, b| a.max(*b)) - colour.iter().fold(f32::MAX, |a, b| a.min(*b));
+        if mass == 0.0 || tint > 0.06 * mass {
+            return false;
+        }
+        let (long, short) = ((b[2] - b[0] + 1).max(b[3] - b[1] + 1) as f32, (b[2] - b[0] + 1).min(b[3] - b[1] + 1) as f32);
+        if long > 1.2 * self.mm && short < (0.15 * long).max(0.25 * self.mm) {
+            return false;
+        }
+        let side = (0.34 * self.mm).round().max(2.0) as usize;
+        let at = |x: usize, y: usize| sums[y.min(h) * (w + 1) + x.min(w)];
+        let thickest = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).map(|(x, y)| at(x + side, y + side) - at(x, y + side) - at(x + side, y) + at(x, y)).fold(0.0, f32::max);
+        thickest <= 0.17 * (side * side) as f32
+    }
+
     fn shape(&self, m: &Mark) -> Shape {
         let peak = m.pixels().map(|(x, y)| self.dark(x, y)).fold(0.0, f32::max);
         if peak < 0.22 {
-            return Shape::Faint;
+            return Shape::Faint { size: m.pixels().map(|(x, y)| self.dark(x, y)).sum::<f32>().sqrt() };
         }
         // Its extent and area where it is at least half as dark as at its darkest.
         let (mut b, mut n) = ([usize::MAX, usize::MAX, 0, 0], 0usize);
@@ -325,6 +472,12 @@ impl Page<'_> {
         let (other, from, length) = walk(&on, w, end);
         let width = mass / length.max(1.0);
         if !(HAIR[0] * mm..=HAIR[1] * mm).contains(&length) || width > 0.13 * mm {
+            return Some(Shape::Other);
+        }
+        // Faint, but as wide as a pencil's stroke.
+        let peak = m.pixels().map(|(x, y)| self.dark(x, y)).fold(0.0, f32::max);
+        let wide = m.pixels().filter(|&(x, y)| self.dark(x, y) >= peak * 0.5).count() as f32 / length;
+        if peak < 0.5 && wide > (0.24 * mm).max(2.1) {
             return Some(Shape::Other);
         }
         let mut path = vec![other];
@@ -518,6 +671,56 @@ mod tests {
             assert_eq!(remove_dust(&mut s.img, dpi), 0, "{dpi} dpi");
             assert!(s.img.data == before);
         }
+    }
+
+    /// Fainter than any one limit all along, forked, and close to a bar: as a scanner saw one.
+    #[test]
+    fn a_faint_forked_hair_goes_whole_or_not_at_all() {
+        let gray = |v: f32| [1.0 - v; 3];
+        for dpi in DPI {
+            let mut s = Sheet::new(dpi);
+            s.line(&[[10.0, 40.0], [30.0, 40.0]], 5.0);
+            let clean = s.img.data.clone();
+            for (n, v) in [0.1, 0.2, 0.3, 0.2, 0.08, 0.25, 0.12].into_iter().enumerate() {
+                let x = 35.3 + n as f32 * 0.35;
+                s.colored(&[[x, 40.0 - n as f32 * 0.1], [x + 0.35, 39.9 - n as f32 * 0.1]], 0.08, gray(v));
+            }
+            s.colored(&[[36.0, 39.8], [36.6, 39.0], [37.4, 38.8]], 0.08, gray(0.2));
+            s.colored(&[[45.0, 45.0], [45.0, 45.0]], 0.1, gray(0.3)); // a faint speck
+            // Darker, but broken by faint stretches.
+            for (n, ends) in curve(60.0, 50.0, 2.6, 0.7, 1.0).windows(2).enumerate() {
+                s.colored(ends, 0.08, gray(if n % 4 == 3 { 0.1 } else { 0.5 }));
+            }
+            remove_dust(&mut s.img, dpi);
+            let left = s.img.data.iter().zip(&clean).filter(|(a, b)| a.abs_diff(**b) > 1500).count();
+            assert_eq!(left, 0, "{dpi} dpi");
+        }
+    }
+
+    #[test]
+    fn faint_content_stays() {
+        for dpi in DPI {
+            let mut s = Sheet::new(dpi);
+            let gray = [0.65; 3];
+            s.colored(&[[10.0, 34.0], [10.8, 35.0], [12.5, 33.0]], 0.3, gray); // a pencil tick
+            s.colored(&[[60.0, 60.0], [60.0, 62.0], [61.2, 62.0], [61.2, 60.0]], 0.25, gray); // a light gray letter
+            (0..12).for_each(|n| s.colored(&[[10.0 + n as f32 * 1.6, 45.0]; 2], 0.12, gray)); // a dotted line
+            s.colored(&[[40.0, 45.0], [44.0, 45.0]], 0.09, gray); // a short rule
+            s.colored(&[[50.0, 34.0], [51.0, 35.0], [53.0, 34.2]], 0.09, [0.95, 0.6, 0.6]); // a thin red stroke
+            let before = s.img.data.clone();
+            assert_eq!(remove_dust(&mut s.img, dpi), 0, "{dpi} dpi");
+            assert!(s.img.data == before);
+        }
+        // Everything on it is faint and thin.
+        let mut s = Sheet::new(300.0);
+        s.img.data.fill(u16::MAX);
+        for n in 0..12 {
+            let x = 10.0 + n as f32 * 4.5;
+            s.colored(&[[x, 20.0], [x + 0.5, 22.0], [x + 1.2, 20.3], [x + 1.6, 22.0]], 0.1, [0.6; 3]);
+        }
+        let before = s.img.data.clone();
+        remove_dust(&mut s.img, 300.0);
+        assert!(s.img.data == before);
     }
 
     #[test]

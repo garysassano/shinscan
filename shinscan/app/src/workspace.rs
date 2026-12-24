@@ -26,11 +26,11 @@ pub(crate) const ALL: [Workspace; 5] = [
         subtitle: "Sets sensible defaults for the page",
     },
     Workspace {
-        name: "Crop and rotate",
+        name: "Crop and straighten",
         short: "Crop",
         key: "ws-crop",
         scroll: "crop-scroll",
-        subtitle: "Trim, turn and straighten",
+        subtitle: "Page edges and tilt",
     },
     Workspace {
         name: "Clean up",

@@ -96,6 +96,19 @@ pub(crate) fn blended_sheet_mm_for(page: &doc::Page) -> Option<(f32, f32)> {
     Some(if rw as f32 / dx > rh as f32 / dy { (long, short) } else { (short, long) })
 }
 
+/// Whether the sheet can lie either way around the page, and whether the page can go anywhere
+/// else on it. Neither is worth asking about otherwise.
+pub(crate) fn sheet_choices(page: &doc::Page) -> [bool; 2] {
+    use shinscan_image::{Placement, fits_sheet};
+    let o = page.effective_opts();
+    let (Some(paper), Some((_, placed))) = (o.paper, page.placement) else { return [o.paper.is_some(); 2] };
+    let Some(needs) = placed.needs_mm() else { return [false; 2] };
+    let sheet = shinscan_image::resolve_sheet_mm(paper, o.sheet_orientation, needs);
+    let turns = (sheet.0 - sheet.1).abs() > 1.0 && fits_sheet(sheet, needs) && fits_sheet((sheet.1, sheet.0), needs);
+    let room = matches!(placed, Placement::Placed { .. }) && fits_sheet(sheet, needs) && (sheet.0 - needs.0 > 2.0 || sheet.1 - needs.1 > 2.0);
+    [turns, room]
+}
+
 /// Active modal dialog. At most one dialog can be open at a time.
 pub(crate) enum ActiveModal {
     None,
@@ -144,6 +157,7 @@ pub(crate) enum PageField {
     Paper,
     #[serde(rename = "page.sheet_mode")]
     SheetMode,
+    /// No control sets it any more; pages kept before can have it.
     #[serde(rename = "page.upright")]
     Upright,
     #[serde(rename = "page.crop")]
@@ -154,6 +168,8 @@ pub(crate) enum PageField {
     Center,
     #[serde(rename = "page.clean")]
     Clean,
+    #[serde(rename = "page.darken")]
+    Darken,
     #[serde(rename = "page.stains")]
     Stains,
     #[serde(rename = "page.specks")]
@@ -180,6 +196,7 @@ impl PageField {
             Self::Straighten => "page.straighten",
             Self::Center => "page.center",
             Self::Clean => "page.clean",
+            Self::Darken => "page.darken",
             Self::Stains => "page.stains",
             Self::Despeckle => "page.specks",
             Self::Strength => "page.strength",
@@ -208,10 +225,10 @@ pub(crate) enum PageEdit {
     SetSheetMode(SheetMode),
     SetSheetOrientation(SheetOrientation),
     SetSheetAlign(SheetAlign),
-    ToggleUpright,
     ToggleCrop,
     ToggleStraighten,
     ToggleClean,
+    ToggleDarken,
     ToggleStains,
     ToggleDespeckle,
     SetColor(shinscan_image::OutputColor),
@@ -250,6 +267,7 @@ pub(crate) fn blank_options(source: Source, profile: ItemProfile) -> PageOptions
         stains: false,
         despeckle: false,
         clean: false,
+        darken: false,
         strength: Strength::Normal,
         center: false,
         fed: matches!(source, Source::Adf | Source::AdfDuplex),
@@ -275,6 +293,7 @@ fn copy_field(field: PageField, from: &PageOptions, to: &mut PageOptions) {
         PageField::Straighten => to.straighten = from.straighten,
         PageField::Center => to.center = from.center,
         PageField::Clean => to.clean = from.clean,
+        PageField::Darken => to.darken = from.darken,
         PageField::Stains => to.stains = from.stains,
         PageField::Despeckle => to.despeckle = from.despeckle,
         PageField::Strength => to.strength = from.strength,
@@ -296,9 +315,9 @@ pub(crate) fn preserve_manual(p: &doc::Page, next: &mut PageOptions) {
 fn section_fields(section: usize) -> &'static [PageField] {
     use PageField::*;
     match section {
-        workspace::CROP => &[Upright, Crop, Straighten, Center],
+        workspace::CROP => &[Crop, Straighten, Center],
         workspace::CLEAN => &[Clean, Stains, Despeckle, Strength, Descreen, Grain, Sharpen],
-        workspace::LIGHT => &[ColorMode],
+        workspace::LIGHT => &[ColorMode, Darken],
         workspace::LAYOUT => &[Paper, SheetMode],
         _ => &[],
     }
@@ -441,6 +460,9 @@ pub(crate) fn edit_page(s: &mut State, edit: PageEdit) -> bool {
             page.kind = kind;
             page.auto_detected = false;
             page.opts = next;
+            if diff {
+                page.type_changed();
+            }
             diff
         }
         PageEdit::ResetSection(section) => {
@@ -492,10 +514,6 @@ pub(crate) fn edit_page(s: &mut State, edit: PageEdit) -> bool {
                     o.sheet_align = align;
                     None
                 }
-                PageEdit::ToggleUpright => {
-                    o.upright = !o.upright;
-                    Some(PageField::Upright)
-                }
                 PageEdit::ToggleCrop => {
                     o.crop = !o.crop;
                     // Without a type, what was recognized tells which edges to cut at.
@@ -511,6 +529,10 @@ pub(crate) fn edit_page(s: &mut State, edit: PageEdit) -> bool {
                 PageEdit::ToggleClean => {
                     o.clean = !o.clean;
                     Some(PageField::Clean)
+                }
+                PageEdit::ToggleDarken => {
+                    o.darken = !o.darken;
+                    Some(PageField::Darken)
                 }
                 PageEdit::ToggleStains => {
                     o.stains = !o.stains;
@@ -741,6 +763,30 @@ mod state_machine_tests {
     }
 
     #[test]
+    fn the_sheet_is_asked_about_only_where_there_is_a_choice() {
+        use shinscan_image::Placement::{Empty, Framed, Placed, TooLarge};
+        let mut s = crate::initial_state();
+        let mut p = make_page(&mut s, 257);
+        let a4 = (210.0, 297.0);
+        p.opts = Some(PageOptions { paper: Some(a4), ..Default::default() });
+        let page = |content_mm| Framed { offset_mm: (0.0, 0.0), content_mm };
+        for (placed, turns, moves) in [
+            (Placed { item_mm: (80.0, 150.0) }, true, true),    // a receipt
+            (Placed { item_mm: (100.0, 250.0) }, false, true),  // a long one
+            (Placed { item_mm: (210.0, 297.0) }, false, false), // cut out at its edges
+            (page((180.0, 270.0)), false, false),
+            (page((190.0, 120.0)), true, false), // half a page of print
+            (TooLarge { item_mm: (300.0, 420.0) }, false, false),
+            (Empty, false, false),
+        ] {
+            p.placement = Some((a4, placed));
+            assert_eq!(sheet_choices(&p), [turns, moves], "{placed:?}");
+        }
+        p.opts = Some(PageOptions::default());
+        assert_eq!(sheet_choices(&p), [false, false], "no sheet");
+    }
+
+    #[test]
     fn a_section_resets_and_copies_only_its_own_settings() {
         let mut s = crate::initial_state();
         for n in 1..=2 {
@@ -824,7 +870,6 @@ mod state_machine_tests {
                 4 | 5 | 6 => {
                     let edit = match rng.range(14) {
                         0 => PageEdit::SetPaper(papers[rng.range(papers.len())]),
-                        1 => PageEdit::ToggleUpright,
                         2 => PageEdit::ToggleCrop,
                         3 => PageEdit::ToggleStraighten,
                         4 => PageEdit::ToggleDescreen,

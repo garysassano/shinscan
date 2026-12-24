@@ -507,6 +507,28 @@ impl LiveView {
     }
 }
 
+/// Quarter turns clockwise, after the page step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Turns {
+    /// The way up that was found, or `None` to look for it now.
+    pub found: Option<u8>,
+    /// The user's own, on top of it.
+    pub own: u8,
+}
+
+impl Turns {
+    /// Looks for the way up when the recipe says so, as a page's first render does.
+    #[cfg(any(test, feature = "dev-tools"))]
+    pub fn first(opts: Option<PageOptions>, own: u8) -> Self {
+        Self { found: (!opts.is_some_and(|o| o.upright)).then_some(0), own }
+    }
+
+    /// Whether the page stays as it lies, with nothing to look for.
+    fn none(self) -> bool {
+        self == Self { found: Some(0), own: 0 }
+    }
+}
+
 /// A page to render from its untouched original capture.
 pub struct RenderJob {
     pub id: u64,
@@ -515,8 +537,7 @@ pub struct RenderJob {
     /// One item cut from a scan of several (multi-crop), before everything else.
     pub region: Option<shinscan_image::Item>,
     pub opts: Option<PageOptions>,
-    /// Quarter turns clockwise, after the page step.
-    pub turns: u8,
+    pub turns: Turns,
     pub dpi: f32,
     pub axes: (f32, f32),
 }
@@ -527,7 +548,7 @@ pub struct BeforePart {
     pub capture: Arc<crate::capture::ResidentCapture>,
     pub region: Option<shinscan_image::Item>,
     pub opts: Option<PageOptions>,
-    pub turns: u8,
+    pub turns: Turns,
     pub dpi: f32,
     pub axes: (f32, f32),
     pub crop: Option<shinscan_image::CropRect>,
@@ -693,10 +714,19 @@ pub fn process(job: RenderJob) {
                     let Some(j) = next else { break };
                     let scan = &j.capture.native;
                     // A newly acquired page is its scan while no fixes apply.
-                    let (img, result) = if j.opts.is_none() && j.region.is_none() && j.turns == 0 {
+                    let (img, result) = if j.opts.is_none() && j.region.is_none() && j.turns.own == 0 && j.turns.found.unwrap_or(0) == 0 {
                         let ink = shinscan_image::ink(scan);
-                        let (detected_rect, suggested_kind, apart) = recognize(scan.into(), j.dpi, ink);
-                        (scan.clone(), PageResult { ink, detected_rect, suggested_kind, apart, ..Default::default() })
+                        let (mut detected_rect, suggested_kind, apart) = recognize(scan.into(), j.dpi, ink);
+                        let mut img = scan.clone();
+                        let mut upright = 0;
+                        if j.turns.found.is_none() && as_it_is(suggested_kind, &apart) {
+                            upright = surely_upright(&Working::Scan(scan.clone()), j.dpi);
+                        }
+                        if upright != 0 {
+                            img = Arc::new(scan.rotate_quarters(upright));
+                            detected_rect = detected_rect.map(|r| rotate_frac_rect(r, upright));
+                        }
+                        (img, PageResult { ink, detected_rect, suggested_kind, apart, upright, ..Default::default() })
                     } else {
                         render_page_axes(scan, j.region, j.opts, j.turns, j.dpi, j.axes)
                     };
@@ -789,6 +819,29 @@ fn recognize(img: Pixels, dpi: f32, ink: shinscan_image::Ink) -> (Option<[f32; 4
     (rect, crate::identify::classify(img, dpi, rect, ink), apart)
 }
 
+/// Whether a scan stays without a type. Otherwise the type, or each of the things on it once they
+/// are apart, says how to look for the way up.
+fn as_it_is(kind: Option<crate::identify::Kind>, apart: &[(shinscan_image::Item, crate::identify::Kind)]) -> bool {
+    kind.is_none() && apart.len() < 2
+}
+
+/// The turn for what is not known to be a page of print: a photo, notes or a scan without a type.
+/// What looks like lines of text must also read clearly better that way.
+fn surely_upright(img: &Working, dpi: f32) -> u8 {
+    let turns = shinscan_image::upright(img.px(), dpi).map_or(0, |u| u.turns);
+    if turns == 0 {
+        return 0;
+    }
+    // Reading needs no more than about 300 dpi.
+    let k = ((dpi / 300.0).round() as u32).max(1);
+    let max = img.px().width.max(img.px().height).div_ceil(k);
+    let small = match img {
+        Working::Scan(n) => n.reduce(max),
+        Working::Full(i) => shinscan_image::reduce(i, max),
+    };
+    if crate::ocr::reads_better(&small, dpi / k as f32, turns) { turns } else { 0 }
+}
+
 /// The type of one thing among others, when its own edges leave no doubt.
 pub(crate) fn thing_kind<'a>(img: impl Into<Pixels<'a>>, dpi: f32, t: &shinscan_image::Thing) -> Option<crate::identify::Kind> {
     use crate::identify::Kind;
@@ -859,9 +912,10 @@ fn rotate_frac_rect([l, t, r, b]: [f32; 4], quarters: u8) -> [f32; 4] {
 /// (lossless quarter turns), then the user's own turns.
 /// Straightens, crops, cleans, filters, turns upright, and optionally places onto a sheet.
 /// Turning happens BEFORE sheet placement so a rotated receipt lands upright on a portrait sheet.
+/// The text is only read when `turns` doesn't know the way up yet.
 pub fn render_page_axes(
     original: &Arc<NativeImage>, region: Option<shinscan_image::Item>, opts: Option<PageOptions>,
-    turns: u8, dpi: f32, axes: (f32, f32),
+    turns: Turns, dpi: f32, axes: (f32, f32),
 ) -> (Arc<NativeImage>, PageResult) {
     render_with(original, region, opts, turns, dpi, axes, &mut None)
 }
@@ -869,7 +923,7 @@ pub fn render_page_axes(
 /// [`render_page_axes`] on a picture at full depth.
 #[cfg(test)]
 pub fn render_page(original: &Image16, region: Option<shinscan_image::Item>, opts: Option<PageOptions>, turns: u8, dpi: f32) -> (Image16, PageResult) {
-    let (out, result) = render_page_axes(&Arc::new(NativeImage::compact(original)), region, opts, turns, dpi, (dpi, dpi));
+    let (out, result) = render_page_axes(&Arc::new(NativeImage::compact(original)), region, opts, Turns::first(opts, turns), dpi, (dpi, dpi));
     (out.to_rgba16().unwrap(), result)
 }
 
@@ -877,7 +931,7 @@ pub fn render_page(original: &Image16, region: Option<shinscan_image::Item>, opt
 /// exactly as [`render_page_axes`] does it, so the two lie on each other pixel for pixel.
 pub fn render_before(
     original: &Arc<NativeImage>, region: Option<shinscan_image::Item>, opts: Option<PageOptions>,
-    turns: u8, dpi: f32, axes: (f32, f32),
+    turns: Turns, dpi: f32, axes: (f32, f32),
 ) -> Arc<NativeImage> {
     let mut before = Some(None);
     let (img, _) = render_with(original, region, opts, turns, dpi, axes, &mut before);
@@ -949,7 +1003,7 @@ impl Working {
 /// `before` is `Some` when the page without its changes is wanted as well.
 fn render_with(
     original: &Arc<NativeImage>, region: Option<shinscan_image::Item>, opts: Option<PageOptions>,
-    turns: u8, dpi: f32, axes: (f32, f32), before: &mut Option<Option<Working>>,
+    turns: Turns, dpi: f32, axes: (f32, f32), before: &mut Option<Option<Working>>,
 ) -> (Arc<NativeImage>, PageResult) {
     let is_card = opts.is_some_and(|o| o.profile == shinscan_image::ItemProfile::Card);
     let mut img = match region {
@@ -991,16 +1045,19 @@ fn render_with(
     if let Some(o) = opts.filter(|o| o.filters.any()) {
         shinscan_image::apply_filters(img.to_mut(), o.filters, dpi);
     }
-    if opts.is_some_and(|o| o.upright) {
-        result.upright = if is_card {
-            crate::ocr::card_turns(&img.full(), dpi).unwrap_or(0)
-        } else if let Some(turns) = opts.filter(|o| o.profile == shinscan_image::ItemProfile::Passport).and_then(|_| crate::ocr::passport_turns(&img.full(), dpi)) {
-            turns
-        } else {
-            shinscan_image::upright(img.px(), dpi).map_or(0, |u| u.turns)
-        };
-    }
-    let total_turns = (result.upright + turns) % 4;
+    result.upright = if let Some(found) = turns.found {
+        found
+    } else if !opts.is_some_and(|o| o.upright) {
+        let known = plain.as_ref().is_some_and(|(_, kind, apart)| !as_it_is(*kind, apart));
+        if known { 0 } else { surely_upright(&img, dpi) }
+    } else if is_card {
+        crate::ocr::card_turns(&img.full(), dpi).unwrap_or(0)
+    } else if let Some(turns) = opts.filter(|o| o.profile == shinscan_image::ItemProfile::Passport).and_then(|_| crate::ocr::passport_turns(&img.full(), dpi)) {
+        turns
+    } else {
+        shinscan_image::upright(img.px(), dpi).map_or(0, |u| u.turns)
+    };
+    let total_turns = (result.upright + turns.own) % 4;
     if total_turns != 0 {
         let (ow, oh) = (img.px().width as usize, img.px().height as usize);
         img = img.turned(total_turns);
@@ -1040,19 +1097,24 @@ fn render_with(
             }
             let item_mm = (img.px().width as f32 * 25.4 / dx, img.px().height as f32 * 25.4 / dy);
             let sheet_mm = shinscan_image::resolve_sheet_mm(paper, o.sheet_orientation, item_mm);
-            let (placed, on) = match o.sheet_mode {
-                shinscan_image::SheetMode::Embed => {
-                    if item_mm.0 <= sheet_mm.0 + 0.5 && item_mm.1 <= sheet_mm.1 + 0.5 {
-                        (shinscan_image::Placement::Placed { item_mm }, None)
-                    } else {
-                        (shinscan_image::Placement::TooLarge { item_mm }, None)
-                    }
-                }
+            let lie = |sheet_mm| match o.sheet_mode {
+                shinscan_image::SheetMode::Embed if shinscan_image::fits_sheet(sheet_mm, item_mm) => (shinscan_image::Placement::Placed { item_mm }, None),
+                shinscan_image::SheetMode::Embed => (shinscan_image::Placement::TooLarge { item_mm }, None),
                 shinscan_image::SheetMode::Blend if fitted => shinscan_image::place_on_sheet_axes(img.px(), (dx, dy), sheet_mm, o.sheet_align),
                 shinscan_image::SheetMode::Blend => shinscan_image::place_on_paper_axes(img.px(), (dx, dy), sheet_mm, item_hint, o.fed),
             };
-            result.placed = Some(placed);
-            lay = on;
+            let mut laid = lie(sheet_mm);
+            // On a glass larger than the page only its content tells which way it fits.
+            if matches!(laid.0, shinscan_image::Placement::TooLarge { .. }) {
+                let other = lie((sheet_mm.1, sheet_mm.0));
+                if !matches!(other.0, shinscan_image::Placement::TooLarge { .. }) {
+                    laid = other;
+                }
+            }
+            result.placed = Some(laid.0);
+            // A whole page fills its sheet. An item found on the glass goes where it is wanted.
+            let item = matches!(laid.0, shinscan_image::Placement::Placed { .. }) && o.sheet_align != shinscan_image::SheetAlign::Center;
+            lay = laid.1.map(|lay| if item { lay.aligned((dx, dy), o.sheet_align) } else { lay });
         } else if o.center {
             (result.moved, lay) = shinscan_image::centered(img.px(), dpi).unzip();
         }
@@ -1133,11 +1195,12 @@ fn fix_item(
     if opts.clean && opts.profile != shinscan_image::ItemProfile::Card {
         shinscan_image::clean_borders(img.to_mut(), dpi);
     }
-    if opts.clean {
+    if opts.clean || opts.darken {
         // Faint print on the glass is faded ink (a feeder's faint page is more likely
         // the back of a sheet, which is warned about instead).
-        r.faded = r.ink == shinscan_image::Ink::FaintOnly && !opts.fed;
-        r.cleaned = shinscan_image::clean_document_at(img.to_mut(), r.faded, opts.strength).is_some();
+        r.faded = opts.darken && r.ink == shinscan_image::Ink::FaintOnly && !opts.fed;
+        let fix = shinscan_image::PaperInk { whiten: opts.clean, darken: opts.darken, faded: r.faded, strength: opts.strength };
+        r.cleaned = shinscan_image::fix_paper_and_ink(img.to_mut(), fix).is_some() && opts.clean;
     }
     if opts.despeckle {
         r.specks = shinscan_image::remove_dust(img.to_mut(), dpi);
@@ -1149,7 +1212,7 @@ fn fix_item(
             shinscan_image::to_black_and_white(img.to_mut(), dpi);
         }
     }
-    if r.cleaned && opts.profile.receipt() {
+    if r.cleaned && opts.darken && opts.profile.receipt() {
         shinscan_image::deepen_receipt(img.to_mut(), opts.strength);
     }
     (r, fitted, item)
@@ -1463,7 +1526,7 @@ pub enum ExportSource {
         srgb: bool,
         region: Option<shinscan_image::Item>,
         opts: Option<PageOptions>,
-        turns: u8,
+        turns: Turns,
         dpi: f32,
         axes: (f32, f32),
         marks: Vec<shinscan_image::Mark>,
@@ -1611,7 +1674,7 @@ fn resolve_export_base(p: &ExportPage) -> Result<Arc<NativeImage>, String> {
                 Some(cap) => cap.native.clone(),
                 None => Arc::new(reload_backing_sync(backing, *size, *srgb)?),
             };
-            let mut rendered = if page_opts.is_none() && region.is_none() && *turns == 0 {
+            let mut rendered = if page_opts.is_none() && region.is_none() && turns.none() {
                 raw
             } else {
                 render_page_axes(&raw, *region, *page_opts, *turns, *dpi, *axes).0
@@ -2714,7 +2777,7 @@ mod tests {
                         srgb: true,
                         region: None,
                         opts: Some(shinscan_image::PageOptions { clean: true, despeckle: true, ..Default::default() }),
-                        turns: (n % 4) as u8,
+                        turns: super::Turns { found: Some(0), own: (n % 4) as u8 },
                         dpi: 100.0,
                         axes: (100.0, 100.0),
                         marks: Vec::new(),
@@ -2839,6 +2902,77 @@ mod tests {
         let a4_h = (297.0 / 25.4 * dpi).round() as u32;
         assert_eq!((out.width, out.height), (a4_w, a4_h), "turned receipt must sit upright on portrait A4, not rotate A4 into landscape");
         assert!(matches!(res.placed, Some(shinscan_image::Placement::Placed { .. })));
+    }
+
+    /// Landscape turns the sheet around what fits on it both ways. A full page keeps its sheet
+    /// upright instead of losing it.
+    #[test]
+    fn a_page_never_loses_its_sheet_to_the_wrong_orientation() {
+        let dpi = 100.0;
+        let px = |mm: f32| (mm / 25.4 * dpi).round() as u32;
+        let printed = |w: f32, h: f32, print: [f32; 4]| {
+            let (w, h) = (px(w), px(h));
+            let mut img = Image16 { width: w, height: h, data: vec![65_000; (w * h * 4) as usize], srgb: true };
+            for y in px(print[1])..px(print[3]) {
+                for x in (px(print[0])..px(print[2])).filter(|_| y % 12 < 6) {
+                    let o = ((y * w + x) * 4) as usize;
+                    img.data[o..o + 3].fill(5_000);
+                }
+            }
+            img
+        };
+        use shinscan_image::{SheetMode::{Blend, Embed}, SheetOrientation::{Landscape, Portrait}};
+        let a4 = (px(210.0), px(297.0));
+        let page = printed(216.0, 297.0, [15.0, 15.0, 195.0, 280.0]);
+        let wide = printed(297.0, 216.0, [15.0, 15.0, 280.0, 195.0]);
+        let receipt = printed(60.0, 100.0, [5.0, 5.0, 55.0, 95.0]);
+        for (img, alone, mode, way, size) in [
+            (&page, false, Blend, Landscape, a4),
+            (&page, false, Blend, Portrait, a4),
+            (&wide, false, Blend, Portrait, (a4.1, a4.0)),
+            (&receipt, true, Blend, Landscape, (a4.1, a4.0)),
+            (&receipt, true, Blend, Portrait, a4),
+            (&receipt, true, Embed, Landscape, (receipt.width, receipt.height)),
+        ] {
+            let opts = shinscan_image::PageOptions { paper: Some((210.0, 297.0)), sheet_mode: mode, sheet_orientation: way, ..Default::default() };
+            let (w, h) = (img.width as f32, img.height as f32);
+            let region = alone.then_some(shinscan_image::Item { center: [w / 2.0, h / 2.0], size: [w, h], angle_deg: 0.0 });
+            let (out, res) = super::render_page(img, region, Some(opts), 0, dpi);
+            assert_eq!((out.width, out.height), size, "{mode:?} {way:?} {:?}", res.placed);
+            assert!(!matches!(res.placed, Some(shinscan_image::Placement::TooLarge { .. })));
+        }
+    }
+
+    #[test]
+    fn an_item_goes_where_it_is_wanted_and_a_full_page_stays() {
+        use shinscan_image::SheetAlign::{Center, TopCenter, TopLeft};
+        let dpi = 100.0;
+        let px = |mm: f32| (mm / 25.4 * dpi).round() as usize;
+        // On a glass a little larger than A4: a small dark item, or a full page of lines.
+        let (w, h) = (px(216.0), px(297.0));
+        let glass = |b: [f32; 4], gap: usize| {
+            let mut img = Image16 { width: w as u32, height: h as u32, data: vec![65_000; w * h * 4], srgb: true };
+            for y in (px(b[1])..px(b[3])).filter(|y| y % 12 >= gap) {
+                img.data[(y * w + px(b[0])) * 4..(y * w + px(b[2])) * 4].fill(9_000);
+            }
+            img
+        };
+        let first_ink = |img: &Image16| {
+            let dark = |x: usize, y: usize| img.data[(y * img.width as usize + x) * 4] < 30_000;
+            let (w, h) = (img.width as usize, img.height as usize);
+            [(0..w).find(|&x| (0..h).any(|y| dark(x, y))).unwrap(), (0..h).find(|&y| (0..w).any(|x| dark(x, y))).unwrap()]
+        };
+        let at = |img: &Image16, align| {
+            let opts = shinscan_image::PageOptions { paper: Some((210.0, 297.0)), sheet_mode: shinscan_image::SheetMode::Blend, sheet_align: align, ..Default::default() };
+            first_ink(&super::render_page(img, None, Some(opts), 0, dpi).0)
+        };
+        let item = glass([100.0, 150.0, 150.0, 210.0], 0);
+        let [center, top, left] = [Center, TopCenter, TopLeft].map(|a| at(&item, a));
+        // Half pixels round either way.
+        assert!(top[0].abs_diff(center[0]) <= 1 && top[1] + px(80.0) < center[1], "{center:?} {top:?}");
+        assert!(left[1] == top[1] && left[0] + px(50.0) < center[0], "{center:?} {left:?}");
+        let page = glass([15.0, 15.0, 195.0, 280.0], 6);
+        assert!([TopCenter, TopLeft].iter().all(|a| at(&page, *a) == at(&page, Center)));
     }
 
     #[test]

@@ -45,7 +45,7 @@ To remove ShinScan, delete the folder. Your settings are in `%APPDATA%\ShinScan`
 
 1. **Scan.** Place the page and press **Scan**. The button beside it shows your scanner. Click it to choose the feeder or the resolution. Your choices are remembered. The **+** beside **Pages** opens an earlier scan, a page you made from it, or any image or PDF. You can also drop files on the window.
 2. **Adjust.** Pages are listed on the left, their settings are on the right. A dot marks a section you changed. **Reset** takes the changes back, **Use on all pages** copies them to every page.
-3. **Fix by hand if needed.** **Crop and rotate** has a crop by hand, **Clean up** heals marks and blacks out private text. **Before** and **After** below the page show what the changes do, and **Split** shows both with a line you can drag. Drag to move around the page; with a tool open, hold `Space`.
+3. **Fix by hand if needed.** **Crop and straighten** has a crop by hand, **Clean up** heals marks and blacks out private text. **Before** and **After** below the page show what the changes do, and **Split** shows both with a line you can drag. Drag to move around the page; with a tool open, hold `Space`.
 4. **Export.** The button at the top right exports every page, the one below a page only that page. Choose the file type and the quality. The file goes to your scans folder, or anywhere else with **Change…**.
 
 | Shortcut | |

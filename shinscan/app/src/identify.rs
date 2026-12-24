@@ -67,7 +67,7 @@ impl Kind {
     fn info(self) -> (&'static str, &'static str, &'static str, &'static str) {
         match self {
             Raw => ("raw", "Unspecified", "Choose settings manually", "No type defaults"),
-            Document => ("document", "Document", "Letters, forms and reports", "Clean paper · color"),
+            Document => ("document", "Document", "Letters, forms and reports", "White paper · color"),
             Invoice(..) => ("invoice", "Invoice", "Choose or enter a size", "Custom dimensions"),
             Text => ("text", "Text page", "Books and contracts", "Grayscale · sharpen"),
             Faded => ("faded", "Faded copy", "Light ink and old faxes", "Strong cleanup"),
@@ -152,6 +152,7 @@ impl Kind {
         o.straighten = self != Raw && p.region.is_none();
         o.crop = self != Raw && p.region.is_none();
         o.clean = matches!(self, Document | Invoice(..) | Notes | Text | Faded | Receipt);
+        o.darken = o.clean;
         o.despeckle = o.clean && self != Notes;
         let prefers_gray = matches!(self, Text | Faded | Receipt);
         let region_rect = p.region.as_ref().map(|it| {
@@ -614,7 +615,10 @@ fn steps(kind: Kind, o: Option<&PageOptions>) -> String {
         does.push("turns it upright".into());
     }
     if o.clean {
-        does.push("cleans the paper".into());
+        does.push("whitens the paper".into());
+    }
+    if o.darken {
+        does.push("darkens the text".into());
     }
     if o.filters.descreen {
         does.push("removes printing dots".into());
@@ -740,7 +744,11 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
         );
     let suggested = p.suggested_kind.filter(|_| key == "raw");
     if let Some(kind) = suggested {
-        let does = steps(kind, kind.recipe_in(p, doc::binder_paper(s, p.id)).as_ref());
+        let mut o = kind.recipe_in(p, doc::binder_paper(s, p.id));
+        if let Some(o) = o.as_mut().filter(|_| p.way_up_is_settled()) {
+            o.upright = false;
+        }
+        let does = steps(kind, o.as_ref());
         body = body.child(
             col().w_full().gap(px(10.))
                 .child(label(k, &format!("Looks like: {}", kind.title())))
@@ -769,7 +777,7 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
     if multi::can_join(s) {
         kind = kind.child(quiet(Button::new("Undo split").help("Put the items of this scan back on one page").on_press(multi::join), "join-items"));
     }
-    if p.outline_uncertain && !p.pending {
+    if p.outline_uncertain {
         kind = kind.child(hint(k, "Outline uncertain. Check the automatic crop."));
     }
     body = body.child(kind);
@@ -1127,6 +1135,90 @@ mod tests {
         assert_eq!(p.req.color_mode, req.color_mode);
     }
 
+    /// Lines of made-up letters with more risers than tails, as in Latin print.
+    fn print_page() -> shinscan_image::Image16 {
+        let (w, h) = (850usize, 1100usize);
+        let mut img = shinscan_image::Image16 { width: w as u32, height: h as u32, data: vec![65535; w * h * 4], srgb: true };
+        let mut bar = |x: usize, y: usize, bw: usize, bh: usize| {
+            for yy in y..y + bh {
+                img.data[(yy * w + x) * 4..(yy * w + x + bw) * 4].chunks_exact_mut(4).for_each(|p| p[..3].fill(0));
+            }
+        };
+        for line in 0..24 {
+            let y = 100 + line * 36;
+            for n in 0..52 {
+                let x = 100 + n * 12;
+                bar(x, y, 7, 9);
+                match (n + line) % 7 {
+                    0 | 2 | 5 => bar(x, y - 6, 2, 6),
+                    3 if n % 2 == 0 => bar(x + 5, y + 9, 2, 5),
+                    _ => {}
+                }
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn a_page_is_turned_upright_once_and_then_only_by_hand() {
+        let mut s = crate::initial_state();
+        let req = ScanRequest { source: Source::Flatbed, resolution: 100, color_mode: ColorMode::Color, bit_depth: 8, area_mm: None };
+        let lying = shinscan_image::rotate_quarters(&print_page(), 2);
+        let page = doc::new_page(&mut s, lying, req, String::new());
+        let id = page.id;
+        s.pages.push(page);
+        doc::select(&mut s, 0);
+        let way = |s: &State| (s.pages[0].auto_turns, s.pages[0].turns, s.pages[0].look_up);
+        doc::render_now(&mut s, id);
+        assert_eq!(way(&s), (0, 0, false), "an opened scan lies as it came");
+        apply(&mut s, Document);
+        assert_eq!(way(&s), (0, 0, true));
+        doc::render_now(&mut s, id);
+        assert_eq!(way(&s), (2, 0, false));
+        // Nothing else looks again, not even with nothing left to read.
+        for edit in [PageEdit::ToggleClean, PageEdit::ToggleCrop, PageEdit::ToggleStraighten, PageEdit::ResetSection(crate::workspace::CROP)] {
+            edit_page(&mut s, edit);
+            assert_eq!(way(&s), (2, 0, false), "{edit:?}");
+        }
+        s.pages[0].opts.as_mut().unwrap().upright = false;
+        doc::render_now(&mut s, id);
+        assert_eq!(way(&s), (2, 0, false));
+        // Another type looks once more, and without one the scan lies as it came.
+        apply(&mut s, Text);
+        assert_eq!(way(&s), (2, 0, true));
+        doc::render_now(&mut s, id);
+        apply(&mut s, Raw);
+        assert_eq!(way(&s), (0, 0, false));
+        // Turned by hand while it is still looked for: from what is seen, and it stays.
+        apply(&mut s, Document);
+        doc::rotate(&mut s, 1);
+        assert_eq!(way(&s), (0, 1, false));
+        for kind in [Text, Raw, Receipt] {
+            apply(&mut s, kind);
+            doc::render_now(&mut s, id);
+            assert_eq!(way(&s), (0, 1, false), "{kind:?}");
+        }
+    }
+
+    /// Only print is turned by the look of its lines. For anything else they must also be readable.
+    #[test]
+    fn what_only_looks_like_print_turns_no_photo() {
+        let scan = Arc::new(shinscan_image::NativeImage::compact(&shinscan_image::rotate_quarters(&print_page(), 2)));
+        let look = |upright| {
+            let opts = shinscan_image::PageOptions { upright, ..Default::default() };
+            crate::jobs::render_page_axes(&scan, None, Some(opts), crate::jobs::Turns { found: None, own: 0 }, 100.0, (100.0, 100.0)).1.upright
+        };
+        assert_eq!((look(true), look(false)), (2, 0));
+    }
+
+    #[test]
+    fn a_black_box_keeps_the_page_from_turning_under_it() {
+        let mut s = two_items();
+        s.pages[0].redactions.push([0.1, 0.1, 0.2, 0.2]);
+        edit_page(&mut s, PageEdit::ApplyKind(Document));
+        assert!(!s.pages[0].look_up);
+    }
+
     #[test]
     fn invoice_draft_accepts_decimal_comma_and_cancel_changes_nothing() {
         let fields = |w: &str, h: &str| [TextEdit::new(w), TextEdit::new(h)];
@@ -1212,6 +1304,12 @@ mod tests {
             assert!(s.pages.len() == 1 && !multi::reviewing(&s) && !multi::can_join(&s));
             assert_eq!(s.pages[0].kind, if fresh { Document } else { Raw });
         }
+
+        // An earlier scan has the type it was given, whatever it looks like.
+        let mut s = two_items();
+        s.pages[0].known_kind = Some(Receipt);
+        render(&mut s, true, vec![card(150.), card(450.)]);
+        assert!(s.pages[0].kind == Receipt && s.pages[0].opts.is_some() && !multi::reviewing(&s));
 
         let mut s = two_items();
         s.panel_tab = crate::workspace::CLEAN;

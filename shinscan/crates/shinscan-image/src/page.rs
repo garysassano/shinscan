@@ -203,21 +203,21 @@ pub enum SheetAlign {
     TopLeft,
 }
 
+/// Whether an item fits a sheet, half a millimetre over allowed.
+pub fn fits_sheet(sheet_mm: (f32, f32), item_mm: (f32, f32)) -> bool {
+    item_mm.0 <= sheet_mm.0 + 0.5 && item_mm.1 <= sheet_mm.1 + 0.5
+}
+
 /// Resolves the output sheet dimensions (width, height in mm) for `orientation` and `item_mm`.
+/// An item that only fits the other way around gets the sheet that way: nothing is ever scaled,
+/// so the asked one could not hold it.
 pub fn resolve_sheet_mm(paper: (f32, f32), orientation: SheetOrientation, item_mm: (f32, f32)) -> (f32, f32) {
     let (short, long) = (paper.0.min(paper.1), paper.0.max(paper.1));
-    match orientation {
-        SheetOrientation::Portrait => (short, long),
-        SheetOrientation::Landscape => (long, short),
-        SheetOrientation::Auto => {
-            // Portrait unless the item cannot fit in portrait and fits in landscape.
-            if item_mm.0 > short + 0.5 && item_mm.0 <= long + 0.5 && item_mm.1 <= short + 0.5 {
-                (long, short)
-            } else {
-                (short, long)
-            }
-        }
-    }
+    let (asked, other) = match orientation {
+        SheetOrientation::Landscape => ((long, short), (short, long)),
+        SheetOrientation::Portrait | SheetOrientation::Auto => ((short, long), (long, short)),
+    };
+    if !fits_sheet(asked, item_mm) && fits_sheet(other, item_mm) { other } else { asked }
 }
 
 /// Top-left offset (in mm) of an `item_mm` rectangle placed inside `sheet_mm` according to `align`.
@@ -389,9 +389,11 @@ pub struct PageOptions {
     pub stains: bool,
     /// Whiten dust, specks and hairs ([`crate::remove_dust`]).
     pub despeckle: bool,
-    /// Paper to white and ink to black ([`crate::clean_document`]).
+    /// Paper to white ([`crate::PaperInk::whiten`]).
     pub clean: bool,
-    /// How hard paper and ink clean-up works.
+    /// The darkest ink to black ([`crate::PaperInk::darken`]).
+    pub darken: bool,
+    /// How hard `clean` and `darken` work.
     pub strength: crate::Strength,
     /// Descreen, grain reduction and sharpening, after every page fix ([`crate::apply_filters`]).
     pub filters: crate::Filters,
@@ -407,7 +409,7 @@ pub struct PageOptions {
 impl PageOptions {
     /// Whether any page fix (not counting filters) is asked for.
     pub fn fixes(&self) -> bool {
-        self.color != OutputColor::Color || self.straighten || self.upright || self.crop || self.stains || self.despeckle || self.clean || self.center || self.paper.is_some()
+        self.color != OutputColor::Color || self.straighten || self.upright || self.crop || self.stains || self.despeckle || self.clean || self.darken || self.center || self.paper.is_some()
     }
 }
 

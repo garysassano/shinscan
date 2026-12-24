@@ -71,10 +71,12 @@ pub struct Page {
     pub(crate) thumb: Option<(Option<Tone>, rune::Pixels)>,
     /// What the page step did, for the status line.
     pub(crate) note: String,
-    /// Quarter turns the last render added to make the text upright (0 when none).
+    /// Quarter turns that were found to make the page upright (0 when none). They stay, whatever
+    /// else changes on the page.
     pub(crate) auto_turns: u8,
-    /// The automatic turn a reopened page had. The first render makes up for a different one.
-    pub(crate) kept_turn: Option<u8>,
+    /// The next render looks for the way up: once for a new scan and once for a type chosen
+    /// before the user turned the page.
+    pub(crate) look_up: bool,
     /// Measurements belong to the displayed render until its replacement arrives.
     pub(crate) placement: Option<((f32, f32), shinscan_image::Placement)>,
     pub(crate) angle: Option<f32>,
@@ -82,8 +84,10 @@ pub struct Page {
     pub(crate) detected_rect: Option<[f32; 4]>,
     /// Fast heuristic suggestion for document type (shown in Identify / auto-applied on live scans).
     pub(crate) suggested_kind: Option<crate::identify::Kind>,
-    /// Live scanner captures auto-apply `suggested_kind` once on first render.
+    /// New scans, and scans opened again, auto-apply their type once on first render.
     pub(crate) auto_identify: bool,
+    /// The type an earlier scan had when it was last open. It is used instead of `suggested_kind`.
+    pub(crate) known_kind: Option<crate::identify::Kind>,
     /// What lies on the glass when that is several things, until the scan is split or kept as one
     /// item. Empty while an opened scan waits to be looked at.
     pub(crate) offer: Option<crate::multi::Offer>,
@@ -124,21 +128,38 @@ impl Page {
     pub(crate) fn update_measurements(&mut self, result: &jobs::PageResult) {
         self.pending = false;
         self.placement = self.opts.and_then(|o| o.paper).zip(result.placed);
-        self.angle = result.fit.map(|fit| fit.angle_deg);
+        // Also measured with Straighten off, so turning it on again can say it at once.
+        self.angle = result.fit.map(|fit| fit.measured_deg);
         self.detected_rect = result.detected_rect;
         self.suggested_kind = result.suggested_kind;
         self.outline_uncertain = result.matched_profile == Some(false);
         self.note = crate::fit_note(result).unwrap_or_default();
         self.auto_turns = result.upright;
+        self.look_up = false;
     }
 
-    /// A reopened page stays the way up it was left in, with its crop, marks and black boxes on
-    /// the same spots, even if the text would turn it otherwise now. True when it needs another
-    /// render for that.
-    pub(crate) fn keep_turn(&mut self, found: u8) -> bool {
-        let Some(was) = self.kept_turn.take().filter(|&was| was % 4 != found % 4) else { return false };
-        self.turns = (self.turns + was + 4 - found % 4) % 4;
-        true
+    /// How a render turns the page.
+    pub(crate) fn turning(&self) -> jobs::Turns {
+        jobs::Turns { found: (!self.look_up).then_some(self.auto_turns), own: self.turns }
+    }
+
+    /// Whether the page stays the way up it is: the user turned it or placed something on it by
+    /// hand, or it is two items on a sheet. A page kept by an older version can also have the
+    /// switch there was for this set by hand.
+    pub(crate) fn way_up_is_settled(&self) -> bool {
+        self.turns != 0 || !self.sides.is_empty() || self.hand_work() || self.manual.contains(&PageField::Upright)
+    }
+
+    /// The page got another type, which may tell better which way is up. Without a type it lies
+    /// as it was scanned.
+    pub(crate) fn type_changed(&mut self) {
+        if self.way_up_is_settled() {
+            return;
+        }
+        self.look_up = self.kind != crate::identify::Kind::Raw;
+        if !self.look_up {
+            self.auto_turns = 0;
+        }
     }
 
     pub fn film(&self) -> bool {
@@ -399,12 +420,13 @@ pub fn new_page_for_capture(
         thumb: None,
         note: String::new(),
         auto_turns: 0,
-        kept_turn: None,
+        look_up: opts.is_some_and(|o| o.upright),
         placement: None,
         angle: None,
         detected_rect: None,
         suggested_kind: None,
         auto_identify: false,
+        known_kind: None,
         offer: None,
         auto_detected: false,
         failover: String::new(),
@@ -512,7 +534,7 @@ pub fn render(s: &mut State, id: u64) {
         p.rev = rev;
         p.pending = true;
         p.last_used_tick = tick;
-        (p.capture_id, p.region, p.opts, p.turns, p.dpi(), (p.source_meta.dpi_x, p.source_meta.dpi_y))
+        (p.capture_id, p.region, p.opts, p.turning(), p.dpi(), (p.source_meta.dpi_x, p.source_meta.dpi_y))
     }) else {
         return;
     };
@@ -538,7 +560,7 @@ pub(crate) fn own_bytes(s: &State, capture_id: u64, img: &Arc<NativeImage>) -> u
 /// Renders on this thread (headless demos, so a `--snap` shows the finished page).
 pub fn render_now(s: &mut State, id: u64) {
     let Some((capture_id, region, opts, turns, dpi, axes)) = find_mut(s, id).map(|p| {
-        (p.capture_id, p.region, p.opts, p.turns, p.dpi(), (p.source_meta.dpi_x, p.source_meta.dpi_y))
+        (p.capture_id, p.region, p.opts, p.turning(), p.dpi(), (p.source_meta.dpi_x, p.source_meta.dpi_y))
     }) else {
         return;
     };
@@ -546,9 +568,6 @@ pub fn render_now(s: &mut State, id: u64) {
         return;
     };
     let (img, result) = jobs::render_page_axes(&cap.native, region, opts, turns, dpi, axes);
-    if find_mut(s, id).is_some_and(|p| p.keep_turn(result.upright)) {
-        return render_now(s, id);
-    }
     let small = Arc::new(img.reduce(jobs::THUMB_MAX));
     let render_bytes = own_bytes(s, capture_id, &img);
     let rendered_arc = img;
@@ -829,12 +848,13 @@ pub fn duplicate_selected(s: &mut State) {
         thumb: None,
         note: p.note.clone(),
         auto_turns: p.auto_turns,
-        kept_turn: p.kept_turn,
+        look_up: p.look_up,
         placement: p.placement,
         angle: p.angle,
         detected_rect: p.detected_rect,
         suggested_kind: p.suggested_kind,
         auto_identify: false,
+        known_kind: None,
         offer: None,
         auto_detected: p.auto_detected,
         failover: p.failover.clone(),
@@ -1058,6 +1078,8 @@ mod tests {
 pub fn rotate(s: &mut State, quarters: i32) {
     crate::page_state::set_tool(s, CanvasTool::Move);
     let Some(p) = shown_mut(s) else { return };
+    // From how it is seen now, even while its way up is still looked for.
+    p.look_up = false;
     turn(p, quarters);
     let id = p.id;
     render(s, id);
@@ -1290,7 +1312,7 @@ pub(crate) fn build_export_page(s: &State, p: &Page) -> Option<jobs::ExportPage>
             srgb: rec.srgb,
             region: p.region,
             opts: p.opts,
-            turns: p.turns,
+            turns: p.turning(),
             dpi: p.dpi(),
             axes: (p.source_meta.dpi_x, p.source_meta.dpi_y),
             marks: p.marks.clone(),
@@ -1389,7 +1411,7 @@ pub fn open_file(s: &mut State, path: &Path, override_dpi: Option<u32>, now: boo
         meta.dpi_provenance = shinscan_image::DpiProvenance::Confirmed;
     }
     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    add_opened_with_meta(s, original, meta, path, name, now);
+    add_opened_with_meta(s, original, meta, path, name, false, now);
     Ok(())
 }
 
@@ -1417,8 +1439,30 @@ pub fn open_files(s: &mut State, paths: &[std::path::PathBuf]) {
     jobs::open_files_ordered(paths.to_vec(), keep.then(|| crate::options::resolved_originals_folder(&s.panel)));
 }
 
+/// Whether an image file is a raw scan, to be set up like a new one: an original ShinScan kept, or
+/// a whole sheet or scanner glass at a resolution the file states. Photos, cut-out items and
+/// pictures of unknown size open as they are.
+pub(crate) fn is_scan(path: &Path, size: (u32, u32), meta: &shinscan_image::SourceFacts) -> bool {
+    if path.file_stem().is_some_and(|n| n.to_string_lossy().ends_with("-original")) {
+        return true;
+    }
+    let known = meta.dpi_provenance != shinscan_image::DpiProvenance::Assumed && meta.dpi() >= 100.0;
+    let (w, h) = (size.0 as f32 / meta.dpi_x * 25.4, size.1 as f32 / meta.dpi_y * 25.4);
+    let (short, long) = (w.min(h), w.max(h));
+    // A4, Letter and Legal with the glass around them, then A3 and Tabloid.
+    known && ((205.0..222.0).contains(&short) && (270.0..362.0).contains(&long) || (275.0..310.0).contains(&short) && (415.0..440.0).contains(&long))
+}
+
+/// Has `page` set up like a new scan by its first render, as the type it had before if that is known.
+pub(crate) fn like_a_new_scan(page: &mut Page, known: Option<crate::identify::Kind>) {
+    page.auto_identify = page.req.source != Source::Film;
+    page.look_up = page.auto_identify;
+    page.known_kind = known;
+}
+
 /// Adds an opened image (a file, or a rendered PDF page) with its trustworthy [`SourceFacts`].
-pub fn add_opened_with_meta(s: &mut State, original: NativeImage, meta: shinscan_image::SourceFacts, path: &Path, name: String, now: bool) {
+/// `scan` sets it up like a new scan.
+pub fn add_opened_with_meta(s: &mut State, original: NativeImage, meta: shinscan_image::SourceFacts, path: &Path, name: String, scan: bool, now: bool) {
     let color_mode = match meta.color_model {
         shinscan_image::SourceColorModel::Rgb => shinscan_devices::ColorMode::Color,
         shinscan_image::SourceColorModel::Gray => shinscan_devices::ColorMode::Gray,
@@ -1434,6 +1478,9 @@ pub fn add_opened_with_meta(s: &mut State, original: NativeImage, meta: shinscan
     let mut page = new_page_of(s, original, req, Arc::new(meta), name);
     page.original_file = Some(path.to_path_buf());
     page.offer = Some(Default::default());
+    if scan {
+        like_a_new_scan(&mut page, None);
+    }
     if !is_pdf(path) {
         if let Some(rec) = s.captures.get_mut(page.capture_id) {
             let bytes = std::fs::metadata(path).map_or(0, |m| m.len());

@@ -18,7 +18,6 @@ icon!(REFRESH, "ss-refresh", r#"<path d="M14 2.5V6H10.5M14 6A6.2 6.2 0 0 0 2.2 6
 icon!(BRUSH, "ss-brush", r#"<path d="M14.5 1.5L8 8M9.5 9.5L6.5 6.5M6.5 6.5C4.5 6.5 3.5 7.5 3.5 9.5C3.5 11.5 2.5 12.5 1.5 13.5C3.5 14.5 7.5 14.5 8.5 12.5C9.2 11.2 9.5 10.5 9.5 9.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#);
 
 icon!(ERASER, "ss-eraser", r#"<path d="M1.5 10L10 1.5L14.5 6L6.5 14H5.5ZM5 6.5L9.5 11M6 14H14.5" stroke="currentColor" stroke-linejoin="round" fill="none"/>"#);
-icon!(RECTANGLE, "ss-box", r#"<rect x="1.5" y="3" width="13" height="10" rx="1" stroke="currentColor" fill="none"/>"#);
 icon!(CORNERS, "ss-four", r#"<path d="M4 3L12 3L14 13H2Z" stroke="currentColor" fill="none"/><g fill="currentColor"><circle cx="4" cy="3" r="1.6"/><circle cx="12" cy="3" r="1.6"/><circle cx="14" cy="13" r="1.6"/><circle cx="2" cy="13" r="1.6"/></g>"#);
 
 // A page with a blacked-out line.

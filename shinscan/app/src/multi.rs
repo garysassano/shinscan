@@ -112,12 +112,13 @@ pub(crate) fn keep_whole(s: &mut State) {
         let paper = doc::binder_paper(s, id);
         let Some(p) = doc::shown_mut(s) else { return };
         p.offer = None;
-        if std::mem::take(&mut p.auto_identify)
-            && let Some(kind) = p.suggested_kind.filter(|_| p.opts.is_none())
-        {
-            p.kind = kind;
-            p.auto_detected = true;
-            p.opts = kind.recipe_in(p, paper);
+        if std::mem::take(&mut p.auto_identify) && p.opts.is_none() {
+            if let Some(kind) = p.suggested_kind {
+                p.kind = kind;
+                p.auto_detected = true;
+                p.opts = kind.recipe_in(p, paper);
+            }
+            p.look_up = !p.way_up_is_settled();
             doc::render(s, id);
         }
     }
@@ -244,6 +245,7 @@ fn split_page(s: &mut State, i: usize, items: Vec<Candidate>) {
         item.kind = it.kind;
         item.opts = paper.map(|_| shinscan_image::PageOptions { paper, ..Default::default() });
         item.opts = it.kind.recipe(&item);
+        item.look_up = true;
         item.original_file = path.clone();
         pages.push(item);
     }

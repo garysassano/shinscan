@@ -78,6 +78,19 @@ pub enum Sampler {
     FilmBase,
 }
 
+impl Sampler {
+    /// An eyedropper filled with what it picks. It picks at its tip.
+    fn pointer(self) -> rune::CursorImage {
+        let png: &'static [u8] = match self {
+            Sampler::White => include_bytes!("../assets/pointer-white.png"),
+            Sampler::Grey => include_bytes!("../assets/pointer-gray.png"),
+            Sampler::Black => include_bytes!("../assets/pointer-black.png"),
+            Sampler::FilmBase => include_bytes!("../assets/pointer-film.png"),
+        };
+        rune::CursorImage::png(png, [2.9, 18.7])
+    }
+}
+
 /// A toast in the bottom-right corner after an export (DESIGN §7a): what happened, and the file.
 #[derive(Clone, Debug)]
 pub(crate) struct Toast {
@@ -569,7 +582,7 @@ pub(crate) fn fit_note(r: &jobs::PageResult) -> Option<String> {
     }
     match r.placed {
         Some(shinscan_image::Placement::Placed { item_mm }) => parts.push(format!("placed {:.0}×{:.0} mm item on the page", item_mm.0, item_mm.1)),
-        Some(shinscan_image::Placement::Framed { offset_mm }) => parts.push(format!("framed on the page ({:.1}, {:.1} mm from the scan's top left)", offset_mm.0, offset_mm.1)),
+        Some(shinscan_image::Placement::Framed { offset_mm, .. }) => parts.push(format!("framed on the page ({:.1}, {:.1} mm from the scan's top left)", offset_mm.0, offset_mm.1)),
         Some(shinscan_image::Placement::TooLarge { item_mm }) => parts.push(format!("{:.0}×{:.0} mm: larger than the page, left as scanned", item_mm.0, item_mm.1)),
         Some(shinscan_image::Placement::Empty) => parts.push("nothing to place found".into()),
         None => {}
@@ -588,8 +601,10 @@ pub(crate) fn fit_note(r: &jobs::PageResult) -> Option<String> {
         shinscan_image::Ink::Blank => parts.push("looks blank".into()),
         shinscan_image::Ink::Printed | shinscan_image::Ink::FaintOnly => {}
     }
-    if r.cleaned {
-        parts.push(if r.faded { "faded ink restored".into() } else { "cleaned".into() });
+    if r.faded {
+        parts.push("faded ink restored".into());
+    } else if r.cleaned {
+        parts.push("cleaned".into());
     }
     if r.specks > 0 {
         parts.push(format!("{} dust mark{} removed", r.specks, if r.specks == 1 { "" } else { "s" }));
@@ -792,9 +807,9 @@ pub(crate) fn auto_levels(s: &mut State) {
     let msg = match shinscan_image::auto_levels(&img, &page.tone) {
         Some(l) => {
             page.tone.levels = l;
-            "Auto: paper set to white, darkest text to black.".into()
+            "Paper set to white, darkest text to black.".into()
         }
-        None => "Auto found no clear paper and text here; use the samplers instead.".into(),
+        None => "No clear paper and text found here. Pick them on the page instead.".into(),
     };
     s.status = msg;
 }
@@ -1123,6 +1138,7 @@ fn handle(s: &mut State, e: Event) {
             let sequence = delivered.sequence;
             let mut page = doc::new_page_from_delivered(s, delivered, req.clone());
             page.auto_identify = req.source != Source::Film;
+            page.look_up = page.auto_identify;
             let id = page.id;
             if save_queued {
                 s.original_saves.insert(capture_id, OriginalSaveState::Queued);
@@ -1239,10 +1255,6 @@ fn handle(s: &mut State, e: Event) {
             if p.rev != rev {
                 return;
             }
-            if p.keep_turn(result.upright) {
-                doc::render(s, id);
-                return;
-            }
             let first = p.rendered_size.is_none();
             let lease = cpu.account_existing(memory::MemoryOwner::Render, render_bytes);
             p.rendered_size = Some(image.size());
@@ -1295,7 +1307,8 @@ fn handle(s: &mut State, e: Event) {
                 s.evict_to_budget(0);
                 return;
             }
-            let several = first && (p.auto_identify || p.offer.is_some()) && result.apart.len() >= 2 && multi::available(p);
+            let known = if first { p.known_kind.take() } else { None };
+            let several = first && known.is_none() && (p.auto_identify || p.offer.is_some()) && result.apart.len() >= 2 && multi::available(p);
             if first {
                 p.offer = several.then(|| multi::Offer::new(&result.apart));
             }
@@ -1304,10 +1317,11 @@ fn handle(s: &mut State, e: Event) {
                 s.other_side = None;
             } else if first && p.auto_identify {
                 p.auto_identify = false;
-                if let Some(kind) = result.suggested_kind {
+                if let Some(kind) = known.or(result.suggested_kind) {
                     p.kind = kind;
                     p.auto_detected = true;
                     p.opts = kind.recipe_in(p, binder_paper);
+                    p.type_changed();
                     doc::render(s, id);
                     if shown_id == Some(id) && s.live_size.is_none() {
                         doc::refresh_image(s, true);
@@ -1446,7 +1460,7 @@ fn handle(s: &mut State, e: Event) {
                 Ok((img, meta)) => {
                     let name = if count == 1 { file.clone() } else { format!("{file} · page {} of {count}", index + 1) };
                     let path = earlier::note_kept(s, path, kept);
-                    doc::add_opened_with_meta(s, img, meta, &path, name, false);
+                    doc::add_opened_with_meta(s, img, meta, &path, name, false, false);
                     s.evict_to_budget(0);
                     s.status = if index + 1 == count { format!("Opened {file}: {count} page{}.", if count == 1 { "" } else { "s" }) } else { format!("Opening {file}: page {} of {count}…", index + 1) };
                 }
@@ -1466,8 +1480,13 @@ fn handle(s: &mut State, e: Event) {
         Event::FileOpened { path, kept, name, result } => match result {
             Ok((img, meta)) => {
                 let path = earlier::note_kept(s, path, kept);
-                earlier::opened_file(s, &path);
-                doc::add_opened_with_meta(s, img, meta, &path, name, false);
+                match earlier::opened_file(s, &path) {
+                    Some(left) => earlier::as_left(s, img, meta, &path, left),
+                    None => {
+                        let scan = doc::is_scan(&path, img.size(), &meta);
+                        doc::add_opened_with_meta(s, img, meta, &path, name, scan, false);
+                    }
+                }
                 s.evict_to_budget(0);
             }
             Err(e) => s.status = e,
@@ -1891,7 +1910,7 @@ pub mod bench_api {
 
     /// One page rendered from its scan as the app's worker does it, and what was found.
     pub fn render_page(scan: &Arc<shinscan_image::NativeImage>, opts: Option<shinscan_image::PageOptions>, dpi: f32) -> (Arc<shinscan_image::NativeImage>, String) {
-        let (out, result) = crate::jobs::render_page_axes(scan, None, opts, 0, dpi, (dpi, dpi));
+        let (out, result) = crate::jobs::render_page_axes(scan, None, opts, crate::jobs::Turns::first(opts, 0), dpi, (dpi, dpi));
         (out, format!("{result:?}"))
     }
 
@@ -1969,7 +1988,7 @@ pub mod bench_api {
                     srgb: true,
                     region: None,
                     opts: page,
-                    turns: 0,
+                    turns: crate::jobs::Turns { found: Some(0), own: 0 },
                     dpi,
                     axes: (dpi, dpi),
                     marks: Vec::new(),
@@ -2187,7 +2206,7 @@ mod tests {
             assert!((pdf.offset_mm.0 - 12.7).abs() < 0.01 && (pdf.offset_mm.1 - 25.4).abs() < 0.01);
         }
         p.opts.as_mut().unwrap().sheet_mode = shinscan_image::SheetMode::Blend;
-        p.turns = 0;
+        (p.turns, p.auto_turns) = (0, 0);
         let id = p.id;
         s.pages.push(p);
         doc::render_now(&mut s, id);
@@ -2222,6 +2241,12 @@ mod tests {
         let initial_embed = s.embed_sheet.expect("receipt on A4 Embed must populate embed_sheet");
         assert!(initial_embed.offset_px.0 > 100.0 && initial_embed.offset_px.1 > 100.0);
         s.view = View { center: [1240.0, 1754.0], zoom: 0.24 };
+        // Items found on it are outlined and numbered on the canvas.
+        let region = shinscan_image::Item { center: [300.0, 300.0], size: [200.0, 100.0], angle_deg: 0.0 };
+        s.multi_items = Some((id, vec![multi::Candidate { region, kind: identify::Kind::Id, sure: true }]));
+        s.panel_tab = workspace::IDENTIFY;
+        let kit = ui::kit(true, false, 1.0);
+        assert_eq!(ui::over_page(&s, &kit, 800.0).len(), 1);
 
         // Start a second scan and stream its first live strip.
         s.busy = Busy::Scanning { fraction: Some(0.15) };
@@ -2231,6 +2256,8 @@ mod tests {
         assert_eq!(s.live_size, Some((1455, 2000)));
         assert_eq!(s.embed_sheet, None, "live scan must clear previous page's Embed-on-sheet layout");
         assert_eq!(s.active_embed_sheet(), None);
+        assert!(ui::over_page(&s, &kit, 800.0).is_empty(), "nothing of the previous page over the new scan");
+        s.multi_items = None;
         assert_eq!(s.view, View::default(), "live scan must reset view to fit the full streaming page");
         let shown = s.image.clone().unwrap();
         assert!(wide(&shown).data == live_strip.data);
