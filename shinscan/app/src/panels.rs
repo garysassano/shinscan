@@ -9,7 +9,7 @@ use shinscan_image::{SheetAlign, SheetMode, SheetOrientation, Strength, resolve_
 use shinscan_settings as settings;
 
 use crate::page_state::{ActiveModal, CanvasTool, PageEdit, PageField, ToneEdit, edit_page, edit_tone, open_modal, toggle_sampler};
-use crate::chrome::{Style, button, caption, digits, disclosure, font, icon_button, look, px, switch_row};
+use crate::chrome::{Size, Style, button, caption, digits, disclosure, font, icon_button, look, px, switch_row};
 use crate::earlier::{self, Card};
 use crate::ui::{hint, label, step_page, sz};
 use crate::{Sampler, State, current_source, doc, gpu, icons, options};
@@ -252,7 +252,7 @@ pub fn pages_panel(s: &State, k: &Kit, width: f32, height: f32) -> El {
             col().w_full().padding(px(10.0)).gap(px(6.0)).radius(px(10.0)).fill(l.raised)
                 .child(text(what).font(font(12.0, 400.0)).color(l.soft).wrap().w_full())
                 .child(row().child(button(k, Button::new("Restore").help("Bring back the last page that was left out")
-                    .on_press(|s: &mut State| { crate::restore_last_blank(s); }), Style::Bordered, 28.0, 10.0).key("restore-blank-page"))),
+                    .on_press(|s: &mut State| { crate::restore_last_blank(s); }), Style::Bordered, Size::Small).key("restore-blank-page"))),
         );
     }
     // A slim list has room for the name and both buttons; its cards are numbered anyway.
@@ -337,7 +337,7 @@ fn sampler_button(s: &State, k: &Kit, which: Sampler, name: &str, help: &str) ->
         b = b.icon(icon);
     }
     let on = matches!(s.tool, CanvasTool::Sample(w) if w == which);
-    let el = button(k, b, Style::Bordered, 34.0, 10.0).w(0.0).grow(1.0);
+    let el = button(k, b, Style::Bordered, Size::Normal).px(px(10.0)).w(0.0).grow(1.0);
     if on { el.fill(look(k).selected).border(1.0, k.c.text_base) } else { el }
 }
 
@@ -365,7 +365,7 @@ fn all_sizes(k: &Kit) -> El {
         .trailing_with(|c| rune::icon(&icons::RIGHT, sz(12.0)).color(c))
         .help("Browse paper, photos, cards and envelopes by size")
         .on_press(|s: &mut State| open_modal(s, ActiveModal::SizeGallery { group: 0 }))
-        .dress(k, Style::Quiet).key("all-sizes")
+        .dress(k, Style::Text).key("all-sizes")
 }
 
 fn sheet_for_index(index: usize) -> Option<(f32, f32)> {
@@ -522,7 +522,7 @@ pub fn size_gallery(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height:
                     _ => None,
                 })
                 .on_submit(|s: &mut State, _: &mut Tx| apply_custom(s))
-                .build(k).key(format!("output-field-{i}"));
+                .build(&settings::fields(k)).key(format!("output-field-{i}"));
             line = line.child(col().w(0.).grow(1.).gap(5.).child(label(k, title)).child(field));
         }
         let info = match valid {
@@ -654,7 +654,7 @@ fn crop_group(s: &State, k: &Kit, dpi: f32) -> El {
     if page.req.source == Source::Flatbed && page.region.is_none() && o.crop && page.detected_rect.is_some() && page.crop.is_none() {
         body = body.child(row().w_full().pt(px(12.0)).child(button(k, Button::new("Adjust edges on the full glass").icon(&icons::CROP)
             .help("Shows the whole scan with handles on the edges that were found")
-            .on_press(crate::crop::adjust_on_full_glass), Style::Bordered, 36.0, 14.0).key("adjust-full-glass")));
+            .on_press(crate::crop::adjust_on_full_glass), Style::Bordered, Size::Normal).w_full().key("adjust-full-glass")));
     }
     let (w, h) = page.original_size;
     let (in_w_mm, in_h_mm) = page.source_meta.extent_mm(w, h);
@@ -802,10 +802,10 @@ pub(crate) fn layout_tab(s: &State, k: &Kit) -> El {
                 .child(align_ctl)));
     }
     let sheet_section = col().w_full().gap(12.0)
-        .child(row().w_full().center_y().gap(4.)
+        .child(row().w_full().center_y().gap(px(20.0))
             .child(caption(k, "Output size"))
             .child(col().grow(1.0))
-            .child(Button::new("Custom").on_press(open_custom).dress(k, Style::Quiet).key("custom-size"))
+            .child(Button::new("Custom").on_press(open_custom).dress(k, Style::Text).key("custom-size"))
             .child(all_sizes(k)))
         .child(sheet_body);
     col().w_full().gap(18.0)
@@ -878,11 +878,11 @@ fn light_group(s: &State, k: &Kit) -> El {
                 .child(
                     button(k, Button::new("Auto")
                         .help("Finds the paper and the darkest text on this page")
-                        .on_press(|s: &mut State| crate::auto_levels(s)), Style::Bordered, 36.0, 14.0)
+                        .on_press(|s: &mut State| crate::auto_levels(s)), Style::Bordered, Size::Normal)
                         .key("light-auto")
                         .grow(1.0),
                 )
-                .child(button(k, Button::new("Clear").disabled(levels.is_identity()).help("Takes Auto and the colors you picked back").on_press(|s: &mut State| { edit_tone(s, ToneEdit::ResetLevels); }), Style::Quiet, 36.0, 12.0)),
+                .child(button(k, Button::new("Clear").disabled(levels.is_identity()).help("Takes Auto and the colors you picked back").on_press(|s: &mut State| { edit_tone(s, ToneEdit::ResetLevels); }), Style::Text, Size::Normal).ml(px(8.0))),
         )
         .child(hint(k, "Auto makes the paper white and the text black, and takes any tint away."))
         .child(col().w_full().pt(px(8.0)).child(slider(k, "exposure", "Brightness", "Brighten or darken everything (in camera stops)", t.exposure, -2.0..=2.0, ev(t.exposure), |s, v| { edit_tone(s, ToneEdit::Exposure(v)); })))
@@ -975,7 +975,7 @@ fn hand_crop(s: &State, k: &Kit) -> Option<El> {
     let drawn = !open && (on || off);
     let b = Button::new(if drawn { "Change the box" } else { "Crop by hand" }).icon(&icons::CROP).help("Drag the edges on the page, or draw a new box").pressed(open).on_press(crate::crop::toggle);
     let switch = drawn.then(|| switch_row(k, "Crop by hand", "Only what is inside the box you drew", on, crate::crop::switch).key("crop-switch"));
-    Some(col().w_full().children(switch).child(row().w_full().pt(px(12.0)).child(button(k, b, Style::Bordered, 36.0, 14.0).key("tool-crop"))))
+    Some(col().w_full().children(switch).child(row().w_full().pt(px(12.0)).child(button(k, b, Style::Bordered, Size::Normal).w_full().key("tool-crop"))))
 }
 
 pub(crate) fn crop_tab(s: &State, k: &Kit) -> El {

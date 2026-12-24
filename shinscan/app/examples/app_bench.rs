@@ -16,7 +16,7 @@ use shinscan_devices::{
     Backend, Capabilities, ColorMode, Error, ErrorKind, Found, Image16, Progress, Registry, Route,
     ScanRequest, Scanner, Source, SourceCaps, SourceColorModel, SourceFacts, Transport,
 };
-use shinscan_image::{
+use shinscan_image::{NativeImage,
     DepthProvenance, DpiProvenance, ExportDpi, ExportEncoding, ExportFormat, ExportOptions,
     Filters, Mark, PageOptions, View,
 };
@@ -560,7 +560,7 @@ impl Scanner for BenchFeeder {
         req: &ScanRequest,
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(Progress),
-    ) -> Result<Vec<Image16>, Error> {
+    ) -> Result<Vec<NativeImage>, Error> {
         self.scan_with_meta(req, cancel, progress)
             .map(|v| v.into_iter().map(|(img, _)| img).collect())
     }
@@ -570,7 +570,7 @@ impl Scanner for BenchFeeder {
         req: &ScanRequest,
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(Progress),
-    ) -> Result<Vec<(Image16, SourceFacts)>, Error> {
+    ) -> Result<Vec<(NativeImage, SourceFacts)>, Error> {
         let mut out = Vec::new();
         let route = Route { transport: Transport::Synthetic, address: BENCH_ADDR.into() };
         self.scan_incremental(0, &route, req, cancel, progress, &mut |p| {
@@ -630,7 +630,7 @@ impl Scanner for BenchFeeder {
                 sequence: p,
                 side: shinscan_devices::PageSide::for_request(req.source, p),
                 route: route.clone(),
-                image: img,
+                image: NativeImage::from_rgba16_with_facts(&img, &meta),
                 meta,
             })?;
             delivered += 1;

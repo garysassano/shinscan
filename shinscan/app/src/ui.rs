@@ -62,6 +62,15 @@ fn kit(dark: bool, contrast: bool, scale: f32) -> Kit {
         k = k.increased_contrast();
     }
     k.metrics.dialog = Some(rune_kit::DialogMetrics { radius: 16.0, ..rune_kit::DialogMetrics::kit(&k) });
+    // Every list and popover has the fill of the scan menu, and an edge that shows on it.
+    let l = chrome::look(&k);
+    k.metrics.popup_backdrop = Some(rune_kit::PopupBackdrop { fill: Some(l.popover), ..rune_kit::PopupBackdrop::NONE });
+    for s in k.elevation.floating.iter_mut().filter(|s| s.blur == 0.0) {
+        *s = rune::Shadow { spread: 1.0, color: l.edge_strong, ..Default::default() };
+    }
+    // Dropdowns and text fields are outlined like buttons, instead of the kit's soft shadow.
+    let ring = rune::Shadow { spread: 1.0, inset: true, color: l.edge, ..Default::default() };
+    k.elevation = k.elevation.with_input(vec![ring]);
     CACHE.with(|c| c.borrow_mut().push((key, k.clone())));
     k
 }
@@ -616,7 +625,7 @@ pub(crate) fn tool_bar(s: &State, k: &Kit, room: f32) -> Option<El> {
     bar = bar.child(zoom(&glyphs::PLUS, "Zoom in", "Ctrl+=", 1.25, "zoom-in"));
     if !tiny {
         let fit = Button::new("Fit").shortcut("Ctrl+0").help("Fit the page in the window").on_press(|s: &mut State, tx: &mut Tx| { s.view.zoom = 0.0; tx.instant(); });
-        bar = bar.child(chrome::button(k, fit, chrome::Style::Quiet, 36.0, 10.0).radius(px(8.0)).key("zoom-fit"));
+        bar = bar.child(chrome::button(k, fit, chrome::Style::Quiet, chrome::Size::Normal).radius(px(8.0)).key("zoom-fit"));
     }
     Some(chrome::floating(bar))
 }

@@ -3,7 +3,7 @@
 
 use rayon::prelude::*;
 
-use crate::{Image16, PageFit, Strength, content_bounds, page};
+use crate::{Image16, PageFit, Pixels, Strength, content_bounds, page};
 
 /// Deepen thermal ink after paper cleanup. Keep intermediate tones at the
 /// edges of the glyphs. Gentle leaves the usual paper cleanup unchanged.
@@ -356,7 +356,8 @@ fn trace_step(
 
 /// Fit one page, returning whether a physical outline was found. A missed
 /// outline must not discard the angle of the print in favour of the glass.
-pub fn fit_scan(img: &Image16, dpi: f32, opts: page::PageOptions) -> (PageFit, bool) {
+pub fn fit_scan<'a>(img: impl Into<Pixels<'a>>, dpi: f32, opts: page::PageOptions) -> (PageFit, bool) {
+    let img = img.into();
     let outline = |it: crate::Item| {
         let mut fit = it.fit(img.size());
         if !opts.straighten || fit.angle_deg == 0.0 {
@@ -404,7 +405,7 @@ pub fn fit_scan(img: &Image16, dpi: f32, opts: page::PageOptions) -> (PageFit, b
 
 /// The photo that lies alone on the glass, when that is what the type is about and it has the
 /// type's size.
-fn lone_photo_like(img: &Image16, dpi: f32, profile: ItemProfile) -> Option<crate::Item> {
+fn lone_photo_like(img: Pixels, dpi: f32, profile: ItemProfile) -> Option<crate::Item> {
     let sizes = profile.sizes();
     if profile == ItemProfile::Card || (sizes.is_empty() && profile != ItemProfile::Photo) {
         return None;
@@ -421,7 +422,7 @@ fn lone_photo_like(img: &Image16, dpi: f32, profile: ItemProfile) -> Option<crat
 /// A passport's photo page with the other half standing up from the glass: it fades out where
 /// that half rises, so it looks deeper than it is. The soft strip stays, rather than guess
 /// where the page ends and cut into it.
-fn rising_passport(img: &Image16, dpi: f32) -> Option<crate::Item> {
+fn rising_passport(img: Pixels, dpi: f32) -> Option<crate::Item> {
     crate::items::lone_photo(img, dpi).filter(|it| {
         let mm = |v: f32| v * 25.4 / dpi;
         let (depth, width) = (mm(it.size[0].min(it.size[1])), mm(it.size[0].max(it.size[1])));
@@ -429,7 +430,8 @@ fn rising_passport(img: &Image16, dpi: f32) -> Option<crate::Item> {
     })
 }
 
-pub fn fit_profile(img: &Image16, dpi: f32, profile: ItemProfile, straighten: bool) -> Option<PageFit> {
+pub fn fit_profile<'a>(img: impl Into<Pixels<'a>>, dpi: f32, profile: ItemProfile, straighten: bool) -> Option<PageFit> {
+    let img = img.into();
     if profile == ItemProfile::Automatic || !(50.0..=4800.0).contains(&dpi) {
         return None;
     }
@@ -474,7 +476,7 @@ fn fragmented_edge(
 }
 
 fn fit_outline(
-    img: &Image16, dpi: f32, profile: ItemProfile, straighten: bool, [l, t, r, b]: [usize; 4], measured: f32,
+    img: Pixels, dpi: f32, profile: ItemProfile, straighten: bool, [l, t, r, b]: [usize; 4], measured: f32,
 ) -> Option<PageFit> {
     let angle = if straighten { measured } else { 0.0 };
     let (s, c) = angle.to_radians().sin_cos();
@@ -524,7 +526,7 @@ fn fit_outline(
             if u >= fw || v >= fh {
                 continue;
             }
-            let p = &img.data[(v * fw + u) * 4..];
+            let p = img.at(u, v);
             let (pr, pg, pb) = (p[0] as i32, p[1] as i32, p[2] as i32);
             let l16 = ((pr + 2 * pg + pb) / 4) as u16;
             let b16 = ((pb - pr) / 2) as i16;

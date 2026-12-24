@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use rune::Tx;
 use shinscan_devices::{ScanRequest, Source};
-use shinscan_image::{Image16, PageOptions, Tone, View};
+use shinscan_image::{Image16, NativeImage, PageOptions, Tone, View};
 
 use crate::before::Look;
 use crate::page_state::{CanvasTool, PageField, Selection};
@@ -47,7 +47,7 @@ pub struct Page {
     pub(crate) crop: Option<shinscan_image::CropRect>,
     /// Marks removed by hand (brush strokes, page fractions), and `rendered` with them healed.
     pub(crate) marks: Vec<shinscan_image::Mark>,
-    pub(crate) marked: Option<Arc<Image16>>,
+    pub(crate) marked: Option<Arc<NativeImage>>,
     pub(crate) marked_lease: Option<Arc<crate::capture::ResidentImage>>,
     /// Cache key for incremental mark reuse: `(capture_id, render_rev, marks_len, redactions_len, invert)`.
     /// Never reused when redactions change or on a different capture/render revision.
@@ -61,7 +61,7 @@ pub struct Page {
     pub(crate) crop_aside: Option<shinscan_image::CropRect>,
     pub(crate) marks_aside: Vec<shinscan_image::Mark>,
     /// The page step's result, developed live on the GPU with `tone`.
-    pub(crate) rendered: Option<Arc<Image16>>,
+    pub(crate) rendered: Option<Arc<NativeImage>>,
     /// Dimensions of the last completed render (preserved even when `rendered` is evicted).
     pub(crate) rendered_size: Option<(u32, u32)>,
     pub(crate) rendered_lease: Option<Arc<crate::capture::ResidentImage>>,
@@ -154,7 +154,7 @@ impl Page {
 /// The original buffer is shared across item pages and never edited.
 impl Page {
     /// The page as it shows and exports (before its crop): rendered, with removed marks healed.
-    pub fn image(&self) -> Option<Arc<Image16>> {
+    pub fn image(&self) -> Option<Arc<NativeImage>> {
         self.marked.clone().or_else(|| self.rendered.clone())
     }
 
@@ -193,7 +193,7 @@ impl Page {
 }
 
 /// Heals a page's marks and burns its redactions onto a copy of the rendered page.
-fn finish(p: &Page, img: &mut Image16) {
+fn finish(p: &Page, img: &mut impl shinscan_image::Canvas) {
     shinscan_image::apply_marks(img, &p.marks);
     // The sample that develops to black: full scale for an inverted negative.
     shinscan_image::burn_boxes(img, &p.redactions, if p.tone.invert { u16::MAX } else { 0 });
@@ -239,7 +239,7 @@ pub fn remark_in(p: &mut Page, cpu: &Arc<crate::memory::CpuBudget>) {
             };
             p.marked_lease = None;
             shinscan_image::apply_marks(&mut img, &p.marks[prev_len..]);
-            let bytes = (img.data.capacity() as u64).saturating_mul(2);
+            let bytes = img.capacity_bytes() as u64;
             let arc = Arc::new(img);
             let lease = cpu.account_existing(crate::memory::MemoryOwner::Marked, bytes);
             p.marked_lease = Some(crate::capture::ResidentImage::new(arc.clone(), lease));
@@ -251,7 +251,7 @@ pub fn remark_in(p: &mut Page, cpu: &Arc<crate::memory::CpuBudget>) {
     p.marked_lease = None;
     let mut img = (**r).clone();
     finish(p, &mut img);
-    let bytes = (img.data.capacity() as u64).saturating_mul(2);
+    let bytes = img.capacity_bytes() as u64;
     let arc = Arc::new(img);
     let lease = cpu.account_existing(crate::memory::MemoryOwner::Marked, bytes);
     p.marked_lease = Some(crate::capture::ResidentImage::new(arc.clone(), lease));
@@ -272,6 +272,7 @@ pub fn remark(p: &mut Page) {
     };
 }
 
+#[cfg(test)]
 fn default_meta_for(req: &ScanRequest) -> shinscan_image::SourceFacts {
     let color = match req.color_mode {
         shinscan_devices::ColorMode::Color => shinscan_image::SourceColorModel::Rgb,
@@ -282,9 +283,10 @@ fn default_meta_for(req: &ScanRequest) -> shinscan_image::SourceFacts {
     shinscan_image::SourceFacts::from_request(req.resolution, bits, color, "")
 }
 
+#[cfg(test)]
 pub fn new_page(s: &mut State, original: Image16, req: ScanRequest, name: String) -> Page {
-    let meta = Arc::new(default_meta_for(&req));
-    new_page_shared_with_meta(s, Arc::new(original), req, meta, name)
+    let meta = default_meta_for(&req);
+    new_page_with_meta(s, original, req, meta, name)
 }
 
 pub fn new_page_with_meta(
@@ -294,29 +296,18 @@ pub fn new_page_with_meta(
     source_meta: shinscan_image::SourceFacts,
     name: String,
 ) -> Page {
-    new_page_shared_with_meta(s, Arc::new(original), req, Arc::new(source_meta), name)
+    let original = NativeImage::from_rgba16_with_facts(&original, &source_meta);
+    new_page_of(s, original, req, Arc::new(source_meta), name)
 }
 
-/// A page on an original other pages may share (the items of one scan).
-pub fn new_page_shared(s: &mut State, original: Arc<Image16>, req: ScanRequest, name: String) -> Page {
-    let meta = Arc::new(default_meta_for(&req));
-    new_page_shared_with_meta(s, original, req, meta, name)
-}
-
-/// Registers a capture in `s.captures` (in compact native layout) and builds a new [`Page`]
-/// referencing its stable `capture_id`.
-pub fn new_page_shared_with_meta(
-    s: &mut State,
-    original: Arc<Image16>,
-    req: ScanRequest,
-    source_meta: Arc<shinscan_image::SourceFacts>,
-    name: String,
-) -> Page {
+/// Registers a capture in `s.captures` and builds a new [`Page`] referencing its stable
+/// `capture_id`.
+pub fn new_page_of(s: &mut State, original: NativeImage, req: ScanRequest, source_meta: Arc<shinscan_image::SourceFacts>, name: String) -> Page {
     let capture_id = s.alloc_id();
     let policy = s.capture_policy();
-    s.captures.insert_from_rgba16(
+    s.captures.insert_native(
         capture_id,
-        &original,
+        original,
         source_meta,
         crate::capture::BackingState::None,
         crate::OriginalSaveState::Disabled,
@@ -444,6 +435,10 @@ pub fn shown_mut(s: &mut State) -> Option<&mut Page> {
     }
 }
 
+pub fn find(s: &State, id: u64) -> Option<&Page> {
+    s.pages.iter().find(|p| p.id == id)
+}
+
 pub fn find_mut(s: &mut State, id: u64) -> Option<&mut Page> {
     s.pages.iter_mut().find(|p| p.id == id)
 }
@@ -534,6 +529,12 @@ pub fn render(s: &mut State, id: u64) {
     }
 }
 
+/// What a page's picture takes beside its scan: nothing while it is the scan itself.
+pub(crate) fn own_bytes(s: &State, capture_id: u64, img: &Arc<NativeImage>) -> u64 {
+    let shared = s.captures.get(capture_id).and_then(|c| c.resident.as_ref()).is_some_and(|c| Arc::ptr_eq(&c.native, img));
+    if shared { 0 } else { img.capacity_bytes() as u64 }
+}
+
 /// Renders on this thread (headless demos, so a `--snap` shows the finished page).
 pub fn render_now(s: &mut State, id: u64) {
     let Some((capture_id, region, opts, turns, dpi, axes)) = find_mut(s, id).map(|p| {
@@ -544,17 +545,13 @@ pub fn render_now(s: &mut State, id: u64) {
     let Ok(cap) = ensure_resident_sync(s, capture_id) else {
         return;
     };
-    let Ok(original) = cap.native.to_rgba16() else {
-        return;
-    };
-    let (img, result) = jobs::render_page_axes(&original, region, opts, turns, dpi, axes);
-    drop(original);
+    let (img, result) = jobs::render_page_axes(&cap.native, region, opts, turns, dpi, axes);
     if find_mut(s, id).is_some_and(|p| p.keep_turn(result.upright)) {
         return render_now(s, id);
     }
-    let small = Arc::new(shinscan_image::reduce(&img, jobs::THUMB_MAX));
-    let render_bytes = (img.data.capacity() as u64).saturating_mul(2);
-    let rendered_arc = Arc::new(img);
+    let small = Arc::new(img.reduce(jobs::THUMB_MAX));
+    let render_bytes = own_bytes(s, capture_id, &img);
+    let rendered_arc = img;
     let lease = s.budgets.cpu.account_existing(crate::memory::MemoryOwner::Render, render_bytes);
     let res_img = crate::capture::ResidentImage::new(rendered_arc.clone(), lease);
     let tick = s.captures.next_tick();
@@ -630,10 +627,9 @@ pub fn refresh_image(s: &mut State, refit: bool) {
     };
     let glass = crate::multi::reviewing(s);
     let cap_id = p.capture_id;
-    let p_overview = p.overview.clone();
-    let raw_expanded = if glass {
+    let raw = if glass {
         match s.captures.get(cap_id).and_then(|r| r.resident.as_ref()) {
-            Some(res) => res.native.to_rgba16().ok().map(Arc::new),
+            Some(res) => Some(res.native.clone()),
             None => {
                 request_reload(s, cap_id);
                 None
@@ -643,21 +639,20 @@ pub fn refresh_image(s: &mut State, refit: bool) {
         None
     };
     let p = shown(s).unwrap();
-    let raw_full = raw_expanded.unwrap_or_else(|| p_overview.clone());
     let before = before.map(|mut img| {
         if !p.redactions.is_empty() {
             shinscan_image::burn_boxes(Arc::make_mut(&mut img), &p.redactions, if p.tone.invert { u16::MAX } else { 0 });
         }
-        p.crop.map_or(img.clone(), |c| Arc::new(shinscan_image::crop_fraction(&img, c)))
+        p.crop.map_or(img.clone(), |c| Arc::new(img.crop_fraction(c)))
     });
     let img = if let (Some(b), Look::Before) = (&before, s.compare) {
         Some(b.clone())
     } else if glass {
-        Some(raw_full)
+        Some(raw.unwrap_or_else(|| Arc::new(NativeImage::compact(&p.overview))))
     } else if let (Some(c), false, Some(r)) = (p.crop, cropping, p.image()) {
-        Some(Arc::new(shinscan_image::crop_fraction(&r, c)))
+        Some(Arc::new(r.crop_fraction(c)))
     } else {
-        p.image().or_else(|| p.small.clone())
+        p.image().or_else(|| p.small.as_ref().map(|i| Arc::new(NativeImage::compact(i))))
     };
     let found = s.multi_items.as_ref().filter(|(id, _)| glass && *id == p.id).map(|(_, v)| v.len());
 
@@ -711,7 +706,7 @@ pub fn refresh_image(s: &mut State, refit: bool) {
                 i.width,
                 i.height,
                 p.source_meta.detail_label(),
-                i.megapixels(),
+                i.width as f64 * i.height as f64 / 1e6,
                 p.failover,
                 if glass { "" } else { &p.note },
             );
@@ -922,14 +917,14 @@ mod tests {
         s.pages.push(page);
         render_now(&mut s, id);
         select(&mut s, 0);
-        let export = shown(&s).unwrap().image().unwrap();
+        let export = crate::wide(&shown(&s).unwrap().image().unwrap());
         assert_eq!(export.size(), original.size());
         assert!(export.data.iter().all(|&x| x == 65535));
         assert_eq!(original.data[98 * 100 * 4], 0);
         duplicate_selected(&mut s);
         assert!(crate::brush::undo(&mut s));
-        assert_eq!(shown(&s).unwrap().image().unwrap().data, original.data);
-        assert_eq!(s.pages[0].image().unwrap().data, export.data);
+        assert_eq!(crate::wide(&shown(&s).unwrap().image().unwrap()).data, original.data);
+        assert_eq!(crate::wide(&s.pages[0].image().unwrap()).data, export.data);
     }
 
     #[test]
@@ -1132,7 +1127,7 @@ pub(crate) fn developed_rgba(img: &Image16, tone: &Tone) -> Vec<u8> {
 
 /// A page as it exports, its longer side at most `max` pixels. None while its pixels are on disk.
 pub(crate) fn picture(p: &Page, max: u32, gray: bool) -> Option<rune::Pixels> {
-    let mut small = shinscan_image::reduce(p.image()?.as_ref(), max);
+    let mut small = p.image()?.reduce(max);
     if let Some(c) = p.crop {
         small = shinscan_image::crop_fraction(&small, c);
     }
@@ -1387,13 +1382,7 @@ pub fn open_file(s: &mut State, path: &Path, override_dpi: Option<u32>, now: boo
         jobs::open_files_ordered(vec![path.to_path_buf()], None);
         return Ok(());
     }
-    let is_tiff = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff"));
-    let (original, mut meta) = if is_tiff {
-        shinscan_image::load_tiff_with_meta(path)?
-    } else {
-        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        shinscan_devices::decode_with_meta(&bytes).map_err(|e| format!("{}: {}", path.display(), e.message))?
-    };
+    let (original, mut meta) = jobs::load_image(path)?;
     if let Some(d) = override_dpi.filter(|&d| d > 0) {
         meta.dpi_x = d as f32;
         meta.dpi_y = d as f32;
@@ -1429,7 +1418,7 @@ pub fn open_files(s: &mut State, paths: &[std::path::PathBuf]) {
 }
 
 /// Adds an opened image (a file, or a rendered PDF page) with its trustworthy [`SourceFacts`].
-pub fn add_opened_with_meta(s: &mut State, original: Image16, meta: shinscan_image::SourceFacts, path: &Path, name: String, now: bool) {
+pub fn add_opened_with_meta(s: &mut State, original: NativeImage, meta: shinscan_image::SourceFacts, path: &Path, name: String, now: bool) {
     let color_mode = match meta.color_model {
         shinscan_image::SourceColorModel::Rgb => shinscan_devices::ColorMode::Color,
         shinscan_image::SourceColorModel::Gray => shinscan_devices::ColorMode::Gray,
@@ -1442,7 +1431,7 @@ pub fn add_opened_with_meta(s: &mut State, original: Image16, meta: shinscan_ima
         bit_depth: meta.bits_per_sample,
         area_mm: None,
     };
-    let mut page = new_page_with_meta(s, original, req, meta, name);
+    let mut page = new_page_of(s, original, req, Arc::new(meta), name);
     page.original_file = Some(path.to_path_buf());
     page.offer = Some(Default::default());
     if !is_pdf(path) {

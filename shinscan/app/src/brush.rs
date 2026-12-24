@@ -303,7 +303,7 @@ pub fn controls(s: &State, k: &Kit) -> El {
     for (i, (which, name, key, icon)) in tools.into_iter().take(if film { 1 } else { 4 }).enumerate() {
         let button = Button::new(name).icon(icon)
             .pressed(active == Some(which)).on_press(move |s: &mut State| choose(s, which))
-            .dress(k, Style::Quiet).key(key).grid_place(i % 2, 1, i / 2, 1).w_full().h(crate::chrome::px(36.0)).radius(crate::chrome::px(8.0)).border(1.0, crate::chrome::look(k).edge);
+            .dress(k, Style::Quiet).key(key).grid_place(i % 2, 1, i / 2, 1).w_full().border(1.0, crate::chrome::look(k).edge);
         grid = grid.child(button);
     }
     // Reveal the new controls inside the space being opened for them. Stable
@@ -339,11 +339,11 @@ pub fn controls(s: &State, k: &Kit) -> El {
         body = body.child(crate::chrome::switch_row(k, "Edits by hand", &note, marks > 0, switch).key("marks-switch"));
     }
     let pending = active_brush(s).is_some_and(|b| !b.corners.is_empty());
-    let mut actions = row().key("brush-actions").w_full().center_y().gap(4.0)
+    let mut actions = row().key("brush-actions").w_full().center_y().gap(crate::chrome::px(20.0))
         .child(Button::new("Undo").disabled(!pending && marks == 0)
-            .help("Undo a corner or the last edit (Ctrl+Z)").on_press(|s: &mut State| { undo(s); }).dress(k, Style::Quiet).key("undo-mark"))
+            .help("Undo a corner or the last edit (Ctrl+Z)").on_press(|s: &mut State| { undo(s); }).dress(k, Style::Text).key("undo-mark"))
         .child(Button::new("Clear all").disabled(marks + aside == 0)
-            .help("Remove all manual cleanup on this page").on_press(clear).dress(k, Style::Quiet).key("clear-marks"));
+            .help("Remove all manual cleanup on this page").on_press(clear).dress(k, Style::Text).key("clear-marks"));
     if active.is_some() {
         actions = actions.child(col().grow(1.0)).child(Button::new("Done")
             .help("Return to moving the page (Esc)").on_press(end).dress(k, Style::Primary).key("finish-tool"));

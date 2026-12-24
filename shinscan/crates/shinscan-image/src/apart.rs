@@ -2,7 +2,7 @@
 //! receipt and two cards in one scan. What lies there has print, tint or grain, which vary in
 //! both directions; the shadows between things vary in one only, so they don't join them. Plain
 //! things are dark or colored over more than a shadow's width.
-use crate::Image16;
+use crate::Pixels;
 use crate::items::{Item, hull, min_rect};
 use rayon::prelude::*;
 
@@ -26,13 +26,14 @@ pub enum Look {
 }
 
 /// The one thing on the glass, cut at its own edges, when it is printed or tinted all over.
-pub(crate) fn lone_solid(img: &Image16, dpi: f32) -> Option<Item> {
+pub(crate) fn lone_solid(img: Pixels, dpi: f32) -> Option<Item> {
     let parts = parts(img, dpi, &[]);
     matches!(parts[..], [Part { solid: true, .. }]).then(|| trim(img, dpi, &parts, 0)).flatten()
 }
 
 /// Everything on the glass, in reading order. `cards`: what [`crate::find_cards`] finds there.
-pub fn things(img: &Image16, dpi: f32, cards: &[crate::Card]) -> Vec<Thing> {
+pub fn things<'a>(img: impl Into<Pixels<'a>>, dpi: f32, cards: &[crate::Card]) -> Vec<Thing> {
+    let img = img.into();
     let mm = dpi / 25.4;
     let first = parts(img, dpi, &[]);
     // A pattern on something larger can look like a card, corners and all.
@@ -55,7 +56,8 @@ pub fn things(img: &Image16, dpi: f32, cards: &[crate::Card]) -> Vec<Thing> {
 
 /// The thing inside a box drawn around it (pixels), cut at its own edges when they can be seen,
 /// otherwise the box itself.
-pub fn thing_in(img: &Image16, dpi: f32, [x0, y0, x1, y1]: [f32; 4]) -> Thing {
+pub fn thing_in<'a>(img: impl Into<Pixels<'a>>, dpi: f32, [x0, y0, x1, y1]: [f32; 4]) -> Thing {
+    let img = img.into();
     let boxed = Item { center: [(x0 + x1) / 2.0, (y0 + y1) / 2.0], size: [x1 - x0, y1 - y0], angle_deg: 0.0 };
     // What is drawn around something lies close to it on every side; an edge far inside is a line
     // printed across it.
@@ -63,7 +65,7 @@ pub fn thing_in(img: &Image16, dpi: f32, [x0, y0, x1, y1]: [f32; 4]) -> Thing {
         let [l, t, r, b] = bounds(it);
         [l - x0, t - y0, r - x1, b - y1].iter().all(|d| d.abs() <= 10.0 * dpi / 25.4)
     };
-    let own = |img: &Image16, at: [f32; 2]| {
+    let own = |img: Pixels, at: [f32; 2]| {
         things(img, dpi, &crate::find_cards(img, dpi))
             .into_iter()
             .map(|it| Thing { item: Item { center: [it.item.center[0] + at[0], it.item.center[1] + at[1]], ..it.item }, ..it })
@@ -76,7 +78,7 @@ pub fn thing_in(img: &Image16, dpi: f32, [x0, y0, x1, y1]: [f32; 4]) -> Thing {
             let m = 5.0 * dpi / 25.4;
             let (l, t) = ((x0 - m).max(0.0).floor(), (y0 - m).max(0.0).floor());
             let (r, b) = ((x1 + m).min(img.width as f32).floor(), (y1 + m).min(img.height as f32).floor());
-            own(&crate::cut_item(img, &Item { center: [(l + r) / 2.0, (t + b) / 2.0], size: [r - l, b - t], angle_deg: 0.0 }), [l, t])
+            own((&crate::cut_item(img, &Item { center: [(l + r) / 2.0, (t + b) / 2.0], size: [r - l, b - t], angle_deg: 0.0 })).into(), [l, t])
         })
         .unwrap_or(Thing { item: boxed, look: Look::Paper, sure: false })
 }
@@ -88,7 +90,8 @@ fn bounds(it: &Item) -> [f32; 4] {
 
 /// The outline of what lies around `at`, now that its kind is known: a kind of a fixed size tells
 /// which edges are its own, and where one is that can't be seen. None when nothing fits better.
-pub fn thing_like(img: &Image16, dpi: f32, at: &Item, kind: crate::ItemProfile) -> Option<Item> {
+pub fn thing_like<'a>(img: impl Into<Pixels<'a>>, dpi: f32, at: &Item, kind: crate::ItemProfile) -> Option<Item> {
+    let img = img.into();
     let mm = dpi / 25.4;
     // Either way round, in pixels.
     let sizes: Vec<[f32; 2]> = kind.sizes().iter().flat_map(|&(a, b)| [[a * mm, b * mm], [b * mm, a * mm]]).collect();
@@ -152,7 +155,8 @@ pub fn thing_like(img: &Image16, dpi: f32, at: &Item, kind: crate::ItemProfile) 
 
 /// How clearly a fold crosses the middle of the longer side, as an open booklet has: how
 /// much the line there stands out at half of the places along it (0–255).
-pub fn fold(img: &Image16, dpi: f32, it: &Item) -> f32 {
+pub fn fold<'a>(img: impl Into<Pixels<'a>>, dpi: f32, it: &Item) -> f32 {
+    let img = img.into();
     let mm = dpi / 25.4;
     let tall = it.size[1] >= it.size[0];
     // A half of the item, whose lower or right edge is the fold.
@@ -186,21 +190,21 @@ struct Cell {
     color: f32,
 }
 
-fn cells(img: &Image16, dpi: f32) -> (usize, usize, f32, Vec<Cell>) {
+fn cells(img: Pixels, dpi: f32) -> (usize, usize, f32, Vec<Cell>) {
     // Four small squares to a millimetre each way, against noise.
     let k = ((dpi / 25.4 / 4.0).round() as usize).max(1);
     let cell = 4 * k;
     let fw = img.width as usize;
     let (w, h) = (fw / cell, img.height as usize / cell);
     let mut out = vec![Cell::default(); w * h];
-    out.par_chunks_mut(w.max(1)).enumerate().for_each(|(y, row)| {
+    out.par_chunks_mut(w.max(1)).enumerate().for_each_init(Vec::new, |room, (y, row)| {
         for (x, o) in row.iter_mut().enumerate() {
             let mut v = [[0f32; 4]; 4];
             let mut rgb = [0f32; 3];
             for (j, line) in v.iter_mut().enumerate() {
                 for yy in 0..k {
-                    let at = ((y * cell + j * k + yy) * fw + x * cell) * 4;
-                    for (i, p) in img.data[at..at + cell * 4].chunks_exact(4).enumerate() {
+                    let px = img.row(y * cell + j * k + yy, x * cell, (x + 1) * cell, room);
+                    for (i, p) in px.chunks_exact(4).enumerate() {
                         (0..3).for_each(|c| rgb[c] += p[c] as f32);
                         line[i / k] += 0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32;
                     }
@@ -261,7 +265,7 @@ fn groups(on: &[bool], w: usize, h: usize, gap: usize) -> Vec<([usize; 4], Item,
 
 /// Where print, tint or grain lies outside the `known` items. Specks and what the scanner's own
 /// frame shows are left out.
-fn parts(img: &Image16, dpi: f32, known: &[Item]) -> Vec<Part> {
+fn parts(img: Pixels, dpi: f32, known: &[Item]) -> Vec<Part> {
     if !(75.0..=4800.0).contains(&dpi) {
         return Vec::new();
     }
@@ -344,7 +348,7 @@ fn room(size: (u32, u32), dpi: f32, parts: &[Part], i: usize) -> [f32; 4] {
 /// The part cut at its own edges, to a fraction of a millimetre, or `None` unless all four can be
 /// seen. An edge is a step in brightness that holds along the whole side: print and pictures
 /// change along it, and a shadow has no step, however dark.
-fn trim(img: &Image16, dpi: f32, parts: &[Part], i: usize) -> Option<Item> {
+fn trim(img: Pixels, dpi: f32, parts: &[Part], i: usize) -> Option<Item> {
     let mm = dpi / 25.4;
     let part = parts[i];
     let mut it = part.item;
@@ -389,7 +393,7 @@ fn trim(img: &Image16, dpi: f32, parts: &[Part], i: usize) -> Option<Item> {
 
 /// How far outside `it` its edge on one side (left, top, right, bottom) lies, in pixels, and the
 /// angle between the two (clockwise, radians).
-fn edge(img: &Image16, mm: f32, it: &Item, side: usize, reach_in: f32, reach_out: f32, outermost: bool) -> Option<[f32; 2]> {
+fn edge(img: Pixels, mm: f32, it: &Item, side: usize, reach_in: f32, reach_out: f32, outermost: bool) -> Option<[f32; 2]> {
     strongest_edge(img, mm, it, side, reach_in, reach_out, outermost).filter(|e| e.clear >= FAINTEST)?.line
 }
 
@@ -403,7 +407,7 @@ struct Edge {
     line: Option<[f32; 2]>,
 }
 
-fn strongest_edge(img: &Image16, mm: f32, it: &Item, side: usize, reach_in: f32, reach_out: f32, outermost: bool) -> Option<Edge> {
+fn strongest_edge(img: Pixels, mm: f32, it: &Item, side: usize, reach_in: f32, reach_out: f32, outermost: bool) -> Option<Edge> {
     /// Places along the side, each looked at on its own.
     const PLACES: usize = 24;
     let (s, c) = it.angle_deg.to_radians().sin_cos();
@@ -427,7 +431,7 @@ fn strongest_edge(img: &Image16, mm: f32, it: &Item, side: usize, reach_in: f32,
                 if x < 2.5 * mm || y < 2.5 * mm || x >= fw - 2.5 * mm || y >= fh - 2.5 * mm {
                     return None;
                 }
-                let px = &img.data[(y as usize * img.width as usize + x as usize) * 4..];
+                let px = img.at(x as usize, y as usize);
                 sum += 0.2126 * px[0] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[2] as f32;
             }
         }
@@ -494,6 +498,7 @@ fn strongest_edge(img: &Image16, mm: f32, it: &Item, side: usize, reach_in: f32,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Image16;
     use crate::ItemProfile;
 
     #[test]

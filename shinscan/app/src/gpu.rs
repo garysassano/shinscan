@@ -5,7 +5,7 @@ use std::sync::Arc;
 use rune::wgpu;
 
 use shinscan_gpu::{Build, ComputeProgram, Draw, GpuWidget, Prepare, RenderProgram, Uniform};
-use shinscan_image::{HIST_BYTES, Image16, Params, Tone, View, hist_draw_wgsl, hist_wgsl, upload_rows, view_wgsl};
+use shinscan_image::{HIST_BYTES, NativeImage, Params, Texel, Tone, View, hist_draw_wgsl, hist_wgsl, upload_rows, view_wgsl};
 
 use crate::tile_cache::{
     DEFAULT_TILE_CACHE_BYTES, DEFAULT_TILE_SIZE, DetailRegion, GpuResidencyBreakdown,
@@ -43,7 +43,7 @@ pub struct Res {
 }
 
 /// Shared GPU scan texture budget (384 MiB RGBA16: keeps 600 dpi A4 at 1:1 while
-/// automatically downscaling 1200 dpi / oversized scans for display preview; full `Arc<Image16>`
+/// automatically downscaling 1200 dpi / oversized scans for display preview; full `Arc<NativeImage>`
 /// always stays untouched for edits and export).
 pub(crate) const MAX_GPU_TEX_BYTES: u64 = 384 << 20;
 
@@ -134,6 +134,7 @@ struct Tex {
     rev: u64,
     full_size: (u32, u32),
     tex_size: (u32, u32),
+    texel: Texel,
     detail_budget: u64,
     view_group: wgpu::BindGroup,
     hist_group: wgpu::BindGroup,
@@ -145,6 +146,7 @@ struct Tex {
 struct BeforeTex {
     rev: u64,
     tex_size: (u32, u32),
+    texel: Texel,
     detail_budget: u64,
     view_group: wgpu::BindGroup,
     detail: Option<DetailTex>,
@@ -184,14 +186,14 @@ pub fn build(b: &Build<'_>) -> Res {
     }
 }
 
-/// Uploads an `Rgba16Uint` buffer of dimensions `(w, h)` in chunks of at most ~64 MiB.
-fn upload_rgba16_slice(
+/// A texture of `(w, h)` pixels, filled in chunks of at most ~64 MiB. `rows` gives some of them.
+fn upload_rows_of<'a>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     label: &str,
-    w: u32,
-    h: u32,
-    bytes: &[u8],
+    (w, h): (u32, u32),
+    texel: Texel,
+    mut rows: impl FnMut(u32, u32, &mut dyn FnMut(&[u8])) + 'a,
 ) -> wgpu::TextureView {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
@@ -199,40 +201,63 @@ fn upload_rgba16_slice(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba16Uint,
+        format: match texel {
+            Texel::Gray8 => wgpu::TextureFormat::R8Uint,
+            Texel::Gray16 => wgpu::TextureFormat::R16Uint,
+            Texel::Rgba8 => wgpu::TextureFormat::Rgba8Uint,
+            Texel::Rgba16 => wgpu::TextureFormat::Rgba16Uint,
+        },
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    let rows = upload_rows(w);
-    let row_bytes = w as usize * 8;
+    let step = upload_rows(w);
     let mut y = 0;
     while y < h {
-        let ch = rows.min(h - y);
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d { x: 0, y, z: 0 }, aspect: wgpu::TextureAspect::All },
-            &bytes[y as usize * row_bytes..(y + ch) as usize * row_bytes],
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row_bytes as u32), rows_per_image: Some(ch) },
-            wgpu::Extent3d { width: w, height: ch, depth_or_array_layers: 1 },
-        );
+        let ch = step.min(h - y);
+        rows(y, ch, &mut |bytes| {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d { x: 0, y, z: 0 }, aspect: wgpu::TextureAspect::All },
+                bytes,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * texel.bytes() as u32), rows_per_image: Some(ch) },
+                wgpu::Extent3d { width: w, height: ch, depth_or_array_layers: 1 },
+            )
+        });
         y += ch;
     }
     texture.create_view(&Default::default())
 }
 
-/// The raw scan as an `Rgba16Uint` texture, uploaded in chunks of at most ~64 MB.
-/// Checks `max_texture_dimension_2d` and `MAX_GPU_TEX_BYTES` before allocating; falls back to
-/// a box-reduced display overview when oversized while reserving detail headroom for 1:1+ zoom.
-fn upload(device: &wgpu::Device, queue: &wgpu::Queue, img: &Image16, budget: u64) -> (wgpu::TextureView, (u32, u32), u64) {
+/// A picture on the GPU.
+struct Uploaded {
+    view: wgpu::TextureView,
+    size: (u32, u32),
+    texel: Texel,
+    detail_budget: u64,
+}
+
+/// The page as a texture with as few bytes a pixel as hold it. Checks
+/// `max_texture_dimension_2d` and `MAX_GPU_TEX_BYTES` before allocating; falls back to a
+/// box-reduced display overview when oversized while reserving detail headroom for 1:1+ zoom.
+fn upload(device: &wgpu::Device, queue: &wgpu::Queue, img: &NativeImage, budget: u64) -> Uploaded {
     let max_dim = device.limits().max_texture_dimension_2d.max(1);
-    let (ov_budget, det_budget) = split_slot_budget(img.size(), max_dim, budget);
+    let (ov_budget, detail_budget) = split_slot_budget(img.size(), max_dim, budget);
     let factor = gpu_preview_factor(img.width, img.height, max_dim, ov_budget);
-    let reduced = (factor > 1).then(|| {
-        let max_side = img.width.max(img.height).div_ceil(factor).max(1);
-        shinscan_image::reduce(img, max_side)
-    });
-    let src = reduced.as_ref().unwrap_or(img);
-    let view = upload_rgba16_slice(device, queue, "scan", src.width, src.height, src.bytes());
-    (view, src.size(), det_budget)
+    let mut room = Vec::new();
+    let mut whole = |img: &NativeImage| {
+        let view = upload_rows_of(device, queue, "scan", img.size(), img.texel(), |y, n, put| put(img.texels(y as usize, n as usize, &mut room)));
+        Uploaded { view, size: img.size(), texel: img.texel(), detail_budget }
+    };
+    if factor == 1 {
+        return whole(img);
+    }
+    let small = img.reduce(img.width.max(img.height).div_ceil(factor).max(1));
+    if matches!(img.texel(), Texel::Gray8 | Texel::Gray16) {
+        // Averages of gray are gray.
+        return whole(&NativeImage::compact(&small));
+    }
+    let row = small.width as usize * 8;
+    let view = upload_rows_of(device, queue, "scan", small.size(), Texel::Rgba16, |y, n, put| put(&small.bytes()[y as usize * row..][..n as usize * row]));
+    Uploaded { view, size: small.size(), texel: Texel::Rgba16, detail_budget }
 }
 
 /// Ensures `detail` holds a 1:1 full-resolution tile viewport covering the visible full-image
@@ -245,7 +270,7 @@ fn update_detail_tex(
     params: &Uniform<Params>,
     tile_cache: &mut TileCache,
     tile_gen: &TileGeneration,
-    img: &Image16,
+    img: &NativeImage,
     rev: u64,
     full_size: (u32, u32),
     tex_size: (u32, u32),
@@ -279,15 +304,18 @@ fn update_detail_tex(
     };
     let _token = tile_gen.bump();
     let pixels = tile_cache.assemble_region(img, rev, &region);
-    let bytes: &[u8] = bytemuck::cast_slice(&pixels);
-    let tex_view = upload_rgba16_slice(device, queue, "scan-detail", region.width, region.height, bytes);
+    let row = region.width as usize * 8;
+    let tex_view = upload_rows_of(device, queue, "scan-detail", (region.width, region.height), Texel::Rgba16, |y, n, put| {
+        put(&bytemuck::cast_slice(&pixels)[y as usize * row..][..n as usize * row])
+    });
     let view_group = view_prog.bind(device, 0, &[params.binding(), wgpu::BindingResource::TextureView(&tex_view)]);
     *detail = Some(DetailTex { region, view_group });
 }
 
 fn record_gpu_residency(res: &Res, s: &State) {
-    let main_ov = res.tex.as_ref().map_or(0, |t| (t.tex_size.0 as u64) * (t.tex_size.1 as u64) * 8);
-    let before = res.before.as_ref().map_or(0, |t| (t.tex_size.0 as u64) * (t.tex_size.1 as u64) * 8 + t.detail.as_ref().map_or(0, |d| d.region.gpu_bytes()));
+    let bytes = |(w, h): (u32, u32), t: Texel| w as u64 * h as u64 * t.bytes() as u64;
+    let main_ov = res.tex.as_ref().map_or(0, |t| bytes(t.tex_size, t.texel));
+    let before = res.before.as_ref().map_or(0, |t| bytes(t.tex_size, t.texel) + t.detail.as_ref().map_or(0, |d| d.region.gpu_bytes()));
     let main_det = res.tex.as_ref().and_then(|t| t.detail.as_ref()).map_or(0, |d| d.region.gpu_bytes());
     let thumbs: u64 = s
         .pages
@@ -361,8 +389,8 @@ impl GpuWidget<State, Res> for ImageWidget {
             res.tex = Some(tex);
             res.hist_tone = None;
         }
-        let (full_size, tex_size, detail_budget) = match &res.tex {
-            Some(t) => (t.full_size, t.tex_size, t.detail_budget),
+        let (full_size, tex_size, texel, detail_budget) = match &res.tex {
+            Some(t) => (t.full_size, t.tex_size, t.texel, t.detail_budget),
             None => return,
         };
         let (draw_view, backdrop) = match embed {
@@ -390,18 +418,18 @@ impl GpuWidget<State, Res> for ImageWidget {
                 &mut tex.detail,
             );
         }
-        let (draw_size, draw_tex_view) = match res.tex.as_ref().and_then(|t| t.detail.as_ref()) {
-            Some(det) => ((det.region.width, det.region.height), detail_view_for_region(draw_view, det.region)),
-            None => (tex_size, scale_view_for_tex(draw_view, full_size, tex_size)),
+        let (draw_size, draw_tex_view, drawn) = match res.tex.as_ref().and_then(|t| t.detail.as_ref()) {
+            Some(det) => ((det.region.width, det.region.height), detail_view_for_region(draw_view, det.region), Texel::Rgba16),
+            None => (tex_size, scale_view_for_tex(draw_view, full_size, tex_size), texel),
         };
-        cx.write(&res.view_params, &Params::new([0.0, 0.0, size.0, size.1], size, draw_size, draw_tex_view, srgb, &tone).backdrop(backdrop));
+        cx.write(&res.view_params, &Params::new([0.0, 0.0, size.0, size.1], size, draw_size, draw_tex_view, srgb, &tone).backdrop(backdrop).texel(drawn));
         if let Some((rev, img)) = split {
             if res.before.as_ref().map(|t| t.rev) != Some(rev) {
                 res.before = None;
                 res.before_tiles.invalidate_except(rev);
-                let (tex, tex_size, detail_budget) = upload(cx.device(), cx.queue(), &img, budget);
+                let Uploaded { view: tex, size: tex_size, texel, detail_budget } = upload(cx.device(), cx.queue(), &img, budget);
                 let view_group = res.view.bind(cx.device(), 0, &[res.before_params.binding(), wgpu::BindingResource::TextureView(&tex)]);
-                res.before = Some(BeforeTex { rev, tex_size, detail_budget, view_group, detail: None });
+                res.before = Some(BeforeTex { rev, tex_size, texel, detail_budget, view_group, detail: None });
             }
             let Some(t) = res.before.as_mut() else { return };
             // The detail covers the whole canvas, so that dragging the divider uploads nothing.
@@ -409,19 +437,19 @@ impl GpuWidget<State, Res> for ImageWidget {
                 cx.device(), cx.queue(), &res.view, &res.before_params, &mut res.before_tiles, &res.tile_gen,
                 &img, rev, full_size, t.tex_size, t.detail_budget, size, draw_view, &mut t.detail,
             );
-            let (draw_size, view) = match &t.detail {
-                Some(det) => ((det.region.width, det.region.height), detail_view_for_region(left_part(draw_view, size.0, divider), det.region)),
-                None => (t.tex_size, scale_view_for_tex(left_part(draw_view, size.0, divider), full_size, t.tex_size)),
+            let (draw_size, view, drawn) = match &t.detail {
+                Some(det) => ((det.region.width, det.region.height), detail_view_for_region(left_part(draw_view, size.0, divider), det.region), Texel::Rgba16),
+                None => (t.tex_size, scale_view_for_tex(left_part(draw_view, size.0, divider), full_size, t.tex_size), t.texel),
             };
             let tone = Tone { srgb_input: img.srgb, ..plain };
-            cx.write(&res.before_params, &Params::new([0.0, 0.0, divider, size.1], size, draw_size, view, srgb, &tone).backdrop(backdrop));
+            cx.write(&res.before_params, &Params::new([0.0, 0.0, divider, size.1], size, draw_size, view, srgb, &tone).backdrop(backdrop).texel(drawn));
         }
         // The histogram is of the levels' input: before black/white/midtones and the curves,
         // so the markers under it sit on the tones they move (see `levels.rs`).
         let input = Tone { black: 0.0, white: 1.0, gamma: 1.0, curve: Default::default(), channel_curves: Default::default(), ..tone };
         if res.hist_tone != Some(input) {
             res.hist_tone = Some(input);
-            cx.write(&res.hist_params, &Params::new([0.0; 4], (1.0, 1.0), tex_size, View { center: [0.0; 2], zoom: 1.0 }, true, &input));
+            cx.write(&res.hist_params, &Params::new([0.0; 4], (1.0, 1.0), tex_size, View { center: [0.0; 2], zoom: 1.0 }, true, &input).texel(texel));
             cx.encoder().clear_buffer(&res.bins, 0, None);
             let (gx, gy) = Params::hist_groups(tex_size);
             let group = &res.tex.as_ref().unwrap().hist_group;
@@ -442,14 +470,15 @@ impl GpuWidget<State, Res> for ImageWidget {
     }
 }
 
-fn new_tex(res: &Res, cx: &Prepare<'_, '_, State>, img: &Arc<Image16>, rev: u64, budget: u64, factor: u32) -> Tex {
+fn new_tex(res: &Res, cx: &Prepare<'_, '_, State>, img: &Arc<NativeImage>, rev: u64, budget: u64, factor: u32) -> Tex {
     let device = cx.device();
-    let (tex_view, tex_size, detail_budget) = upload(device, cx.queue(), img, budget);
+    let Uploaded { view: tex_view, size: tex_size, texel, detail_budget } = upload(device, cx.queue(), img, budget);
     let t = wgpu::BindingResource::TextureView(&tex_view);
     Tex {
         rev,
         full_size: img.size(),
         tex_size,
+        texel,
         detail_budget,
         factor,
         view_group: res.view.bind(device, 0, &[res.view_params.binding(), t.clone()]),

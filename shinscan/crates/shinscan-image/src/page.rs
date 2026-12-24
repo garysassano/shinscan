@@ -8,7 +8,7 @@
 
 use rayon::prelude::*;
 
-use crate::Image16;
+use crate::{Image16, NativePixelLayout, Pixels};
 use crate::wide::{to_u16, wide};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -25,7 +25,8 @@ pub struct PageFit {
 }
 
 impl PageFit {
-    pub fn is_noop(&self, img: &Image16) -> bool {
+    pub fn is_noop<'a>(&self, img: impl Into<Pixels<'a>>) -> bool {
+        let img = img.into();
         self.angle_deg.abs() < 0.05 && self.crop == [0.0, 0.0, img.width as f32, img.height as f32]
     }
 }
@@ -52,16 +53,16 @@ wide! {
     }
 }
 
-fn work(img: &Image16) -> Work {
+fn work(img: Pixels) -> Work {
     let (fw, fh) = (img.width as usize, img.height as usize);
     let f = fw.max(fh).div_ceil(1000).max(1);
     let (w, h) = (fw / f, fh / f);
     let mut lum = vec![0f32; w * h];
     lum.par_chunks_mut(w.max(1)).enumerate().for_each_init(
-        || vec![0u64; w],
-        |sums, (y, out)| {
+        || (vec![0u64; w], Vec::new()),
+        |(sums, room), (y, out)| {
             sums.fill(0);
-            (y * f..(y + 1) * f).for_each(|yy| add_brightness(&img.data[yy * fw * 4..][..w * f * 4], f, sums));
+            (y * f..(y + 1) * f).for_each(|yy| add_brightness(img.row(yy, 0, w * f, room), f, sums));
             out.iter_mut().zip(sums).for_each(|(o, s)| *o = *s as f32 / (f * f) as f32 / 65535.0);
         },
     );
@@ -144,7 +145,7 @@ fn skew(pts: &[(f32, f32, bool)], wk: &Work) -> f32 {
 }
 
 /// The scanner frame can outvote the tilt of a small piece of paper.
-pub(crate) fn item_skew(img: &Image16, [l, t, r, b]: [usize; 4]) -> f32 {
+pub(crate) fn item_skew(img: Pixels, [l, t, r, b]: [usize; 4]) -> f32 {
     let wk = work(img);
     let mut pts = edges(&wk);
     pts.retain(|&(x, y, _)| {
@@ -338,7 +339,7 @@ pub fn to_gray(img: &mut Image16) {
 }
 
 wide! {
-    fn gray(rgba: &mut [u16]) {
+    pub(crate) fn gray(rgba: &mut [u16]) {
         for p in rgba.as_chunks_mut::<4>().0 {
             let gray = ((54 * p[0] as u32 + 183 * p[1] as u32 + 19 * p[2] as u32 + 128) / 256) as u16;
             *p = [gray, gray, gray, p[3]];
@@ -410,17 +411,17 @@ impl PageOptions {
     }
 }
 
-pub fn find_page(img: &Image16) -> PageFit {
+pub fn find_page<'a>(img: impl Into<Pixels<'a>>) -> PageFit {
     find_page_with(img, PageOptions { straighten: true, crop: true, paper: None, stains: false, despeckle: false, clean: false, center: false, fed: false, upright: false, ..Default::default() })
 }
 
-pub fn find_page_with(img: &Image16, opts: PageOptions) -> PageFit {
-    find_page_at(img, opts, None)
+pub fn find_page_with<'a>(img: impl Into<Pixels<'a>>, opts: PageOptions) -> PageFit {
+    find_page_at(img.into(), opts, None)
 }
 
 /// Keep a reliable local angle even if the item's faint outline was incomplete.
 /// The edge maps and crop must be built in the same rotated coordinate system.
-pub(crate) fn find_page_at(img: &Image16, opts: PageOptions, local_angle: Option<f32>) -> PageFit {
+pub(crate) fn find_page_at(img: Pixels, opts: PageOptions, local_angle: Option<f32>) -> PageFit {
     let full = [0.0, 0.0, img.width as f32, img.height as f32];
     let wk = work(img);
     if wk.w < 32 || wk.h < 32 {
@@ -549,7 +550,8 @@ pub(crate) fn find_page_at(img: &Image16, opts: PageOptions, local_angle: Option
 /// edges much crisper than bilinear, and fills empty corner wedges beyond the source bounds
 /// seamlessly with the page's clean paper color (or edge-clamped pixels on dark photos/film)
 /// instead of smearing dark scanner borders into the corners.
-pub fn straighten(img: &Image16, fit: &PageFit) -> Image16 {
+pub fn straighten<'a>(img: impl Into<Pixels<'a>>, fit: &PageFit) -> Image16 {
+    let img = img.into();
     let (fw, fh) = (img.width as usize, img.height as usize);
     let [x0, y0, x1, y1] = fit.crop.map(|v| v.round());
     let (w, h) = ((x1 - x0).max(1.0) as usize, (y1 - y0).max(1.0) as usize);
@@ -557,8 +559,7 @@ pub fn straighten(img: &Image16, fit: &PageFit) -> Image16 {
     if fit.angle_deg == 0.0 {
         let (sx, sy) = (x0 as usize, y0 as usize);
         data.par_chunks_mut(w * 4).enumerate().for_each(|(v, row)| {
-            let src = ((sy + v).min(fh - 1) * fw + sx) * 4;
-            row.copy_from_slice(&img.data[src..src + w * 4]);
+            row.copy_from_slice(img.row((sy + v).min(fh - 1), sx, sx + w, &mut Vec::new()));
         });
         return Image16 { width: w as u32, height: h as u32, data, srgb: img.srgb };
     }
@@ -567,7 +568,17 @@ pub fn straighten(img: &Image16, fit: &PageFit) -> Image16 {
     let (cx, cy) = (fw as f32 / 2.0, fh as f32 / 2.0);
     let (s, c) = fit.angle_deg.to_radians().sin_cos();
     let place = Turned { x0, y0, cx, cy, s, c };
-    data.par_chunks_mut(w * 4).enumerate().for_each(|(v, row)| turned_row(&img.data, fw, fh, &place, v, fill_paper, row));
+    let (bytes, row) = match img.packed() {
+        Ok(wide) => (bytemuck::cast_slice(wide), turned_row::<RGBA16> as RowOf),
+        Err((layout, bytes)) => (bytes, match layout {
+            NativePixelLayout::Gray8 => turned_row::<GRAY8> as RowOf,
+            NativePixelLayout::Gray16 => turned_row::<GRAY16>,
+            NativePixelLayout::Rgb8 => turned_row::<RGB8>,
+            NativePixelLayout::Rgb16 => turned_row::<RGB16>,
+            NativePixelLayout::Rgba16 => turned_row::<RGBA16>,
+        }),
+    };
+    data.par_chunks_mut(w * 4).enumerate().for_each(|(v, out)| row(bytes, fw, fh, &place, v, fill_paper, out));
     Image16 { width: w as u32, height: h as u32, data, srgb: img.srgb }
 }
 
@@ -584,6 +595,28 @@ struct Turned {
 
 /// Pixels worked on together.
 const STEP: usize = 16;
+
+type RowOf = fn(&[u8], usize, usize, &Turned, usize, Option<[u16; 3]>, &mut [u16]);
+
+/// How the pixels read are stored, as their bytes each.
+const GRAY8: usize = 1;
+const GRAY16: usize = 2;
+const RGB8: usize = 3;
+const RGB16: usize = 6;
+const RGBA16: usize = 8;
+
+/// Pixel `i` as RGBA.
+#[inline(always)]
+fn load<const EACH: usize>(data: &[u8], i: usize) -> [u16; 4] {
+    let from = &data[i * EACH..][..EACH];
+    let wide = |c: usize| u16::from_ne_bytes([from[c * 2], from[c * 2 + 1]]);
+    match EACH {
+        GRAY8 | RGB8 => [from[0], from[1 % EACH], from[2 % EACH], u8::MAX].map(|v| v as u16 * 257),
+        GRAY16 => [wide(0), wide(0), wide(0), u16::MAX],
+        RGB16 => [wide(0), wide(1), wide(2), u16::MAX],
+        _ => [wide(0), wide(1), wide(2), wide(3)],
+    }
+}
 
 type Four = [f32; 4];
 
@@ -604,36 +637,67 @@ fn taps(t: f32) -> Four {
     four(|i| (sum[i] + rest[i]) / 2.0)
 }
 
-/// Adds four neighbouring pixels of a row, one after the other: the order decides the last bit.
+/// Adds the four pixels from the `i`th on, one after the other: the order decides the last bit.
+/// Only pixels of four channels have a meaningful fourth sum.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-fn add_taps(acc: Four, px: &[u16; 16], k: Four) -> Four {
+fn add_taps<const EACH: usize>(acc: Four, data: &[u8], i: usize, k: Four) -> Four {
     use std::arch::x86_64::*;
-    // SAFETY: SSE2 is part of x86-64, and the loads stay inside `px`.
+    let at = i * EACH;
+    let near = &data[at..][..4 * EACH];
+    // SAFETY: SSE2 is part of x86-64, and the loads stay inside `near`, or inside `data` where
+    // 16 bytes are left of it.
     unsafe {
-        let (a, b, z) = (_mm_loadu_si128(px.as_ptr().cast()), _mm_loadu_si128(px.as_ptr().add(8).cast()), _mm_setzero_si128());
+        let (p, z) = (near.as_ptr(), _mm_setzero_si128());
+        // The low half as whole numbers: 16-bit samples, and 8-bit ones, which are × 257.
+        let wide = |v| _mm_unpacklo_epi16(v, z);
+        let twice = |v| wide(_mm_unpacklo_epi8(v, v));
+        let four = |v| {
+            let v = _mm_cvtepi32_ps(v);
+            [_mm_shuffle_ps::<0x00>(v, v), _mm_shuffle_ps::<0x55>(v, v), _mm_shuffle_ps::<0xAA>(v, v), _mm_shuffle_ps::<0xFF>(v, v)]
+        };
+        let px = match EACH {
+            GRAY8 => four(twice(_mm_cvtsi32_si128(p.cast::<i32>().read_unaligned()))),
+            GRAY16 => four(wide(_mm_loadl_epi64(p.cast()))),
+            RGB8 => {
+                let v = if at + 16 <= data.len() {
+                    _mm_loadu_si128(p.cast())
+                } else {
+                    _mm_unpacklo_epi64(_mm_loadl_epi64(p.cast()), _mm_cvtsi32_si128(p.add(8).cast::<i32>().read_unaligned()))
+                };
+                [v, _mm_srli_si128::<3>(v), _mm_srli_si128::<6>(v), _mm_srli_si128::<9>(v)].map(|v| _mm_cvtepi32_ps(twice(v)))
+            }
+            RGB16 => {
+                let (a, b) = (_mm_loadu_si128(p.cast()), _mm_loadu_si128(p.add(8).cast()));
+                [a, _mm_srli_si128::<6>(a), _mm_srli_si128::<4>(b), _mm_srli_si128::<10>(b)].map(|v| _mm_cvtepi32_ps(wide(v)))
+            }
+            _ => {
+                let (a, b) = (_mm_loadu_si128(p.cast()), _mm_loadu_si128(p.add(16).cast()));
+                [wide(a), _mm_unpackhi_epi16(a, z), wide(b), _mm_unpackhi_epi16(b, z)].map(|v| _mm_cvtepi32_ps(v))
+            }
+        };
         let mut acc = _mm_loadu_ps(acc.as_ptr());
-        acc = _mm_add_ps(acc, _mm_mul_ps(_mm_cvtepi32_ps(_mm_unpacklo_epi16(a, z)), _mm_set1_ps(k[0])));
-        acc = _mm_add_ps(acc, _mm_mul_ps(_mm_cvtepi32_ps(_mm_unpackhi_epi16(a, z)), _mm_set1_ps(k[1])));
-        acc = _mm_add_ps(acc, _mm_mul_ps(_mm_cvtepi32_ps(_mm_unpacklo_epi16(b, z)), _mm_set1_ps(k[2])));
-        acc = _mm_add_ps(acc, _mm_mul_ps(_mm_cvtepi32_ps(_mm_unpackhi_epi16(b, z)), _mm_set1_ps(k[3])));
+        for t in 0..4 {
+            acc = _mm_add_ps(acc, _mm_mul_ps(px[t], _mm_set1_ps(k[t])));
+        }
         std::mem::transmute(acc)
     }
 }
 
-/// Adds four neighbouring pixels of a row, one after the other: the order decides the last bit.
+/// Adds the four pixels from the `i`th on, one after the other: the order decides the last bit.
 #[cfg(not(target_arch = "x86_64"))]
 #[inline(always)]
-fn add_taps(mut acc: Four, px: &[u16; 16], k: Four) -> Four {
+fn add_taps<const EACH: usize>(mut acc: Four, data: &[u8], i: usize, k: Four) -> Four {
     for t in 0..4 {
-        acc = four(|c| acc[c] + px[t * 4 + c] as f32 * k[t]);
+        let px = load::<EACH>(data, i + t);
+        acc = four(|c| acc[c] + px[c] as f32 * k[t]);
     }
     acc
 }
 
 wide! {
     /// Row `v` of the straightened page.
-    fn turned_row(data: &[u16], fw: usize, fh: usize, at: &Turned, v: usize, fill: Option<[u16; 3]>, row: &mut [u16]) {
+    fn turned_row<const EACH: usize>(data: &[u8], fw: usize, fh: usize, at: &Turned, v: usize, fill: Option<[u16; 3]>, row: &mut [u16]) {
         let &Turned { x0, y0, cx, cy, s, c } = at;
         let (fw_f, fh_f) = (fw as f32 - 1.0, fh as f32 - 1.0);
         let dv = y0 + v as f32 + 0.5 - cy;
@@ -675,17 +739,19 @@ wide! {
                 let mut sums = [[0f32; 4]; STEP];
                 for i in 0..STEP {
                     // Both are small positive whole numbers here.
-                    let from = ((top[i] as i32 as usize - 1) * fw + left[i] as i32 as usize - 1) * 4;
-                    let near: [&[u16; 16]; 4] = std::array::from_fn(|j| data[from + j * fw * 4..][..16].try_into().unwrap());
+                    let from = (top[i] as i32 as usize - 1) * fw + left[i] as i32 as usize - 1;
                     let mut acc = [0f32; 4];
                     for j in 0..4 {
-                        acc = add_taps(acc, near[j], [k[j][0][i], k[j][1][i], k[j][2][i], k[j][3][i]]);
+                        acc = add_taps::<EACH>(acc, data, from + j * fw, [k[j][0][i], k[j][1][i], k[j][2][i], k[j][3][i]]);
                     }
                     sums[i] = acc;
                 }
                 let mut whole = [0u16; STEP * 4];
                 for (o, v) in whole.iter_mut().zip(sums.as_flattened()) {
                     *o = to_u16(*v);
+                }
+                if EACH != RGBA16 {
+                    whole.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[3] = u16::MAX);
                 }
                 out.as_flattened_mut().copy_from_slice(&whole);
                 continue;
@@ -702,20 +768,18 @@ wide! {
                 let (wx, wy) = (taps(x - left[i]), taps(y - top[i]));
                 let mut acc = [0f32; 4];
                 if xi >= 1 && yi >= 1 && xi + 2 < fw as isize && yi + 2 < fh as isize {
-                    let from = ((yi as usize - 1) * fw + xi as usize - 1) * 4;
+                    let from = (yi as usize - 1) * fw + xi as usize - 1;
                     for j in 0..4 {
-                        let near: &[u16; 16] = data[from + j * fw * 4..][..16].try_into().unwrap();
-                        acc = add_taps(acc, near, four(|t| wx[t] * wy[j]));
+                        acc = add_taps::<EACH>(acc, data, from + j * fw, four(|t| wx[t] * wy[j]));
                     }
                 } else {
                     for j in 0..4 {
-                        let mut near = [0u16; 16];
                         let sy = (yi - 1 + j as isize).clamp(0, fh as isize - 1) as usize;
-                        for (t, px) in near.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        for t in 0..4 {
                             let sx = (xi - 1 + t as isize).clamp(0, fw as isize - 1) as usize;
-                            px.copy_from_slice(&data[(sy * fw + sx) * 4..][..4]);
+                            let (px, k) = (load::<EACH>(data, sy * fw + sx), wx[t] * wy[j]);
+                            acc = four(|c| acc[c] + px[c] as f32 * k);
                         }
-                        acc = add_taps(acc, &near, four(|t| wx[t] * wy[j]));
                     }
                 }
                 if let Some(fill) = fill.filter(|_| inset < 1.5) {
@@ -727,6 +791,9 @@ wide! {
                 }
                 for ch in 0..4 {
                     out[ch] = to_u16(acc[ch]);
+                }
+                if EACH != RGBA16 {
+                    out[3] = u16::MAX;
                 }
             }
         }

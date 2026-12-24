@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::{Backend, Capabilities, DeliveredPage, Device, Error, ErrorKind, Found, Image16, Progress, Route, ScanRequest, SourceFacts, Transport};
+use crate::{Backend, Capabilities, DeliveredPage, Device, Error, ErrorKind, Found, NativeImage, Progress, Route, ScanRequest, SourceFacts, Transport};
 
 static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -49,7 +49,7 @@ fn now_secs() -> u64 {
 
 /// A finished scan and how it got there.
 pub struct ScanOutcome {
-    pub pages: Vec<Image16>,
+    pub pages: Vec<NativeImage>,
     /// Per-page delivered source metadata (aligned 1:1 with `pages`).
     pub page_meta: Vec<SourceFacts>,
     pub route: Route,
@@ -395,9 +395,9 @@ mod tests {
         fn capabilities(&mut self) -> Result<Capabilities, Error> {
             Ok(self.0.clone())
         }
-        fn scan(&mut self, req: &ScanRequest, _: &AtomicBool, _: &mut dyn FnMut(Progress)) -> Result<Vec<Image16>, Error> {
+        fn scan(&mut self, req: &ScanRequest, _: &AtomicBool, _: &mut dyn FnMut(Progress)) -> Result<Vec<NativeImage>, Error> {
             assert!(self.0.allows(req), "a route that can't do the request was tried");
-            Ok(vec![Image16 { width: 1, height: 1, data: vec![0; 4], srgb: true }])
+            Ok(vec![NativeImage::compact(&crate::Image16 { width: 1, height: 1, data: vec![0, 0, 0, u16::MAX], srgb: true })])
         }
     }
 
@@ -422,10 +422,10 @@ mod tests {
         fn capabilities(&mut self) -> Result<Capabilities, Error> {
             Ok(Capabilities::default())
         }
-        fn scan(&mut self, _: &ScanRequest, _: &AtomicBool, _: &mut dyn FnMut(Progress)) -> Result<Vec<Image16>, Error> {
+        fn scan(&mut self, _: &ScanRequest, _: &AtomicBool, _: &mut dyn FnMut(Progress)) -> Result<Vec<NativeImage>, Error> {
             match &self.0 {
                 Some(k) => Err(Error::new(k.clone(), "fake")),
-                None => Ok(vec![Image16 { width: 1, height: 1, data: vec![0; 4], srgb: true }]),
+                None => Ok(vec![NativeImage::compact(&crate::Image16 { width: 1, height: 1, data: vec![0, 0, 0, u16::MAX], srgb: true })]),
             }
         }
     }
@@ -518,7 +518,7 @@ mod tests {
         fn capabilities(&mut self) -> Result<Capabilities, Error> {
             Ok(Capabilities::default())
         }
-        fn scan(&mut self, _: &ScanRequest, _: &AtomicBool, _: &mut dyn FnMut(Progress)) -> Result<Vec<Image16>, Error> {
+        fn scan(&mut self, _: &ScanRequest, _: &AtomicBool, _: &mut dyn FnMut(Progress)) -> Result<Vec<NativeImage>, Error> {
             unreachable!()
         }
         fn scan_incremental(
@@ -540,7 +540,7 @@ mod tests {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(Error::new(ErrorKind::Cancelled, "cancelled"));
                 }
-                let img = Image16 { width: 2, height: 2, data: vec![i as u16 * 1000; 16], srgb: true };
+                let img = NativeImage::compact(&crate::Image16 { width: 2, height: 2, data: vec![i as u16 * 1000; 16], srgb: true });
                 let meta = SourceFacts::confirmed(300.0, 8, crate::SourceColorModel::Rgb, route.transport.label());
                 on_page(DeliveredPage {
                     job_id,
@@ -584,7 +584,7 @@ mod tests {
         let mut received = Vec::new();
         let comp = reg
             .scan_incremental(dev, &duplex_req, &AtomicBool::new(false), &mut |_| {}, &mut |p| {
-                received.push((p.sequence, p.side, p.image.data[0]));
+                received.push((p.sequence, p.side, p.image.pixel_rgba16(0, 0)[0]));
                 Ok(())
             })
             .unwrap();

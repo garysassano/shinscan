@@ -18,9 +18,9 @@ use std::fmt;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-pub use decode::{decode, decode_with_meta};
+pub use decode::{decode, decode_native, decode_with_meta};
 pub use registry::{FAILURE_KEPT_SECS, Registry, RouteFailure, ScanCompletion, ScanOutcome};
-pub use shinscan_image::{DepthProvenance, DpiProvenance, Image16, SourceColorModel, SourceFacts};
+pub use shinscan_image::{DepthProvenance, DpiProvenance, Image16, NativeImage, SourceColorModel, SourceFacts};
 
 /// How a route reaches a device. Declared in the default ranking order (§5): earlier is
 /// preferred when a device has several routes.
@@ -427,7 +427,7 @@ pub struct DeliveredPage {
     pub side: PageSide,
     /// Actual route that produced this page.
     pub route: Route,
-    pub image: Image16,
+    pub image: NativeImage,
     pub meta: SourceFacts,
 }
 
@@ -435,9 +435,9 @@ pub struct DeliveredPage {
 pub trait Scanner: Send {
     fn capabilities(&mut self) -> Result<Capabilities, Error>;
     /// Scans every page the source yields (one for a flatbed). Checks `cancel` between steps.
-    fn scan(&mut self, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Vec<Image16>, Error>;
+    fn scan(&mut self, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Vec<NativeImage>, Error>;
     /// Scans every page together with trustworthy per-page [`SourceFacts`].
-    fn scan_with_meta(&mut self, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Vec<(Image16, SourceFacts)>, Error> {
+    fn scan_with_meta(&mut self, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Vec<(NativeImage, SourceFacts)>, Error> {
         let color = match req.color_mode {
             ColorMode::Color => SourceColorModel::Rgb,
             ColorMode::Gray => SourceColorModel::Gray,

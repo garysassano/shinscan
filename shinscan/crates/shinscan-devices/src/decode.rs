@@ -1,10 +1,10 @@
-//! Page images from devices: PNG, JPEG and BMP (WIA's default) to RGBA16.
+//! Page images from devices: PNG, JPEG and BMP (WIA's default).
 
 use std::io::Cursor;
 
 use shinscan_image::{
-    DEFAULT_ASSUMED_DPI, DepthProvenance, DpiProvenance, Image16, Samples, SourceColorModel,
-    SourceFacts,
+    DEFAULT_ASSUMED_DPI, DepthProvenance, DpiProvenance, Image16, NativeImage, NativePixelLayout, Packer,
+    SourceColorModel, SourceFacts,
 };
 
 use crate::{Error, ErrorKind};
@@ -71,174 +71,156 @@ fn expand_row_into_rgba16(
     }
 }
 
-/// Decodes a PNG, JPEG or BMP page to RGBA16 together with header resolution, sample depth,
-/// and native color model metadata.
-///
-/// Ordinary non-interlaced PNGs stream row-by-row directly into the destination buffer
-/// without allocating a second full encoded frame buffer. Interlaced PNG, JPEG, and BMP
-/// validate dimensions before allocating.
+/// [`decode_native`] as RGBA16.
 pub fn decode_with_meta(bytes: &[u8]) -> Result<(Image16, SourceFacts), Error> {
-    let bad = |e: String| Error::new(ErrorKind::Protocol, format!("page image: {e}"));
+    let (img, meta) = decode_native(bytes)?;
+    Ok((img.to_rgba16().map_err(bad)?, meta))
+}
+
+fn bad(e: impl std::fmt::Display) -> Error {
+    Error::new(ErrorKind::Protocol, format!("page image: {e}"))
+}
+
+/// Decodes a PNG, JPEG or BMP page together with header resolution, sample depth, and native
+/// color model metadata, a few rows at a time and straight into the layout it is kept in.
+/// Dimensions are checked before anything is allocated.
+pub fn decode_native(bytes: &[u8]) -> Result<(NativeImage, SourceFacts), Error> {
     if bytes.starts_with(b"\x89PNG") {
-        let mut dec = png::Decoder::new(Cursor::new(bytes));
-        dec.set_transformations(png::Transformations::EXPAND);
-        let mut reader = dec.read_info().map_err(|e| bad(e.to_string()))?;
-        let ihdr = reader.info();
-        let (w, h, interlaced) = (ihdr.width, ihdr.height, ihdr.interlaced);
-        let src_bits = match ihdr.bit_depth {
-            png::BitDepth::One => 1,
-            png::BitDepth::Two => 2,
-            png::BitDepth::Four => 4,
-            png::BitDepth::Eight => 8,
-            png::BitDepth::Sixteen => 16,
-        };
-        let color_model = match (ihdr.color_type, src_bits) {
-            (png::ColorType::Grayscale | png::ColorType::GrayscaleAlpha, 1) => SourceColorModel::BlackWhite,
-            (png::ColorType::Grayscale | png::ColorType::GrayscaleAlpha, _) => SourceColorModel::Gray,
-            _ => SourceColorModel::Rgb,
-        };
-        let (dpi_x, dpi_y, dpi_provenance, mut source_note) = match ihdr.pixel_dims {
-            Some(pd) if pd.unit == png::Unit::Meter && pd.xppu > 0 && pd.yppu > 0 => {
-                let dx = pd.xppu as f32 * 0.0254;
-                let dy = pd.yppu as f32 * 0.0254;
-                match (SourceFacts::valid_dpi(dx), SourceFacts::valid_dpi(dy)) {
-                    (Some(x), Some(y)) => (x, y, DpiProvenance::Header, None),
-                    _ => (DEFAULT_ASSUMED_DPI, DEFAULT_ASSUMED_DPI, DpiProvenance::Assumed, Some("invalid PNG pHYs density".into())),
-                }
-            }
-            _ => (DEFAULT_ASSUMED_DPI, DEFAULT_ASSUMED_DPI, DpiProvenance::Assumed, None),
-        };
-        if (dpi_x - dpi_y).abs() > 0.5 && source_note.is_none() {
-            source_note = Some(format!("unequal axes ({dpi_x:.0}×{dpi_y:.0} dpi)"));
-        }
-        let pixels = check_decode_dims(w, h, "PNG")?;
-        let (out_color, out_depth) = reader.output_color_type();
-        let channels = out_color.samples();
-        let is_16 = out_depth == png::BitDepth::Sixteen;
-        let img = if !interlaced {
-            // Stream row-by-row directly into the destination RGBA16 buffer (zero full-frame scratch!).
-            let len_u16 = pixels.checked_mul(4).ok_or_else(|| bad("RGBA16 size overflow".into()))?;
-            let mut data = Vec::new();
-            data.try_reserve_exact(len_u16)
-                .map_err(|_| bad(format!("cannot allocate PNG buffer ({w}×{h})")))?;
-            data.resize(len_u16, u16::MAX);
-            let expected_row = w as usize * channels * if is_16 { 2 } else { 1 };
-            for y in 0..h as usize {
-                let row = reader
-                    .next_row()
-                    .map_err(|e| bad(e.to_string()))?
-                    .ok_or_else(|| bad("truncated PNG row".into()))?;
-                if row.data().len() != expected_row {
-                    return Err(bad("unexpected PNG row stride".into()));
-                }
-                expand_row_into_rgba16(row.data(), &mut data[y * w as usize * 4..(y + 1) * w as usize * 4], channels, is_16);
-            }
-            reader.finish().map_err(|e| bad(e.to_string()))?;
-            Image16 { width: w, height: h, data, srgb: true }
-        } else {
-            // Separately bounded frame path for interlaced PNGs.
-            let frame_bytes = reader.output_buffer_size().ok_or_else(|| bad("PNG too large".into()))?;
-            let mut buf = Vec::new();
-            buf.try_reserve_exact(frame_bytes)
-                .map_err(|_| bad(format!("cannot allocate interlaced PNG frame ({frame_bytes} B)")))?;
-            buf.resize(frame_bytes, 0);
-            let info = reader.next_frame(&mut buf).map_err(|e| bad(e.to_string()))?;
-            let row_stride = info.line_size;
-            let len_u16 = pixels.checked_mul(4).ok_or_else(|| bad("RGBA16 size overflow".into()))?;
-            let mut data = Vec::new();
-            data.try_reserve_exact(len_u16)
-                .map_err(|_| bad(format!("cannot allocate interlaced PNG output ({w}×{h})")))?;
-            data.resize(len_u16, u16::MAX);
-            for y in 0..h as usize {
-                expand_row_into_rgba16(
-                    &buf[y * row_stride..(y + 1) * row_stride],
-                    &mut data[y * w as usize * 4..(y + 1) * w as usize * 4],
-                    channels,
-                    is_16,
-                );
-            }
-            Image16 { width: w, height: h, data, srgb: true }
-        };
-        let meta = SourceFacts {
-            dpi_x,
-            dpi_y,
-            dpi_provenance,
-            requested_dpi: None,
-            bits_per_sample: src_bits,
-            depth_provenance: DepthProvenance::Header,
-            requested_bits: None,
-            color_model,
-            route: Some("PNG".into()),
-            lossy_transport: false,
-            source_note,
-            pdf_page_mm: None,
-        };
-        Ok((img, meta))
+        png_native(bytes)
     } else if bytes.starts_with(&[0xFF, 0xD8]) {
-        let (parsed_dpi, mut source_note) = shinscan_image::meta::parse_jpeg_dpi(bytes);
-        let (dpi_x, dpi_y, dpi_provenance) = match parsed_dpi {
-            Some((x, y)) => (x, y, DpiProvenance::Header),
-            None => (DEFAULT_ASSUMED_DPI, DEFAULT_ASSUMED_DPI, DpiProvenance::Assumed),
-        };
-        if (dpi_x - dpi_y).abs() > 0.5 && source_note.is_none() {
-            source_note = Some(format!("unequal axes ({dpi_x:.0}×{dpi_y:.0} dpi)"));
-        }
-        let mut dec = jpeg_decoder::Decoder::new(Cursor::new(bytes));
-        // Validate dimensions from SOF header BEFORE allocating decode buffers.
-        dec.read_info().map_err(|e| bad(e.to_string()))?;
-        let pre_info = dec.info().ok_or_else(|| bad("no JPEG info".into()))?;
-        let (w, h) = (pre_info.width as u32, pre_info.height as u32);
-        let pixels = check_decode_dims(w, h, "JPEG")?;
-        let px = dec.decode().map_err(|e| bad(e.to_string()))?;
-        let info = dec.info().ok_or_else(|| bad("no JPEG info".into()))?;
-        let (img, bits_per_sample, color_model) = match info.pixel_format {
-            jpeg_decoder::PixelFormat::L8 => (Image16::from_samples(w, h, 1, Samples::U8(&px)).map_err(bad)?, 8, SourceColorModel::Gray),
-            jpeg_decoder::PixelFormat::RGB24 => (Image16::from_samples(w, h, 3, Samples::U8(&px)).map_err(bad)?, 8, SourceColorModel::Rgb),
-            jpeg_decoder::PixelFormat::L16 => {
-                let len_u16 = pixels.checked_mul(4).ok_or_else(|| bad("JPEG size overflow".into()))?;
-                let mut data = vec![u16::MAX; len_u16];
-                for (o, b) in data.chunks_exact_mut(4).zip(px.chunks_exact(2)) {
-                    let g = u16::from_be_bytes([b[0], b[1]]);
-                    o[0] = g;
-                    o[1] = g;
-                    o[2] = g;
-                }
-                (Image16 { width: w, height: h, data, srgb: true }, 16, SourceColorModel::Gray)
-            }
-            jpeg_decoder::PixelFormat::CMYK32 => {
-                let len_u16 = pixels.checked_mul(4).ok_or_else(|| bad("JPEG size overflow".into()))?;
-                let mut data = vec![u16::MAX; len_u16];
-                for (o, p) in data.chunks_exact_mut(4).zip(px.chunks_exact(4)) {
-                    let k = 255 - p[3] as u32;
-                    o[0] = (((255 - p[0] as u32) * k / 255) as u16) * 257;
-                    o[1] = (((255 - p[1] as u32) * k / 255) as u16) * 257;
-                    o[2] = (((255 - p[2] as u32) * k / 255) as u16) * 257;
-                }
-                (Image16 { width: w, height: h, data, srgb: true }, 8, SourceColorModel::Rgb)
-            }
-        };
-        let meta = SourceFacts {
-            dpi_x,
-            dpi_y,
-            dpi_provenance,
-            requested_dpi: None,
-            bits_per_sample,
-            depth_provenance: DepthProvenance::Header,
-            requested_bits: None,
-            color_model,
-            route: Some("JPEG".into()),
-            lossy_transport: true,
-            source_note,
-            pdf_page_mm: None,
-        };
-        Ok((img, meta))
+        jpeg_native(bytes)
     } else if bytes.starts_with(b"BM") {
-        bmp_with_meta(bytes).map_err(bad)
+        bmp_native(bytes).map_err(bad)
     } else {
         Err(bad(format!("unknown format (starts {:02x?})", &bytes[..bytes.len().min(4)])))
     }
 }
 
+/// Rows of `w` pixels decoded before they are packed.
+fn rows_at_once(w: u32) -> usize {
+    ((1 << 16) / w as usize).max(1)
+}
+
+fn png_native(bytes: &[u8]) -> Result<(NativeImage, SourceFacts), Error> {
+    let mut dec = png::Decoder::new(Cursor::new(bytes));
+    dec.set_transformations(png::Transformations::EXPAND);
+    let mut reader = dec.read_info().map_err(bad)?;
+    let ihdr = reader.info();
+    let (w, h, interlaced) = (ihdr.width, ihdr.height, ihdr.interlaced);
+    let src_bits = match ihdr.bit_depth {
+        png::BitDepth::One => 1,
+        png::BitDepth::Two => 2,
+        png::BitDepth::Four => 4,
+        png::BitDepth::Eight => 8,
+        png::BitDepth::Sixteen => 16,
+    };
+    let color_model = match (ihdr.color_type, src_bits) {
+        (png::ColorType::Grayscale | png::ColorType::GrayscaleAlpha, 1) => SourceColorModel::BlackWhite,
+        (png::ColorType::Grayscale | png::ColorType::GrayscaleAlpha, _) => SourceColorModel::Gray,
+        _ => SourceColorModel::Rgb,
+    };
+    let meta = shinscan_image::png_facts(ihdr.pixel_dims, src_bits, color_model);
+    check_decode_dims(w, h, "PNG")?;
+    let (out_color, out_depth) = reader.output_color_type();
+    let (channels, is_16) = (out_color.samples(), out_depth == png::BitDepth::Sixteen);
+    // Only an interlaced picture has to be unpacked whole first.
+    let mut frame = Vec::new();
+    if interlaced {
+        let len = reader.output_buffer_size().ok_or_else(|| bad("PNG too large"))?;
+        frame.try_reserve_exact(len).map_err(|_| bad(format!("cannot allocate interlaced PNG frame ({len} B)")))?;
+        frame.resize(len, 0);
+        reader.next_frame(&mut frame).map_err(bad)?;
+    }
+    let stride = w as usize * channels * if is_16 { 2 } else { 1 };
+    let mut out = Packer::new(w, h, true, &meta);
+    let mut room = vec![0u16; rows_at_once(w) * w as usize * 4];
+    for y in (0..h as usize).step_by(rows_at_once(w)) {
+        let n = rows_at_once(w).min(h as usize - y);
+        let room = &mut room[..n * w as usize * 4];
+        for (i, to) in room.chunks_exact_mut(w as usize * 4).enumerate() {
+            if interlaced {
+                expand_row_into_rgba16(&frame[(y + i) * stride..][..stride], to, channels, is_16);
+                continue;
+            }
+            let row = reader.next_row().map_err(bad)?.ok_or_else(|| bad("truncated PNG row"))?;
+            if row.data().len() != stride {
+                return Err(bad("unexpected PNG row stride"));
+            }
+            expand_row_into_rgba16(row.data(), to, channels, is_16);
+        }
+        out.push(room).map_err(bad)?;
+    }
+    if !interlaced {
+        reader.finish().map_err(bad)?;
+    }
+    Ok((out.finish().map_err(bad)?, meta))
+}
+
+fn jpeg_native(bytes: &[u8]) -> Result<(NativeImage, SourceFacts), Error> {
+    let (parsed_dpi, mut source_note) = shinscan_image::meta::parse_jpeg_dpi(bytes);
+    let (dpi_x, dpi_y, dpi_provenance) = match parsed_dpi {
+        Some((x, y)) => (x, y, DpiProvenance::Header),
+        None => (DEFAULT_ASSUMED_DPI, DEFAULT_ASSUMED_DPI, DpiProvenance::Assumed),
+    };
+    if (dpi_x - dpi_y).abs() > 0.5 && source_note.is_none() {
+        source_note = Some(format!("unequal axes ({dpi_x:.0}×{dpi_y:.0} dpi)"));
+    }
+    let mut dec = jpeg_decoder::Decoder::new(Cursor::new(bytes));
+    // Validate dimensions from SOF header BEFORE allocating decode buffers.
+    dec.read_info().map_err(bad)?;
+    let pre_info = dec.info().ok_or_else(|| bad("no JPEG info"))?;
+    let (w, h) = (pre_info.width as u32, pre_info.height as u32);
+    let pixels = check_decode_dims(w, h, "JPEG")?;
+    let mut px = dec.decode().map_err(bad)?;
+    let format = dec.info().ok_or_else(|| bad("no JPEG info"))?.pixel_format;
+    let (bits_per_sample, color_model) = match format {
+        jpeg_decoder::PixelFormat::L8 => (8, SourceColorModel::Gray),
+        jpeg_decoder::PixelFormat::L16 => (16, SourceColorModel::Gray),
+        jpeg_decoder::PixelFormat::RGB24 | jpeg_decoder::PixelFormat::CMYK32 => (8, SourceColorModel::Rgb),
+    };
+    let meta = SourceFacts {
+        dpi_x,
+        dpi_y,
+        dpi_provenance,
+        requested_dpi: None,
+        bits_per_sample,
+        depth_provenance: DepthProvenance::Header,
+        requested_bits: None,
+        color_model,
+        route: Some("JPEG".into()),
+        lossy_transport: true,
+        source_note,
+        pdf_page_mm: None,
+    };
+    let img = match format {
+        // These come as they are kept.
+        jpeg_decoder::PixelFormat::L8 => {
+            px.truncate(pixels);
+            NativeImage::from_raw(w, h, NativePixelLayout::Gray8, true, px)
+        }
+        jpeg_decoder::PixelFormat::RGB24 => {
+            px.truncate(pixels * 3);
+            NativeImage::from_raw(w, h, NativePixelLayout::Rgb8, true, px)
+        }
+        jpeg_decoder::PixelFormat::L16 => pack(w, h, &meta, &px, |&[a, b]: &[u8; 2]| [u16::from_be_bytes([a, b]); 3]),
+        jpeg_decoder::PixelFormat::CMYK32 => pack(w, h, &meta, &px, |&[c, m, y, k]: &[u8; 4]| {
+            [c, m, y].map(|v| ((255 - v as u32) * (255 - k as u32) / 255) as u16 * 257)
+        }),
+    };
+    Ok((img.map_err(bad)?, meta))
+}
+
+/// Packs pixels of `N` bytes that `rgb` turns into 16-bit ones.
+fn pack<const N: usize>(w: u32, h: u32, meta: &SourceFacts, px: &[u8], rgb: impl Fn(&[u8; N]) -> [u16; 3]) -> Result<NativeImage, String> {
+    let mut out = Packer::new(w, h, true, meta);
+    let mut room = Vec::new();
+    for part in px.as_chunks::<N>().0.chunks(1 << 16) {
+        room.clear();
+        room.extend(part.iter().map(&rgb).flat_map(|[r, g, b]| [r, g, b, u16::MAX]));
+        out.push(&room)?;
+    }
+    out.finish()
+}
 
 /// Layout of an uncompressed BMP (1/8-bit palette, 24/32-bit BGR(A), 48-bit BGR16; bottom-up or
 /// top-down): enough to decode rows as they arrive, before the whole file is in.
@@ -391,14 +373,21 @@ impl BmpLayout {
     }
 }
 
-fn bmp_with_meta(b: &[u8]) -> Result<(Image16, SourceFacts), String> {
+fn bmp_native(b: &[u8]) -> Result<(NativeImage, SourceFacts), String> {
     let l = BmpLayout::parse(b)?;
     let end = l.offset.checked_add(l.stride.checked_mul(l.h).ok_or("BMP size overflow")?).ok_or("BMP offset overflow")?;
     if b.len() < end {
         return Err(format!("BMP truncated at {end}"));
     }
-    let img = l.rows(&b[l.offset..end], 0, l.h)?.1;
-    Ok((img, l.source_facts()))
+    let meta = l.source_facts();
+    let step = rows_at_once(l.w as u32);
+    let mut out = Packer::new(l.w as u32, l.h as u32, true, &meta);
+    for y in (0..l.h).step_by(step) {
+        let n = step.min(l.h - y);
+        let first = if l.top_down { y } else { l.h - y - n };
+        out.push(&l.rows(&b[l.offset + first * l.stride..end], first, n)?.1.data)?;
+    }
+    Ok((out.finish()?, meta))
 }
 
 #[cfg(test)]
@@ -474,6 +463,33 @@ mod tests {
         let err = super::decode_with_meta(&b).err().unwrap();
         assert_eq!(err.kind, crate::ErrorKind::Protocol);
         assert!(err.message.contains("16-bit BMP"));
+    }
+
+    /// An original opens the same whichever way it is read, and keeps every sample.
+    #[test]
+    fn originals_open_the_same_on_one_core_and_on_all() {
+        use shinscan_image::{Image16, NativeImage, SourceColorModel as M, SourceFacts};
+        let (w, h) = (300u32, 420u32);
+        for (bits, model) in [(8, M::Rgb), (16, M::Rgb), (8, M::Gray), (16, M::Gray)] {
+            let mut data = Vec::new();
+            for i in 0..w * h {
+                let v = |k: u32| {
+                    let v = (i.wrapping_mul(2654435761).wrapping_add(k * 7919) >> 9) as u16;
+                    if bits == 8 { v / 257 * 257 } else { v }
+                };
+                let rgb = if model == M::Rgb { [v(0), v(1), v(2)] } else { [v(0); 3] };
+                data.extend([rgb[0], rgb[1], rgb[2], u16::MAX]);
+            }
+            let img = Image16 { width: w, height: h, data, srgb: true };
+            let native = NativeImage::from_rgba16_with_facts(&img, &SourceFacts::confirmed(600.0, bits, model, ""));
+            let path = std::env::temp_dir().join(format!("shinscan-open-{}-{bits}-{model:?}.png", std::process::id()));
+            shinscan_image::save_original_native(&path, &native, bits, Some((600.0, 600.0)), model != M::Rgb).unwrap();
+            let one = super::decode_native(&std::fs::read(&path).unwrap()).unwrap();
+            let all = shinscan_image::load_packed(&path);
+            std::fs::remove_file(&path).unwrap();
+            assert!(one.0 == native, "{bits}-bit {model:?}");
+            assert!(all.is_some_and(|all| all.0 == native && format!("{:?}", all.1) == format!("{:?}", one.1)), "{bits}-bit {model:?}");
+        }
     }
 
     #[test]

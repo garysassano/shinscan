@@ -20,13 +20,14 @@ use crate::{OriginalSaveState, jobs};
 /// Resident native-precision capture pixels plus their single shared CPU byte lease.
 #[derive(Debug)]
 pub struct ResidentCapture {
-    pub native: NativeImage,
+    /// Shared with the pages that show it unchanged.
+    pub native: Arc<NativeImage>,
     _lease: ByteLease,
 }
 
 impl ResidentCapture {
     pub fn new(native: NativeImage, lease: ByteLease) -> Arc<Self> {
-        Arc::new(Self { native, _lease: lease })
+        Arc::new(Self { native: Arc::new(native), _lease: lease })
     }
 
     pub fn bytes(&self) -> u64 {
@@ -34,14 +35,14 @@ impl ResidentCapture {
     }
 }
 
-/// Resident rendered or marked RGBA16 image paired with its single shared CPU byte lease.
+/// Resident rendered or marked image paired with its single shared CPU byte lease.
 pub struct ResidentImage {
-    pub image: Arc<Image16>,
+    pub image: Arc<NativeImage>,
     _lease: ByteLease,
 }
 
 impl ResidentImage {
-    pub fn new(image: Arc<Image16>, lease: ByteLease) -> Arc<Self> {
+    pub fn new(image: Arc<NativeImage>, lease: ByteLease) -> Arc<Self> {
         Arc::new(Self { image, _lease: lease })
     }
 
@@ -156,14 +157,6 @@ impl CaptureRecord {
                 OriginalSaveState::Queued | OriginalSaveState::Failed(_)
             )
     }
-
-    /// Expands resident native pixels to RGBA16 for an active render, edit, or export.
-    pub fn expand_rgba16(&self) -> Result<Option<Arc<Image16>>, String> {
-        let Some(res) = &self.resident else {
-            return Ok(None);
-        };
-        res.native.to_rgba16().map(|img| Some(Arc::new(img)))
-    }
 }
 
 /// Summary returned by an eviction pass.
@@ -233,6 +226,7 @@ impl CaptureStore {
 
     /// Registers a newly acquired or opened capture in compact native layout, builds its
     /// lightweight overview, and accounts both under the shared [`CpuBudget`].
+    #[cfg(test)]
     pub fn insert_from_rgba16(
         &mut self,
         capture_id: u64,
@@ -405,14 +399,18 @@ impl CaptureStore {
             self.evictions_marked += 1;
         }
 
-        // Phase 2: Evict inactive rendered copies.
+        // Phase 2: Evict inactive rendered copies. A page that shows its scan unchanged has none
+        // (0 bytes): it goes with its capture.
         let mut render_candidates: Vec<(bool, usize, u64, u64)> = Vec::new();
         for (idx, p) in pages.iter().enumerate() {
             if Some(p.id) != active_page_id && p.rendered.is_some() && !p.pending {
                 let bytes = p
                     .rendered_lease
                     .as_ref()
-                    .map_or_else(|| p.rendered.as_ref().map_or(0, |r| r.data.capacity() as u64 * 2), |l| l.bytes());
+                    .map_or_else(|| p.rendered.as_ref().map_or(0, |r| r.capacity_bytes() as u64), |l| l.bytes());
+                if bytes == 0 {
+                    continue;
+                }
                 render_candidates.push((false, idx, p.last_used_tick, bytes));
             }
         }
@@ -421,7 +419,7 @@ impl CaptureStore {
                 let bytes = p
                     .rendered_lease
                     .as_ref()
-                    .map_or_else(|| p.rendered.as_ref().map_or(0, |r| r.data.capacity() as u64 * 2), |l| l.bytes());
+                    .map_or_else(|| p.rendered.as_ref().map_or(0, |r| r.capacity_bytes() as u64), |l| l.bytes());
                 render_candidates.push((true, idx, p.last_used_tick, bytes));
             }
         }
@@ -454,7 +452,14 @@ impl CaptureStore {
             }
             if let Some(rec) = self.records.get_mut(&capture_id) {
                 if rec.can_evict(active_capture_id) {
-                    rec.resident = None;
+                    let scan = rec.resident.take().map(|r| r.native.clone());
+                    for p in pages.iter_mut().chain(skipped_blanks.iter_mut()) {
+                        if p.rendered.as_ref().zip(scan.as_ref()).is_some_and(|(r, scan)| Arc::ptr_eq(r, scan)) {
+                            (p.rendered, p.rendered_lease) = (None, None);
+                            report.evicted_renders += 1;
+                            self.evictions_renders += 1;
+                        }
+                    }
                     report.freed_bytes = report.freed_bytes.saturating_add(bytes);
                     report.evicted_captures += 1;
                     self.evictions_captures += 1;
