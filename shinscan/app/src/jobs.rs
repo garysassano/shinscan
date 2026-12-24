@@ -1112,7 +1112,9 @@ fn render_with(
                 }
             }
             result.placed = Some(laid.0);
-            lay = laid.1;
+            // A whole page fills its sheet. An item found on the glass goes where it is wanted.
+            let item = matches!(laid.0, shinscan_image::Placement::Placed { .. }) && o.sheet_align != shinscan_image::SheetAlign::Center;
+            lay = laid.1.map(|lay| if item { lay.aligned((dx, dy), o.sheet_align) } else { lay });
         } else if o.center {
             (result.moved, lay) = shinscan_image::centered(img.px(), dpi).unzip();
         }
@@ -2939,6 +2941,38 @@ mod tests {
             assert_eq!((out.width, out.height), size, "{mode:?} {way:?} {:?}", res.placed);
             assert!(!matches!(res.placed, Some(shinscan_image::Placement::TooLarge { .. })));
         }
+    }
+
+    #[test]
+    fn an_item_goes_where_it_is_wanted_and_a_full_page_stays() {
+        use shinscan_image::SheetAlign::{Center, TopCenter, TopLeft};
+        let dpi = 100.0;
+        let px = |mm: f32| (mm / 25.4 * dpi).round() as usize;
+        // On a glass a little larger than A4: a small dark item, or a full page of lines.
+        let (w, h) = (px(216.0), px(297.0));
+        let glass = |b: [f32; 4], gap: usize| {
+            let mut img = Image16 { width: w as u32, height: h as u32, data: vec![65_000; w * h * 4], srgb: true };
+            for y in (px(b[1])..px(b[3])).filter(|y| y % 12 >= gap) {
+                img.data[(y * w + px(b[0])) * 4..(y * w + px(b[2])) * 4].fill(9_000);
+            }
+            img
+        };
+        let first_ink = |img: &Image16| {
+            let dark = |x: usize, y: usize| img.data[(y * img.width as usize + x) * 4] < 30_000;
+            let (w, h) = (img.width as usize, img.height as usize);
+            [(0..w).find(|&x| (0..h).any(|y| dark(x, y))).unwrap(), (0..h).find(|&y| (0..w).any(|x| dark(x, y))).unwrap()]
+        };
+        let at = |img: &Image16, align| {
+            let opts = shinscan_image::PageOptions { paper: Some((210.0, 297.0)), sheet_mode: shinscan_image::SheetMode::Blend, sheet_align: align, ..Default::default() };
+            first_ink(&super::render_page(img, None, Some(opts), 0, dpi).0)
+        };
+        let item = glass([100.0, 150.0, 150.0, 210.0], 0);
+        let [center, top, left] = [Center, TopCenter, TopLeft].map(|a| at(&item, a));
+        // Half pixels round either way.
+        assert!(top[0].abs_diff(center[0]) <= 1 && top[1] + px(80.0) < center[1], "{center:?} {top:?}");
+        assert!(left[1] == top[1] && left[0] + px(50.0) < center[0], "{center:?} {left:?}");
+        let page = glass([15.0, 15.0, 195.0, 280.0], 6);
+        assert!([TopCenter, TopLeft].iter().all(|a| at(&page, *a) == at(&page, Center)));
     }
 
     #[test]

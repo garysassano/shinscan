@@ -23,7 +23,7 @@ Rule: **Every setting or action has ONE canonical UI home and ONE state mutation
 | Crop edges, Straighten | `Page.opts` + `Page.manual` | **Crop and straighten** | Item geometry only; turns run before sheet placement. Without a type, Crop edges cuts at the edges of what was recognized. Centering has no switch; pages saved with it keep it until **Reset** |
 | Output size (A4, A5, Item size, Presets, Custom) | `Page.opts.paper` | **Page layout** | Only sheet selector in the app |
 | The image covers (`Just the item` / `The whole sheet`), Orientation, Position | `Page.opts.sheet_mode`, `sheet_orientation`, `sheet_align` | **Page layout** | Synchronous `PageEdit` |
-| Manual cleanup tools (Heal, Eraser, Rectangle, 4 corners, Radius, Undo, Clear) | `CanvasTool::Brush`, `Page.marks` | **Clean up** | `Ctrl+Z`, `[`, `]`, `Esc` |
+| Manual cleanup tools (Spot remover, Eraser, Select an area, Radius, Undo, Clear) | `CanvasTool::Brush`, `Page.marks` | **Clean up** | `Ctrl+Z`, `[`, `]`, `Esc`. A selected area is erased with `Delete` or **Erase area**, never by letting go of the mouse; `Esc` first lets go of it |
 | Redact: Black out an area, list (hover highlight, remove) | `CanvasTool::Redact`, `Page.redactions` | **Clean up** | `Ctrl+Z`, `Esc` |
 | Whiten paper, Remove dust and hairs, Rust & stains | `Page.opts` + `Page.manual` | **Clean up**. Whiten paper never changes ink or colors | Synchronous `PageEdit` |
 | Darken text | `Page.opts` + `Page.manual` | **Light and color** | Synchronous `PageEdit` |
@@ -31,10 +31,10 @@ Rule: **Every setting or action has ONE canonical UI home and ONE state mutation
 | Histogram + draggable Black/Grey/White markers | `Page.tone` (`black`, `gamma`, `white`) | **Light and color** → Advanced | Shares `ToneEdit` with Tone sliders |
 | Color mode (Color / Grayscale) | `Page.opts.color` + `Page.manual` | **Light and color** | Synchronous `PageEdit` |
 | Crop by hand on / off | `Page.crop`, `Page.crop_aside` | **Crop and straighten** | Only there once a box was drawn; keeps the box while off |
-| Edits by hand on / off | `Page.marks`, `Page.marks_aside` | **Clean up** | Only there once something was healed or erased; keeps them while off. Black boxes have no switch on purpose: they are only removed one by one |
+| Edits by hand on / off | `Page.marks`, `Page.marks_aside` | **Clean up** | Only there once something was cleaned by hand; keeps them while off. Black boxes have no switch on purpose: they are only removed one by one |
 | Brightness and tint on / off | `Page.tone_aside` | **Light and color** | Only there once something is changed. Keeps the settings while off; also exported off |
-| Auto, Clear, Brightness | `Page.tone.levels`, `Page.tone.exposure` | **Light and color** | All that shows at first; the histogram, samplers, tone sliders and curve are under its **Advanced** |
-| Black / Gray / White samplers | `Page.tone.levels`, `CanvasTool::Sample` | **Light and color** → Advanced | **Only** home for samplers. Over the page the pointer is an eyedropper filled with the shade it picks (`Sampler::pointer`) |
+| Brightness | `Page.tone.exposure` | **Light and color** | With Color mode and Darken text all that shows at first; the histogram, samplers, tone sliders and curve are under its **Advanced** |
+| Black / Gray / White samplers, Pick automatically, Clear | `Page.tone.levels`, `CanvasTool::Sample` | **Light and color** → Advanced | **Only** home for samplers. **Pick automatically** (`auto_levels`) uses the black and white ones by itself; it is not beside Darken text because after Whiten paper and Darken text it changes nothing. Over the page the pointer is an eyedropper filled with the shade it picks (`Sampler::pointer`) |
 | Tone sliders: Black point, White point, Midtones | `Page.tone` | **Light and color** → Advanced | Enforces `black <= white - 0.02` via `ToneEdit` |
 | Tone curve (RGB / R / G / B + Reset) | `Page.tone.curve`, `channel_curves` | **Light and color** → Advanced | Synchronous `ToneEdit` |
 | Film: Negative invert, Pick film base, Density range | `Page.tone` | **Light and color** | Shown for film or inverted pages |

@@ -445,6 +445,15 @@ pub struct Lay {
 }
 
 impl Lay {
+    /// The same page with all that is laid on it at another place of the sheet.
+    pub fn aligned(self, axes: (f32, f32), align: crate::SheetAlign) -> Self {
+        let per_mm = [axes.0 / 25.4, axes.1 / 25.4];
+        let mm = |(w, h): (usize, usize)| (w as f32 / per_mm[0], h as f32 / per_mm[1]);
+        let (x, y) = crate::sheet_offset_mm(mm(self.sheet), mm(self.size), align);
+        let at = |mm: f32, per_mm: f32, room: usize| ((mm * per_mm).round() as usize).min(room);
+        Self { to: (at(x, per_mm[0], self.sheet.0 - self.size.0), at(y, per_mm[1], self.sheet.1 - self.size.1)), ..self }
+    }
+
     /// The finished page, packed as it is written: it never exists at the full 16 bits.
     pub fn of<'a>(&self, img: impl Into<Pixels<'a>>) -> crate::NativeImage {
         crate::NativeImage::laid(img.into(), self)

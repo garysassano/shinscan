@@ -156,6 +156,9 @@ pub fn keys(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
         (Key::Enter, false) if matches!(s.tool, CanvasTool::Crop(_)) => crate::crop::finish(s, true),
         (Key::Command('z'), true) | (Key::Text(_), true) if is_char(e, 'z') && matches!(s.tool, CanvasTool::Redact(_)) => return crate::redact::undo(s),
         (Key::Command('z'), true) | (Key::Text(_), true) if is_char(e, 'z') => return crate::brush::undo(s),
+        // Never the page behind it, also with nothing selected.
+        (Key::Delete | Key::Backspace, false) if crate::brush::selecting(s) && !tx.text_focused() => crate::brush::erase_area(s),
+        (Key::Escape, _) if crate::brush::unselect(s) => {}
         (Key::Escape, _) if matches!(s.tool, CanvasTool::Crop(_)) => crate::crop::finish(s, false),
         (Key::Escape, _) if !matches!(s.tool, CanvasTool::Move) => set_tool(s, CanvasTool::Move),
         (Key::Escape, _) if s.compare != Look::After => crate::before::off(s),

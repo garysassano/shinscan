@@ -44,6 +44,7 @@ const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
     ("Tools", &[
         ("Move the page with a tool open", "Space"),
         ("Finish a crop", "Enter"),
+        ("Erase the selected area", "Delete"),
         ("Leave a tool", "Esc"),
         ("Undo a mark or a black box", "Ctrl+Z"),
         ("Smaller or larger brush", "[ and ]"),

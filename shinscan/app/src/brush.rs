@@ -14,12 +14,24 @@ pub const SIZE: f32 = 12.0;
 const SIZES: std::ops::RangeInclusive<f32> = 3.0..=80.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Tool { Heal, Erase, Box, Corners }
+enum Tool { Heal, Erase, Area }
+
+/// The selected area while it is dragged: one of its corners, or all of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Hold { corner: Option<usize>, area: Area, from: [f32; 2] }
+
+/// Four corners in order around an area, as fractions of the page.
+type Area = [[f32; 2]; 4];
+
+/// How near a corner has to be to take it, in points.
+const REACH: f32 = 12.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Brush {
     tool: Tool,
-    corners: Vec<[f32; 2]>,
+    /// What is selected to be erased.
+    area: Option<Area>,
+    hold: Option<Hold>,
     /// Radius in points on screen (so it feels the same at any zoom).
     pub(crate) size: f32,
     /// The stroke being painted, in canvas points.
@@ -56,7 +68,7 @@ fn choose(s: &mut State, tool: Tool) {
     s.panel_tab = crate::workspace::CLEAN;
     crate::page_state::set_tool(
         s,
-        CanvasTool::Brush(Brush { tool, corners: Vec::new(), size: s.brush_size, stroke: Vec::new(), hover: None }),
+        CanvasTool::Brush(Brush { tool, area: None, hold: None, size: s.brush_size, stroke: Vec::new(), hover: None }),
     );
 }
 
@@ -123,24 +135,15 @@ pub fn drag(s: &mut State, d: &Drag) {
     let p = [d.x, d.y];
     b.hover = Some(p);
     let tool = b.tool;
-    if tool == Tool::Corners {
-        if d.phase == Phase::Up && !d.cancelled() {
-            let Some(point) = to_page(s, p) else { return };
-            let b = active_brush_mut(s).unwrap();
-            b.corners.push(point);
-            if let [a, b, c, d] = b.corners.as_slice() {
-                let area = [*a, *b, *c, *d];
-                active_brush_mut(s).unwrap().corners.clear();
-                commit_area(s, area);
-            }
-        }
+    if tool == Tool::Area {
+        select(s, d.phase, d.cancelled(), p);
         return;
     }
     match d.phase {
         Phase::Down => b.stroke = vec![p],
         Phase::Move => {
             let step = (b.size / 4.0).max(1.0);
-            if tool != Tool::Box && b.stroke.last().is_none_or(|q| (q[0] - p[0]).hypot(q[1] - p[1]) >= step) {
+            if b.stroke.last().is_none_or(|q| (q[0] - p[0]).hypot(q[1] - p[1]) >= step) {
                 b.stroke.push(p);
             }
         }
@@ -148,42 +151,104 @@ pub fn drag(s: &mut State, d: &Drag) {
             let mut stroke = std::mem::take(&mut b.stroke);
             if d.cancelled() || stroke.is_empty() { return; }
             let size = b.size;
-            if tool == Tool::Box {
-                let [x, y] = stroke[0];
-                if (x - p[0]).abs() < 1.0 || (y - p[1]).abs() < 1.0 { return; }
-                let (Some([l, t]), Some([r, b])) = (to_page(s, [x, y]), to_page(s, p)) else { return };
-                commit_area(s, [[l, t], [r, t], [r, b], [l, b]]);
-            } else {
-                if stroke.last() != Some(&p) { stroke.push(p); }
-                let Some(v) = view(s) else { return };
-                let Some(r) = doc::shown(s).and_then(|page| page.rendered.as_ref()) else { return };
-                let radius = size * s.scale / v.zoom / r.width.min(r.height) as f32;
-                let Some(points) = stroke.iter().map(|&p| to_page(s, p)).collect::<Option<Vec<_>>>() else { return };
-                commit(s, Mark::Stroke { points, radius, erase: tool == Tool::Erase });
-            }
+            if stroke.last() != Some(&p) { stroke.push(p); }
+            let Some(v) = view(s) else { return };
+            let Some(r) = doc::shown(s).and_then(|page| page.rendered.as_ref()) else { return };
+            let radius = size * s.scale / v.zoom / r.width.min(r.height) as f32;
+            let Some(points) = stroke.iter().map(|&p| to_page(s, p)).collect::<Option<Vec<_>>>() else { return };
+            commit(s, Mark::Stroke { points, radius, erase: tool == Tool::Erase });
         }
     }
 }
 
-fn commit_area(s: &mut State, mut q: [[f32; 2]; 4]) {
-    let Some(page) = doc::shown(s) else { return };
-    let [l, t, r, b] = page.crop.unwrap_or([0.0, 0.0, 1.0, 1.0]);
-    for point in &mut q {
-        point[0] = point[0].clamp(l, r);
-        point[1] = point[1].clamp(t, b);
+/// Draws a box around an area, or changes the one there is: a corner by itself, or all of it.
+fn select(s: &mut State, phase: Phase, cancelled: bool, p: [f32; 2]) {
+    let Some(at) = to_page(s, p) else { return };
+    let [l, t, r, b] = doc::shown(s).and_then(|page| page.crop).unwrap_or([0.0, 0.0, 1.0, 1.0]);
+    let inside = |[x, y]: [f32; 2]| [x.clamp(l, r), y.clamp(t, b)];
+    match phase {
+        Phase::Down => {
+            let area = active_brush(s).and_then(|b| b.area);
+            let hold = area.and_then(|area| {
+                let far = |q: [f32; 2]| to_screen(s, q).map_or(f32::MAX, |q| (q[0] - p[0]).hypot(q[1] - p[1]));
+                let near = (0..4).min_by(|&i, &j| far(area[i]).total_cmp(&far(area[j]))).filter(|&i| far(area[i]) <= REACH);
+                (near.is_some() || holds(&area, at)).then_some(Hold { corner: near, area, from: at })
+            });
+            let Some(b) = active_brush_mut(s) else { return };
+            b.hold = hold;
+            if hold.is_none() {
+                b.area = None;
+                b.stroke = vec![p];
+            }
+        }
+        Phase::Move => {
+            let Some(brush) = active_brush_mut(s) else { return };
+            let Some(Hold { corner, area, from }) = brush.hold else { return };
+            let mut next = area;
+            if let Some(i) = corner {
+                next[i] = inside(at);
+            } else {
+                let room = |k: usize, lo: f32, hi: f32| {
+                    let (least, most) = area.iter().fold((f32::MAX, f32::MIN), |(a, b), q| (a.min(q[k]), b.max(q[k])));
+                    (at[k] - from[k]).clamp(lo - least, (hi - most).max(lo - least))
+                };
+                let by = [room(0, l, r), room(1, t, b)];
+                next = area.map(|q| [q[0] + by[0], q[1] + by[1]]);
+            }
+            // A corner stops where the area would fold over itself.
+            if convex(&next) {
+                brush.area = Some(next);
+            }
+        }
+        Phase::Up => {
+            let Some(brush) = active_brush_mut(s) else { return };
+            let start = std::mem::take(&mut brush.stroke).first().copied();
+            if let Some(hold) = brush.hold.take() {
+                if cancelled { brush.area = Some(hold.area); }
+                return;
+            }
+            // A click beside the area only lets go of it.
+            let Some(a) = start.filter(|a| !cancelled && (a[0] - p[0]).abs() >= 3.0 && (a[1] - p[1]).abs() >= 3.0) else { return };
+            let Some(a) = to_page(s, a).map(inside) else { return };
+            let c = inside(at);
+            let (x0, x1, y0, y1) = (a[0].min(c[0]), a[0].max(c[0]), a[1].min(c[1]), a[1].max(c[1]));
+            let area = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+            if let Some(brush) = active_brush_mut(s).filter(|_| convex(&area)) { brush.area = Some(area); }
+        }
     }
-    // A user picking opposite corners out of order should never get a bow-tie fill.
-    let turns = [0, 1, 2, 3].map(|i| {
-        let [a, b] = q[i];
-        let [c, d] = q[(i+1)%4];
-        let [e, f] = q[(i+2)%4];
-        (c-a)*(f-b) - (d-b)*(e-a)
-    });
-    if turns.iter().all(|&x| x > 0.0) || turns.iter().all(|&x| x < 0.0) {
-        commit(s, Mark::WhiteArea(q));
-    } else {
-        s.status = "Choose four different corners in order around the area.".into();
+}
+
+/// On which side of each edge `at` lies.
+fn sides(q: &Area, at: impl Fn(usize) -> [f32; 2]) -> [f32; 4] {
+    [0, 1, 2, 3].map(|i| {
+        let ([a, b], [c, d], [e, f]) = (q[i], q[(i + 1) % 4], at(i));
+        (c - a) * (f - b) - (d - b) * (e - a)
+    })
+}
+
+/// Clockwise all around, as every new area is.
+fn convex(q: &Area) -> bool {
+    sides(q, |i| q[(i + 2) % 4]).iter().all(|&v| v > 0.0)
+}
+
+fn holds(q: &Area, p: [f32; 2]) -> bool {
+    sides(q, |_| p).iter().all(|&v| v >= 0.0)
+}
+
+pub(crate) fn selecting(s: &State) -> bool {
+    active_brush(s).is_some_and(|b| b.tool == Tool::Area)
+}
+
+/// Erases what is selected. Nothing on the page changes before this.
+pub(crate) fn erase_area(s: &mut State) {
+    if let Some(area) = active_brush_mut(s).and_then(|b| b.area.take()) {
+        commit(s, Mark::WhiteArea(area));
     }
+}
+
+/// Lets go of the selected area. Whether there was one.
+pub(crate) fn unselect(s: &mut State) -> bool {
+    active_brush_mut(s).is_some_and(|b| b.area.take().is_some())
 }
 
 fn commit(s: &mut State, mark: Mark) {
@@ -201,7 +266,7 @@ fn commit(s: &mut State, mark: Mark) {
 
 /// Takes the last stroke back (Ctrl+Z). Whether there was one.
 pub fn undo(s: &mut State) -> bool {
-    if active_brush_mut(s).is_some_and(|b| b.corners.pop().is_some()) { return true; }
+    if unselect(s) { return true; }
     let cpu = s.budgets.cpu.clone();
     let Some(p) = doc::shown_mut(s) else { return false };
     if p.marks.pop().is_none() {
@@ -224,7 +289,7 @@ pub(crate) fn switch(s: &mut State) {
 }
 
 pub fn clear(s: &mut State) {
-    if let Some(b) = active_brush_mut(s) { b.corners.clear(); }
+    unselect(s);
     let cpu = s.budgets.cpu.clone();
     let Some(p) = doc::shown_mut(s) else { return };
     p.marks.clear();
@@ -238,7 +303,7 @@ pub fn overlay(s: &State) -> Option<El> {
     let b = active_brush(s)?;
     let r = b.size;
     let mut o = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).inert().clip_x().clip_y();
-    if matches!(b.tool, Tool::Corners | Tool::Box) {
+    if b.tool == Tool::Area {
         return Some(shape_preview(s, b, o));
     }
     let mut paint = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).opacity(0.45);
@@ -255,33 +320,30 @@ pub fn overlay(s: &State) -> Option<El> {
     Some(o)
 }
 
-/// Retain the picked corners in page coordinates when the view zooms.
-fn shape_preview(s: &State, brush: &Brush, mut overlay: El) -> El {
-    let mut pts: Vec<_> = brush.corners.iter().filter_map(|&p| to_screen(s, p)).collect();
+/// The selected area stays on its place of the page when the view zooms.
+fn shape_preview(s: &State, brush: &Brush, overlay: El) -> El {
     let ink = rune::color::hex("#18181b").unwrap();
-    for &[x, y] in &pts {
-        overlay = overlay.child(el().absolute(x-4.0, y-4.0).w(8.0).h(8.0).radius(4.0)
-            .fill(ink).border(1.0, rune::Color::WHITE));
-    }
-    if let Some(p) = brush.hover {
-        if let Some(&[x, y]) = brush.stroke.first() {
-            pts = vec![[x,y], [p[0],y], p, [x,p[1]]];
-        } else {
-            pts.push(p);
+    let pts: Vec<[f32; 2]> = match (brush.stroke.first(), brush.hover, brush.area) {
+        (Some(&[x, y]), Some(p), _) => vec![[x, y], [p[0], y], p, [x, p[1]]],
+        (_, _, Some(area)) => area.iter().filter_map(|&p| to_screen(s, p)).collect(),
+        _ => return overlay,
+    };
+    let mut handles = Vec::new();
+    if brush.stroke.is_empty() {
+        for &[x, y] in &pts {
+            handles.push(el().absolute(x - 5.0, y - 5.0).w(10.0).h(10.0).radius(5.0).fill(rune::Color::WHITE).border(2.0, ink));
         }
     }
-    if pts.len() < 2 { return overlay; }
     let paint = canvas_with(move |_, _| {
         let mut path = rune::Path::new().move_to(pts[0]);
         for &p in &pts[1..] { path = path.line_to(p); }
-        let mut shape = Shape::new();
-        if pts.len() >= 3 {
-            path = path.close();
-            shape = shape.fill_path(&path, rune::Color::WHITE.alpha(0.28));
-        }
-        shape.stroke_path(&path, 1.5, LineCap::Round, ink)
+        let path = path.close();
+        // Dark on light, so it shows on paper and on ink.
+        Shape::new().fill_path(&path, rune::color::hex("#3b82f6").unwrap().alpha(0.18))
+            .stroke_path(&path, 3.0, LineCap::Round, rune::Color::WHITE)
+            .stroke_path(&path, 1.5, LineCap::Round, ink)
     });
-    overlay.child(paint.pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+    overlay.child(paint.pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).children(handles)
 }
 
 /// Keep the canvas clear all the way to its edges. The controls live in Clean up.
@@ -290,20 +352,20 @@ pub fn controls(s: &State, k: &Kit) -> El {
     let (marks, aside) = doc::shown(s).map_or((0, 0), |p| (p.marks.len(), p.marks_aside.len()));
     let active = active_brush(s).map(|b| b.tool);
     let tools = [
-        (Tool::Heal, "Heal", "tool-heal", &icons::BRUSH),
+        (Tool::Heal, "Spot remover", "tool-heal", &icons::BRUSH),
         (Tool::Erase, "Eraser", "tool-erase", &icons::ERASER),
-        (Tool::Box, "Rectangle", "tool-box", &icons::RECTANGLE),
-        (Tool::Corners, "4 corners", "tool-corners", &icons::CORNERS),
+        (Tool::Area, "Select an area", "tool-area", &icons::CORNERS),
     ];
     let film = doc::shown(s).is_some_and(|p| p.film());
     let mut grid = row().w_full().equal_columns(if film { 1 } else { 2 }).gap(8.0);
+    let span = |i: usize| if i == 2 { 2 } else { 1 };
     if let Some(i) = tools.iter().position(|t| Some(t.0) == active) {
-        grid = grid.child(shinscan_settings::selection(k).key("brush-indicator").grid_place(i % 2, 1, i / 2, 1));
+        grid = grid.child(shinscan_settings::selection(k).key("brush-indicator").grid_place(i % 2, span(i), i / 2, 1));
     }
-    for (i, (which, name, key, icon)) in tools.into_iter().take(if film { 1 } else { 4 }).enumerate() {
+    for (i, (which, name, key, icon)) in tools.into_iter().take(if film { 1 } else { 3 }).enumerate() {
         let button = Button::new(name).icon(icon)
             .pressed(active == Some(which)).on_press(move |s: &mut State| choose(s, which))
-            .dress(k, Style::Quiet).key(key).grid_place(i % 2, 1, i / 2, 1).w_full().border(1.0, crate::chrome::look(k).edge);
+            .dress(k, Style::Quiet).key(key).grid_place(i % 2, span(i), i / 2, 1).w_full().border(1.0, crate::chrome::look(k).edge);
         grid = grid.child(button);
     }
     // Reveal the new controls inside the space being opened for them. Stable
@@ -311,13 +373,16 @@ pub fn controls(s: &State, k: &Kit) -> El {
     let mut body = col().w_full().gap(8.0).clip_y().child(grid);
     if let Some(b) = active_brush(s) {
         let help = match b.tool {
-            Tool::Heal => "Brush over a mark to fill it from nearby paper.".to_owned(),
-            Tool::Erase => "Brush over unwanted marks to paint them white.".to_owned(),
-            Tool::Box => "Drag across a border or mark to erase it to white.".to_owned(),
-            Tool::Corners => format!("Click four corners in order around the area to erase it to white. {} of 4 selected.", b.corners.len()),
+            Tool::Heal => "Brush over a mark. The paper around it fills the spot.",
+            Tool::Erase => "Brush over anything to paint it white.",
+            Tool::Area if b.area.is_some() => "Drag a corner to fit a slanted edge, or drag inside to move it all.",
+            Tool::Area => "Drag a box around what should go, then press Delete.",
         };
         body = body.child(crate::ui::reveal_form(hint(k, help).key(format!("help-{:?}", b.tool))));
-        if matches!(b.tool, Tool::Erase | Tool::Heal) {
+        if b.tool == Tool::Area {
+            body = body.children(b.area.map(|_| crate::ui::reveal_form(Button::new("Erase area").icon(&icons::ERASER)
+                .shortcut("Delete").help("Makes the selected area white").on_press(erase_area).dress(k, Style::Bordered).key("erase-area").w_full())));
+        } else {
             let size = Slider::new("brush-size", b.size).range(SIZES)
                 .label("Brush radius".to_owned()).hide_label().value_text(format!("{:.0} pt", b.size)).fill()
                 .on_change(|s: &mut State, v, _| {
@@ -333,15 +398,15 @@ pub fn controls(s: &State, k: &Kit) -> El {
     }
     if marks + aside > 0 {
         let note = match marks + aside {
-            1 => "One spot healed or erased".to_owned(),
-            n => format!("{n} spots healed or erased"),
+            1 => "One spot cleaned".to_owned(),
+            n => format!("{n} spots cleaned"),
         };
         body = body.child(crate::chrome::switch_row(k, "Edits by hand", &note, marks > 0, switch).key("marks-switch"));
     }
-    let pending = active_brush(s).is_some_and(|b| !b.corners.is_empty());
+    let pending = active_brush(s).is_some_and(|b| b.area.is_some());
     let mut actions = row().key("brush-actions").w_full().center_y().gap(crate::chrome::px(20.0))
         .child(Button::new("Undo").disabled(!pending && marks == 0)
-            .shortcut("Ctrl+Z").help("Undo a corner or the last edit").on_press(|s: &mut State| { undo(s); }).dress(k, Style::Text).key("undo-mark"))
+            .shortcut("Ctrl+Z").help("Takes the last edit back").on_press(|s: &mut State| { undo(s); }).dress(k, Style::Text).key("undo-mark"))
         .child(Button::new("Clear all").disabled(marks + aside == 0)
             .help("Remove all manual cleanup on this page").on_press(clear).dress(k, Style::Text).key("clear-marks"));
     if active.is_some() {
@@ -349,4 +414,64 @@ pub fn controls(s: &State, k: &Kit) -> El {
             .shortcut("Esc").help("Return to moving the page").on_press(end).dress(k, Style::Primary).key("finish-tool"));
     }
     body.child(crate::ui::reveal_form(actions))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shinscan_devices::{ColorMode, ScanRequest, Source};
+    use shinscan_image::Image16;
+
+    #[test]
+    fn a_selected_area_changes_nothing_until_it_is_erased() {
+        let mut s = crate::initial_state();
+        let gray = Image16 { width: 100, height: 100, data: vec![20_000; 100 * 100 * 4], srgb: true };
+        let req = ScanRequest { source: Source::Flatbed, resolution: 300, color_mode: ColorMode::Color, bit_depth: 8, area_mm: None };
+        let mut page = doc::new_page(&mut s, gray.clone(), req, String::new());
+        let id = page.id;
+        page.opts = None;
+        s.pages.push(page);
+        doc::render_now(&mut s, id);
+        doc::select(&mut s, 0);
+        // One canvas point is one pixel of the page.
+        (s.scale, s.rect_px) = (1.0, (100.0, 100.0));
+        s.view = View { center: [50.0, 50.0], zoom: 1.0 };
+        let drag = |s: &mut State, from: [f32; 2], to: [f32; 2], cancelled: bool| {
+            select(s, Phase::Down, false, from);
+            select(s, Phase::Move, false, to);
+            select(s, Phase::Up, cancelled, to);
+        };
+        let area = |s: &State| active_brush(s).unwrap().area.map(|q| q.map(|p| p.map(|v| (v * 100.0).round() as i32)));
+        let pixels = |s: &State| crate::wide(&doc::shown(s).unwrap().image().unwrap()).data;
+        choose(&mut s, Tool::Area);
+
+        drag(&mut s, [60.0, 70.0], [20.0, 30.0], false);
+        assert_eq!(area(&s), Some([[20, 30], [60, 30], [60, 70], [20, 70]]), "drawn from any corner");
+        drag(&mut s, [60.0, 31.0], [60.0, 41.0], false);
+        let slanted = Some([[20, 30], [60, 41], [60, 70], [20, 70]]);
+        assert_eq!(area(&s).map(|q| q[0]), slanted.map(|q| q[0]));
+        assert_eq!(area(&s).map(|q| q[1]), slanted.map(|q| q[1]), "one corner by itself");
+        drag(&mut s, [60.0, 41.0], [5.0, 95.0], false);
+        assert_eq!(area(&s), slanted, "never folded over itself");
+        drag(&mut s, [40.0, 60.0], [90.0, 60.0], true);
+        assert_eq!(area(&s), slanted, "a cancelled drag puts it back");
+        drag(&mut s, [40.0, 60.0], [99.0, 60.0], false);
+        assert_eq!(area(&s).map(|q| q[2]), Some([100, 70]), "moved whole, and stays on the page");
+        assert!(doc::shown(&s).unwrap().marks.is_empty() && pixels(&s) == gray.data);
+
+        erase_area(&mut s);
+        let data = pixels(&s);
+        let white = |x: usize, y: usize| data[(y * 100 + x) * 4] == u16::MAX;
+        assert!(white(80, 60) && white(62, 35) && !white(97, 33) && !white(50, 60));
+        assert_eq!(area(&s), None);
+        erase_area(&mut s);
+        assert_eq!((s.pages.len(), s.pages[0].marks.len()), (1, 1), "nothing selected, nothing erased");
+        assert!(undo(&mut s));
+        assert_eq!(pixels(&s), gray.data);
+
+        // Beside the area, a click only lets go of it.
+        drag(&mut s, [20.0, 20.0], [40.0, 40.0], false);
+        drag(&mut s, [80.0, 80.0], [80.0, 80.0], false);
+        assert_eq!(area(&s), None);
+    }
 }

@@ -96,6 +96,19 @@ pub(crate) fn blended_sheet_mm_for(page: &doc::Page) -> Option<(f32, f32)> {
     Some(if rw as f32 / dx > rh as f32 / dy { (long, short) } else { (short, long) })
 }
 
+/// Whether the sheet can lie either way around the page, and whether the page can go anywhere
+/// else on it. Neither is worth asking about otherwise.
+pub(crate) fn sheet_choices(page: &doc::Page) -> [bool; 2] {
+    use shinscan_image::{Placement, fits_sheet};
+    let o = page.effective_opts();
+    let (Some(paper), Some((_, placed))) = (o.paper, page.placement) else { return [o.paper.is_some(); 2] };
+    let Some(needs) = placed.needs_mm() else { return [false; 2] };
+    let sheet = shinscan_image::resolve_sheet_mm(paper, o.sheet_orientation, needs);
+    let turns = (sheet.0 - sheet.1).abs() > 1.0 && fits_sheet(sheet, needs) && fits_sheet((sheet.1, sheet.0), needs);
+    let room = matches!(placed, Placement::Placed { .. }) && fits_sheet(sheet, needs) && (sheet.0 - needs.0 > 2.0 || sheet.1 - needs.1 > 2.0);
+    [turns, room]
+}
+
 /// Active modal dialog. At most one dialog can be open at a time.
 pub(crate) enum ActiveModal {
     None,
@@ -747,6 +760,30 @@ mod state_machine_tests {
             assert!((0.3..=3.0).contains(&t.gamma));
             assert!((1.0..=8.0).contains(&t.dmax));
         }
+    }
+
+    #[test]
+    fn the_sheet_is_asked_about_only_where_there_is_a_choice() {
+        use shinscan_image::Placement::{Empty, Framed, Placed, TooLarge};
+        let mut s = crate::initial_state();
+        let mut p = make_page(&mut s, 257);
+        let a4 = (210.0, 297.0);
+        p.opts = Some(PageOptions { paper: Some(a4), ..Default::default() });
+        let page = |content_mm| Framed { offset_mm: (0.0, 0.0), content_mm };
+        for (placed, turns, moves) in [
+            (Placed { item_mm: (80.0, 150.0) }, true, true),    // a receipt
+            (Placed { item_mm: (100.0, 250.0) }, false, true),  // a long one
+            (Placed { item_mm: (210.0, 297.0) }, false, false), // cut out at its edges
+            (page((180.0, 270.0)), false, false),
+            (page((190.0, 120.0)), true, false), // half a page of print
+            (TooLarge { item_mm: (300.0, 420.0) }, false, false),
+            (Empty, false, false),
+        ] {
+            p.placement = Some((a4, placed));
+            assert_eq!(sheet_choices(&p), [turns, moves], "{placed:?}");
+        }
+        p.opts = Some(PageOptions::default());
+        assert_eq!(sheet_choices(&p), [false, false], "no sheet");
     }
 
     #[test]

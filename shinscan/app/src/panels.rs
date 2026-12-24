@@ -796,20 +796,12 @@ pub(crate) fn layout_tab(s: &State, k: &Kit) -> El {
             SheetOrientation::Portrait => 1,
             SheetOrientation::Landscape => 2,
         };
-        // Only one way may hold the page, as with a full A4 page on A4.
-        let holds = size.zip(needs).map(|((w, h), item)| [(w.min(h), w.max(h)), (w.max(h), w.min(h))].map(|sheet| shinscan_image::fits_sheet(sheet, item)));
-        let (off, only) = match holds {
-            Some([true, false]) => (Some(2), Some("This page only fits upright. To turn it, use the rotate button under its picture.")),
-            Some([false, true]) => (Some(1), Some("This page only fits sideways. To turn it, use the rotate button under its picture.")),
-            _ => (None, None),
-        };
-        let orient_ctl = settings::segments_without(
+        let orient_ctl = settings::segments(
             k,
             "Sheet orientation",
             &["Auto", "Portrait", "Landscape"],
-            Some(if off == Some(orient_idx) { 0 } else { orient_idx }),
+            Some(orient_idx),
             &[],
-            off.as_slice(),
             |s: &mut State, x| {
                 let orient = match x {
                     1 => SheetOrientation::Portrait,
@@ -844,16 +836,17 @@ pub(crate) fn layout_tab(s: &State, k: &Kit) -> El {
                 .child(caption(k, "The image covers"))
                 .child(mode_ctl)
                 .child(hint(k, mode_hint))));
-        // Without a sheet around it there is nothing to turn or to place.
-        if !too_large {
-            sheet_body = sheet_body
-                .child(crate::ui::reveal_form(col().w_full().gap(6.0)
-                    .child(caption(k, "Orientation"))
-                    .child(orient_ctl)
-                    .children(only.map(|why| hint(k, why)))))
-                .child(crate::ui::reveal_form(col().w_full().gap(6.0)
-                    .child(caption(k, "Position"))
-                    .child(align_ctl)));
+        // Only what can change something: a full page neither turns its sheet nor moves on it.
+        let [turns, moves] = crate::page_state::sheet_choices(page);
+        if turns {
+            sheet_body = sheet_body.child(crate::ui::reveal_form(col().w_full().gap(6.0)
+                .child(caption(k, "Orientation"))
+                .child(orient_ctl)));
+        }
+        if moves {
+            sheet_body = sheet_body.child(crate::ui::reveal_form(col().w_full().gap(6.0)
+                .child(caption(k, "Position"))
+                .child(align_ctl)));
         }
     }
     let sheet_section = col().w_full().gap(12.0)
@@ -917,37 +910,18 @@ fn color_mode(k: &Kit, page: &doc::Page) -> El {
     block
 }
 
-/// What most pages need: one press, and one slider.
+/// What most pages need.
 fn light_group(s: &State, k: &Kit) -> El {
     let t = doc::shown(s).and_then(|p| p.tone_aside).unwrap_or_else(|| s.shown_tone());
-    let levels = &t.levels;
     let ev = |v: f32| format!("{}{v:.1} EV", if v > 0.0 { "+" } else { "" });
-    col()
-        .w_full()
-        .gap(8.0)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    button(k, Button::new("Auto")
-                        .help("Finds the paper and the darkest text on this page")
-                        .on_press(|s: &mut State| crate::auto_levels(s)), Style::Bordered, Size::Normal)
-                        .key("light-auto")
-                        .grow(1.0),
-                )
-                .child(button(k, Button::new("Clear").disabled(levels.is_identity()).help("Takes Auto and the colors you picked back").on_press(|s: &mut State| { edit_tone(s, ToneEdit::ResetLevels); }), Style::Text, Size::Normal).ml(px(8.0))),
-        )
-        .child(hint(k, "Auto makes the paper white and the text black, and takes any tint away."))
-        .child(col().w_full().pt(px(8.0)).child(slider(k, "exposure", "Brightness", "Brighten or darken everything (in camera stops)", t.exposure, -2.0..=2.0, ev(t.exposure), |s, v| { edit_tone(s, ToneEdit::Exposure(v)); })))
+    slider(k, "exposure", "Brightness", "Brighten or darken everything (in camera stops)", t.exposure, -2.0..=2.0, ev(t.exposure), |s, v| { edit_tone(s, ToneEdit::Exposure(v)); })
 }
 
 fn colour_group(s: &State, k: &Kit) -> El {
     let tone = s.shown_tone();
     let levels = &tone.levels;
     let levels_note = if levels.is_identity() {
-        "Click one, then the spot on the page that should be that color.".to_owned()
+        "Click one, then the spot on the page that should be that color, or let ShinScan pick.".to_owned()
     } else {
         let f = |v: [f32; 3]| format!("{:.0} {:.0} {:.0}", v[0] * 255.0, v[1] * 255.0, v[2] * 255.0);
         format!("White {} · Black {}", f(levels.white), f(levels.black))
@@ -970,7 +944,13 @@ fn colour_group(s: &State, k: &Kit) -> El {
                 .child(sampler_button(s, k, Sampler::Grey, "Gray", "Set neutral gray: click mid-gray to remove tint (click multiple times to refine; Esc to stop)"))
                 .child(sampler_button(s, k, Sampler::White, "White", "Set white point: click paper (click multiple times to refine; Esc to stop)")),
         )
-        .child(hint(k, levels_note).live_region(LiveRegion::Polite));
+        .child(hint(k, levels_note).live_region(LiveRegion::Polite))
+        .child(row().w_full().gap(8.0).center_y()
+            .child(button(k, Button::new("Pick automatically")
+                .help("Takes black from the darkest text and white from the paper")
+                .on_press(|s: &mut State| crate::auto_levels(s)), Style::Bordered, Size::Normal).key("light-auto").grow(1.0))
+            .child(button(k, Button::new("Clear").disabled(levels.is_identity()).help("Takes the picked colors back")
+                .on_press(|s: &mut State| { edit_tone(s, ToneEdit::ResetLevels); }), Style::Text, Size::Normal).ml(px(8.0))));
     if let Some(p) = picking {
         colour = colour.child(
             Callout::info()

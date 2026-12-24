@@ -807,9 +807,9 @@ pub(crate) fn auto_levels(s: &mut State) {
     let msg = match shinscan_image::auto_levels(&img, &page.tone) {
         Some(l) => {
             page.tone.levels = l;
-            "Auto: paper set to white, darkest text to black.".into()
+            "Paper set to white, darkest text to black.".into()
         }
-        None => "Auto found no clear paper and text here; use the samplers instead.".into(),
+        None => "No clear paper and text found here. Pick them on the page instead.".into(),
     };
     s.status = msg;
 }
