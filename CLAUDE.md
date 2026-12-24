@@ -10,5 +10,6 @@ ShinScan (`SCAN-LAB`) is a full-Rust native scanning app built on **pure upstrea
 - **Preflight before handing over any build:** run `pwsh -File shinscan/tools/preflight.ps1` and inspect the stress screenshots in `$env:TEMP\ShinScan-preflight` (zoomed A4 Embed + red bounds across all 3 inspector styles, narrow-window before/after, release GUI subsystem check, paired filter do-no-harm tests, tilted receipt pipeline test).
 - **Image filter test rule:** every filter or detector change must include *paired* unit tests—positive ("fixes the target artifact") AND do-no-harm ("preserves crisp text/edges and upright orientation").
 - **Single binary rule:** keep release builds on `#![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]` and use `.lnk` shortcuts / `--layout=...` rather than duplicating `.exe` files (avoids Windows Terminal popups and repeated Firewall/Defender prompts).
+- **Commits and PR titles:** Conventional Commits, `type(scope): summary`, such as `fix(cards): keep the grain of a card up to its rim`. PRs are squash-merged, so the PR title becomes the commit on `main`.
 - `spikes/`: throw-away prototypes.
 - Run side sessions strictly one at a time (no 100% CPU/GPU).
