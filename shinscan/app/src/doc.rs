@@ -71,10 +71,12 @@ pub struct Page {
     pub(crate) thumb: Option<(Option<Tone>, rune::Pixels)>,
     /// What the page step did, for the status line.
     pub(crate) note: String,
-    /// Quarter turns the last render added to make the text upright (0 when none).
+    /// Quarter turns that were found to make the page upright (0 when none). They stay, whatever
+    /// else changes on the page.
     pub(crate) auto_turns: u8,
-    /// The automatic turn a reopened page had. The first render makes up for a different one.
-    pub(crate) kept_turn: Option<u8>,
+    /// The next render looks for the way up: once for a new scan and once for a type chosen
+    /// before the user turned the page.
+    pub(crate) look_up: bool,
     /// Measurements belong to the displayed render until its replacement arrives.
     pub(crate) placement: Option<((f32, f32), shinscan_image::Placement)>,
     pub(crate) angle: Option<f32>,
@@ -124,21 +126,38 @@ impl Page {
     pub(crate) fn update_measurements(&mut self, result: &jobs::PageResult) {
         self.pending = false;
         self.placement = self.opts.and_then(|o| o.paper).zip(result.placed);
-        self.angle = result.fit.map(|fit| fit.angle_deg);
+        // Also measured with Straighten off, so turning it on again can say it at once.
+        self.angle = result.fit.map(|fit| fit.measured_deg);
         self.detected_rect = result.detected_rect;
         self.suggested_kind = result.suggested_kind;
         self.outline_uncertain = result.matched_profile == Some(false);
         self.note = crate::fit_note(result).unwrap_or_default();
         self.auto_turns = result.upright;
+        self.look_up = false;
     }
 
-    /// A reopened page stays the way up it was left in, with its crop, marks and black boxes on
-    /// the same spots, even if the text would turn it otherwise now. True when it needs another
-    /// render for that.
-    pub(crate) fn keep_turn(&mut self, found: u8) -> bool {
-        let Some(was) = self.kept_turn.take().filter(|&was| was % 4 != found % 4) else { return false };
-        self.turns = (self.turns + was + 4 - found % 4) % 4;
-        true
+    /// How a render turns the page.
+    pub(crate) fn turning(&self) -> jobs::Turns {
+        jobs::Turns { found: (!self.look_up).then_some(self.auto_turns), own: self.turns }
+    }
+
+    /// Whether the page stays the way up it is: the user turned it or placed something on it by
+    /// hand, or it is two items on a sheet. A page kept by an older version can also have the
+    /// switch there was for this set by hand.
+    pub(crate) fn way_up_is_settled(&self) -> bool {
+        self.turns != 0 || !self.sides.is_empty() || self.hand_work() || self.manual.contains(&PageField::Upright)
+    }
+
+    /// The page got another type, which may tell better which way is up. Without a type it lies
+    /// as it was scanned.
+    pub(crate) fn type_changed(&mut self) {
+        if self.way_up_is_settled() {
+            return;
+        }
+        self.look_up = self.kind != crate::identify::Kind::Raw;
+        if !self.look_up {
+            self.auto_turns = 0;
+        }
     }
 
     pub fn film(&self) -> bool {
@@ -399,7 +418,7 @@ pub fn new_page_for_capture(
         thumb: None,
         note: String::new(),
         auto_turns: 0,
-        kept_turn: None,
+        look_up: opts.is_some_and(|o| o.upright),
         placement: None,
         angle: None,
         detected_rect: None,
@@ -512,7 +531,7 @@ pub fn render(s: &mut State, id: u64) {
         p.rev = rev;
         p.pending = true;
         p.last_used_tick = tick;
-        (p.capture_id, p.region, p.opts, p.turns, p.dpi(), (p.source_meta.dpi_x, p.source_meta.dpi_y))
+        (p.capture_id, p.region, p.opts, p.turning(), p.dpi(), (p.source_meta.dpi_x, p.source_meta.dpi_y))
     }) else {
         return;
     };
@@ -538,7 +557,7 @@ pub(crate) fn own_bytes(s: &State, capture_id: u64, img: &Arc<NativeImage>) -> u
 /// Renders on this thread (headless demos, so a `--snap` shows the finished page).
 pub fn render_now(s: &mut State, id: u64) {
     let Some((capture_id, region, opts, turns, dpi, axes)) = find_mut(s, id).map(|p| {
-        (p.capture_id, p.region, p.opts, p.turns, p.dpi(), (p.source_meta.dpi_x, p.source_meta.dpi_y))
+        (p.capture_id, p.region, p.opts, p.turning(), p.dpi(), (p.source_meta.dpi_x, p.source_meta.dpi_y))
     }) else {
         return;
     };
@@ -546,9 +565,6 @@ pub fn render_now(s: &mut State, id: u64) {
         return;
     };
     let (img, result) = jobs::render_page_axes(&cap.native, region, opts, turns, dpi, axes);
-    if find_mut(s, id).is_some_and(|p| p.keep_turn(result.upright)) {
-        return render_now(s, id);
-    }
     let small = Arc::new(img.reduce(jobs::THUMB_MAX));
     let render_bytes = own_bytes(s, capture_id, &img);
     let rendered_arc = img;
@@ -829,7 +845,7 @@ pub fn duplicate_selected(s: &mut State) {
         thumb: None,
         note: p.note.clone(),
         auto_turns: p.auto_turns,
-        kept_turn: p.kept_turn,
+        look_up: p.look_up,
         placement: p.placement,
         angle: p.angle,
         detected_rect: p.detected_rect,
@@ -1058,6 +1074,8 @@ mod tests {
 pub fn rotate(s: &mut State, quarters: i32) {
     crate::page_state::set_tool(s, CanvasTool::Move);
     let Some(p) = shown_mut(s) else { return };
+    // From how it is seen now, even while its way up is still looked for.
+    p.look_up = false;
     turn(p, quarters);
     let id = p.id;
     render(s, id);
@@ -1290,7 +1308,7 @@ pub(crate) fn build_export_page(s: &State, p: &Page) -> Option<jobs::ExportPage>
             srgb: rec.srgb,
             region: p.region,
             opts: p.opts,
-            turns: p.turns,
+            turns: p.turning(),
             dpi: p.dpi(),
             axes: (p.source_meta.dpi_x, p.source_meta.dpi_y),
             marks: p.marks.clone(),

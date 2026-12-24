@@ -31,7 +31,7 @@ pub(crate) struct Before {
 
 /// Whether anything on the page would look different.
 fn changed(p: &doc::Page) -> bool {
-    let cleaned = p.opts.is_some_and(|o| o.clean || o.stains || o.despeckle || o.color != OutputColor::Color || o.filters.any());
+    let cleaned = p.opts.is_some_and(|o| o.clean || o.darken || o.stains || o.despeckle || o.color != OutputColor::Color || o.filters.any());
     cleaned || !p.marks.is_empty() || p.tone != p.plain_tone() || p.sides.iter().any(changed)
 }
 
@@ -129,7 +129,7 @@ fn parts(s: &State, p: &doc::Page) -> Option<(BeforePart, Option<([BeforePart; 2
             capture: s.captures.get(p.capture_id)?.resident.clone()?,
             region: p.region,
             opts: p.opts,
-            turns: p.turns,
+            turns: p.turning(),
             dpi: p.dpi(),
             axes: (p.source_meta.dpi_x, p.source_meta.dpi_y),
             crop: p.crop,

@@ -125,6 +125,26 @@ pub fn clean_document_with(img: &mut Image16, faded: bool) -> Option<Cleanup> {
 
 /// [`clean_document_with`] at a chosen [`Strength`].
 pub fn clean_document_at(img: &mut Image16, faded: bool, strength: Strength) -> Option<Cleanup> {
+    fix_paper_and_ink(img, PaperInk { whiten: true, darken: true, faded, strength })
+}
+
+/// What [`fix_paper_and_ink`] does to a page. Each part leaves the other's share alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PaperInk {
+    /// Shaded, gray or tinted paper becomes white. Ink and colours keep how dark they are.
+    pub whiten: bool,
+    /// The darkest ink becomes black, and everything between it and the paper darker with it.
+    pub darken: bool,
+    /// See [`clean_document_with`].
+    pub faded: bool,
+    pub strength: Strength,
+}
+
+pub fn fix_paper_and_ink(img: &mut Image16, fix: PaperInk) -> Option<Cleanup> {
+    let PaperInk { whiten, darken, faded, strength } = fix;
+    if !whiten && !darken {
+        return None;
+    }
     let (fw, fh) = (img.width as usize, img.height as usize);
     if fw < 64 || fh < 64 {
         return None;
@@ -176,9 +196,15 @@ pub fn clean_document_at(img: &mut Image16, faded: bool, strength: Strength) -> 
         }
     }
     let paper = sum.0.map(|v| (v / sum.1.max(1.0)) as f32);
-    // Where content covers the whole window the "maximum" is content, not paper.
+    // Where content covers the whole window the "maximum" is content, not paper: it is much darker,
+    // or of another tint. A shadow takes about as much from every channel.
+    let tinted = |p: [f32; 3]| {
+        let [r, g, b] = [0, 1, 2].map(|c| p[c] / paper[c].max(1e-3));
+        r.min(g).min(b) < r.max(g).max(b) * 0.85
+    };
+    let content = |p: [f32; 3]| lum(p) < paper_lum * 0.85 || tinted(p);
     for p in bg.iter_mut() {
-        if lum(*p) < paper_lum * 0.85 {
+        if content(*p) {
             *p = paper;
         }
     }
@@ -194,7 +220,13 @@ pub fn clean_document_at(img: &mut Image16, faded: bool, strength: Strength) -> 
     let darkest = flat[..=k].iter().sum::<f32>() / (k + 1) as f32;
     // Only if there is real ink; a blank page keeps its (white) self.
     // Faded print: anything clearly darker than paper noise counts as ink.
-    let black = if darkest < if faded { 0.92 } else { 0.6 } { strength.black(darkest.max(0.0)) } else { 0.0 };
+    let black = if !darken {
+        0.0
+    } else if darkest < if faded { 0.92 } else { 0.6 } {
+        strength.black(darkest.max(0.0))
+    } else {
+        0.0
+    };
     // Paper noise and faint marks above this become clean white.
     let white = strength.white();
 
@@ -219,7 +251,11 @@ pub fn clean_document_at(img: &mut Image16, faded: bool, strength: Strength) -> 
                     *has = want;
                 }
             }
-            flatten(row, &near[0].1, &near[1].1, ty, black, white);
+            match (whiten, darken) {
+                (true, true) => flatten(row, &near[0].1, &near[1].1, ty, black, white),
+                (true, false) => whiten_paper(row, &near[0].1, &near[1].1, ty, white),
+                _ => darken_ink(row, &near[0].1, &near[1].1, ty, black),
+            }
         }
     });
     Some(Cleanup { paper, black })
@@ -258,6 +294,47 @@ wide! {
                 let level = a[c] * (1.0 - ty) + b[c] * ty;
                 let v = p[c] as f32 / 65535.0 / level.max(1e-3);
                 let out = ((v - black) / (white - black)).clamp(0.0, 1.0);
+                p[c] = to_u16(out * 65535.0);
+            }
+            p[3] = alpha;
+        }
+    }
+}
+
+/// How far below white the paper's own range starts. Anything darker is content.
+const PAPER_RANGE: f32 = 0.14;
+
+wide! {
+    /// Divides a row by the paper level, then takes what is nearly paper the rest of the way to
+    /// white. The darkest channel decides, so a pale colour isn't mistaken for paper.
+    fn whiten_paper(row: &mut [u16], above: &[[f32; 4]], below: &[[f32; 4]], ty: f32, white: f32) {
+        for ((p, a), b) in row.as_chunks_mut::<4>().0.iter_mut().zip(above).zip(below) {
+            let alpha = p[3];
+            let mut v = [1f32; 4];
+            for c in 0..3 {
+                let level = a[c] * (1.0 - ty) + b[c] * ty;
+                v[c] = (p[c] as f32 / 65535.0 / level.max(1e-3)).min(1.0);
+            }
+            let low = v[0].min(v[1]).min(v[2]);
+            let near = ((low - (white - PAPER_RANGE)) / PAPER_RANGE).clamp(0.0, 1.0);
+            for c in 0..4 {
+                p[c] = to_u16((v[c] + (1.0 - v[c]) * near) * 65535.0);
+            }
+            p[3] = alpha;
+        }
+    }
+}
+
+wide! {
+    /// Puts `black` at 0 and leaves the paper where it is.
+    fn darken_ink(row: &mut [u16], above: &[[f32; 4]], below: &[[f32; 4]], ty: f32, black: f32) {
+        for ((p, a), b) in row.as_chunks_mut::<4>().0.iter_mut().zip(above).zip(below) {
+            let alpha = p[3];
+            for c in 0..4 {
+                let level = (a[c] * (1.0 - ty) + b[c] * ty).max(1e-3);
+                let v = p[c] as f32 / 65535.0;
+                // Lighter than the paper stays as it is.
+                let out = ((v / level - black) / (1.0 - black) * level).max(0.0).min(v);
                 p[c] = to_u16(out * 65535.0);
             }
             p[3] = alpha;

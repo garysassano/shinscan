@@ -217,6 +217,7 @@ pub(crate) fn combine(s: &mut State, j: usize) {
             let p = &mut s.pages[n];
             p.opts = kind.recipe_in(p, paper);
             (p.kind, p.auto_detected) = (kind, true);
+            p.type_changed();
             doc::render(s, id);
         }
         // `settle` joins them once they are cut.

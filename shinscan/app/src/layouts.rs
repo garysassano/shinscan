@@ -373,11 +373,13 @@ fn summary(p: &doc::Page, i: usize) -> String {
             let on = o.clean || o.despeckle || o.stains || o.filters.any() || !p.marks.is_empty() || !p.redactions.is_empty();
             if on { "On" } else { "Off" }.into()
         }
-        ws::LIGHT => match (p.tone != p.plain_tone(), o.color == OutputColor::Color) {
-            (true, true) => "Adjusted",
-            (true, false) => "Adjusted, grayscale",
-            (false, true) => "Unchanged",
-            (false, false) => "Grayscale",
+        ws::LIGHT => match (p.tone != p.plain_tone(), o.darken, o.color == OutputColor::Color) {
+            (true, _, true) => "Adjusted",
+            (true, _, false) => "Adjusted, grayscale",
+            (false, true, true) => "Darker text",
+            (false, true, false) => "Darker text, grayscale",
+            (false, false, true) => "Unchanged",
+            (false, false, false) => "Grayscale",
         }
         .into(),
         _ => match o.paper {

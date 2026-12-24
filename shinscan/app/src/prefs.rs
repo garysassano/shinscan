@@ -59,6 +59,8 @@ pub struct DefaultRecipe {
     /// "color", "gray", or "bw" (falls back to `grayscale` for older configs).
     pub color_mode: String,
     pub grayscale: bool,
+    /// Not in defaults saved before it had its own switch, when `clean` did both.
+    pub darken: Option<bool>,
     /// "gentle", "normal", or "strong".
     pub strength: String,
     pub descreen: bool,
@@ -97,6 +99,7 @@ impl DefaultRecipe {
             straighten: o.straighten,
             center: o.center,
             clean: o.clean,
+            darken: Some(o.darken),
             despeckle: o.despeckle,
             stains: o.stains,
             color_mode: match o.color {
@@ -148,6 +151,7 @@ impl DefaultRecipe {
             // It has no switch any more; saved pages that use it keep it.
             center: false,
             clean: self.clean,
+            darken: self.darken.unwrap_or(self.clean),
             despeckle: self.despeckle,
             stains: self.stains,
             color: match self.color_mode.as_str() {
@@ -199,6 +203,9 @@ impl DefaultRecipe {
         }
         if self.clean {
             parts.push("Clean paper".into());
+        }
+        if self.darken.unwrap_or(self.clean) {
+            parts.push("Darker text".into());
         }
         match self.color_mode.as_str() {
             "gray" | "bw" => parts.push("Grayscale".into()),

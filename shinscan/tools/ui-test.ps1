@@ -41,7 +41,7 @@ $results = 'rail', 'tabs', 'accordion' | ForEach-Object -ThrottleLimit 3 -Parall
 
   $sections = @(
     @{ Key = 'ws-identify'; Name = 'Document type'; Own = 'all-types' },
-    @{ Key = 'ws-crop'; Name = 'Crop and rotate'; Own = 'page.straighten' },
+    @{ Key = 'ws-crop'; Name = 'Crop and straighten'; Own = 'page.straighten' },
     @{ Key = 'ws-clean'; Name = 'Clean up'; Own = 'clean-advanced-toggle' },
     @{ Key = 'ws-light'; Name = 'Light and color'; Own = 'light-advanced-toggle' },
     @{ Key = 'ws-layout'; Name = 'Page layout'; Own = 'size-shortcuts' }

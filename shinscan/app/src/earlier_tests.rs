@@ -376,27 +376,52 @@ fn page_ref(s: &State, id: u64) -> &doc::Page {
 }
 
 #[test]
-fn a_page_keeps_its_way_up_when_another_one_is_found_now() {
+fn a_page_keeps_the_way_up_it_was_found_in() {
     let dir = Dir::new("way-up");
     let folder = dir.0.join("2026-12-22 10.00.00");
     let path = write_scan(&folder, "scan0001-original.tif", &image(160, 120, 1));
     let mut s = state(&dir.0);
     let id = scan(&mut s, &path);
-    // An older version turned it by itself, and the user turned it on from there.
+    // It was turned by itself, and the user turned it on from there. There is no text on it, so
+    // another look would find nothing.
     let p = page(&mut s, id);
+    p.opts = Some(shinscan_image::PageOptions { upright: true, ..Default::default() });
     (p.auto_turns, p.turns, p.redactions) = (1, 2, vec![[0.0, 0.0, 0.5, 0.25]]);
     close_app(&mut s);
 
     let mut s = state(&dir.0);
     reopen(&mut s, &dir.0, 0, None);
     let p = &s.pages[0];
-    assert_eq!((p.auto_turns, p.turns, p.kept_turn), (0, 3, None), "three quarters in all, as before");
+    assert_eq!((p.auto_turns, p.turns, p.look_up), (1, 2, false), "three quarters in all, as before");
     assert_eq!(p.output_pixels(), Some((120, 160)));
     assert_eq!(p.redactions, [[0.0, 0.0, 0.5, 0.25]], "still on the same spot");
     // Kept again without moving on.
     close_app(&mut s);
     let kept = read(&folder).unwrap();
-    assert_eq!((kept[0].turns, kept[0].upright), (3, Some(0)));
+    assert_eq!((kept[0].turns, kept[0].upright), (2, Some(1)));
+}
+
+/// Clean paper once darkened the ink too, without a switch of its own.
+#[test]
+fn a_page_cleaned_before_ink_had_its_own_switch_looks_the_same() {
+    for clean in [true, false] {
+        let dir = Dir::new(if clean { "ink-clean" } else { "ink-plain" });
+        let folder = dir.0.join("2026-12-21 20.49.31");
+        let file = write_scan(&folder, "scan0001-original.tif", &image(320, 480, 6));
+        let mut s = state(&dir.0);
+        let id = scan(&mut s, &file);
+        page(&mut s, id).opts = Some(PageOptions { clean, darken: clean, straighten: true, ..Default::default() });
+        page(&mut s, id).redactions = vec![[0.3, 0.3, 0.5, 0.4]];
+        doc::render_now(&mut s, id);
+        close_app(&mut s);
+        let edits = folder.join("edits.json");
+        let now = std::fs::read_to_string(&edits).unwrap();
+        let old: String = now.split_inclusive(',').filter(|part| !part.contains("\"darken\"")).collect();
+        assert_ne!(old, now);
+        std::fs::write(&edits, old).unwrap();
+        let kept = read(&folder).unwrap()[0].opts.unwrap();
+        assert_eq!((kept.clean, kept.darken), (clean, clean));
+    }
 }
 
 #[test]

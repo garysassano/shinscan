@@ -55,6 +55,7 @@ pub(crate) struct SavedPage {
     #[serde(default)]
     manual: BTreeSet<PageField>,
     region: Option<Item>,
+    #[serde(deserialize_with = "kept_options")]
     opts: Option<PageOptions>,
     turns: u8,
     /// The turn that was found automatically, below the page's own `turns`.
@@ -117,7 +118,7 @@ impl SavedPage {
         p.manual = self.manual.clone();
         p.opts = self.opts;
         p.turns = self.turns % 4;
-        p.kept_turn = self.upright;
+        (p.auto_turns, p.look_up) = (self.upright.unwrap_or(0) % 4, self.upright.is_none() && self.opts.is_some_and(|o| o.upright));
         p.crop = self.crop;
         p.marks = self.marks.clone();
         p.redactions = self.redactions.clone();
@@ -135,6 +136,18 @@ const SOURCES: [(Source, &str); 4] =
 struct Edits {
     version: u32,
     pages: Vec<SavedPage>,
+}
+
+/// Clean paper darkened the ink as well before that had its own switch: pages kept then look the same.
+fn kept_options<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<PageOptions>, D::Error> {
+    let mut kept = serde_json::Value::deserialize(d)?;
+    if let Some(o) = kept.as_object_mut()
+        && !o.contains_key("darken")
+        && let Some(clean) = o.get("clean").cloned()
+    {
+        o.insert("darken".into(), clean);
+    }
+    serde_json::from_value(kept).map_err(serde::de::Error::custom)
 }
 
 /// The pages kept in `folder`: none when nothing was kept, an error when they can't be read.
@@ -243,7 +256,7 @@ fn snapshot(s: &State, p: &doc::Page, folder: &Path) -> Option<SavedPage> {
         region: p.region,
         opts: p.opts,
         turns: p.turns,
-        upright: p.kept_turn.or(p.rendered_size.map(|_| p.auto_turns)),
+        upright: (!p.look_up).then_some(p.auto_turns),
         crop: p.crop,
         marks: p.marks.clone(),
         redactions: p.redactions.clone(),
@@ -615,9 +628,10 @@ fn picture(entry: &Entry, last: &mut Option<(PathBuf, Arc<NativeImage>, (u32, u3
         let f = small.width as f32 / size.0 as f32;
         let small = if small.srgb == p.srgb { small } else { Arc::new(NativeImage { srgb: p.srgb, ..(*small).clone() }) };
         let region = p.region.map(|r| Item { center: r.center.map(|v| v * f), size: r.size.map(|v| v * f), angle_deg: r.angle_deg });
-        // The way up is known; it could be read wrong on the small picture.
-        let opts = p.opts.map(|o| PageOptions { filters: Default::default(), upright: o.upright && p.upright.is_none(), ..o });
-        let (img, _) = jobs::render_page_axes(&small, region, opts, (p.turns + p.upright.unwrap_or(0)) % 4, p.facts.dpi() * f, (p.facts.dpi_x * f, p.facts.dpi_y * f));
+        let opts = p.opts.map(|o| PageOptions { filters: Default::default(), ..o });
+        // Nearly always the way up is known. It could be read wrong on the small picture.
+        let found = p.upright.or((!p.opts.is_some_and(|o| o.upright)).then_some(0));
+        let (img, _) = jobs::render_page_axes(&small, region, opts, jobs::Turns { found, own: p.turns }, p.facts.dpi() * f, (p.facts.dpi_x * f, p.facts.dpi_y * f));
         Some(edited(img, p))
     };
     let edits = entry.saved.as_ref();
@@ -625,7 +639,7 @@ fn picture(entry: &Entry, last: &mut Option<(PathBuf, Arc<NativeImage>, (u32, u3
         Some([a, b]) => {
             let [a, b] = [make(&entry.files[0], Some(a))?, make(&entry.files[1], Some(b))?].map(|i| i.to_rgba16());
             let joined = Arc::new(NativeImage::compact(&sides::stack(&a.ok()?, &b.ok()?, 60, u16::MAX)));
-            let (joined, _) = jobs::render_page_axes(&joined, None, None, edits?.turns % 4, 100.0, (100.0, 100.0));
+            let (joined, _) = jobs::render_page_axes(&joined, None, None, jobs::Turns { found: Some(0), own: edits?.turns }, 100.0, (100.0, 100.0));
             edited(joined, edits?)
         }
         _ => make(&entry.files[0], edits)?,
@@ -829,7 +843,7 @@ fn open(s: &mut State, folder: Folder, chosen: &[usize], mut pictures: HashMap<u
     s.earlier.slots = (0..folder.entries.len()).filter(is_chosen).map(|i| {
         let (e, picture) = (&folder.entries[i], pictures.remove(&i).flatten());
         // Two pages on one sheet stand upright on it.
-        let size = e.saved.as_ref().filter(|p| p.sides.is_empty()).map(|p| if p.turns % 2 == 1 { (p.size.1, p.size.0) } else { p.size });
+        let size = e.saved.as_ref().filter(|p| p.sides.is_empty()).map(|p| if (p.turns + p.upright.unwrap_or(0)) % 2 == 1 { (p.size.1, p.size.0) } else { p.size });
         let (w, h) = picture.as_ref().map(|p| p.size()).or(size).filter(|s| s.0 > 0 && s.1 > 0).unwrap_or((210, 297));
         Slot { picture, aspect: w as f32 / h as f32, kind: e.saved.as_ref().map_or(Kind::Raw, |p| p.kind), page: None, sides: Vec::new() }
     }).collect();

@@ -71,6 +71,13 @@ pub(crate) fn passport_turns(img: &Image16, dpi: f32) -> Option<u8> {
     remembered(&SEEN, img, || clear_best(texts(img, dpi), &[0, 1, 2, 3]))
 }
 
+/// Whether clearly more of a page can be read after `turns` quarter turns than as it lies.
+pub(crate) fn reads_better(img: &Image16, dpi: f32, turns: u8) -> bool {
+    let read = |q| readable(&shinscan_image::rotate_quarters(img, q), dpi).unwrap_or(0.0);
+    let there = read(turns);
+    there >= 2.0 * ENOUGH && there >= 1.5 * read(0) + 10.0
+}
+
 /// What can be read at each quarter turn.
 fn texts(img: &Image16, dpi: f32) -> [f32; 4] {
     std::array::from_fn(|q| readable(&shinscan_image::rotate_quarters(img, q as u8), dpi).unwrap_or(0.0))

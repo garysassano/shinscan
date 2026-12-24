@@ -144,6 +144,7 @@ pub(crate) enum PageField {
     Paper,
     #[serde(rename = "page.sheet_mode")]
     SheetMode,
+    /// No control sets it any more; pages kept before can have it.
     #[serde(rename = "page.upright")]
     Upright,
     #[serde(rename = "page.crop")]
@@ -154,6 +155,8 @@ pub(crate) enum PageField {
     Center,
     #[serde(rename = "page.clean")]
     Clean,
+    #[serde(rename = "page.darken")]
+    Darken,
     #[serde(rename = "page.stains")]
     Stains,
     #[serde(rename = "page.specks")]
@@ -180,6 +183,7 @@ impl PageField {
             Self::Straighten => "page.straighten",
             Self::Center => "page.center",
             Self::Clean => "page.clean",
+            Self::Darken => "page.darken",
             Self::Stains => "page.stains",
             Self::Despeckle => "page.specks",
             Self::Strength => "page.strength",
@@ -208,10 +212,10 @@ pub(crate) enum PageEdit {
     SetSheetMode(SheetMode),
     SetSheetOrientation(SheetOrientation),
     SetSheetAlign(SheetAlign),
-    ToggleUpright,
     ToggleCrop,
     ToggleStraighten,
     ToggleClean,
+    ToggleDarken,
     ToggleStains,
     ToggleDespeckle,
     SetColor(shinscan_image::OutputColor),
@@ -250,6 +254,7 @@ pub(crate) fn blank_options(source: Source, profile: ItemProfile) -> PageOptions
         stains: false,
         despeckle: false,
         clean: false,
+        darken: false,
         strength: Strength::Normal,
         center: false,
         fed: matches!(source, Source::Adf | Source::AdfDuplex),
@@ -275,6 +280,7 @@ fn copy_field(field: PageField, from: &PageOptions, to: &mut PageOptions) {
         PageField::Straighten => to.straighten = from.straighten,
         PageField::Center => to.center = from.center,
         PageField::Clean => to.clean = from.clean,
+        PageField::Darken => to.darken = from.darken,
         PageField::Stains => to.stains = from.stains,
         PageField::Despeckle => to.despeckle = from.despeckle,
         PageField::Strength => to.strength = from.strength,
@@ -296,9 +302,9 @@ pub(crate) fn preserve_manual(p: &doc::Page, next: &mut PageOptions) {
 fn section_fields(section: usize) -> &'static [PageField] {
     use PageField::*;
     match section {
-        workspace::CROP => &[Upright, Crop, Straighten, Center],
+        workspace::CROP => &[Crop, Straighten, Center],
         workspace::CLEAN => &[Clean, Stains, Despeckle, Strength, Descreen, Grain, Sharpen],
-        workspace::LIGHT => &[ColorMode],
+        workspace::LIGHT => &[ColorMode, Darken],
         workspace::LAYOUT => &[Paper, SheetMode],
         _ => &[],
     }
@@ -441,6 +447,9 @@ pub(crate) fn edit_page(s: &mut State, edit: PageEdit) -> bool {
             page.kind = kind;
             page.auto_detected = false;
             page.opts = next;
+            if diff {
+                page.type_changed();
+            }
             diff
         }
         PageEdit::ResetSection(section) => {
@@ -492,10 +501,6 @@ pub(crate) fn edit_page(s: &mut State, edit: PageEdit) -> bool {
                     o.sheet_align = align;
                     None
                 }
-                PageEdit::ToggleUpright => {
-                    o.upright = !o.upright;
-                    Some(PageField::Upright)
-                }
                 PageEdit::ToggleCrop => {
                     o.crop = !o.crop;
                     // Without a type, what was recognized tells which edges to cut at.
@@ -511,6 +516,10 @@ pub(crate) fn edit_page(s: &mut State, edit: PageEdit) -> bool {
                 PageEdit::ToggleClean => {
                     o.clean = !o.clean;
                     Some(PageField::Clean)
+                }
+                PageEdit::ToggleDarken => {
+                    o.darken = !o.darken;
+                    Some(PageField::Darken)
                 }
                 PageEdit::ToggleStains => {
                     o.stains = !o.stains;
@@ -824,7 +833,6 @@ mod state_machine_tests {
                 4 | 5 | 6 => {
                     let edit = match rng.range(14) {
                         0 => PageEdit::SetPaper(papers[rng.range(papers.len())]),
-                        1 => PageEdit::ToggleUpright,
                         2 => PageEdit::ToggleCrop,
                         3 => PageEdit::ToggleStraighten,
                         4 => PageEdit::ToggleDescreen,

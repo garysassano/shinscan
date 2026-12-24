@@ -588,8 +588,10 @@ pub(crate) fn fit_note(r: &jobs::PageResult) -> Option<String> {
         shinscan_image::Ink::Blank => parts.push("looks blank".into()),
         shinscan_image::Ink::Printed | shinscan_image::Ink::FaintOnly => {}
     }
-    if r.cleaned {
-        parts.push(if r.faded { "faded ink restored".into() } else { "cleaned".into() });
+    if r.faded {
+        parts.push("faded ink restored".into());
+    } else if r.cleaned {
+        parts.push("cleaned".into());
     }
     if r.specks > 0 {
         parts.push(format!("{} dust mark{} removed", r.specks, if r.specks == 1 { "" } else { "s" }));
@@ -1123,6 +1125,7 @@ fn handle(s: &mut State, e: Event) {
             let sequence = delivered.sequence;
             let mut page = doc::new_page_from_delivered(s, delivered, req.clone());
             page.auto_identify = req.source != Source::Film;
+            page.look_up = page.auto_identify;
             let id = page.id;
             if save_queued {
                 s.original_saves.insert(capture_id, OriginalSaveState::Queued);
@@ -1239,10 +1242,6 @@ fn handle(s: &mut State, e: Event) {
             if p.rev != rev {
                 return;
             }
-            if p.keep_turn(result.upright) {
-                doc::render(s, id);
-                return;
-            }
             let first = p.rendered_size.is_none();
             let lease = cpu.account_existing(memory::MemoryOwner::Render, render_bytes);
             p.rendered_size = Some(image.size());
@@ -1308,6 +1307,7 @@ fn handle(s: &mut State, e: Event) {
                     p.kind = kind;
                     p.auto_detected = true;
                     p.opts = kind.recipe_in(p, binder_paper);
+                    p.type_changed();
                     doc::render(s, id);
                     if shown_id == Some(id) && s.live_size.is_none() {
                         doc::refresh_image(s, true);
@@ -1891,7 +1891,7 @@ pub mod bench_api {
 
     /// One page rendered from its scan as the app's worker does it, and what was found.
     pub fn render_page(scan: &Arc<shinscan_image::NativeImage>, opts: Option<shinscan_image::PageOptions>, dpi: f32) -> (Arc<shinscan_image::NativeImage>, String) {
-        let (out, result) = crate::jobs::render_page_axes(scan, None, opts, 0, dpi, (dpi, dpi));
+        let (out, result) = crate::jobs::render_page_axes(scan, None, opts, crate::jobs::Turns::first(opts, 0), dpi, (dpi, dpi));
         (out, format!("{result:?}"))
     }
 
@@ -1969,7 +1969,7 @@ pub mod bench_api {
                     srgb: true,
                     region: None,
                     opts: page,
-                    turns: 0,
+                    turns: crate::jobs::Turns { found: Some(0), own: 0 },
                     dpi,
                     axes: (dpi, dpi),
                     marks: Vec::new(),
@@ -2187,7 +2187,7 @@ mod tests {
             assert!((pdf.offset_mm.0 - 12.7).abs() < 0.01 && (pdf.offset_mm.1 - 25.4).abs() < 0.01);
         }
         p.opts.as_mut().unwrap().sheet_mode = shinscan_image::SheetMode::Blend;
-        p.turns = 0;
+        (p.turns, p.auto_turns) = (0, 0);
         let id = p.id;
         s.pages.push(p);
         doc::render_now(&mut s, id);

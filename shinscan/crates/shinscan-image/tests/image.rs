@@ -603,6 +603,61 @@ fn cleanup_strength_orders_its_effects() {
     assert!(g.1 < 0.95 && n.1 < 0.97 && s.1 > 0.99, "grey {} {} {}", g.1, n.1, s.1);
 }
 
+/// Unevenly lit warm gray paper with black print, a gray patch, a red one and a wide pale yellow one.
+fn shaded_form() -> (si::Image16, impl Fn(&si::Image16, usize, usize) -> [f32; 3]) {
+    let (w, h) = (900usize, 1200usize);
+    let ink = |x: usize, y: usize| match (x, y) {
+        (100..800, 100..400) if y % 30 < 12 && x % 12 < 6 => [0.22, 0.22, 0.22],
+        (100..220, 500..620) => [0.5, 0.5, 0.5],
+        (300..420, 500..620) => [0.8, 0.2, 0.25],
+        (100..800, 750..1000) => [1.0, 0.96, 0.7],
+        _ => [1.0, 1.0, 1.0],
+    };
+    let data = (0..w * h).flat_map(|i| {
+        let (x, y) = (i % w, i / w);
+        let light = 0.92 - 0.1 * x as f32 / w as f32;
+        let p = ink(x, y);
+        let v = |c: usize, paper: f32| (p[c] * paper * light * 65535.0) as u16;
+        [v(0, 1.0), v(1, 0.98), v(2, 0.94), 65535]
+    }).collect();
+    (si::Image16 { width: w as u32, height: h as u32, data, srgb: true },
+        move |img: &si::Image16, x, y| [0, 1, 2].map(|c| img.data[(y * w + x) * 4 + c] as f32 / 65535.0))
+}
+
+/// Cleaning the paper is not a contrast setting: print and colours keep how dark they are.
+#[test]
+fn clean_paper_whitens_the_paper_and_nothing_else() {
+    let (page, at) = shaded_form();
+    for strength in [si::Strength::Gentle, si::Strength::Normal, si::Strength::Strong] {
+        let mut img = page.clone();
+        si::fix_paper_and_ink(&mut img, si::PaperInk { whiten: true, strength, ..Default::default() }).unwrap();
+        for (x, y) in [(20, 20), (880, 20), (450, 700), (880, 1180)] {
+            assert!(at(&img, x, y).iter().all(|&v| v > 0.995), "{strength:?} paper at {x},{y}: {:?}", at(&img, x, y));
+        }
+        for (what, x, y, want) in [
+            ("print", 111, 125, [0.22, 0.22, 0.22]), ("print in the shade", 795, 125, [0.22, 0.22, 0.22]),
+            ("gray", 160, 560, [0.5, 0.5, 0.5]), ("red", 360, 560, [0.8, 0.2, 0.25]), ("pale yellow", 450, 875, [1.0, 0.96, 0.7]),
+        ] {
+            let got = at(&img, x, y);
+            assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.04), "{strength:?} {what}: {got:?}, not {want:?}");
+        }
+    }
+}
+
+#[test]
+fn darken_makes_the_ink_black_and_leaves_the_paper() {
+    let (page, at) = shaded_form();
+    let mut img = page.clone();
+    si::fix_paper_and_ink(&mut img, si::PaperInk { darken: true, ..Default::default() }).unwrap();
+    assert!(at(&img, 111, 125).iter().all(|&v| v < 0.03), "print {:?}", at(&img, 111, 125));
+    for (x, y) in [(20, 20), (880, 20), (880, 1180)] {
+        let (a, b) = (at(&img, x, y), at(&page, x, y));
+        assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.02), "paper at {x},{y}: {a:?} from {b:?}");
+    }
+    let mut same = page.clone();
+    assert!(si::fix_paper_and_ink(&mut same, si::PaperInk::default()).is_none() && same.data == page.data);
+}
+
 #[test]
 fn straighten_fills_empty_rotated_corners_with_paper_color() {
     // A white paper scan with a dark 2 px scanner border along the very outside rim:

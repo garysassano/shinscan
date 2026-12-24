@@ -87,7 +87,7 @@ pub(crate) fn aspect(p: &doc::Page) -> f32 {
         }
         None => {
             let (w, h) = p.original_size;
-            if p.turns % 2 == 1 { h as f32 / w as f32 } else { w as f32 / h as f32 }
+            if (p.turns + p.auto_turns) % 2 == 1 { h as f32 / w as f32 } else { w as f32 / h as f32 }
         }
     }
 }
@@ -228,14 +228,14 @@ pub fn pages_panel(s: &State, k: &Kit, width: f32, height: f32) -> El {
                 t = t.offset_motion(rune::Anim::INSTANT).raise().fill(l.raised).border(1.5, k.c.border_focus).opacity(0.92);
             }
         }
-        let how = match p.auto_turns {
+        let how = match p.auto_turns.min(if p.turns == 0 { 3 } else { 0 }) {
             1 => Some("on its right side"),
             2 => Some("upside down"),
             3 => Some("on its left side"),
             _ => None,
         };
         if let Some(how) = how {
-            t = t.help(format!("Turned upright by itself: it was {how}. Turn off \u{201c}Turn pages upright\u{201d} in Crop and rotate to keep pages as scanned."));
+            t = t.help(format!("Turned upright by itself: it was {how}. If that is wrong, turn it with the arrow on its card."));
         }
         list = list.child(k.focus_ring(k.apply_interaction_motion(t), 2.0, 2.0));
     }
@@ -613,6 +613,38 @@ mod gallery_tests {
     }
 
     #[test]
+    fn the_tilt_stays_while_another_setting_redraws_the_page() {
+        let mut s = crate::initial_state();
+        let req = shinscan_devices::ScanRequest {
+            source: Source::Flatbed, resolution: 300, color_mode: shinscan_devices::ColorMode::Color,
+            bit_depth: 8, area_mm: None,
+        };
+        let mut page = doc::new_page(&mut s, shinscan_image::Image16 { width: 1, height: 1, data: vec![65535; 4], srgb: true }, req, String::new());
+        let result = |deg| crate::jobs::PageResult {
+            fit: Some(shinscan_image::PageFit { measured_deg: 0.6, angle_deg: deg, crop: [0.0, 0.0, 1.0, 1.0], edges: [false; 4] }), ..Default::default()
+        };
+        let mut o = page.effective_opts();
+        o.straighten = true;
+        page.opts = Some(o);
+        page.pending = true;
+        assert_eq!(tilt_note(&page), "Measuring the tilt…");
+        page.update_measurements(&result(0.6));
+        assert_eq!(tilt_note(&page), "Corrected 0.6° of tilt");
+        o.upright = !o.upright;
+        page.opts = Some(o);
+        page.pending = true;
+        assert_eq!(tilt_note(&page), "Corrected 0.6° of tilt");
+        // Off, 0 is applied. Back on, it must not say the page was straight.
+        o.straighten = false;
+        page.opts = Some(o);
+        page.update_measurements(&result(0.0));
+        o.straighten = true;
+        page.opts = Some(o);
+        page.pending = true;
+        assert_eq!(tilt_note(&page), "Corrected 0.6° of tilt");
+    }
+
+    #[test]
     fn every_fixed_format_appears_once() {
         let mut indices: Vec<_> = GROUPS.iter().flat_map(|(_, ids)| ids.iter().copied()).collect();
         indices.sort_unstable();
@@ -632,22 +664,27 @@ fn content_estimate(placement: Option<shinscan_image::Placement>) -> Option<Stri
     }
 }
 
-/// The Crop and rotate workspace's page settings: turning upright, cropping and
-/// straightening. Output sheet size & placement live in Page layout.
+/// What Straighten did. While the page is drawn again for any other setting the last tilt stays,
+/// so the words don't change back and forth.
+fn tilt_note(page: &doc::Page) -> String {
+    match page.angle {
+        _ if !page.effective_opts().straighten => "Levels lines of text and page edges".to_owned(),
+        Some(d) if d.abs() < 0.05 => "Already straight".to_owned(),
+        Some(d) => format!("Corrected {:.1}° of tilt", d.abs()),
+        None if page.pending || page.rendered_size.is_none() => "Measuring the tilt…".to_owned(),
+        None => "No tilt found".to_owned(),
+    }
+}
+
+/// The Crop and straighten workspace's page settings. Output sheet size & placement live in Page layout.
 fn crop_group(s: &State, k: &Kit, dpi: f32) -> El {
     let Some(page) = doc::shown(s) else { return col() };
     let o = page.effective_opts();
     let size = o.paper;
     let placement = size.and_then(|(w, h)| page.placement
         .filter(|(sheet, _)| *sheet == (w, h)).map(|(_, placement)| placement));
-    let tilt = match (!page.pending).then_some(page.angle).flatten() {
-        _ if !o.straighten => "Levels lines of text and page edges".to_owned(),
-        None => "Measuring the tilt…".to_owned(),
-        Some(d) if d.abs() < 0.05 => "Already straight".to_owned(),
-        Some(d) => format!("Corrected {:.1}° of tilt", d.abs()),
-    };
+    let tilt = tilt_note(page);
     let mut body = col().w_full()
-        .child(page_switch(k, PageField::Upright, "Turn pages upright", "Reads the text to find which way is up", o.upright, PageEdit::ToggleUpright))
         .child(page_switch(k, PageField::Straighten, "Straighten", &tilt, o.straighten, PageEdit::ToggleStraighten))
         .child(page_switch(k, PageField::Crop, "Crop to page edges", "Cuts away the scanner background", o.crop, PageEdit::ToggleCrop));
     body = body.children(hand_crop(s, k));
@@ -812,15 +849,15 @@ pub(crate) fn layout_tab(s: &State, k: &Kit) -> El {
         .child(sheet_section)
 }
 
-/// The Clean up workspace's primary settings: paper/ink clean-up, and dust.
+/// The Clean up workspace's primary settings: paper, and dust.
 /// Specialist switches (stains, descreen, grain, sharpen) live in the collapsible Advanced group.
 fn clean_group(s: &State, k: &Kit) -> El {
     let Some(page) = doc::shown(s) else { return col() };
     let o = page.effective_opts();
     // How hard it works comes with the page's type; how light or dark is up to Light and color.
     let clean = match o.strength {
-        Strength::Gentle if o.clean => "Gently, so pencil marks and light gray stay",
-        Strength::Strong if o.clean => "Strongly, so faded text comes back",
+        Strength::Gentle if o.clean => "Gently, so light gray stays",
+        Strength::Strong if o.clean => "Strongly, for dark or gray copies",
         _ => "Makes gray or shaded paper white",
     };
     let body = col().w_full()
@@ -1052,7 +1089,9 @@ pub(crate) fn adjust_tab(s: &State, k: &Kit, width: f32) -> El {
     let light = light_group(s, k);
     let mut c = col().w_full().gap(px(18.0));
     if let Some(p) = page.filter(|p| !p.film()) {
-        c = c.child(color_mode(k, p));
+        let on = p.effective_opts().darken;
+        c = c.child(color_mode(k, p))
+            .child(page_switch(k, PageField::Darken, "Darken text", "Makes the darkest ink black. Colors get stronger too", on, PageEdit::ToggleDarken));
     }
     c = c.child(if off { light.opacity(0.45).inert() } else { light });
     if changed {
