@@ -8,6 +8,8 @@
     - the five sections open with their own controls, and only their own;
     - nothing above, beside or below the panel moves when a section opens;
     - the scanner's controls are under the scanner button and nowhere in the panel;
+    - the rows in the scan settings are alike, and with an empty canvas their list opens where it
+      was asked for, not at the copy in the middle;
     - A4, A5 and Item size are highlighted exactly where their words are;
     - the type and size galleries, and every page of Settings, open and close;
     - Earlier scans lists a kept original, lets it be picked, and closes.
@@ -81,10 +83,15 @@ $results = 'rail', 'tabs', 'accordion' | ForEach-Object -ThrottleLimit 3 -Parall
       Press 'look-split' 'split'
       Press 'look-before' 'before'
       Press 'look-after' 'after'
+      # In a small window the list puts it below the fold.
+      if ($list) { $events.Add(@{ t = [math]::Round($script:t, 2); type = 'wheel'; key = 'adjustments-scroll'; dy = -400 }); $script:t += 0.3 }
       Press 'light-advanced-toggle' 'light-more'
       Press 'light-advanced-toggle'
     }
-    if ($list) { Press $s.Key }
+    if ($list) {
+      if ($s.Key -eq 'ws-light') { $events.Add(@{ t = [math]::Round($script:t, 2); type = 'wheel'; key = 'adjustments-scroll'; dy = 2000 }); $script:t += 0.3 }
+      Press $s.Key
+    }
   }
   Press 'scan-menu-trigger' 'scan'
   Escape
@@ -94,6 +101,15 @@ $results = 'rail', 'tabs', 'accordion' | ForEach-Object -ThrottleLimit 3 -Parall
   Press 'settings-trigger' 'settings'
   foreach ($p in $settings) { Press "settings-$p" "settings-$p" }
   Press 'settings-done' 'end'
+  # The empty canvas has the same choices as the menu: each list opens where it was asked for.
+  Press 'remove-page'
+  Press 'scan-menu-trigger'
+  Press 'input.resolution-trigger' 'list-menu'
+  Press 'option2' 'list-picked'
+  Escape
+  # In a small window the canvas has it below the fold.
+  $events.Add(@{ t = [math]::Round($script:t, 2); type = 'wheel'; key = 'detail-300'; dy = -400 }); $script:t += 0.3
+  Press 'first.input.resolution-trigger' 'list-canvas'
 
   $dir = Join-Path $Out $style
   if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
@@ -148,6 +164,8 @@ $results = 'rail', 'tabs', 'accordion' | ForEach-Object -ThrottleLimit 3 -Parall
     Check ($scanner.Count -eq 0) "$($s.Name) has no scanner controls"
   }
   Check ((Has 'scan' 'device-trigger') -and (Has 'scan' 'refresh-scanners') -and (Has 'scan' 'scan-menu-done')) 'the scanner button opens the scan settings'
+  $rows = @($trees['scan'] | Where-Object { $_.path -like '*scan-menu*' -and ($_.key -match '^detail-\d+$' -or $_.key -eq 'input.resolution-trigger') -and $_.rect } | ForEach-Object { ($_.rect[0, 2, 3] | ForEach-Object { [math]::Round($_, 1) }) -join ' ' } | Sort-Object -Unique)
+  Check ($rows.Count -eq 1) "Other resolutions is a row like the ones above it ($($rows -join ' | '))"
 
   Check ((Has 'before' 'before-badge') -and (Has 'split' 'before-badge') -and !(Has 'after' 'before-badge')) 'the page says what it shows in Before and Split'
   Check (!(Has 'ws-light' 'hist') -and (Has 'light-more' 'hist') -and (Has 'light-more' 'curve-plot')) 'the histogram and curve are under Advanced in Light and color'
@@ -170,6 +188,17 @@ $results = 'rail', 'tabs', 'accordion' | ForEach-Object -ThrottleLimit 3 -Parall
   Check ((Has 'earlier' 'earlier-folder-0') -and !(Has 'earlier' 'earlier-folder-1') -and $page.Count -eq 1) 'Open lists the kept original'
   Check (!(Has 'earlier-closed' 'earlier-page-0')) 'Escape closes Open'
   foreach ($p in $settings) { Check (Has "settings-$p" "settings-$p-body") "Settings has $p" }
+  function Rows($shot) { ($trees[$shot] | Where-Object { $_.path -like '*scan-menu*' -and ($_.key -match '^detail-\d+$' -or $_.key -eq 'input.resolution-trigger') } | ForEach-Object { "$($_.key) $($_.rect -join ',')" }) -join '; ' }
+  Check ((Rows 'list-picked') -and (Rows 'list-picked') -eq (Rows 'list-menu')) 'choosing another resolution moves no row'
+  foreach ($at in @{ Shot = 'list-menu'; Key = '' }, @{ Shot = 'list-canvas'; Key = 'first.' }) {
+    $e = $trees[$at.Shot]
+    $lists = @($e | Where-Object role -eq 'listbox')
+    $from = @($e | Where-Object key -eq "$($at.Key)input.resolution-trigger")
+    Check ($lists.Count -eq 1 -and $from.Count -eq 1 -and [math]::Abs($lists[0].rect[0] - $from[0].rect[0]) -lt 1 -and [math]::Abs($lists[0].rect[2] - $from[0].rect[2]) -lt 1) "$($at.Shot): Other resolutions opens at the one that was pressed"
+    $shown = @($e | Where-Object key -match '^detail-\d+$' | ForEach-Object { $_.key -replace '\D' } | Sort-Object -Unique)
+    $offered = @($e | Where-Object role -eq 'option' | ForEach-Object { $_.label -replace '\D' })
+    Check ($offered.Count -gt 0 -and !($offered | Where-Object { $_ -in $shown })) "$($at.Shot): it lists only what the rows leave out ($($offered -join ', '))"
+  }
   Check (!(Has 'end' 'settings-done') -and (Frame 'end') -eq $still) 'Done closes Settings and everything is where it was'
   $lines
 }

@@ -1,6 +1,8 @@
 //! Recipes belong to completed pages. Nothing here changes a device request.
 use crate::chrome::Dress as _;
-use crate::chrome::{Style, button, font, look, px};
+use shinscan_settings as settings;
+
+use crate::chrome::{Size, Style, button, font, look, px};
 use crate::page_state::{ActiveModal, PageEdit, edit_page, open_modal};
 use crate::{
     State, doc, multi, sides, panels,
@@ -212,7 +214,8 @@ fn infer_standard_paper(p: &doc::Page) -> Option<(f32, f32)> {
 /// White-balances pixels against the sampled paper color first so warm-cream or cool-blue
 /// thermal paper never produces false color, then checks color pixels relative to ink area
 /// so even a small colored logo/signature on a mostly white A4 page preserves Color mode.
-pub(crate) fn has_meaningful_color(img: &shinscan_image::Image16, detected_rect: Option<[f32; 4]>) -> bool {
+pub(crate) fn has_meaningful_color<'a>(img: impl Into<shinscan_image::Pixels<'a>>, detected_rect: Option<[f32; 4]>) -> bool {
+    let img = img.into();
     if img.width < 16 || img.height < 16 {
         return false;
     }
@@ -235,7 +238,7 @@ pub(crate) fn has_meaningful_color(img: &shinscan_image::Image16, detected_rect:
     while y < y1 {
         let mut x = x0;
         while x < x1 {
-            let p = &img.data[(y * img.width as usize + x) * 4..];
+            let p = img.at(x, y);
             let (r, g, b) = (p[0] as f32 / 65535.0, p[1] as f32 / 65535.0, p[2] as f32 / 65535.0);
             let maxc = r.max(g).max(b);
             let minc = r.min(g).min(b);
@@ -262,7 +265,7 @@ pub(crate) fn has_meaningful_color(img: &shinscan_image::Image16, detected_rect:
     while y < y1 {
         let mut x = x0;
         while x < x1 {
-            let p = &img.data[(y * img.width as usize + x) * 4..];
+            let p = img.at(x, y);
             let nr = (p[0] as f32 / 65535.0 / pr).min(1.15);
             let ng = (p[1] as f32 / 65535.0 / pg).min(1.15);
             let nb = (p[2] as f32 / 65535.0 / pb).min(1.15);
@@ -291,12 +294,13 @@ pub(crate) fn has_meaningful_color(img: &shinscan_image::Image16, detected_rect:
 
 /// Fast physical-size + color/ink classifier run on the worker thread right after capture.
 /// Returns a high-confidence `Kind` suggestion (or `None` when ambiguous), always editable by the user.
-pub(crate) fn classify(
-    img: &shinscan_image::Image16,
+pub(crate) fn classify<'a>(
+    img: impl Into<shinscan_image::Pixels<'a>>,
     dpi: f32,
     detected_rect: Option<[f32; 4]>,
     ink: shinscan_image::Ink,
 ) -> Option<Kind> {
+    let img = img.into();
     if !(50.0..=4800.0).contains(&dpi) || img.width < 32 || img.height < 32 {
         return None;
     }
@@ -323,7 +327,7 @@ pub(crate) fn classify(
     while y < y1 {
         let mut x = x0;
         while x < x1 {
-            let p = &img.data[(y * img.width as usize + x) * 4..];
+            let p = img.at(x, y);
             let (r, g, b) = (p[0] as f32 / 65535.0, p[1] as f32 / 65535.0, p[2] as f32 / 65535.0);
             let maxc = r.max(g).max(b);
             let minc = r.min(g).min(b);
@@ -485,7 +489,7 @@ fn invoice_dialog(fields: &[TextEdit; 2], k: &Kit, layer: &mut Vec<El>, width: f
             .width(None)
             .on_edit_opt(move |s: &mut State| picker_mut(s)?.invoice.as_mut()?.get_mut(i))
             .on_submit(|s: &mut State, _: &mut rune::Tx| accept_invoice(s))
-            .build(k)
+            .build(&settings::fields(k))
             .key(format!("invoice-field-{i}"));
         fields_row = fields_row.child(col().w(0.).grow(1.).gap(5.).child(label(k, title)).child(field));
     }
@@ -576,7 +580,7 @@ fn joined(p: &doc::Page, k: &Kit) -> El {
         .child(
             button(k, Button::new("Swap upper and lower")
                 .disabled(!sides::allows(p, sides::Change::Swap))
-                .on_press(|s: &mut State| sides::change(s, sides::Change::Swap)), Style::Bordered, 36., 14.)
+                .on_press(|s: &mut State| sides::change(s, sides::Change::Swap)), Style::Bordered, Size::Normal)
                 .w_full()
                 .key("swap-sides"),
         )
@@ -663,7 +667,7 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
                             .child(
                                 button(k, Button::new(title)
                                     .trailing_with(|c| rune::icon(&rune_kit::glyphs::CHEVRON_RIGHT, px(14.)).color(c))
-                                    .on_press(move |s: &mut State| open_item(s, n)), Style::Bordered, 36., 14.)
+                                    .on_press(move |s: &mut State| open_item(s, n)), Style::Bordered, Size::Normal)
                                     .w(0.)
                                     .grow(1.)
                                     .key(format!("set-item-{n}")),
@@ -679,16 +683,16 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
                 }
             }
             body = body.child(
-                button(k, Button::new("Add an item").help("Draw a box around something that wasn't found").on_press(crate::crop::begin_item), Style::Quiet, 36., 14.)
+                button(k, Button::new("Add an item").help("Draw a box around something that wasn't found").on_press(crate::crop::begin_item), Style::Quiet, Size::Normal)
                     .w_full()
                     .key("add-item"),
             );
-            let whole = row().child(button(k, Button::new("Keep as one page").help("The scan stays whole. You can look for its items again later.").on_press(multi::keep_whole), Style::Quiet, 34., 10.).key("keep-whole"));
+            let whole = row().child(button(k, Button::new("Keep as one page").help("The scan stays whole. You can look for its items again later.").on_press(multi::keep_whole), Style::Text, Size::Normal).key("keep-whole"));
             if n < 2 {
                 return body.child(whole);
             }
             return body.child(
-                button(k, Button::new(format!("Split into {n} pages")).on_press(multi::split), Style::Primary, 36., 14.)
+                button(k, Button::new(format!("Split into {n} pages")).on_press(multi::split), Style::Primary, Size::Normal)
                     .w_full()
                     .key("split-items"),
             ).child(whole);
@@ -701,8 +705,8 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
         _ => (title, p.kind.detail()),
     };
     let l = look(k);
-    let wide = |b: Button, key: &'static str| button(k, b, Style::Bordered, 36., 14.).w_full().key(key);
-    let quiet = |b: Button, key: &'static str| row().child(button(k, b, Style::Quiet, 34., 10.).key(key));
+    let wide = |b: Button, key: &'static str| button(k, b, Style::Bordered, Size::Normal).w_full().key(key);
+    let quiet = |b: Button, key: &'static str| row().child(button(k, b, Style::Text, Size::Normal).key(key));
     let mut kind = col()
         .w_full()
         .gap(px(10.))
@@ -740,7 +744,7 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
         body = body.child(
             col().w_full().gap(px(10.))
                 .child(label(k, &format!("Looks like: {}", kind.title())))
-                .child(button(k, Button::new(format!("Set up as {}", kind.title())).on_press(move |s: &mut State| apply(s, kind)), Style::Primary, 36., 14.)
+                .child(button(k, Button::new(format!("Set up as {}", kind.title())).on_press(move |s: &mut State| apply(s, kind)), Style::Primary, Size::Normal)
                     .w_full().key("apply-suggested-type"))
                 .child(hint(k, format!("{does} You can undo it with Clear type.")).key("suggested-steps"))
                 .child(label(k, "Or something else")),
@@ -783,22 +787,16 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
                 "scan-other-side",
             ));
     }
-    match (partners.as_slice(), doc::selected_index(s)) {
-        (&[j], Some(i)) => body.child(wide(
-            Button::new(format!("Put pages {} and {} on one sheet", i.min(j) + 1, i.max(j) + 1))
-                .help("Both at real size, one above the other in the middle of the sheet")
-                .on_press(move |s: &mut State| sides::combine(s, j)),
-            "combine-sides",
-        )),
-        ([_, ..], _) => body
-            .child(hint(k, if two_sided { "Or pick the page to put on one sheet with it." } else { "Pick the page to put on one sheet with it." }))
-            .child(col().w_full().gap(8.).children(partners.chunks(3).map(|line| {
-                // Empty places keep the last line's pictures as wide as the others.
-                let empty = (line.len()..3).map(|_| col().w(0.).grow(1.));
-                row().w_full().gap(8.).children(line.iter().map(|&j| partner(s, k, j)).chain(empty))
-            }))),
-        _ => body,
+    if partners.is_empty() {
+        return body;
     }
+    // Pictures even for a single one: it shows which page is meant, and more pages change nothing.
+    body.child(hint(k, if two_sided { "Or pick the page to put on one sheet with it." } else { "Pick the page to put on one sheet with it." }))
+        .child(col().w_full().gap(8.).children(partners.chunks(3).map(|line| {
+            // Empty places keep the last line's pictures as wide as the others.
+            let empty = (line.len()..3).map(|_| col().w(0.).grow(1.));
+            row().w_full().gap(8.).children(line.iter().map(|&j| partner(s, k, j)).chain(empty))
+        })))
 }
 
 /// A page to put on one sheet with the shown one.
@@ -1111,7 +1109,7 @@ mod tests {
         let raw_img = raw_res.native.to_rgba16().unwrap();
         let p = &s.pages[0];
         assert!(p.opts.is_none());
-        assert!(p.image().unwrap().data == raw_img.data);
+        assert!(crate::wide(&p.image().unwrap()).data == raw_img.data);
         let req = p.req.clone();
         let mut typed = Receipt.recipe(p).unwrap();
         // Full glass contains the vivid blue photo (item 1), so smart color detection preserves Color.
@@ -1200,11 +1198,12 @@ mod tests {
         let render = |s: &mut State, fresh: bool, cards: Vec<shinscan_image::Item>| {
             let apart = cards.into_iter().map(|it| (it, Id)).collect();
             let img = s.pages[0].rendered.clone().unwrap();
+            let small = Arc::new(crate::wide(&img));
             let p = &mut s.pages[0];
             p.auto_identify = fresh;
             p.rendered_size = None;
             let result = crate::jobs::PageResult { apart, suggested_kind: Some(Document), ..Default::default() };
-            let ev = crate::jobs::Event::Processed { id: p.id, rev: p.rev, small: img.clone(), image: img, result };
+            let ev = crate::jobs::Event::Processed { id: p.id, rev: p.rev, small, image: img, result };
             crate::handle(s, ev);
         };
         for (fresh, cards) in [(false, vec![card(150.), card(450.)]), (true, vec![card(150.)]), (true, vec![])] {
@@ -1469,7 +1468,7 @@ mod tests {
         doc::duplicate_selected(&mut s);
 
         edit_page(&mut s, PageEdit::SetColor(OutputColor::Gray));
-        let raw_cap = s.captures.get(s.pages[1].capture_id).unwrap().expand_rgba16().unwrap().unwrap();
+        let raw_cap = s.captures.get(s.pages[1].capture_id).unwrap().resident.as_ref().unwrap().native.to_rgba16().unwrap();
         let (gray_img, _) = crate::jobs::render_page(&raw_cap, None, s.pages[1].opts, 0, dpi);
         let gp = &gray_img.data[(130 * w + 170) * 4..];
         assert_eq!(gp[0], gp[1], "Gray mode must produce neutral RGB channels");

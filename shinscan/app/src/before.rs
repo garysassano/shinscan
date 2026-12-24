@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use shinscan_image::{Image16, OutputColor};
+use shinscan_image::{NativeImage, OutputColor};
 
 use crate::jobs::{self, BeforePart};
 use crate::page_state::{CanvasTool, set_tool};
@@ -25,7 +25,7 @@ pub(crate) struct Before {
     page: u64,
     rev: u64,
     /// `None` while it is being made.
-    image: Option<Arc<Image16>>,
+    image: Option<Arc<NativeImage>>,
     _lease: Option<Arc<crate::capture::ResidentImage>>,
 }
 
@@ -74,19 +74,19 @@ pub(crate) fn edited(s: &mut State) {
 }
 
 /// The page before its changes, once it is made.
-pub(crate) fn picture(s: &State) -> Option<&Arc<Image16>> {
+pub(crate) fn picture(s: &State) -> Option<&Arc<NativeImage>> {
     let p = doc::shown(s).filter(|_| s.compare != Look::After)?;
     s.before.as_ref().filter(|b| (b.page, b.rev) == (p.id, p.rev))?.image.as_ref()
 }
 
 /// The picture to show instead of the page, once it is made.
-pub(crate) fn showing(s: &State) -> Option<&Arc<Image16>> {
+pub(crate) fn showing(s: &State) -> Option<&Arc<NativeImage>> {
     picture(s).filter(|_| s.compare == Look::Before)
 }
 
 /// Keeps the left of the divider for the canvas. While a change is being worked out the last one
 /// stays, so that the page does not flash.
-pub(crate) fn keep_split(s: &mut State, before: Option<Arc<Image16>>) {
+pub(crate) fn keep_split(s: &mut State, before: Option<Arc<NativeImage>>) {
     let size = s.image.as_ref().map(|i| i.size());
     if s.compare != Look::Split {
         s.split = None;
@@ -148,11 +148,11 @@ fn parts(s: &State, p: &doc::Page) -> Option<(BeforePart, Option<([BeforePart; 2
 }
 
 /// The picture arrived.
-pub(crate) fn made(s: &mut State, id: u64, rev: u64, image: Option<Arc<Image16>>) {
+pub(crate) fn made(s: &mut State, id: u64, rev: u64, image: Option<Arc<NativeImage>>) {
     let Some(b) = s.before.as_mut().filter(|b| (b.page, b.rev) == (id, rev)) else { return };
     match image {
         Some(image) => {
-            let bytes = (image.data.capacity() as u64).saturating_mul(2);
+            let bytes = image.capacity_bytes() as u64;
             let lease = s.budgets.cpu.account_existing(crate::memory::MemoryOwner::Render, bytes);
             b._lease = Some(crate::capture::ResidentImage::new(image.clone(), lease));
             b.image = Some(image);
@@ -170,16 +170,17 @@ pub(crate) fn made(s: &mut State, id: u64, rev: u64, image: Option<Arc<Image16>>
 
 /// Without a window's event loop: makes the picture on this thread.
 #[cfg(test)]
-pub(crate) fn make_now(s: &mut State) -> Arc<Image16> {
+pub(crate) fn make_now(s: &mut State) -> Arc<NativeImage> {
     let p = doc::shown(s).unwrap();
     let (part, sides) = parts(s, p).unwrap();
-    Arc::new(jobs::before_picture(&part, sides.as_ref()).unwrap())
+    jobs::before_picture(&part, sides.as_ref()).unwrap()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shinscan_image::{ItemProfile, PageOptions, SheetMode};
+    use crate::wide;
+    use shinscan_image::{Image16, ItemProfile, PageOptions, SheetMode};
 
     /// A gray, slightly turned page with square marks on a larger glass, and its page id.
     fn page(opts: PageOptions) -> State {
@@ -240,7 +241,7 @@ mod tests {
             s.pages[0].turns = turns;
             let id = s.pages[0].id;
             doc::render_now(&mut s, id);
-            let (after, before) = (s.pages[0].image().unwrap(), make_now(&mut s));
+            let (after, before) = (wide(&s.pages[0].image().unwrap()), wide(&make_now(&mut s)));
             assert_eq!(after.size(), before.size(), "{name}");
             assert_eq!(offset(&after, &before), (0, 0), "{name}");
             // Only one of them is cleaned.
@@ -258,7 +259,7 @@ mod tests {
         s.pages[0].tone.exposure = 1.0;
         doc::refresh_image(&mut s, false);
         s.view = shinscan_image::View { center: [300.0, 200.0], zoom: 3.0 };
-        let after = s.image.clone().unwrap();
+        let after = wide(s.image.as_ref().unwrap());
         s.compare = Look::Before;
         let (p, picture) = ((s.pages[0].id, s.pages[0].rev), make_now(&mut s));
         s.before = Some(Before { page: p.0, rev: p.1, image: None, _lease: None });
@@ -267,7 +268,7 @@ mod tests {
         made(&mut s, p.0, p.1, Some(picture));
         assert_eq!(s.shown_tone().exposure, 0.0);
         assert_eq!((s.view.center, s.view.zoom), ([300.0, 200.0], 3.0));
-        let shown = s.image.clone().unwrap();
+        let shown = wide(s.image.as_ref().unwrap());
         assert_eq!(shown.size(), after.size());
         assert_ne!(shown.data, after.data);
         let (w, h) = (shown.width as usize, shown.height as usize);
@@ -276,15 +277,15 @@ mod tests {
         }
         // Split keeps the page and its color, with the same picture on the left of the divider.
         show(&mut s, Look::Split);
-        assert_eq!((s.image.as_ref().unwrap().data == after.data, s.shown_tone().exposure), (true, 1.0));
-        assert_eq!(s.split.as_ref().unwrap().1.data, shown.data);
+        assert_eq!((wide(s.image.as_ref().unwrap()).data == after.data, s.shown_tone().exposure), (true, 1.0));
+        assert_eq!(wide(&s.split.as_ref().unwrap().1).data, shown.data);
         crate::page_state::edit_tone(&mut s, crate::page_state::ToneEdit::Exposure(0.5));
         assert!(s.compare == Look::Split && s.split.is_some(), "a change is watched against the original");
         flip(&mut s);
         assert!(s.compare == Look::Before && s.split.is_none());
         crate::page_state::edit_tone(&mut s, crate::page_state::ToneEdit::Exposure(1.0));
         assert_eq!(s.compare, Look::After, "Before alone would hide the change");
-        assert_eq!(s.image.as_ref().unwrap().data, after.data);
+        assert_eq!(wide(s.image.as_ref().unwrap()).data, after.data);
         assert_eq!(s.view.zoom, 3.0);
     }
 
@@ -306,15 +307,15 @@ mod tests {
     #[test]
     fn hand_edits_and_the_hand_crop_switch_off_and_on_without_losing_them() {
         let mut s = page(PageOptions::default());
-        let plain = s.pages[0].image().unwrap();
+        let plain = wide(&s.pages[0].image().unwrap());
         s.pages[0].crop = Some([0.1, 0.1, 0.6, 0.6]);
         s.pages[0].marks = vec![shinscan_image::Mark::WhiteArea([[0.2, 0.2], [0.5, 0.2], [0.5, 0.5], [0.2, 0.5]])];
         doc::remark(&mut s.pages[0]);
         doc::refresh_image(&mut s, false);
-        let edited = s.image.clone().unwrap();
+        let edited = wide(s.image.as_ref().unwrap());
         crate::brush::switch(&mut s);
         crate::crop::switch(&mut s);
-        assert_eq!(s.image.as_ref().unwrap().data, plain.data, "off, the page is as it was");
+        assert_eq!(wide(s.image.as_ref().unwrap()).data, plain.data, "off, the page is as it was");
         assert!(s.pages[0].hand_work(), "but nothing may treat it as untouched");
         // Turned while they are off, they still lie on the same spots.
         for quarters in [1, -1] {
@@ -322,6 +323,6 @@ mod tests {
         }
         crate::crop::switch(&mut s);
         crate::brush::switch(&mut s);
-        assert_eq!(s.image.as_ref().unwrap().data, edited.data);
+        assert_eq!(wide(s.image.as_ref().unwrap()).data, edited.data);
     }
 }

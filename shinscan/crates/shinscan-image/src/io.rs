@@ -684,7 +684,7 @@ pub fn load_master_native(
     }
     // A file packed by ShinScan is checked and unpacked in one go. Anything wrong with it is left
     // for the checks below to name.
-    if let Some(done) = load_blocks(path, expected_size, expected_crc32, srgb) {
+    if let Some(done) = load_blocks(path, Some(expected_size), expected_crc32, srgb) {
         return Ok(done);
     }
     if let Some(want_crc) = expected_crc32 {
@@ -704,31 +704,15 @@ pub fn load_master_native(
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
     if ext == "tif" || ext == "tiff" {
-        let mut layout = NativePixelLayout::Rgb16;
-        let accept = |(w, h), channels| {
+        tiff_native(path, srgb, |(w, h)| {
             if (w, h) != expected_size {
                 return Err(format!(
                     "Backing TIFF dimensions {w}×{h} differ from expected {}×{}",
                     expected_size.0, expected_size.1
                 ));
             }
-            if channels == 1 {
-                layout = NativePixelLayout::Gray16;
-            }
-            crate::checked_byte_len(w, h, layout)?;
-            Ok(layout.bytes_per_pixel())
-        };
-        let (size, bytes, facts) = crate::tiff_rows::read(path, accept, 0u8, |channels, samples, dst| {
-            if channels == 4 {
-                for (d, px) in dst.chunks_exact_mut(6).zip(samples.chunks_exact(4)) {
-                    d.copy_from_slice(bytemuck::cast_slice(&px[..3]));
-                }
-            } else {
-                dst.copy_from_slice(bytemuck::cast_slice(samples));
-            }
-        })?;
-        let native = crate::NativeImage::from_raw(size.0, size.1, layout, srgb, bytes)?;
-        Ok((native, facts))
+            Ok(())
+        })
     } else if ext == "png" {
         let file = std::io::BufReader::new(File::open(path).map_err(|e| format!("{}: {e}", path.display()))?);
         let mut dec = png::Decoder::new(file);
@@ -805,7 +789,7 @@ pub fn load_master_native(
 }
 
 /// Loads a PNG packed in blocks on all cores. `None` if it isn't one, or anything about it is off.
-fn load_blocks(path: &Path, size: (u32, u32), crc32: Option<u32>, srgb: bool) -> Option<(NativeImage, crate::SourceFacts)> {
+fn load_blocks(path: &Path, expected: Option<(u32, u32)>, crc32: Option<u32>, srgb: bool) -> Option<(NativeImage, crate::SourceFacts)> {
     if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
         return None;
     }
@@ -819,7 +803,8 @@ fn load_blocks(path: &Path, size: (u32, u32), crc32: Option<u32>, srgb: bool) ->
         (png::ColorType::Rgb, png::BitDepth::Sixteen) => NativePixelLayout::Rgb16,
         _ => return None,
     };
-    if (info.width, info.height) != size || info.interlaced || info.trns.is_some() {
+    let size = (info.width, info.height);
+    if expected.is_some_and(|e| e != size) || info.interlaced || info.trns.is_some() {
         return None;
     }
     let facts = png_facts(info.pixel_dims, layout.bits_per_sample(), layout.color_model());
@@ -847,12 +832,49 @@ fn load_blocks(path: &Path, size: (u32, u32), crc32: Option<u32>, srgb: bool) ->
     Some((NativeImage::from_raw(size.0, size.1, layout, srgb, bytes).ok()?, facts))
 }
 
+/// Opens an original that ShinScan packed itself, on all cores. `None` for any other file.
+pub fn load_packed(path: &Path) -> Option<(NativeImage, crate::SourceFacts)> {
+    load_blocks(path, None, None, true)
+}
+
+/// Opens a TIFF without ever holding it as RGBA16.
+pub fn load_tiff_native(path: &Path) -> Result<(NativeImage, crate::SourceFacts), String> {
+    let (native, facts) = tiff_native(path, true, |_| Ok(()))?;
+    Ok((native.fitting(&facts), facts))
+}
+
+/// A TIFF's samples as 16-bit gray or RGB. `accept` may turn its size down.
+fn tiff_native(path: &Path, srgb: bool, accept: impl FnOnce((u32, u32)) -> Result<(), String>) -> Result<(NativeImage, crate::SourceFacts), String> {
+    let mut layout = NativePixelLayout::Rgb16;
+    let accept = |(w, h), channels| {
+        accept((w, h))?;
+        if channels == 1 {
+            layout = NativePixelLayout::Gray16;
+        }
+        crate::checked_byte_len(w, h, layout)?;
+        Ok(layout.bytes_per_pixel())
+    };
+    let (size, bytes, facts) = crate::tiff_rows::read(path, accept, 0u8, |channels, samples, dst| {
+        if channels == 4 {
+            for (d, px) in dst.chunks_exact_mut(6).zip(samples.chunks_exact(4)) {
+                d.copy_from_slice(bytemuck::cast_slice(&px[..3]));
+            }
+        } else {
+            dst.copy_from_slice(bytemuck::cast_slice(samples));
+        }
+    })?;
+    Ok((NativeImage::from_raw(size.0, size.1, layout, srgb, bytes)?, facts))
+}
+
 /// What a PNG's header says about its scan.
-fn png_facts(dims: Option<png::PixelDimensions>, bits: u8, color_model: crate::SourceColorModel) -> crate::SourceFacts {
+pub fn png_facts(dims: Option<png::PixelDimensions>, bits: u8, color_model: crate::SourceColorModel) -> crate::SourceFacts {
     let axis = |per_metre: u32| crate::SourceFacts::valid_dpi(per_metre as f32 * 0.0254);
-    let dpi = dims
-        .filter(|d| d.unit == png::Unit::Meter && d.xppu > 0 && d.yppu > 0)
-        .and_then(|d| Some((axis(d.xppu)?, axis(d.yppu)?)));
+    let dims = dims.filter(|d| d.unit == png::Unit::Meter && d.xppu > 0 && d.yppu > 0);
+    let dpi = dims.and_then(|d| Some((axis(d.xppu)?, axis(d.yppu)?)));
+    let source_note = match dpi {
+        None => dims.map(|_| "invalid PNG pHYs density".into()),
+        Some((x, y)) => ((x - y).abs() > 0.5).then(|| format!("unequal axes ({x:.0}×{y:.0} dpi)")),
+    };
     let (dpi_x, dpi_y) = dpi.unwrap_or((crate::DEFAULT_ASSUMED_DPI, crate::DEFAULT_ASSUMED_DPI));
     crate::SourceFacts {
         dpi_x,
@@ -865,7 +887,7 @@ fn png_facts(dims: Option<png::PixelDimensions>, bits: u8, color_model: crate::S
         color_model,
         route: Some("PNG".into()),
         lossy_transport: false,
-        source_note: None,
+        source_note,
         pdf_page_mm: None,
     }
 }

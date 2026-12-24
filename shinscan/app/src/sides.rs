@@ -2,7 +2,6 @@
 //!
 //! The joined page is a new picture made from the finished pages. They stay inside it with all
 //! their settings, so they can be taken apart again unchanged.
-use std::sync::Arc;
 
 use shinscan_image::{Image16, Item, PageOptions, SheetAlign, SheetMode, SheetOrientation};
 
@@ -167,14 +166,15 @@ fn picture(p: &doc::Page, dpi: f32) -> Option<Image16> {
 }
 
 /// `img` cut to `crop`, at `to` pixels.
-pub(crate) fn sized(img: impl std::borrow::Borrow<Image16>, crop: Option<shinscan_image::CropRect>, to: (u32, u32)) -> Image16 {
-    let img = img.borrow();
+pub(crate) fn sized<'a>(img: impl Into<shinscan_image::Pixels<'a>>, crop: Option<shinscan_image::CropRect>, to: (u32, u32)) -> Image16 {
+    let img = img.into();
     let (w, h) = img.size();
     let [l, t, r, b] = crop.map_or([0, 0, w, h], |c| shinscan_image::crop_pixels(c, w, h));
     let (cw, ch) = (r - l, b - t);
     let mut data = Vec::with_capacity(cw as usize * ch as usize * 4);
+    let mut room = Vec::new();
     for y in t..b {
-        data.extend_from_slice(&img.data[((y * w + l) * 4) as usize..((y * w + r) * 4) as usize]);
+        data.extend_from_slice(img.row(y as usize, l as usize, r as usize, &mut room));
     }
     if to != (cw, ch) {
         let rgb: Vec<u16> = data.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
@@ -261,7 +261,7 @@ pub(crate) fn join(s: &mut State, i: usize) -> bool {
     (meta.dpi_x, meta.dpi_y) = (dpi, dpi);
     let (req, name, kind, tone) = (front.req.clone(), front.name.clone(), front.kind, (front.tone, front.tone_aside));
     let size = [img.width as f32, img.height as f32];
-    let mut page = doc::new_page_shared_with_meta(s, Arc::new(img), req, Arc::new(meta), name);
+    let mut page = doc::new_page_with_meta(s, img, req, meta, name);
     // The whole picture is the item: nothing on it is looked for, cut or turned again.
     page.region = Some(Item { center: [size[0] / 2.0, size[1] / 2.0], size, angle_deg: 0.0 });
     page.opts = Some(PageOptions {
@@ -394,7 +394,7 @@ mod tests {
         let id = s.pages[0].id;
         doc::render_now(&mut s, id);
         let p = &s.pages[0];
-        let img = p.image().unwrap();
+        let img = crate::wide(&p.image().unwrap());
         let (cw, ch, gap) = (674, 425, 157);
         assert_eq!(img.size(), (cw, ch * 2 + gap));
         let at = |x: u32, y: u32| img.data[((y * cw + x) * 4) as usize];
@@ -422,7 +422,7 @@ mod tests {
         separate(&mut s);
         assert_eq!(s.pages.iter().map(|p| p.id).collect::<Vec<_>>(), ids);
         doc::render_now(&mut s, ids[0]);
-        assert_eq!(s.pages[0].image().unwrap().data, before.data);
+        assert_eq!(crate::wide(&s.pages[0].image().unwrap()).data, crate::wide(&before).data);
         assert_eq!((s.pages[0].kind, s.pages[1].kind), (Kind::Id, Kind::Business));
     }
 
@@ -442,7 +442,7 @@ mod tests {
         doc::render_now(&mut s, id);
         s.pages[0].pending = false;
         let shade = |s: &State, y: u32| {
-            let img = s.pages[0].image().unwrap();
+            let img = crate::wide(&s.pages[0].image().unwrap());
             img.data[((y * img.width + img.width / 2) * 4) as usize]
         };
         assert_eq!((shade(&s, 100), shade(&s, 213 + 79 + 100)), (30_000, 50_000));
@@ -451,7 +451,7 @@ mod tests {
         change(&mut s, Change::Turn(1));
         doc::render_now(&mut s, id);
         s.pages[0].pending = false;
-        let img = s.pages[0].image().unwrap();
+        let img = crate::wide(&s.pages[0].image().unwrap());
         assert_eq!(img.size(), (337, 213 + 79 + 337));
         // The mark went from the top left to the top right corner of the lower item only.
         let at = |x: u32, y: u32| img.data[((y * img.width + x) * 4) as usize];
@@ -620,7 +620,7 @@ mod tests {
         let images = bytes.windows(15).filter(|w| w == b"/Subtype /Image").count();
         let mut look = None;
         crate::pdf::render_pages(bytes, |_| {}, |_, _, r| look = Some(r.unwrap().0)).unwrap();
-        (images, look.unwrap())
+        (images, crate::wide(&look.unwrap()))
     }
 
     /// Pixels of 8-bit levels that differ by more than rounding.
@@ -655,9 +655,10 @@ mod tests {
         // A blank back needs no image.
         let s = joined(CARD, CARD, [50_000, u16::MAX]);
         let mut s = s;
-        let img = Arc::make_mut(s.pages[0].rendered.as_mut().unwrap());
+        let mut img = crate::wide(&s.pages[0].image().unwrap());
         let half = img.data.len() / 2;
         img.data[half..].fill(u16::MAX);
+        s.pages[0].rendered = Some(crate::packed(&img));
         assert_eq!(exported(&s, true, Default::default()).0, 1);
     }
 
@@ -670,7 +671,7 @@ mod tests {
         s.pages[0].turns = 1;
         done(&mut s);
         let before = crate::before::make_now(&mut s);
-        let after = s.pages[0].image().unwrap();
+        let (before, after) = (crate::wide(&before), crate::wide(&s.pages[0].image().unwrap()));
         assert_eq!((before.size(), differing(&before, &after)), (after.size(), 0));
     }
 
@@ -703,9 +704,10 @@ mod tests {
 
         // Nothing between the items is ever lost, whatever put it there.
         let mut s = fresh();
-        let img = Arc::make_mut(s.pages[0].rendered.as_mut().unwrap());
+        let mut img = crate::wide(&s.pages[0].image().unwrap());
         let at = (img.height / 2 * img.width + img.width / 2) as usize * 4;
         img.data[at..at + 3].fill(0);
+        s.pages[0].rendered = Some(crate::packed(&img));
         let ((one, a), (_, b)) = (exported(&s, true, Default::default()), exported(&s, false, Default::default()));
         assert!(one == 1 && a.data == b.data, "a dot between the items");
 

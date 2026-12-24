@@ -23,6 +23,7 @@ pub mod meta;
 pub mod native;
 pub mod orient;
 pub mod page;
+mod pixels;
 mod planes;
 pub mod resample;
 mod runs;
@@ -34,7 +35,7 @@ pub use develop::{
     develop_px, develop_rgb16, histogram, is_developed_crop_gray8, is_developed_crop_gray16,
 };
 pub use io::{
-    JPEG_QUALITY, MasterFormat, PDF_JPEG_QUALITY, PdfColorSpace, PdfPage, PdfPicture, PdfSheet, PdfStreamWriter, crc32_bytes,
+    load_packed, load_tiff_native, png_facts, JPEG_QUALITY, MasterFormat, PDF_JPEG_QUALITY, PdfColorSpace, PdfPage, PdfPicture, PdfSheet, PdfStreamWriter, crc32_bytes,
     crc32_file, inspect_master_native, inspect_master_rgba16, load_master_native, save_jpeg,
     save_jpeg_mode, save_jpeg_streamed, save_original_native, save_original_rgba16, save_original_verified, save_pdf, save_pdf_pages,
     save_pdf_pages_with_info, save_png1_bw_dpi, save_png8, save_png8_axes_dpi, save_png8_dpi,
@@ -45,8 +46,9 @@ pub use io::{
 };
 pub use meta::{DEFAULT_ASSUMED_DPI, DepthProvenance, DpiProvenance, SourceColorModel, SourceFacts};
 pub use pack::in_background;
+pub use pixels::Pixels;
 pub use native::{
-    NativeImage, NativePixelLayout, checked_byte_len, checked_pixel_count, checked_rgba16_bytes,
+    Packer, NativeImage, NativePixelLayout, checked_byte_len, checked_pixel_count, checked_rgba16_bytes,
 };
 pub use resample::{
     ExportDpi, ExportEncoding, ExportFormat, ExportOptions, ResampleMethod,
@@ -54,13 +56,13 @@ pub use resample::{
     stream_export_rgb16_bands_exact_px, threshold_to_bw1_packed,
 };
 pub use dust::remove_dust;
-pub use document::{Cleanup, Ink, ItemEdges, Placement, Strength, center_content, center_content_with, clean_borders, clean_document, clean_document_at, clean_document_with, place_on_paper_fed, place_on_paper_axes, place_on_sheet_axes, place_on_sheet_aligned, content_bounds, find_item, place_on_paper, ink, keep_printing, remove_stains};
+pub use document::{Cleanup, Ink, ItemEdges, Placement, Strength, center_content, centered, Lay, clean_borders, clean_document, clean_document_at, clean_document_with, place_on_paper_fed, place_on_paper_axes, place_on_sheet_axes, place_on_sheet_aligned, content_bounds, find_item, place_on_paper, ink, keep_printing, remove_stains};
 pub use cards::{CARD_MM, CARD_RADIUS_MM, Card, card_at, card_marks, cut_card, find_cards, lone_card, nothing_else, only_cards, synthetic_cards};
 pub use curve::{CURVE_MAX, Curve};
 pub use filters::{Filters, apply_filters};
 pub use apart::{Look, Thing, fold, thing_in, thing_like, things};
 pub use items::{Item, cut_item, find_items, item_corners, lone_photo, suggest_area};
-pub use marks::{Mark, apply_marks, burn_boxes};
+pub use marks::{Canvas, Mark, apply_marks, burn_boxes};
 pub use orient::{Upright, upright};
 pub use page::{OutputColor, PageFit, PageOptions, SheetAlign, SheetMode, SheetOrientation, find_page, find_page_with, resolve_sheet_mm, sheet_offset_mm, straighten, to_black_and_white, to_gray};
 
@@ -93,26 +95,9 @@ impl Image16 {
         bytemuck::cast_slice(&self.data)
     }
 
-    /// Average raw RGB (0..1) in a (2r+1)² box around (x, y), for picking the film base.
+    /// [`Pixels::sample`].
     pub fn sample(&self, x: i64, y: i64, r: i64) -> [f32; 3] {
-        let mut acc = [0f64; 3];
-        let mut n = 0f64;
-        for yy in (y - r)..=(y + r) {
-            for xx in (x - r)..=(x + r) {
-                if xx < 0 || yy < 0 || xx >= self.width as i64 || yy >= self.height as i64 {
-                    continue;
-                }
-                let i = ((yy as usize) * self.width as usize + xx as usize) * 4;
-                for c in 0..3 {
-                    acc[c] += self.data[i + c] as f64 / 65535.0;
-                }
-                n += 1.0;
-            }
-        }
-        if n == 0.0 {
-            return [1.0; 3];
-        }
-        [(acc[0] / n) as f32, (acc[1] / n) as f32, (acc[2] / n) as f32]
+        Pixels::from(self).sample(x, y, r)
     }
 }
 
@@ -437,7 +422,8 @@ pub struct Params {
     pub tone: [f32; 4],
     /// dmax, histogram stride, sRGB-input flag, backdrop grey (display-encoded, around the image).
     pub misc: [f32; 4],
-    /// Per-channel levels: black rgb, white rgb, gamma rgb (w unused).
+    /// Per-channel levels: black rgb, white rgb, gamma rgb; in the first two w is what a sample of
+    /// the scan's texture is times, and 1 for a gray one ([`Texel`]).
     pub lv_black: [f32; 4],
     pub lv_white: [f32; 4],
     /// Gamma rgb, and the number of tone-curve points in w.
@@ -469,7 +455,7 @@ impl Params {
             base: [tone.base[0], tone.base[1], tone.base[2], if tone.invert { 1.0 } else { 0.0 }],
             tone: [tone.black, tone.white, tone.gamma, tone.exposure],
             misc: [tone.dmax, HIST_STRIDE as f32, if tone.srgb_input { 1.0 } else { 0.0 }, 0.0],
-            lv_black: [tone.levels.black[0], tone.levels.black[1], tone.levels.black[2], 0.0],
+            lv_black: [tone.levels.black[0], tone.levels.black[1], tone.levels.black[2], 1.0],
             lv_white: [tone.levels.white[0], tone.levels.white[1], tone.levels.white[2], 0.0],
             lv_gamma: [tone.levels.gamma[0], tone.levels.gamma[1], tone.levels.gamma[2], tone.curve.packed().1],
             curve: tone.curve.packed().0,
@@ -491,6 +477,12 @@ impl Params {
         self.misc[3] = grey;
         self
     }
+    /// How the scan's texture holds its pixels; as RGBA16 unless said.
+    pub fn texel(mut self, t: Texel) -> Params {
+        self.lv_black[3] = if matches!(t, Texel::Gray8 | Texel::Rgba8) { 257.0 } else { 1.0 };
+        self.lv_white[3] = if matches!(t, Texel::Gray8 | Texel::Gray16) { 1.0 } else { 0.0 };
+        self
+    }
     /// Workgroups for the histogram pass over an image.
     pub fn hist_groups(img: (u32, u32)) -> (u32, u32) {
         let sx = img.0.div_ceil(HIST_STRIDE);
@@ -499,28 +491,49 @@ impl Params {
     }
 }
 
+/// A pixel of the scan's texture: the smallest that holds the page without loss.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Texel {
+    Gray8,
+    Gray16,
+    Rgba8,
+    Rgba16,
+}
+
+impl Texel {
+    pub fn bytes(self) -> usize {
+        match self {
+            Self::Gray8 => 1,
+            Self::Gray16 => 2,
+            Self::Rgba8 => 4,
+            Self::Rgba16 => 8,
+        }
+    }
+}
+
 pub const HIST_BINS: usize = 256;
 pub const HIST_BYTES: u64 = (HIST_BINS * 3 * 4) as u64;
 
 const COMMON: &str = include_str!("shaders/common.wgsl");
+const SCAN: &str = include_str!("shaders/scan.wgsl");
 const VIEW: &str = include_str!("shaders/view.wgsl");
 const HIST: &str = include_str!("shaders/hist.wgsl");
 const HIST_DRAW: &str = include_str!("shaders/hist_draw.wgsl");
 
 /// Image view: vertex `vs`, fragment `fs`. Group 0: 0 = Params, 1 = texture_2d<u32>.
 pub fn view_wgsl() -> String {
-    format!("{COMMON}\n{VIEW}")
+    format!("{COMMON}\n{SCAN}\n{VIEW}")
 }
 /// Histogram: compute `accumulate`. Group 0: 0 = Params, 1 = texture_2d<u32>, 2 = bins (storage rw).
 pub fn hist_wgsl() -> String {
-    format!("{COMMON}\n{HIST}")
+    format!("{COMMON}\n{SCAN}\n{HIST}")
 }
 /// Histogram plot: vertex `vs`, fragment `fs`. Group 0: 0 = Params, 1 = bins (storage read).
 pub fn hist_draw_wgsl() -> String {
     format!("{COMMON}\n{HIST_DRAW}")
 }
 
-/// Rows per upload chunk so one staging copy stays under ~64 MB.
+/// Rows per upload chunk so one staging copy stays under ~64 MB, at 8 bytes a pixel.
 pub fn upload_rows(width: u32) -> u32 {
     ((64u64 << 20) / (width as u64 * 8)).max(1) as u32
 }

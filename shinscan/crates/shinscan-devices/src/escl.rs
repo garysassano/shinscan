@@ -6,9 +6,9 @@ use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use shinscan_image::Image16;
+use shinscan_image::NativeImage;
 
-use crate::decode::decode_with_meta;
+use crate::decode::decode_native;
 
 use crate::{Backend, Capabilities, CaptureProfile, ColorMode, Error, ErrorKind, Found, Progress, Route, ScanRequest, Scanner, Source, SourceCaps, SourceFacts, Transport};
 
@@ -383,11 +383,11 @@ impl Scanner for Escl {
         adf_loaded(&xml)
     }
 
-    fn scan(&mut self, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Vec<Image16>, Error> {
+    fn scan(&mut self, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Vec<NativeImage>, Error> {
         self.scan_with_meta(req, cancel, progress).map(|v| v.into_iter().map(|(img, _)| img).collect())
     }
 
-    fn scan_with_meta(&mut self, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Vec<(Image16, SourceFacts)>, Error> {
+    fn scan_with_meta(&mut self, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Vec<(NativeImage, SourceFacts)>, Error> {
         let mut pages = Vec::new();
         let route = Route { transport: Transport::EsclNetwork, address: self.base.clone() };
         self.scan_incremental(0, &route, req, cancel, progress, &mut |p| {
@@ -435,7 +435,7 @@ impl Scanner for Escl {
                         let _ = http.delete(&job).call();
                         return Err(Error::new(ErrorKind::Protocol, format!("eSCL page exceeded {} MiB response cap", MAX_ESCL_RESPONSE_BYTES >> 20)));
                     }
-                    let (img, mut meta) = decode_with_meta(&bytes)?;
+                    let (img, mut meta) = decode_native(&bytes)?;
                     drop(bytes); // Release encoded HTTP response before handing off or requesting next page.
                     if negotiated_format == "image/jpeg" {
                         meta.lossy_transport = true;

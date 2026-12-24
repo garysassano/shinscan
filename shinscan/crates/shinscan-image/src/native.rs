@@ -9,7 +9,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::wide::wide;
-use crate::{Image16, SourceColorModel, SourceFacts};
+use crate::{Image16, Pixels, SourceColorModel, SourceFacts};
 
 /// Native storage layout of a capture's pixel buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -155,7 +155,7 @@ wide! {
 
 impl NativePixelLayout {
     /// Expands packed pixels to RGBA16.
-    fn widen(self, src: &[u8], out: &mut [u16]) {
+    pub(crate) fn widen(self, src: &[u8], out: &mut [u16]) {
         match self {
             Self::Gray8 => from_gray8(src, out),
             Self::Gray16 => from_gray16(src, out),
@@ -163,6 +163,109 @@ impl NativePixelLayout {
             Self::Rgb16 => from_rgb16(src, out),
             Self::Rgba16 => bytemuck::cast_slice_mut(out).copy_from_slice(src),
         }
+    }
+
+    /// Packs RGBA16 that this layout holds without loss.
+    fn narrow(self, rgba: &[u16], out: &mut [u8]) {
+        match self {
+            Self::Gray8 => to_gray8(rgba, out),
+            Self::Gray16 => to_gray16(rgba, out),
+            Self::Rgb8 => to_rgb8(rgba, out),
+            Self::Rgb16 => to_rgb16(rgba, out),
+            Self::Rgba16 => out.copy_from_slice(bytemuck::cast_slice(rgba)),
+        }
+    }
+
+    /// The smallest layout that is at least as fine as asked for and holds what [`unlike`] found.
+    const fn holding([alpha, color, fine]: [u16; 3], gray: bool, eight: bool) -> Self {
+        match (gray && color == 0, eight && fine == 0) {
+            _ if alpha != 0 => Self::Rgba16,
+            (true, true) => Self::Gray8,
+            (true, false) => Self::Gray16,
+            (false, true) => Self::Rgb8,
+            (false, false) => Self::Rgb16,
+        }
+    }
+
+    /// Pixel `i` of packed ones.
+    #[inline(always)]
+    pub(crate) fn pixel(self, bytes: &[u8], i: usize) -> [u16; 4] {
+        let wide = |b: &[u8], c: usize| u16::from_ne_bytes([b[c * 2], b[c * 2 + 1]]);
+        match self {
+            Self::Gray8 => {
+                let v = bytes[i] as u16 * 257;
+                [v, v, v, u16::MAX]
+            }
+            Self::Gray16 => {
+                let v = wide(&bytes[i * 2..][..2], 0);
+                [v, v, v, u16::MAX]
+            }
+            Self::Rgb8 => {
+                let b = &bytes[i * 3..][..3];
+                [b[0] as u16 * 257, b[1] as u16 * 257, b[2] as u16 * 257, u16::MAX]
+            }
+            Self::Rgb16 => {
+                let b = &bytes[i * 6..][..6];
+                [wide(b, 0), wide(b, 1), wide(b, 2), u16::MAX]
+            }
+            Self::Rgba16 => {
+                let b = &bytes[i * 8..][..8];
+                [wide(b, 0), wide(b, 1), wide(b, 2), wide(b, 3)]
+            }
+        }
+    }
+}
+
+/// What stands in the way of a smaller layout anywhere in an image.
+fn unlike_all(rgba: &[u16]) -> [u16; 3] {
+    rgba.par_chunks(PART * 4).map(unlike).reduce(|| [0; 3], either)
+}
+
+fn either(a: [u16; 3], b: [u16; 3]) -> [u16; 3] {
+    [a[0] | b[0], a[1] | b[1], a[2] | b[2]]
+}
+
+/// Makes what [`NativeImage::from_rgba16_with_facts`] does of pixels that come row by row, so
+/// that a decoder never holds them all as RGBA16.
+pub struct Packer {
+    image: NativeImage,
+    gray: bool,
+    eight: bool,
+    /// What [`unlike`] found so far.
+    seen: [u16; 3],
+}
+
+impl Packer {
+    pub fn new(width: u32, height: u32, srgb: bool, facts: &SourceFacts) -> Self {
+        let (gray, eight) = (facts.color_model != SourceColorModel::Rgb, facts.bits_per_sample <= 8);
+        let layout = NativePixelLayout::holding([0; 3], gray, eight);
+        Self { image: NativeImage { width, height, layout, srgb, bytes: Vec::new() }, gray, eight, seen: [0; 3] }
+    }
+
+    fn layout(&self) -> NativePixelLayout {
+        NativePixelLayout::holding(self.seen, self.gray, self.eight)
+    }
+
+    /// The next pixels, RGBA16.
+    pub fn push(&mut self, rgba: &[u16]) -> Result<(), String> {
+        self.seen = either(self.seen, unlike(rgba));
+        let layout = self.layout();
+        if layout != self.image.layout {
+            self.image.repack(layout);
+        }
+        let len = checked_byte_len(self.image.width, self.image.height, layout)?;
+        let bytes = &mut self.image.bytes;
+        let at = bytes.len();
+        bytes.try_reserve_exact(len.saturating_sub(at)).map_err(|e| e.to_string())?;
+        bytes.resize(at + rgba.len() / 4 * layout.bytes_per_pixel(), 0);
+        layout.narrow(rgba, &mut bytes[at..]);
+        Ok(())
+    }
+
+    /// The picture, once every row was pushed.
+    pub fn finish(self) -> Result<NativeImage, String> {
+        let i = self.image;
+        NativeImage::from_raw(i.width, i.height, i.layout, i.srgb, i.bytes)
     }
 }
 
@@ -283,36 +386,182 @@ impl NativeImage {
         let want_gray = facts.color_model != SourceColorModel::Rgb;
         let want_8 = facts.bits_per_sample <= 8;
 
-        // Verify in one pass whether alpha is uniformly opaque and whether requested
-        // 8-bit / grayscale compaction is 100% lossless on every sample.
-        let [alpha, color, fine] = img.data.par_chunks(PART * 4).map(unlike).reduce(|| [0; 3], |a, b| [a[0] | b[0], a[1] | b[1], a[2] | b[2]]);
-        let opaque_alpha = alpha == 0;
-        let exact_8 = want_8 && fine == 0;
-        let exact_gray = want_gray && color == 0;
-
-        let layout = if !opaque_alpha {
-            NativePixelLayout::Rgba16
-        } else if exact_gray && exact_8 {
-            NativePixelLayout::Gray8
-        } else if exact_gray {
-            NativePixelLayout::Gray16
-        } else if exact_8 {
-            NativePixelLayout::Rgb8
-        } else {
-            NativePixelLayout::Rgb16
-        };
-
-        let n = w as usize * h as usize;
-        let mut bytes = vec![0u8; n * layout.bytes_per_pixel()];
-        let narrow = match layout {
-            NativePixelLayout::Gray8 => to_gray8,
-            NativePixelLayout::Gray16 => to_gray16,
-            NativePixelLayout::Rgb8 => to_rgb8,
-            NativePixelLayout::Rgb16 => to_rgb16,
-            NativePixelLayout::Rgba16 => |px: &[u16], out: &mut [u8]| out.copy_from_slice(bytemuck::cast_slice(px)),
-        };
-        bytes.par_chunks_mut(PART * layout.bytes_per_pixel()).zip(img.data.par_chunks(PART * 4)).for_each(|(out, px)| narrow(px, out));
+        let layout = NativePixelLayout::holding(unlike_all(&img.data), want_gray, want_8);
+        let mut bytes = vec![0u8; w as usize * h as usize * layout.bytes_per_pixel()];
+        bytes.par_chunks_mut(PART * layout.bytes_per_pixel()).zip(img.data.par_chunks(PART * 4)).for_each(|(out, px)| layout.narrow(px, out));
         Self { width: w, height: h, layout, srgb: img.srgb, bytes }
+    }
+
+    /// The same pixels in as few bytes as hold every one of them exactly, whatever the scanner
+    /// was asked for. For pages kept in memory; an original keeps the depth it came with.
+    pub fn compact(img: &Image16) -> Self {
+        Self::from_rgba16_with_facts(img, &SourceFacts::confirmed(300.0, 8, SourceColorModel::Gray, ""))
+    }
+
+    /// The page `lay` makes of `img`, in as few bytes as [`Self::compact`] gives it.
+    pub(crate) fn laid(img: Pixels, lay: &crate::Lay) -> Self {
+        let ((w, h), (from, to, (iw, ih))) = (lay.sheet, (lay.from, lay.to, lay.size));
+        let paper = [lay.fill[0], lay.fill[1], lay.fill[2], u16::MAX].repeat(w);
+        let seen = (0..ih).into_par_iter().with_min_len(16)
+            .map_init(Vec::new, |room, y| unlike(img.row(from.1 + y, from.0, from.0 + iw, room)))
+            .reduce(|| [0; 3], either);
+        let seen = if (iw, ih) == (w, h) { seen } else { either(seen, unlike(&paper)) };
+        let layout = NativePixelLayout::holding(seen, true, true);
+        let each = layout.bytes_per_pixel();
+        let mut blank = vec![0u8; w * each];
+        layout.narrow(&paper, &mut blank);
+        let mut bytes = vec![0u8; w * h * each];
+        bytes.par_chunks_mut((w * each).max(1)).with_min_len(16).enumerate().for_each_init(Vec::new, |room, (y, out)| {
+            if !(to.1..to.1 + ih).contains(&y) {
+                return out.copy_from_slice(&blank);
+            }
+            let (left, rest) = out.split_at_mut(to.0 * each);
+            let (item, right) = rest.split_at_mut(iw * each);
+            left.copy_from_slice(&blank[..left.len()]);
+            right.copy_from_slice(&blank[..right.len()]);
+            layout.narrow(img.row(from.1 + y - to.1, from.0, from.0 + iw, room), item);
+        });
+        Self { width: w as u32, height: h as u32, layout, srgb: img.srgb, bytes }
+    }
+
+    /// The same pixels in the layout [`Self::from_rgba16_with_facts`] gives them.
+    pub fn fitting(mut self, facts: &SourceFacts) -> Self {
+        let each = self.layout.bytes_per_pixel();
+        let seen = self.bytes.par_chunks(PART * each).map_init(
+            || vec![0u16; PART * 4],
+            |rgba, src| {
+                let rgba = &mut rgba[..src.len() / each * 4];
+                self.layout.widen(src, rgba);
+                unlike(rgba)
+            },
+        ).reduce(|| [0; 3], either);
+        let layout = NativePixelLayout::holding(seen, facts.color_model != SourceColorModel::Rgb, facts.bits_per_sample <= 8);
+        if layout != self.layout {
+            self.repack(layout);
+        }
+        self
+    }
+
+    fn like(&self, width: u32, height: u32, layout: NativePixelLayout, bytes: Vec<u8>) -> Self {
+        Self { width, height, layout, srgb: self.srgb, bytes }
+    }
+
+    /// `w` × `h` pixels from (x, y) on. Below the last row it is repeated.
+    pub fn window(&self, x: usize, y: usize, w: usize, h: usize) -> Self {
+        let each = self.layout.bytes_per_pixel();
+        let mut bytes = vec![0u8; w * h * each];
+        bytes.par_chunks_mut((w * each).max(1)).with_min_len(16).enumerate().for_each(|(v, row)| {
+            let at = (y + v).min(self.height as usize - 1) * self.row_stride() + x * each;
+            row.copy_from_slice(&self.bytes[at..][..w * each]);
+        });
+        self.like(w as u32, h as u32, self.layout, bytes)
+    }
+
+    /// How a texture of these pixels holds them.
+    pub fn texel(&self) -> crate::Texel {
+        use crate::Texel as T;
+        match self.layout {
+            NativePixelLayout::Gray8 => T::Gray8,
+            NativePixelLayout::Gray16 => T::Gray16,
+            NativePixelLayout::Rgb8 => T::Rgba8,
+            NativePixelLayout::Rgb16 | NativePixelLayout::Rgba16 => T::Rgba16,
+        }
+    }
+
+    /// `n` rows from `y` on for such a texture; `room` is only used where a channel is missing.
+    pub fn texels<'r>(&'r self, y: usize, n: usize, room: &'r mut Vec<u16>) -> &'r [u8] {
+        let (w, stride) = (self.width as usize, self.row_stride());
+        let rows = &self.bytes[y * stride..][..n * stride];
+        match self.layout {
+            NativePixelLayout::Rgb8 => {
+                room.resize(n * w * 2, 0);
+                let out: &mut [u8] = bytemuck::cast_slice_mut(room);
+                out.par_chunks_mut(w * 4).zip(rows.par_chunks(stride)).with_min_len(16).for_each(|(out, src)| {
+                    for (o, p) in out.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<3>().0) {
+                        *o = [p[0], p[1], p[2], u8::MAX];
+                    }
+                });
+                bytemuck::cast_slice(room)
+            }
+            NativePixelLayout::Rgb16 => bytemuck::cast_slice(crate::Pixels::from(self).rows(y, n, room)),
+            NativePixelLayout::Gray8 | NativePixelLayout::Gray16 | NativePixelLayout::Rgba16 => rows,
+        }
+    }
+
+    /// [`crate::crop_fraction`].
+    pub fn crop_fraction(&self, f: crate::CropRect) -> Self {
+        let [x0, y0, x1, y1] = crate::crop_pixels(f, self.width, self.height).map(|v| v as usize);
+        self.window(x0, y0, x1 - x0, y1 - y0)
+    }
+
+    /// [`crate::rotate_quarters`].
+    pub fn rotate_quarters(&self, quarters: u8) -> Self {
+        fn turn<const EACH: usize>(src: &[u8], (w, h): (usize, usize), q: u8, nw: usize, out: &mut [u8]) {
+            let src = src.as_chunks::<EACH>().0;
+            out.par_chunks_mut(nw * EACH).enumerate().for_each(|(ny, row)| {
+                for (nx, px) in row.as_chunks_mut::<EACH>().0.iter_mut().enumerate() {
+                    *px = src[match q {
+                        1 => (h - 1 - nx) * w + ny,
+                        2 => (h - 1 - ny) * w + w - 1 - nx,
+                        _ => nx * w + w - 1 - ny,
+                    }];
+                }
+            });
+        }
+        let q = quarters % 4;
+        if q == 0 {
+            return self.clone();
+        }
+        let size = (self.width as usize, self.height as usize);
+        let (nw, nh) = if q == 2 { size } else { (size.1, size.0) };
+        let mut bytes = vec![0u8; self.bytes.len()];
+        match self.layout {
+            NativePixelLayout::Gray8 => turn::<1>(&self.bytes, size, q, nw, &mut bytes),
+            NativePixelLayout::Gray16 => turn::<2>(&self.bytes, size, q, nw, &mut bytes),
+            NativePixelLayout::Rgb8 => turn::<3>(&self.bytes, size, q, nw, &mut bytes),
+            NativePixelLayout::Rgb16 => turn::<6>(&self.bytes, size, q, nw, &mut bytes),
+            NativePixelLayout::Rgba16 => turn::<8>(&self.bytes, size, q, nw, &mut bytes),
+        }
+        self.like(nw as u32, nh as u32, self.layout, bytes)
+    }
+
+    /// [`crate::to_gray`], or `None` for a layout with a fourth channel to keep.
+    pub fn gray(&self) -> Option<Self> {
+        use NativePixelLayout as L;
+        match self.layout {
+            L::Rgba16 => None,
+            // Gray has its brightness as its color already.
+            L::Gray8 | L::Gray16 => Some(self.clone()),
+            L::Rgb8 | L::Rgb16 => {
+                let each = self.layout.bytes_per_pixel();
+                let mut bytes = vec![0u8; self.bytes.len() / each * 2];
+                bytes.par_chunks_mut(PART * 2).zip(self.bytes.par_chunks(PART * each)).for_each_init(
+                    || vec![0u16; PART * 4],
+                    |rgba, (out, src)| {
+                        let rgba = &mut rgba[..out.len() * 2];
+                        self.layout.widen(src, rgba);
+                        crate::page::gray(rgba);
+                        to_gray16(rgba, out);
+                    },
+                );
+                Some(self.like(self.width, self.height, L::Gray16, bytes))
+            }
+        }
+    }
+
+    /// Repacks to a layout that holds what is there.
+    fn repack(&mut self, layout: NativePixelLayout) {
+        let (old, each) = (self.layout.bytes_per_pixel(), layout.bytes_per_pixel());
+        let mut bytes = vec![0u8; self.bytes.len() / old * each];
+        bytes.par_chunks_mut(PART * each).zip(self.bytes.par_chunks(PART * old)).for_each_init(
+            || vec![0u16; PART * 4],
+            |rgba, (out, src)| {
+                let rgba = &mut rgba[..src.len() / old * 4];
+                self.layout.widen(src, rgba);
+                layout.narrow(rgba, out);
+            },
+        );
+        (self.layout, self.bytes) = (layout, bytes);
     }
 
     /// Expands this native image into the RGBA16 working representation with checked allocation.
@@ -342,45 +591,7 @@ impl NativeImage {
     /// Reads one pixel `(x, y)` as RGBA16 without expanding the full image.
     #[inline]
     pub fn pixel_rgba16(&self, x: usize, y: usize) -> [u16; 4] {
-        let idx = y * self.width as usize + x;
-        match self.layout {
-            NativePixelLayout::Gray8 => {
-                let v = self.bytes[idx] as u16 * 257;
-                [v, v, v, u16::MAX]
-            }
-            NativePixelLayout::Gray16 => {
-                let o = idx * 2;
-                let v = u16::from_ne_bytes([self.bytes[o], self.bytes[o + 1]]);
-                [v, v, v, u16::MAX]
-            }
-            NativePixelLayout::Rgb8 => {
-                let o = idx * 3;
-                [
-                    self.bytes[o] as u16 * 257,
-                    self.bytes[o + 1] as u16 * 257,
-                    self.bytes[o + 2] as u16 * 257,
-                    u16::MAX,
-                ]
-            }
-            NativePixelLayout::Rgb16 => {
-                let o = idx * 6;
-                [
-                    u16::from_ne_bytes([self.bytes[o], self.bytes[o + 1]]),
-                    u16::from_ne_bytes([self.bytes[o + 2], self.bytes[o + 3]]),
-                    u16::from_ne_bytes([self.bytes[o + 4], self.bytes[o + 5]]),
-                    u16::MAX,
-                ]
-            }
-            NativePixelLayout::Rgba16 => {
-                let o = idx * 8;
-                [
-                    u16::from_ne_bytes([self.bytes[o], self.bytes[o + 1]]),
-                    u16::from_ne_bytes([self.bytes[o + 2], self.bytes[o + 3]]),
-                    u16::from_ne_bytes([self.bytes[o + 4], self.bytes[o + 5]]),
-                    u16::from_ne_bytes([self.bytes[o + 6], self.bytes[o + 7]]),
-                ]
-            }
-        }
+        self.layout.pixel(&self.bytes, y * self.width as usize + x)
     }
 
     /// Computes a box-reduced RGBA16 overview directly from native pixels without
@@ -406,9 +617,79 @@ impl NativeImage {
     }
 }
 
+impl crate::marks::Canvas for NativeImage {
+    fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    fn part(&self, [x0, y0, x1, y1]: [usize; 4]) -> Image16 {
+        let part = self.window(x0, y0, x1 - x0, y1 - y0);
+        let mut data = vec![0u16; (x1 - x0) * (y1 - y0) * 4];
+        self.layout.widen(&part.bytes, &mut data);
+        Image16 { width: part.width, height: part.height, data, srgb: self.srgb }
+    }
+
+    /// Room is made for finer values the first time there are any.
+    fn put(&mut self, x0: usize, y0: usize, part: &Image16) {
+        let (alpha, color, fine) = unlike_all(&part.data).into();
+        let needs = (alpha != 0 && self.layout.channels() < 4, color != 0 && self.layout.channels() < 3, fine != 0 && self.layout.bits_per_sample() < 16);
+        if needs != (false, false, false) {
+            let gray = self.layout.channels() == 1 && color == 0;
+            let eight = self.layout.bits_per_sample() == 8 && fine == 0;
+            self.repack(NativePixelLayout::holding([alpha, 0, 0], gray, eight));
+        }
+        let (each, stride, w) = (self.layout.bytes_per_pixel(), self.row_stride(), part.width as usize);
+        for (y, row) in part.data.chunks_exact(w * 4).enumerate() {
+            self.layout.narrow(row, &mut self.bytes[(y0 + y) * stride + x0 * each..][..w * each]);
+        }
+    }
+
+    fn fill(&mut self, y: usize, x0: usize, x1: usize, value: u16) {
+        let (each, stride) = (self.layout.bytes_per_pixel(), self.row_stride());
+        let row = &mut self.bytes[y * stride + x0 * each..y * stride + x1 * each];
+        match (self.layout, value) {
+            (NativePixelLayout::Rgba16, _) => row.as_chunks_mut::<8>().0.iter_mut().for_each(|p| p[..6].as_chunks_mut::<2>().0.fill(value.to_ne_bytes())),
+            // Both have equal bytes in every layout.
+            (_, 0 | u16::MAX) => row.fill(value as u8),
+            _ => {
+                let mut part = self.part([x0, y, x1, y + 1]);
+                part.data.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[..3].fill(value));
+                self.put(x0, y, &part);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rows pushed one after another give what the whole picture does, also where a finer pixel
+    /// only comes at the end.
+    #[test]
+    fn rows_pack_like_the_whole_picture() {
+        let (w, h) = (37usize, 50usize);
+        let gray = |v: u16| [v, v, v, u16::MAX];
+        let ends = [gray(257), gray(5), [257, 514, 0, u16::MAX], [1, 2, 3, u16::MAX], [257, 257, 257, 9]];
+        for end in ends {
+            for (bits, model) in [(8, SourceColorModel::Gray), (16, SourceColorModel::Gray), (8, SourceColorModel::Rgb), (16, SourceColorModel::Rgb)] {
+                let facts = SourceFacts::confirmed(300.0, bits, model, "");
+                let mut data: Vec<u16> = (0..w * h).flat_map(|i| gray((i % 256) as u16 * 257)).collect();
+                data[(w * h - 3) * 4..][..4].copy_from_slice(&end);
+                let img = Image16 { width: w as u32, height: h as u32, data, srgb: true };
+                let whole = NativeImage::from_rgba16_with_facts(&img, &facts);
+                let mut rows = Packer::new(w as u32, h as u32, true, &facts);
+                img.data.chunks(w * 4 * 7).for_each(|r| rows.push(r).unwrap());
+                assert!(rows.finish().unwrap() == whole, "{end:?} {bits} {model:?}");
+                let wide = NativeImage { width: w as u32, height: h as u32, layout: NativePixelLayout::Rgba16, srgb: true, bytes: img.bytes().to_vec() };
+                assert!(wide.fitting(&facts) == whole, "{end:?} {bits} {model:?}");
+            }
+        }
+        // A picture that ends early is no picture.
+        let mut short = Packer::new(2, 2, true, &SourceFacts::confirmed(300.0, 8, SourceColorModel::Rgb, ""));
+        short.push(&[0; 8]).unwrap();
+        assert!(short.finish().is_err());
+    }
 
     #[test]
     fn native_layouts_round_trip_exact_samples_and_never_narrow_flat_16bit_pages() {

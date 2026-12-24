@@ -114,7 +114,7 @@ fn scan(args: &[String]) -> Result<(), String> {
     eprintln!("scanning the chart on {} at {dpi} dpi ({bits}-bit)...", dev.name());
     let t = std::time::Instant::now();
     let out = reg.scan(&dev, &req, &AtomicBool::new(false), &mut |_| {}).map_err(|e| e.message)?;
-    let img = &out.pages[0];
+    let img = &out.pages[0].to_rgba16()?;
     let meta = out.page_meta.first().cloned().unwrap_or_else(|| SourceFacts::from_request(dpi, bits, shinscan_image::SourceColorModel::Rgb, out.route.transport.label()));
     eprintln!(
         "{}x{} in {:.1} s via {} ({})",

@@ -5,7 +5,7 @@ use rune::{El, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{Button, Dialog, Kit};
 use shinscan_settings as settings;
 
-use crate::chrome::{Style, button, font, hline, look, px, switch_row, vline};
+use crate::chrome::{Size, Style, button, font, hline, look, px, switch_row, vline};
 use crate::layouts::InspectorStyle;
 use crate::page_state::{ActiveModal, SettingsPage, open_modal};
 use crate::ui::{TEXT_SIZES, hint};
@@ -69,7 +69,7 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
         let item = row()
             .key(key)
             .w_full()
-            .h(px(38.0))
+            .h(px(settings::CONTROL_H))
             .px(px(10.0))
             .center_y()
             .radius(px(8.0))
@@ -99,7 +99,7 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
         .child(text(about).font(font(13.0, 400.0)).color(k.c.text_muted).wrap().w_full());
     let footer = row().w_full().h(px(60.0)).px(px(28.0)).gap(px(12.0)).center_y()
         .child(text("Changes save as you make them").font(font(13.0, 400.0)).color(k.c.text_muted).truncate().w(0.0).grow(1.0))
-        .child(button(k, Button::new("Done").on_press(|s: &mut State| s.modal = ActiveModal::None), Style::Primary, 36.0, 18.0).key("settings-done"));
+        .child(button(k, Button::new("Done").on_press(|s: &mut State| s.modal = ActiveModal::None), Style::Primary, Size::Normal).key("settings-done"));
     let main = col().w(0.0).grow(1.0).h_full().min_h(0.0)
         .child(head)
         .child(col().key(format!("{key}-body")).w_full().grow(1.0).min_h(0.0).px(px(28.0)).pb(px(20.0)).scroll(ScrollSpec::default()).child(body))
@@ -254,7 +254,7 @@ fn folder_row(s: &State, k: &Kit, id: &'static str, title: &'static str, layer: 
     });
     row().w_full().gap(px(8.0)).center_y()
         .child(col().w(0.0).grow(1.0).child(settings::control(&s.panel, LENS, id, false, k, layer)))
-        .child(button(k, browse, Style::Bordered, 34.0, 14.0))
+        .child(button(k, browse, Style::Bordered, Size::Normal))
 }
 
 fn saving(s: &State, k: &Kit, narrow: bool, layer: &mut Vec<El>) -> El {
@@ -284,13 +284,13 @@ fn originals(s: &State, k: &Kit, _narrow: bool, layer: &mut Vec<El>) -> El {
             .child(text(crate::short_path(&folder)).font(font(13.0, 400.0)).color(k.c.text_muted).truncate().w_full()));
     line = line.child(button(k, Button::new("Show in folder").disabled(!exists).on_press(move |_: &mut State, tx: &mut Tx| {
         let _ = tx.reveal_path(&reveal);
-    }), Style::Bordered, 34.0, 12.0).key("reveal-originals"));
+    }), Style::Bordered, Size::Normal).key("reveal-originals"));
     body = body.child(line);
     if sum.failed > 0 {
         body = body.child(row().w_full().gap(px(8.0))
             .child(button(k, Button::new(format!("Retry failed ({})", sum.failed))
                 .help("Write the failed originals to this folder again")
-                .on_press(|s: &mut State| { crate::retry_failed_originals(s, None); }), Style::Primary, 36.0, 14.0).key("retry-originals"))
+                .on_press(|s: &mut State| { crate::retry_failed_originals(s, None); }), Style::Primary, Size::Normal).key("retry-originals"))
             .child(button(k, Button::new("Save elsewhere…")
                 .help("Choose another folder for the failed originals")
                 .on_press(|_s: &mut State, tx: &mut Tx| {
@@ -300,7 +300,7 @@ fn originals(s: &State, k: &Kit, _narrow: bool, layer: &mut Vec<El>) -> El {
                         Ok(None) => {}
                         Err(e) => s.status = format!("Couldn't open the folder picker: {e}"),
                     });
-                }), Style::Bordered, 36.0, 14.0).key("save-originals-elsewhere")));
+                }), Style::Bordered, Size::Normal).key("save-originals-elsewhere")));
     }
     body
 }
@@ -376,10 +376,10 @@ fn new_pages(s: &State, k: &Kit) -> El {
                 if let Some(p) = doc::shown(s) {
                     s.default_recipe = Some(crate::prefs::DefaultRecipe::from_page(&p.effective_opts(), &p.tone));
                 }
-            }), Style::Bordered, 36.0, 14.0).key("save-default-recipe"),
+            }), Style::Bordered, Size::Normal).key("save-default-recipe"),
     );
     if saved.is_some() {
-        actions = actions.child(button(k, Button::new("Restore defaults").on_press(|s: &mut State| s.default_recipe = None), Style::Quiet, 36.0, 12.0).key("clear-default-recipe"));
+        actions = actions.child(button(k, Button::new("Restore defaults").on_press(|s: &mut State| s.default_recipe = None), Style::Quiet, Size::Normal).key("clear-default-recipe"));
     }
     let mut body = col().w_full().gap(px(16.0))
         .child(row().w_full().gap(px(12.0)).padding(px(14.0)).center_y().radius(px(10.0)).border(1.0, look(k).edge)
@@ -434,11 +434,11 @@ fn about_page(k: &Kit) -> El {
         .child(col().w_full()
             .child(line("Version", value(env!("CARGO_PKG_VERSION")).key("about-version")))
             .child(line("Author", value(env!("CARGO_PKG_AUTHORS"))))
-            .child(line("Project", button(k, project, Style::Bordered, 34.0, 14.0).key("about-project"))))
+            .child(line("Project", button(k, project, Style::Bordered, Size::Normal).key("about-project"))))
 }
 
 /// The Settings button in the bottom bar.
 pub(crate) fn trigger(k: &Kit) -> El {
-    button(k, Button::new("Settings").leading_with(|c| rune::icon(&icons::SLIDERS, px(15.0)).color(c)).help("Appearance, saving, originals, shortcuts and version").on_press(open), Style::Quiet, 28.0, 8.0)
+    button(k, Button::new("Settings").leading_with(|c| rune::icon(&icons::SLIDERS, px(15.0)).color(c)).help("Appearance, saving, originals, shortcuts and version").on_press(open), Style::Quiet, Size::Small)
         .key("settings-trigger")
 }

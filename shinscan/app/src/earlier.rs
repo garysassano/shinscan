@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime};
 use rune::Tx;
 use serde::{Deserialize, Serialize};
 use shinscan_devices::{ColorMode, ScanRequest, Source};
-use shinscan_image::{CropRect, Image16, Item, Mark, PageOptions, SourceColorModel, SourceFacts, Tone};
+use shinscan_image::{CropRect, Item, Mark, NativeImage, PageOptions, SourceColorModel, SourceFacts, Tone};
 
 use crate::identify::Kind;
 use crate::jobs::{self, Event};
@@ -603,17 +603,17 @@ pub(crate) fn drawn(s: &mut State, turn: u64, index: usize, picture: Option<(u32
 
 /// A small picture of a page as it was left, made from a reduced copy of its original.
 /// `last` is the file read last, reduced, and its full size.
-fn picture(entry: &Entry, last: &mut Option<(PathBuf, Image16, (u32, u32))>) -> Option<(u32, u32, Vec<u8>)> {
-    let mut make = |file: &Path, saved: Option<&SavedPage>| -> Option<Image16> {
+fn picture(entry: &Entry, last: &mut Option<(PathBuf, Arc<NativeImage>, (u32, u32))>) -> Option<(u32, u32, Vec<u8>)> {
+    let mut make = |file: &Path, saved: Option<&SavedPage>| -> Option<Arc<NativeImage>> {
         if last.as_ref().is_none_or(|l| l.0 != file) {
             let (img, _) = jobs::load_image(file).ok()?;
-            *last = Some((file.to_path_buf(), shinscan_image::reduce(&img, 1000), img.size()));
+            *last = Some((file.to_path_buf(), Arc::new(NativeImage::compact(&img.reduce(1000))), img.size()));
         }
         let (_, small, size) = last.as_ref()?;
         let small = small.clone();
         let Some(p) = saved.filter(|p| p.size == *size) else { return Some(small) };
         let f = small.width as f32 / size.0 as f32;
-        let small = Image16 { srgb: p.srgb, ..small };
+        let small = if small.srgb == p.srgb { small } else { Arc::new(NativeImage { srgb: p.srgb, ..(*small).clone() }) };
         let region = p.region.map(|r| Item { center: r.center.map(|v| v * f), size: r.size.map(|v| v * f), angle_deg: r.angle_deg });
         // The way up is known; it could be read wrong on the small picture.
         let opts = p.opts.map(|o| PageOptions { filters: Default::default(), upright: o.upright && p.upright.is_none(), ..o });
@@ -623,24 +623,26 @@ fn picture(entry: &Entry, last: &mut Option<(PathBuf, Image16, (u32, u32))>) -> 
     let edits = entry.saved.as_ref();
     let img = match edits.map(|p| &p.sides[..]) {
         Some([a, b]) => {
-            let joined = sides::stack(&make(&entry.files[0], Some(a))?, &make(&entry.files[1], Some(b))?, 60, u16::MAX);
+            let [a, b] = [make(&entry.files[0], Some(a))?, make(&entry.files[1], Some(b))?].map(|i| i.to_rgba16());
+            let joined = Arc::new(NativeImage::compact(&sides::stack(&a.ok()?, &b.ok()?, 60, u16::MAX)));
             let (joined, _) = jobs::render_page_axes(&joined, None, None, edits?.turns % 4, 100.0, (100.0, 100.0));
             edited(joined, edits?)
         }
         _ => make(&entry.files[0], edits)?,
     };
-    let small = shinscan_image::reduce(&img, 280);
+    let small = img.reduce(280);
     let tone = edits.map_or_else(|| crate::tone_for(Some(Source::Flatbed)), |p| p.tone);
     let rgba = doc::developed_rgba(&small, &tone);
     Some((small.width, small.height, rgba))
 }
 
 /// The marks, black boxes and crop by hand.
-fn edited(mut img: Image16, p: &SavedPage) -> Image16 {
-    shinscan_image::apply_marks(&mut img, &p.marks);
-    shinscan_image::burn_boxes(&mut img, &p.redactions, if p.tone.invert { u16::MAX } else { 0 });
+fn edited(mut img: Arc<NativeImage>, p: &SavedPage) -> Arc<NativeImage> {
+    let page = Arc::make_mut(&mut img);
+    shinscan_image::apply_marks(page, &p.marks);
+    shinscan_image::burn_boxes(page, &p.redactions, if p.tone.invert { u16::MAX } else { 0 });
     match p.crop {
-        Some(c) => shinscan_image::crop_fraction(&img, c),
+        Some(c) => Arc::new(img.crop_fraction(c)),
         None => img,
     }
 }
@@ -847,7 +849,7 @@ fn open(s: &mut State, folder: Folder, chosen: &[usize], mut pictures: HashMap<u
 }
 
 /// An original arrived from the disk: makes its pages.
-pub(crate) fn loaded(s: &mut State, path: PathBuf, result: Result<(Image16, SourceFacts), String>) {
+pub(crate) fn loaded(s: &mut State, path: PathBuf, result: Result<(NativeImage, SourceFacts), String>) {
     TAKEN.fetch_add(1, Ordering::SeqCst);
     let Some(mut o) = s.earlier.opening.take() else { return };
     match result {
@@ -889,7 +891,7 @@ pub(crate) fn loaded(s: &mut State, path: PathBuf, result: Result<(Image16, Sour
 }
 
 /// Adds the pages of one original; true when the file isn't the one the edits were made on.
-fn add(s: &mut State, mut img: Image16, mut meta: SourceFacts, path: &Path, pages: Vec<Option<SavedPage>>) -> (Vec<u64>, bool) {
+fn add(s: &mut State, mut img: NativeImage, mut meta: SourceFacts, path: &Path, pages: Vec<Option<SavedPage>>) -> (Vec<u64>, bool) {
     let size = img.size();
     let changed = pages.iter().flatten().any(|p| p.size != size && !p.is_plain());
     if let Some(p) = pages.iter().flatten().find(|p| p.size == size) {
@@ -900,7 +902,7 @@ fn add(s: &mut State, mut img: Image16, mut meta: SourceFacts, path: &Path, page
         SourceColorModel::Gray => ColorMode::Gray,
         SourceColorModel::BlackWhite => ColorMode::BlackWhite,
     };
-    let (img, meta) = (Arc::new(img), Arc::new(meta));
+    let (mut img, meta) = (Some(img), Arc::new(meta));
     let bytes = std::fs::metadata(path).map_or(0, |m| m.len());
     let mut capture = None;
     let mut ids = Vec::new();
@@ -913,9 +915,10 @@ fn add(s: &mut State, mut img: Image16, mut meta: SourceFacts, path: &Path, page
             bit_depth: meta.bits_per_sample,
             area_mm: None,
         };
-        let mut page = match capture {
-            Some(id) => doc::new_page_for_capture(s, id, req, file_name(path), None),
-            None => doc::new_page_shared_with_meta(s, img.clone(), req, meta.clone(), file_name(path)),
+        let mut page = match (img.take(), capture) {
+            (Some(img), _) => doc::new_page_of(s, img, req, meta.clone(), file_name(path)),
+            (None, Some(id)) => doc::new_page_for_capture(s, id, req, file_name(path), None),
+            (None, None) => unreachable!("the first page takes the picture"),
         };
         capture = Some(page.capture_id);
         page.original_file = Some(path.to_path_buf());
@@ -934,7 +937,6 @@ fn add(s: &mut State, mut img: Image16, mut meta: SourceFacts, path: &Path, page
     if let Some(rec) = capture.and_then(|id| s.captures.get_mut(id)) {
         rec.backing = crate::capture::BackingState::OpenedFile { path: path.to_path_buf(), bytes };
     }
-    drop(img);
     for &id in &ids {
         doc::render(s, id);
     }
@@ -1144,7 +1146,7 @@ impl Keeper {
     }
 
     /// Keeps a page of a PDF as a picture.
-    pub(crate) fn pdf_page(&mut self, path: &Path, index: usize, count: usize, img: &Image16, facts: &SourceFacts) -> Option<PathBuf> {
+    pub(crate) fn pdf_page(&mut self, path: &Path, index: usize, count: usize, img: &NativeImage, facts: &SourceFacts) -> Option<PathBuf> {
         let stem = path.file_stem()?.to_string_lossy();
         let stem = if count == 1 { stem.into_owned() } else { format!("{stem} {:03}", index + 1) };
         let time = std::fs::metadata(path).and_then(|m| m.modified()).ok();
@@ -1152,8 +1154,7 @@ impl Keeper {
             return Some(known);
         }
         self.keep(path, &stem, ".png", |to| {
-            let native = shinscan_image::NativeImage::from_rgba16_with_facts(img, facts);
-            shinscan_image::save_original_native(to, &native, facts.bits_per_sample, Some((facts.dpi_x, facts.dpi_y)), facts.color_model != SourceColorModel::Rgb)?;
+            shinscan_image::save_original_native(to, img, facts.bits_per_sample, Some((facts.dpi_x, facts.dpi_y)), facts.color_model != SourceColorModel::Rgb)?;
             // The PDF's own time tells next time that this page is here already.
             if let Some(time) = time {
                 std::fs::File::options().write(true).open(to).and_then(|f| f.set_modified(time)).ok();

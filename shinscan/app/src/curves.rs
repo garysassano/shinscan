@@ -332,7 +332,7 @@ pub fn group(s: &State, k: &Kit, side: f32) -> El {
                             edit_tone(s, ToneEdit::ResetCurve { channel: ch });
                             s.curve_edit = CurveEdit { channel: ch, ..CurveEdit::default() };
                         })
-                        .dress(k, Style::Quiet),
+                        .dress(k, Style::Text),
                 ),
         )
         .child(plot)

@@ -473,8 +473,8 @@ fn resample_bands(
 /// (`[x0, y0, x1, y1]` in `img` pixels) without fractional rounding — used for exact-white outer
 /// margin omission in sparse Blend PDFs at 1:1 resolution.
 #[allow(clippy::too_many_arguments)]
-pub fn stream_export_rgb16_bands_exact_px(
-    img: &crate::Image16,
+pub fn stream_export_rgb16_bands_exact_px<'a>(
+    img: impl Into<crate::Pixels<'a>>,
     crop_px: [u32; 4],
     tone: &crate::Tone,
     redactions: &[CropRect],
@@ -483,6 +483,7 @@ pub fn stream_export_rgb16_bands_exact_px(
     mut sink: impl FnMut(usize, usize, &[u16]) -> Result<(), String>,
 ) -> Result<(), String> {
     use std::sync::atomic::Ordering;
+    let img = img.into();
     let [cx0, cy0, cx1, cy1] = crop_px;
     let dw = (cx1 - cx0) as usize;
     let dh = (cy1 - cy0) as usize;
@@ -527,8 +528,8 @@ pub fn stream_export_rgb16_bands_exact_px(
 /// Output samples are bit-for-bit identical to `crop_fraction -> develop_rgb16 -> resample_rgb16
 /// -> reapply_redactions_rgb16 -> rgb16_to_gray_in_place`.
 #[allow(clippy::too_many_arguments)]
-pub fn stream_export_rgb16_bands(
-    img: &crate::Image16,
+pub fn stream_export_rgb16_bands<'a>(
+    img: impl Into<crate::Pixels<'a>>,
     crop: Option<CropRect>,
     tone: &crate::Tone,
     dst_w: u32,
@@ -540,6 +541,7 @@ pub fn stream_export_rgb16_bands(
     mut sink: impl FnMut(usize, usize, &[u16]) -> Result<(), String>,
 ) -> Result<(), String> {
     use std::sync::atomic::Ordering;
+    let img = img.into();
     let crop_px = crop.map_or([0, 0, img.width, img.height], |c| crate::crop_pixels(c, img.width, img.height));
     let sw = (crop_px[2] - crop_px[0]) as usize;
     let sh = (crop_px[3] - crop_px[1]) as usize;

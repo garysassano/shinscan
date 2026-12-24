@@ -4,7 +4,7 @@
 use rune::{El, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{Button, Dialog, Kit, Loader, glyphs};
 
-use crate::chrome::{Style, button, font, hline, look, px, vline};
+use crate::chrome::{Size, Style, button, font, hline, look, px, vline};
 use crate::earlier::{self, Entry, Folder};
 use crate::page_state::ActiveModal;
 use crate::{State, options};
@@ -23,7 +23,7 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
     let keep = s.panel.get::<bool>(options::KEEP).unwrap_or(false);
     let files = button(k, Button::new("Choose files").icon(&glyphs::FOLDER_OPEN).shortcut("Ctrl+O")
         .help(if keep { "Images and PDFs from anywhere. A copy stays here with your edits." } else { "Images and PDFs from anywhere" })
-        .on_press(|s: &mut State, tx: &mut Tx| crate::doc::open_dialog(s, tx)), Style::Bordered, 40.0, 12.0).w_full().key("open-choose-files");
+        .on_press(|s: &mut State, tx: &mut Tx| crate::doc::open_dialog(s, tx)), Style::Bordered, Size::Normal).w_full().key("open-choose-files");
     let mut folders = col().w_full().gap(px(2.0)).px(px(12.0)).pb(px(12.0));
     for (i, f) in s.earlier.list.iter().flatten().enumerate() {
         folders = folders.child(folder(k, f, i, i == s.earlier.at));
@@ -51,11 +51,11 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
     let mut footer = row().w_full().h(px(64.0)).pl(px(12.0)).pr(px(20.0)).gap(px(8.0)).center_y()
         .child(button(k, Button::new("Show in folder").help("Pictures you put in the Originals folder show up here too").disabled(!exists).on_press(move |_: &mut State, tx: &mut Tx| {
             let _ = tx.reveal_path(&folder_path);
-        }), Style::Quiet, 40.0, 12.0).key("earlier-reveal"))
+        }), Style::Quiet, Size::Normal).key("earlier-reveal"))
         .child(col().w(0.0).grow(1.0))
-        .child(button(k, Button::new(if s.earlier.list.is_some() && total == 0 { "Close" } else { "Cancel" }).on_press(earlier::close), Style::Quiet, 40.0, 16.0).key("earlier-cancel"));
+        .child(button(k, Button::new(if s.earlier.list.is_some() && total == 0 { "Close" } else { "Cancel" }).on_press(earlier::close), Style::Quiet, Size::Normal).key("earlier-cancel"));
     if total > 0 {
-        footer = footer.child(button(k, Button::new(go).disabled(chosen.is_empty()).on_press(earlier::go), Style::Primary, 40.0, 20.0).key("earlier-open"));
+        footer = footer.child(button(k, Button::new(go).disabled(chosen.is_empty()).on_press(earlier::go), Style::Primary, Size::Normal).key("earlier-open"));
     }
     let main = col().w(0.0).grow(1.0).h_full().min_h(0.0).child(body).child(hline(k)).child(footer);
     Dialog::new("earlier-dialog", "Open")

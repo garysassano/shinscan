@@ -155,7 +155,7 @@ fn doubled(img: &Image16) -> Image16 {
 
 /// The time a step measured itself, when only part of its work counts.
 fn own_time<T: 'static>(out: &T) -> Option<std::time::Duration> {
-    (out as &dyn std::any::Any).downcast_ref::<((Image16, String), std::time::Duration)>().map(|o| o.1)
+    (out as &dyn std::any::Any).downcast_ref::<((Arc<NativeImage>, String), std::time::Duration)>().map(|o| o.1)
 }
 
 struct Bench {
@@ -168,6 +168,11 @@ struct Bench {
 /// What a step made: a checksum of it and, for files, the size.
 struct Out(u32, u64);
 
+impl From<&Arc<NativeImage>> for Out {
+    fn from(i: &Arc<NativeImage>) -> Out {
+        (&i.to_rgba16().unwrap()).into()
+    }
+}
 impl From<&Image16> for Out {
     fn from(i: &Image16) -> Out {
         Out(crc32_bytes(i.bytes()) ^ i.width, 0)
@@ -293,7 +298,7 @@ fn steps(b: &mut Bench, fx: &Fixture, dir: &Path) {
     };
 
     // Arriving pages.
-    let native = NativeImage::from_rgba16_with_facts(img, &fx.meta);
+    let native = Arc::new(NativeImage::from_rgba16_with_facts(img, &fx.meta));
     b.run("in: compact", || (), |_| NativeImage::from_rgba16_with_facts(img, &fx.meta), |n| Out(crc32_bytes(&n.bytes), n.bytes.len() as u64));
     b.run("in: expand", || (), |_| native.to_rgba16().unwrap(), |i| i.into());
     b.run("in: thumbnail (compact)", || (), |_| native.reduce(320), |i| i.into());
@@ -327,16 +332,18 @@ fn steps(b: &mut Bench, fx: &Fixture, dir: &Path) {
 
     // Finding things.
     let page = PageOptions { straighten: true, crop: true, ..Default::default() };
-    b.run("find: ink", || (), |_| ink(img), |d| text(d));
-    b.run("find: page edges", || (), |_| fit_scan(img, dpi, page), |d| text(d));
-    b.run("find: items", || (), |_| suggest_area(img, dpi), |d| text(d));
-    b.run("find: content", || (), |_| content_bounds(img, dpi), |d| text(d));
-    b.run("find: which way up", || (), |_| upright(img, dpi), |d| text(d));
+    b.run("find: ink", || (), |_| ink(&*native), |d| text(d));
+    b.run("find: page edges", || (), |_| fit_scan(&*native, dpi, page), |d| text(d));
+    b.run("find: items", || (), |_| suggest_area(&*native, dpi), |d| text(d));
+    b.run("find: content", || (), |_| content_bounds(&*native, dpi), |d| text(d));
+    b.run("find: which way up", || (), |_| upright(&*native, dpi), |d| text(d));
 
     // Single fixes.
     let fit = PageFit { measured_deg: 0.7, angle_deg: 0.7, crop: [20.0, 20.0, img.width as f32 - 20.0, img.height as f32 - 20.0], edges: [true; 4] };
-    b.run("fix: straighten", || (), |_| straighten(img, &fit), |i| i.into());
-    b.run("fix: quarter turn", || (), |_| rotate_quarters(img, 1), |i| i.into());
+    b.run("fix: straighten", || (), |_| straighten(&*native, &fit), |i| i.into());
+    b.run("fix: straighten, full depth", || (), |_| straighten(img, &fit), |i| i.into());
+    b.run("fix: quarter turn", || (), |_| Arc::new(native.rotate_quarters(1)), |i| i.into());
+    b.run("fix: gray", || (), |_| Arc::new(native.gray().unwrap()), |i| i.into());
     edit(b, "fix: borders", &|i| { clean_borders(i, dpi); });
     edit(b, "fix: paper white, ink black", &|i| { clean_document(i); });
     let mut clean = img.clone();
@@ -358,7 +365,7 @@ fn steps(b: &mut Bench, fx: &Fixture, dir: &Path) {
         ("page: B&W with stains", Some(PageOptions { color: OutputColor::BlackAndWhite, stains: true, ..doc })),
     ];
     for (name, opts) in recipes {
-        b.run(name, || (), |_| app::render_page(img, opts, dpi), |(i, r)| Out(Out::from(i).0 ^ crc32_bytes(r.as_bytes()), 0));
+        b.run(name, || (), |_| app::render_page(&native, opts, dpi), |(i, r)| Out(Out::from(i).0 ^ crc32_bytes(r.as_bytes()), 0));
     }
 
     // What a new scan feels like: its first picture is made while its original is being saved.
@@ -370,7 +377,7 @@ fn steps(b: &mut Bench, fx: &Fixture, dir: &Path) {
                 let save = s.spawn(|| app::save_original(&native, &fx.meta, &d, 1).unwrap());
                 std::thread::sleep(std::time::Duration::from_millis(20));
                 let t = Instant::now();
-                let out = app::render_page(img, None, dpi);
+                let out = app::render_page(&native, None, dpi);
                 let ms = t.elapsed();
                 save.join().unwrap();
                 (out, ms)
@@ -380,7 +387,7 @@ fn steps(b: &mut Bench, fx: &Fixture, dir: &Path) {
     );
 
     // Tone and export of the finished Document page.
-    let done = Arc::new(app::render_page(img, Some(doc), dpi).0);
+    let done = app::render_page(&native, Some(doc), dpi).0;
     let plain = Tone { invert: false, srgb_input: true, ..Default::default() };
     let toned = Tone { exposure: 0.1, gamma: 1.1, black: 0.02, curve: Curve::new(&[[0.0, 0.0], [0.4, 0.35], [1.0, 1.0]]), ..plain };
     let hash = |v: &[u16]| Out(crc32_bytes(bytemuck::cast_slice(v)), 0);
@@ -404,7 +411,7 @@ fn steps(b: &mut Bench, fx: &Fixture, dir: &Path) {
         ("export: TIFF 16-bit", F::Tiff, E::Rgb16, ExportDpi::Original, plain, &done),
         ("export: JPEG", F::Jpeg, E::MatchPage, ExportDpi::Original, plain, &done),
     ];
-    let raw = Arc::new(img.clone());
+    let raw = native.clone();
     let cases = cases.into_iter().chain([("export: PDF, untouched scan", F::Pdf, E::MatchPage, ExportDpi::Original, plain, &raw)]);
     for (name, format, encoding, res, tone, src) in cases {
         let opts = ExportOptions { format, encoding, dpi: res, ..Default::default() };

@@ -38,15 +38,48 @@ impl Mark {
 /// Blacks out each box (page fractions, as a crop) in the pixels themselves: nothing of what was
 /// under it is left in `img`, so nothing can be recovered from an export. `value` is the sample
 /// that develops to black (0, or full scale for a film negative, which is inverted).
-pub fn burn_boxes(img: &mut Image16, boxes: &[crate::CropRect], value: u16) {
+pub fn burn_boxes(img: &mut impl Canvas, boxes: &[crate::CropRect], value: u16) {
+    let (w, h) = img.size();
     for &b in boxes {
-        let [x0, y0, x1, y1] = crate::crop_pixels(b, img.width, img.height);
-        let w = img.width as usize;
+        let [x0, y0, x1, y1] = crate::crop_pixels(b, w, h);
         for y in y0 as usize..y1 as usize {
-            for px in img.data[(y * w + x0 as usize) * 4..(y * w + x1 as usize) * 4].chunks_exact_mut(4) {
-                px[..3].fill(value);
-            }
+            img.fill(y, x0 as usize, x1 as usize, value);
         }
+    }
+}
+
+/// A page that marks are drawn on, however its pixels are stored.
+pub trait Canvas {
+    fn size(&self) -> (u32, u32);
+    /// A copy of the pixels `[x0, y0, x1, y1)`.
+    fn part(&self, at: [usize; 4]) -> Image16;
+    /// Puts such a copy back.
+    fn put(&mut self, x0: usize, y0: usize, part: &Image16);
+    /// Gives columns `x0..x1` of a row one value in all three colors.
+    fn fill(&mut self, y: usize, x0: usize, x1: usize, value: u16);
+}
+
+impl Canvas for Image16 {
+    fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    fn part(&self, [x0, y0, x1, y1]: [usize; 4]) -> Image16 {
+        let w = self.width as usize;
+        let data = (y0..y1).flat_map(|y| &self.data[(y * w + x0) * 4..(y * w + x1) * 4]).copied().collect();
+        Image16 { width: (x1 - x0) as u32, height: (y1 - y0) as u32, data, srgb: self.srgb }
+    }
+
+    fn put(&mut self, x0: usize, y0: usize, part: &Image16) {
+        let (w, pw) = (self.width as usize, part.width as usize);
+        for (y, row) in part.data.chunks_exact(pw * 4).enumerate() {
+            self.data[((y0 + y) * w + x0) * 4..][..pw * 4].copy_from_slice(row);
+        }
+    }
+
+    fn fill(&mut self, y: usize, x0: usize, x1: usize, value: u16) {
+        let w = self.width as usize;
+        self.data[(y * w + x0) * 4..(y * w + x1) * 4].as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[..3].fill(value));
     }
 }
 
@@ -54,7 +87,7 @@ pub fn burn_boxes(img: &mut Image16, boxes: &[crate::CropRect], value: u16) {
 const FEATHER: f32 = 1.5;
 
 /// Apply in drawing order so all tools share one undo history.
-pub fn apply_marks(img: &mut Image16, marks: &[Mark]) {
+pub fn apply_marks(img: &mut impl Canvas, marks: &[Mark]) {
     for mark in marks {
         match mark {
             Mark::Stroke { points, radius, erase } => stroke(img, points, *radius, *erase),
@@ -64,8 +97,8 @@ pub fn apply_marks(img: &mut Image16, marks: &[Mark]) {
 }
 
 /// Even-odd scanline fill at pixel centers. A box can extend beyond the page edges.
-fn white_area(img: &mut Image16, corners: [[f32; 2]; 4]) {
-    let (w, h) = (img.width as usize, img.height as usize);
+fn white_area(img: &mut impl Canvas, corners: [[f32; 2]; 4]) {
+    let (w, h) = (img.size().0 as usize, img.size().1 as usize);
     let q = corners.map(|[x, y]| [x * w as f32, y * h as f32]);
     for y in 0..h {
         let cy = y as f32 + 0.5;
@@ -82,15 +115,13 @@ fn white_area(img: &mut Image16, corners: [[f32; 2]; 4]) {
         }
         cuts[..n].sort_unstable();
         for pair in cuts[..n].chunks_exact(2) {
-            for px in img.data[(y * w + pair[0]) * 4..(y * w + pair[1]) * 4].chunks_exact_mut(4) {
-                px[..3].fill(u16::MAX);
-            }
+            img.fill(y, pair[0], pair[1], u16::MAX);
         }
     }
 }
 
-fn stroke(img: &mut Image16, points: &[[f32; 2]], radius: f32, erase: bool) {
-    let (w, h) = (img.width as usize, img.height as usize);
+fn stroke(page: &mut impl Canvas, points: &[[f32; 2]], radius: f32, erase: bool) {
+    let (w, h) = (page.size().0 as usize, page.size().1 as usize);
     if w == 0 || h == 0 || points.is_empty() {
         return;
     }
@@ -113,6 +144,7 @@ fn stroke(img: &mut Image16, points: &[[f32; 2]], radius: f32, erase: bool) {
         return;
     }
     let (rw, rh) = (bx1 - bx0, by1 - by0);
+    let mut img = page.part([bx0, by0, bx1, by1]);
     // Coverage: 1 inside the brush, falling to 0 over the feather.
     let mut cover = vec![0f32; rw * rh];
     let segs: Vec<([f32; 2], [f32; 2])> = if pts.len() == 1 { vec![(pts[0], pts[0])] } else { pts.windows(2).map(|s| (s[0], s[1])).collect() };
@@ -141,11 +173,11 @@ fn stroke(img: &mut Image16, points: &[[f32; 2]], radius: f32, erase: bool) {
     if erase {
         for (i, &coverage) in cover.iter().enumerate() {
             if coverage == 0.0 { continue; }
-            let start = ((by0 + i / rw) * w + bx0 + i % rw) * 4;
-            for ch in &mut img.data[start..start + 3] {
+            for ch in &mut img.data[i * 4..i * 4 + 3] {
                 *ch = (*ch as f32 * (1.0 - coverage) + 65535.0 * coverage).round() as u16;
             }
         }
+        page.put(bx0, by0, &img);
         return;
     }
     // Level 0: known pixels (weight 1) and the hole (weight 0).
@@ -157,7 +189,7 @@ fn stroke(img: &mut Image16, points: &[[f32; 2]], radius: f32, erase: bool) {
             if cover[i] > 0.0 {
                 continue;
             }
-            let s = ((by0 + y) * w + bx0 + x) * 4;
+            let s = i * 4;
             base[i] = [img.data[s] as f32, img.data[s + 1] as f32, img.data[s + 2] as f32, 1.0];
         }
     }
@@ -225,13 +257,14 @@ fn stroke(img: &mut Image16, points: &[[f32; 2]], radius: f32, erase: bool) {
             if c <= 0.0 {
                 continue;
             }
-            let s = ((by0 + y) * w + bx0 + x) * 4;
+            let s = i * 4;
             for ch in 0..3 {
                 let v = img.data[s + ch] as f32 * (1.0 - c) + filled[i][ch] * c;
                 img.data[s + ch] = v.round().clamp(0.0, 65535.0) as u16;
             }
         }
     }
+    page.put(bx0, by0, &img);
 }
 
 #[cfg(test)]

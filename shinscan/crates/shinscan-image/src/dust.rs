@@ -54,7 +54,7 @@ impl Ink {
 pub fn remove_dust(img: &mut Image16, dpi: f32) -> usize {
     let (w, h) = (img.width as usize, img.height as usize);
     let mm = dpi / 25.4;
-    let (paper, fill) = paper(img);
+    let (paper, fill) = paper((&*img).into());
     if paper < 0.2 || w == 0 || h == 0 {
         return 0;
     }

@@ -6,11 +6,12 @@
 
 use rayon::prelude::*;
 
-use crate::{Image16, Levels, Tone, develop_pre_levels};
+use crate::{Levels, Pixels, Tone, develop_pre_levels};
 
 /// The average pre-levels colour of a `(2r+1)²` area around image pixel (x, y) (Photoshop's
 /// "5 by 5 average" for r = 2), so dust and grain don't decide the result.
-pub fn pick(img: &Image16, tone: &Tone, x: u32, y: u32, r: u32) -> [f32; 3] {
+pub fn pick<'a>(img: impl Into<Pixels<'a>>, tone: &Tone, x: u32, y: u32, r: u32) -> [f32; 3] {
+    let img = img.into();
     let t = Tone { srgb_input: img.srgb, ..*tone };
     let (x0, x1) = (x.saturating_sub(r), (x + r).min(img.width - 1));
     let (y0, y1) = (y.saturating_sub(r), (y + r).min(img.height - 1));
@@ -18,8 +19,8 @@ pub fn pick(img: &Image16, tone: &Tone, x: u32, y: u32, r: u32) -> [f32; 3] {
     let mut n = 0.0;
     for yy in y0..=y1 {
         for xx in x0..=x1 {
-            let i = (yy as usize * img.width as usize + xx as usize) * 4;
-            let p = develop_pre_levels([0, 1, 2].map(|c| img.data[i + c] as f32 / 65535.0), &t);
+            let [r, g, b, _] = img.at(xx as usize, yy as usize);
+            let p = develop_pre_levels([r, g, b].map(|v| v as f32 / 65535.0), &t);
             (0..3).for_each(|c| sum[c] += p[c]);
             n += 1.0;
         }
@@ -55,7 +56,8 @@ pub fn set_grey(l: &mut Levels, c: [f32; 3]) {
 /// Automatic white and black points: white = the paper colour (a high percentile per channel,
 /// so its tint goes), black = the darkest ink's colour per channel (so it becomes neutral
 /// black). `None` when the image has no clear paper and ink.
-pub fn auto(img: &Image16, tone: &Tone) -> Option<Levels> {
+pub fn auto<'a>(img: impl Into<Pixels<'a>>, tone: &Tone) -> Option<Levels> {
+    let img = img.into();
     let t = Tone { srgb_input: img.srgb, levels: Levels::default(), ..*tone };
     let s = 3;
     let w = img.width as usize;
@@ -64,8 +66,8 @@ pub fn auto(img: &Image16, tone: &Tone) -> Option<Levels> {
         .step_by(s)
         .flat_map_iter(|y| {
             (0..w).step_by(s).map(move |x| {
-                let i = (y * w + x) * 4;
-                develop_pre_levels([0, 1, 2].map(|c| img.data[i + c] as f32 / 65535.0), &t)
+                let [r, g, b, _] = img.at(x, y);
+                develop_pre_levels([r, g, b].map(|v| v as f32 / 65535.0), &t)
             })
         })
         .collect();

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
-use shinscan_image::Image16;
+use shinscan_image::NativeImage;
 use windows::Win32::Devices::ImageAcquisition::*;
 use windows::Win32::Foundation::{HGLOBAL, S_FALSE};
 use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, PROPSPEC, PROPSPEC_0, PROPVARIANT, PRSPEC_PROPID, PropVariantClear};
@@ -16,7 +16,7 @@ use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoC
 use windows::Win32::System::Variant::{VT_BSTR, VT_I4, VT_UI4, VT_VECTOR};
 use windows::core::{BSTR, GUID, Interface, implement};
 
-use crate::{Backend, Capabilities, CaptureProfile, ColorMode, DepthProvenance, DpiProvenance, Error, ErrorKind, Found, Progress, Route, ScanRequest, Scanner, Source, SourceCaps, SourceColorModel, SourceFacts, Transport, decode_with_meta};
+use crate::{Backend, Capabilities, CaptureProfile, ColorMode, DepthProvenance, DpiProvenance, Error, ErrorKind, Found, Progress, Route, ScanRequest, Scanner, Source, SourceCaps, SourceColorModel, SourceFacts, Transport, decode_native};
 
 const MM_PER_THOUSANDTH_INCH: f32 = 25.4 / 1000.0;
 /// `WIA_DPS_DOCUMENT_HANDLING_STATUS` (root item) and its "paper in the feeder" bit. The HP
@@ -318,11 +318,11 @@ impl Scanner for Wia {
         items(&root).ok()?.iter().any(|(s, _)| *s == Source::Adf).then(|| feeder_status(&root)).flatten()
     }
 
-    fn scan(&mut self, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Vec<Image16>, Error> {
+    fn scan(&mut self, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Vec<NativeImage>, Error> {
         self.scan_with_meta(req, cancel, progress).map(|v| v.into_iter().map(|(img, _)| img).collect())
     }
 
-    fn scan_with_meta(&mut self, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Vec<(Image16, SourceFacts)>, Error> {
+    fn scan_with_meta(&mut self, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Vec<(NativeImage, SourceFacts)>, Error> {
         let mut pages = Vec::new();
         let route = Route { transport: Transport::Wia, address: self.id.clone() };
         self.scan_incremental(0, &route, req, cancel, progress, &mut |p| {
@@ -422,7 +422,7 @@ unsafe impl Send for SendTransfer {}
 enum Msg {
     Started,
     Status(f32),
-    Page(Image16, SourceFacts),
+    Page(NativeImage, SourceFacts),
     Rows(crate::Strip),
     Done(Result<(), Error>),
 }
@@ -442,10 +442,11 @@ struct WiaAppliedMeta {
     applied_depth: Option<i32>,
 }
 
-fn decode_wia_stream(s: &IStream, applied: WiaAppliedMeta) -> Result<(Image16, SourceFacts), Error> {
+fn decode_wia_stream(s: &IStream, applied: WiaAppliedMeta) -> Result<(NativeImage, SourceFacts), Error> {
     let bytes = read_all(s)?;
-    let (img, mut meta) = decode_with_meta(&bytes)?;
+    let (mut img, mut meta) = decode_native(&bytes)?;
     drop(bytes);
+    let said = (meta.bits_per_sample, meta.color_model);
     if meta.dpi_provenance == DpiProvenance::Assumed {
         if let (Some(dx), Some(dy)) = (
             applied.applied_xres.and_then(SourceFacts::valid_dpi),
@@ -474,6 +475,10 @@ fn decode_wia_stream(s: &IStream, applied: WiaAppliedMeta) -> Result<(Image16, S
         if dt as u32 == WIA_DATA_GRAYSCALE && meta.color_model == SourceColorModel::Rgb {
             meta.color_model = SourceColorModel::Gray;
         }
+    }
+    if said != (meta.bits_per_sample, meta.color_model) {
+        // The file alone didn't tell what the scanner was set to.
+        img = img.fitting(&meta);
     }
     meta.reconcile_request(applied.req_resolution, applied.req_bits, Transport::Wia.label());
     Ok((img, meta))
@@ -793,7 +798,7 @@ mod tests {
         let pages = s.scan(&req, &AtomicBool::new(false), &mut |p| events.push(p)).unwrap();
         eprintln!("scanned {}x{} in {:.1} s, {} progress events", pages[0].width, pages[0].height, t.elapsed().as_secs_f64(), events.len());
         // Nothing is written to disk: the glass may hold private documents.
-        let mean = pages[0].data.iter().map(|&v| v as f64).sum::<f64>() / pages[0].data.len() as f64;
+        let mean = pages[0].to_rgba16().unwrap().data.iter().map(|&v| v as f64).sum::<f64>() / pages[0].to_rgba16().unwrap().data.len() as f64;
         assert!(mean > 0.0, "blank page");
         // The live strips must add up to exactly the delivered page.
         let mut data = Vec::new();
@@ -805,7 +810,7 @@ mod tests {
         }
         let strips = events.iter().filter(|e| matches!(e, Progress::Rows(_))).count();
         eprintln!("{strips} live strips");
-        assert!(strips > 0 && data == pages[0].data, "live strips differ from the page");
+        assert!(strips > 0 && data == pages[0].to_rgba16().unwrap().data, "live strips differ from the page");
 
         // Cancel a 300 dpi scan while rows are arriving (after the first strip).
         let big = ScanRequest { resolution: 300, ..req.clone() };

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use crate::{
     Backend, Capabilities, ColorMode, DepthProvenance, DpiProvenance, Error, ErrorKind, Found,
-    Image16, Progress, Route, ScanRequest, Scanner, Source, SourceCaps, SourceColorModel,
+    Image16, NativeImage, Progress, Route, ScanRequest, Scanner, Source, SourceCaps, SourceColorModel,
     SourceFacts, Transport,
 };
 
@@ -178,7 +178,7 @@ fn parse_caps(lines: &[String]) -> Capabilities {
 /// What the scan's reader thread passes on.
 enum Msg {
     Progress(f32),
-    Page(Result<(Image16, SourceFacts), String>),
+    Page(Result<(NativeImage, SourceFacts), String>),
     Error(String),
     Done,
 }
@@ -289,7 +289,7 @@ fn read_scan(out: impl Read, tx: mpsc::SyncSender<Msg>) {
                 source_note: None,
                 pdf_page_mm: None,
             };
-            if tx.send(Msg::Page(img.map(|im| (im, meta)))).is_err() {
+            if tx.send(Msg::Page(img.map(|im| (NativeImage::from_rgba16_with_facts(&im, &meta), meta)))).is_err() {
                 return;
             }
         } else if let Some(e) = l.strip_prefix("E ") {
@@ -307,11 +307,11 @@ impl Scanner for TwainScanner {
         Ok(parse_caps(&query(&self.exe, &["caps".to_owned(), self.name.clone()])?))
     }
 
-    fn scan(&mut self, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Vec<Image16>, Error> {
+    fn scan(&mut self, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Vec<NativeImage>, Error> {
         self.scan_with_meta(req, cancel, progress).map(|v| v.into_iter().map(|(img, _)| img).collect())
     }
 
-    fn scan_with_meta(&mut self, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Vec<(Image16, SourceFacts)>, Error> {
+    fn scan_with_meta(&mut self, req: &ScanRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Vec<(NativeImage, SourceFacts)>, Error> {
         let mut pages = Vec::new();
         let route = Route { transport: Transport::Twain, address: self.name.clone() };
         self.scan_incremental(0, &route, req, cancel, progress, &mut |p| {

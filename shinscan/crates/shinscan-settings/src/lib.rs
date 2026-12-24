@@ -387,7 +387,7 @@ pub fn panel<S: 'static>(p: &SettingsPanel, lens: Lens<S>, k: &Kit, layer: &mut 
     }
     let body = if query.is_empty() { page_view(p, lens, k) } else { search_view(p, lens, k, &query) };
     if let Some(i) = p.open_select {
-        select_for(p, lens, i).build_overlay(k, layer);
+        select_for(p, lens, i, Spot::ONLY).build_overlay(k, layer);
     }
     col().key("settings").w_full().grow(1.0).min_h(0.0).gap(8.0).child(search).child(body)
 }
@@ -478,13 +478,101 @@ fn memo_row<S: 'static>(p: &SettingsPanel, lens: Lens<S>, k: &Kit, i: usize, in_
     memo(memo_id, (p.rev[i], p.open_select == Some(i)), || setting_row(p, lens, k, i, in_search))
 }
 
-fn select_for<S: 'static>(p: &SettingsPanel, lens: Lens<S>, i: usize) -> Select {
+/// The one control size, in the design's points at normal text size: buttons, dropdowns, text
+/// fields and switches of choices are this high, with these corners.
+pub const CONTROL_H: f32 = 36.0;
+pub const CONTROL_RADIUS: f32 = 9.0;
+/// From a field's edge to its text.
+pub const FIELD_PAD: f32 = 12.0;
+
+/// A design size in points, grown with the text. The kit draws for 13-point text, the design is
+/// for 14.
+fn px(k: &Kit, v: f32) -> f32 {
+    k.text_size(v * 13.0 / 14.0)
+}
+
+/// The theme for dropdowns and text fields: the size and outline of a button, on the window's
+/// own background (black in the dark theme). The outline is the theme's `elevation.input`.
+pub fn fields(k: &Kit) -> Kit {
+    let mut f = k.clone();
+    let radius = px(k, CONTROL_RADIUS);
+    let (h, pad) = (px(k, CONTROL_H), px(k, FIELD_PAD));
+    f.metrics.field = Some(rune_kit::FieldMetrics { height: h, large_height: h, padding_x: pad, radius, ..rune_kit::FieldMetrics::kit(k) });
+    f.radius.lg = radius;
+    // The open list.
+    f.radius.md = radius;
+    // What a field and a large dropdown write in; as buttons, but not as heavy.
+    f.ty.ui_compact = k.ty.ui;
+    f.ty.body = k.ty.ui;
+    f.c.text_faint = k.c.text_muted;
+    f
+}
+
+/// A dropdown in the look of [`fields`]. `k` is that theme.
+pub fn dropdown(select: Select, k: &Kit, layer: &mut Vec<El>) -> El {
+    let select = select.appearance(rune_kit::SelectAppearance::Field).control_size(ControlSize::ExtraLarge);
+    trigger_box(select.fill().match_trigger_width().build(k, layer), k)
+}
+
+/// The kit's own padding does not grow with the text.
+fn trigger_box(e: El, k: &Kit) -> El {
+    e.h(px(k, CONTROL_H)).pl(px(k, FIELD_PAD)).pr(px(k, 8.0))
+}
+
+/// Where a dropdown stands. The same choice can be on screen twice, and a list opens at the
+/// dropdown with its key: each copy needs a key of its own, and only the live one opens.
+#[derive(Clone, Copy)]
+pub struct Spot {
+    /// Goes before the choice's id.
+    pub key: &'static str,
+    pub live: bool,
+}
+
+impl Spot {
+    pub const ONLY: Spot = Spot { key: "", live: true };
+}
+
+/// A choice as a dropdown, at `spot`.
+pub fn choice_at<S: 'static>(p: &SettingsPanel, lens: Lens<S>, id: &str, spot: Spot, k: &Kit, layer: &mut Vec<El>) -> El {
+    let Some(i) = p.schema.settings.iter().position(|s| s.id == id) else { return text("?") };
+    dropdown(select_for(p, lens, i, spot), &fields(k), layer)
+}
+
+/// The options of a choice that its panel does not show itself.
+pub struct Rest<'a> {
+    /// What the dropdown says while the chosen option is not one of them.
+    pub name: &'a str,
+    /// The options the panel does show.
+    pub shown: &'a [usize],
+    /// Shown after the chosen one.
+    pub note: Option<El>,
+}
+
+/// A dropdown with the [`Rest`] of a choice.
+pub fn rest_dropdown<S: 'static>(p: &SettingsPanel, lens: Lens<S>, id: &str, rest: Rest, spot: Spot, k: &Kit, layer: &mut Vec<El>) -> El {
+    let Some(i) = p.schema.settings.iter().position(|s| s.id == id) else { return text("?") };
+    let names = p.choices(id);
+    let others: Vec<&str> = names.iter().enumerate().filter(|(n, _)| !rest.shown.contains(n)).map(|(_, name)| name.as_str()).collect();
+    let chosen = p.get::<usize>(id).and_then(|c| names.get(c)).map(String::as_str).filter(|c| others.contains(c));
+    let mut select = select_of(p, lens, i, spot, &others).current(chosen).placeholder(rest.name).label(rest.name);
+    if let Some(note) = rest.note {
+        select = select.trailing(note);
+    }
+    dropdown(select, k, layer)
+}
+
+fn select_for<S: 'static>(p: &SettingsPanel, lens: Lens<S>, i: usize, spot: Spot) -> Select {
     let st = &p.schema.settings[i];
     let (Kind::Choice(names), Value::Choice(c)) = (&st.kind, &p.values[i]) else { unreachable!("select on a non-choice") };
-    Select::new(st.id.clone(), names)
+    select_of(p, lens, i, spot, names).current(names.get(*c).map(String::as_str))
+}
+
+/// The dropdown of choice `i` with `offered`, some or all of its options.
+fn select_of<S: 'static, N: AsRef<str>>(p: &SettingsPanel, lens: Lens<S>, i: usize, spot: Spot, offered: &[N]) -> Select {
+    let st = &p.schema.settings[i];
+    Select::new(format!("{}{}", spot.key, st.id), offered)
         .label(st.label.clone()).appearance(rune_kit::SelectAppearance::Field)
-        .current(names.get(*c).map(String::as_str))
-        .open(p.open_select == Some(i))
+        .open(spot.live && p.open_select == Some(i))
         .on_toggle(move |s: &mut S| {
             let p = (lens.get_mut)(s);
             // The other open select's row must redraw closed too.
@@ -544,7 +632,7 @@ fn setting_row<S: 'static>(p: &SettingsPanel, lens: Lens<S>, k: &Kit, i: usize, 
                 })
                 .build(k)
         }
-        (Kind::Choice(_), Value::Choice(_)) => select_for(p, lens, i).build_trigger(k),
+        (Kind::Choice(_), Value::Choice(_)) => select_for(p, lens, i, Spot::ONLY).build_trigger(k),
         (Kind::Text { placeholder }, Value::Text(t)) => {
             let fresh = TextEdit::new(t.as_str());
             TextInput::new(p.edits.get(&i).unwrap_or(&fresh))
@@ -572,7 +660,7 @@ fn setting_row<S: 'static>(p: &SettingsPanel, lens: Lens<S>, k: &Kit, i: usize, 
 /// One decoration follows the selected cell without moving the focus or hit targets.
 pub fn selection(k: &Kit) -> El {
     let hex = |c: &str| rune::color::hex(c).unwrap();
-    el().key("indicator").radius(k.text_size(6.5))
+    el().key("indicator").radius(px(k, CONTROL_RADIUS - 3.0))
         .fill(if k.dark { hex("#3a3a40") } else { k.c.bg_base })
         .border(1.0, if k.dark { hex("#4a4a51") } else { k.c.border_strong })
         .lead(rune::Spring::new(0.19, 0.0), rune::Spring::new(0.23, 0.0))
@@ -596,10 +684,11 @@ pub fn segments_with_ids<S: 'static>(
     help: &[Option<&str>], pick: impl Fn(&mut S, usize) + 'static,
 ) -> El {
     use rune_kit::headless::{Segmented, SegmentedItem};
-    let (h, inset) = (k.text_size(29.0), k.text_size(3.0));
-    let mut track = row().w_full().h(h + 2.0 * inset).padding(inset).equal_columns(names.len().max(1))
-        .radius(k.text_size(8.5)).fill(k.c.layer_01)
-        .box_shadow(rune::Shadow { spread: 0.5, color: k.c.border_base, ..Default::default() });
+    let inset = px(k, 3.0);
+    let h = px(k, CONTROL_H) - 2.0 * inset;
+    let track = row().w_full().h(h + 2.0 * inset).padding(inset).equal_columns(names.len().max(1))
+        .radius(px(k, CONTROL_RADIUS)).fill(k.c.layer_01);
+    let mut track = k.elevate(track, k.elevation.input());
     if let Some(i) = selected.filter(|i| *i < names.len()) {
         track = track.child(selection(k).grid_cell(i).h(h));
     }
@@ -607,7 +696,7 @@ pub fn segments_with_ids<S: 'static>(
         let active = selected == Some(i);
         let name = name.as_ref();
         let id = ids[i].clone();
-        let mut cell = row().key(id.clone()).grid_cell(i).min_w(0.0).h(h).px(3.0).center().radius(k.text_size(6.5)).hover_group_pointer()
+        let mut cell = row().key(id.clone()).grid_cell(i).min_w(0.0).h(h).px(3.0).center().radius(px(k, CONTROL_RADIUS - 3.0)).hover_group_pointer()
             .child(text(name).key("label").font(k.ty.ui).truncate()
                 .color(if active { k.c.text_base } else { k.c.text_muted })
                 .group_color(k.c.text_base).a11y_hidden());
@@ -658,7 +747,7 @@ pub fn control<S: 'static>(p: &SettingsPanel, lens: Lens<S>, id: &str, segmented
             segments(k, &st.label, names, Some(*c), &[], move |s: &mut S, x| {
                 (lens.get_mut)(s).write(i, Value::Choice(x));
             }).key(st.id.clone()),
-        (Kind::Choice(_), Value::Choice(_)) => select_for(p, lens, i).fill().build(k, layer),
+        (Kind::Choice(_), Value::Choice(_)) => dropdown(select_for(p, lens, i, Spot::ONLY), &fields(k), layer),
         (Kind::Text { placeholder }, Value::Text(t)) => {
             let fresh = TextEdit::new(t.as_str());
             TextInput::new(p.edits.get(&i).unwrap_or(&fresh))
@@ -671,7 +760,7 @@ pub fn control<S: 'static>(p: &SettingsPanel, lens: Lens<S>, id: &str, segmented
                     let t = p.edits.get(&i).map(|e| e.text.clone()).unwrap_or_default();
                     p.write(i, Value::Text(t));
                 })
-                .build(k)
+                .build(&fields(k))
         }
         _ => setting_row(p, lens, k, i, false),
     }

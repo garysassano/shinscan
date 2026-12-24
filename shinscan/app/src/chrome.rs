@@ -5,6 +5,8 @@
 use rune::{Color, El, Icon, TextStyle, col, el, row, text};
 use rune_kit::{Button, ButtonSkin, ButtonVariant, IconButton, IconButtonVariant, Kit};
 
+use shinscan_settings as settings;
+
 use crate::State;
 use crate::ui::{BASE_TEXT_SCALE, sz};
 
@@ -102,12 +104,41 @@ pub(crate) enum Style {
     /// The one action the screen is for.
     Primary,
     Bordered,
+    /// Beside a button that stands out, or in a bar.
     Quiet,
+    /// Words alone, for an action among text: they line up with it and light up under the pointer.
+    Text,
     Danger,
 }
 
-/// A text button `h` points high in the design's look.
-pub(crate) fn button(k: &Kit, b: Button, style: Style, h: f32, pad: f32) -> El {
+/// Every control in the window has one of these sizes. [`Size::Normal`] is also the size of
+/// dropdowns, text fields, switches of choices and icon buttons beside them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Size {
+    /// Inside another control or a bar 40 points high.
+    Small,
+    Normal,
+    /// The top bar.
+    Bar,
+    /// The two ways to start on the empty canvas.
+    Big,
+}
+
+impl Size {
+    /// Height, side padding and corners, in design points.
+    pub(crate) fn metrics(self) -> (f32, f32, f32) {
+        match self {
+            Size::Small => (28.0, 10.0, 8.0),
+            Size::Normal => (settings::CONTROL_H, 14.0, settings::CONTROL_RADIUS),
+            Size::Bar => (40.0, 16.0, settings::CONTROL_RADIUS),
+            Size::Big => (48.0, 18.0, settings::CONTROL_RADIUS),
+        }
+    }
+}
+
+/// A text button in the design's look.
+pub(crate) fn button(k: &Kit, b: Button, style: Style, size: Size) -> El {
+    let (h, pad, radius) = size.metrics();
     let l = look(k);
     let skin = match style {
         Style::Primary => ButtonSkin::for_variant(k, ButtonVariant::Contrast).sheen(None).shadows(Vec::new()),
@@ -115,12 +146,14 @@ pub(crate) fn button(k: &Kit, b: Button, style: Style, h: f32, pad: f32) -> El {
             .fill(if k.dark { k.c.layer_01 } else { k.c.bg_base })
             .ring(Some((1.0, if h >= 40.0 { l.edge_strong } else { l.edge }))),
         Style::Quiet => ButtonSkin::for_variant(k, ButtonVariant::Ghost).ink(l.soft).icon(l.soft),
+        Style::Text => ButtonSkin::for_variant(k, ButtonVariant::Ghost).ink(l.soft).icon(l.soft).hover(Color::TRANSPARENT).pressed(Color::TRANSPARENT),
         Style::Danger => ButtonSkin::for_variant(k, ButtonVariant::Danger).fill(k.c.danger.bg).ring(Some((1.0, k.c.danger.border))).sheen(None).shadows(Vec::new()),
     };
-    b.skin(skin).build(k).h(px(h)).px(px(pad)).gap(px(8.0)).radius(px(if h >= 36.0 { 9.0 } else { 8.0 }))
+    let b = b.skin(skin).build(k).h(px(h)).gap(px(8.0)).radius(px(radius));
+    if style == Style::Text { b.px(0.0).hover_brightness(if k.dark { 1.2 } else { 0.2 }) } else { b.px(px(pad)) }
 }
 
-/// [`button`] at the two sizes dialogs and tool bars use.
+/// [`button`] at the two sizes panels and dialogs use.
 pub(crate) trait Dress {
     fn dress(self, k: &Kit, style: Style) -> El;
     fn dress_small(self, k: &Kit, style: Style) -> El;
@@ -128,11 +161,11 @@ pub(crate) trait Dress {
 
 impl Dress for Button {
     fn dress(self, k: &Kit, style: Style) -> El {
-        button(k, self, style, 34.0, 12.0)
+        button(k, self, style, Size::Normal)
     }
 
     fn dress_small(self, k: &Kit, style: Style) -> El {
-        button(k, self, style, 28.0, 10.0)
+        button(k, self, style, Size::Small)
     }
 }
 
@@ -204,7 +237,7 @@ pub(crate) fn disclosure(k: &Kit, key: &'static str, name: &str, summary: String
         .px(px(6.0))
         .gap(px(8.0))
         .center_y()
-        .radius(px(8.0))
+        .radius(px(settings::CONTROL_RADIUS))
         .focusable(true)
         .role("button")
         .label(name.to_owned())

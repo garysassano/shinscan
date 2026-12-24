@@ -10,7 +10,7 @@
 use rayon::prelude::*;
 
 use crate::items::Glass;
-use crate::{Image16, Item};
+use crate::{Pixels, Image16, Item};
 
 /// ID-1 card size, long side first (mm).
 pub const CARD_MM: [f32; 2] = [85.60, 53.98];
@@ -38,7 +38,8 @@ const PLACES: usize = 96;
 const SIZE_SLACK: f32 = 0.8;
 
 /// Every card on the glass, in reading order.
-pub fn find_cards(img: &Image16, dpi: f32) -> Vec<Card> {
+pub fn find_cards<'a>(img: impl Into<Pixels<'a>>, dpi: f32) -> Vec<Card> {
+    let img = img.into();
     if !(75.0..=4800.0).contains(&dpi) {
         return Vec::new();
     }
@@ -66,7 +67,7 @@ pub fn find_cards(img: &Image16, dpi: f32) -> Vec<Card> {
 }
 
 /// The card when it is the only thing on the glass, not a printed box of that size on a page.
-pub fn lone_card(img: &Image16, dpi: f32) -> Option<Card> {
+pub fn lone_card<'a>(img: impl Into<Pixels<'a>>, dpi: f32) -> Option<Card> {
     match only_cards(img, dpi)[..] {
         [card] => Some(card),
         _ => None,
@@ -74,13 +75,15 @@ pub fn lone_card(img: &Image16, dpi: f32) -> Option<Card> {
 }
 
 /// The cards on the glass when nothing else lies there; none when they are part of a page.
-pub fn only_cards(img: &Image16, dpi: f32) -> Vec<Card> {
+pub fn only_cards<'a>(img: impl Into<Pixels<'a>>, dpi: f32) -> Vec<Card> {
+    let img = img.into();
     let cards = find_cards(img, dpi);
     if nothing_else(img, dpi, &cards) { cards } else { Vec::new() }
 }
 
 /// Whether these cards are all that lies on the glass.
-pub fn nothing_else(img: &Image16, dpi: f32, cards: &[Card]) -> bool {
+pub fn nothing_else<'a>(img: impl Into<Pixels<'a>>, dpi: f32, cards: &[Card]) -> bool {
+    let img = img.into();
     if cards.is_empty() {
         return false;
     }
@@ -112,7 +115,7 @@ pub fn nothing_else(img: &Image16, dpi: f32, cards: &[Card]) -> bool {
             let (mut lo, mut hi) = (u16::MAX, 0);
             for y in (cy * cell..(cy + 1) * cell).step_by(2) {
                 for x in (cx * cell..(cx + 1) * cell).step_by(2) {
-                    let g = img.data[(y * w + x) * 4 + 1];
+                    let g = img.at(x, y)[1];
                     (lo, hi) = (lo.min(g), hi.max(g));
                 }
             }
@@ -155,23 +158,23 @@ fn within(it: &Item, mm: f32) -> Vec<Item> {
 }
 
 /// Colors as 0–1, between pixels. Outside the scan the edge pixels repeat.
-fn smooth(img: &Image16, x: f32, y: f32) -> [f32; 3] {
+fn smooth(img: Pixels, x: f32, y: f32) -> [f32; 3] {
     let (w, h) = (img.width as usize, img.height as usize);
     let (x, y) = ((x - 0.5).clamp(0.0, (w - 1) as f32), (y - 0.5).clamp(0.0, (h - 1) as f32));
     let (x0, y0) = (x as usize, y as usize);
     let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
     let (fx, fy) = (x - x0 as f32, y - y0 as f32);
-    let at = |x: usize, y: usize, c: usize| img.data[(y * w + x) * 4 + c] as f32;
-    std::array::from_fn(|c| {
-        let top = at(x0, y0, c) * (1.0 - fx) + at(x1, y0, c) * fx;
-        let low = at(x0, y1, c) * (1.0 - fx) + at(x1, y1, c) * fx;
+    let [a, b, c, d] = [img.at(x0, y0), img.at(x1, y0), img.at(x0, y1), img.at(x1, y1)];
+    std::array::from_fn(|i| {
+        let top = a[i] as f32 * (1.0 - fx) + b[i] as f32 * fx;
+        let low = c[i] as f32 * (1.0 - fx) + d[i] as f32 * fx;
         (top * (1.0 - fy) + low * fy) / 65535.0
     })
 }
 
 /// How sharp a step is at a point, across a direction. Strong print must not outweigh a faint
 /// edge, so it levels off towards 1.
-fn step(img: &Image16, at: [f32; 2], dir: [f32; 2], d: f32) -> f32 {
+fn step(img: Pixels, at: [f32; 2], dir: [f32; 2], d: f32) -> f32 {
     let a = smooth(img, at[0] - dir[0] * d, at[1] - dir[1] * d);
     let b = smooth(img, at[0] + dir[0] * d, at[1] + dir[1] * d);
     let g = (0..3).map(|c| (a[c] - b[c]).abs()).fold(0.0, f32::max);
@@ -259,7 +262,8 @@ fn line(mut pts: Vec<(f32, f32)>, places: usize, tolerance: f32) -> Option<(f32,
 }
 
 /// The card whose rough outline is `rough` (within a few mm and 3°), or `None` if it isn't one.
-pub fn card_at(img: &Image16, dpi: f32, rough: &Item) -> Option<Card> {
+pub fn card_at<'a>(img: impl Into<Pixels<'a>>, dpi: f32, rough: &Item) -> Option<Card> {
+    let img = img.into();
     let mm = dpi / 25.4;
     let tall = rough.size[0] < rough.size[1];
     let want = if tall { [CARD_MM[1] * mm, CARD_MM[0] * mm] } else { CARD_MM.map(|v| v * mm) };
@@ -379,7 +383,7 @@ pub fn card_at(img: &Image16, dpi: f32, rough: &Item) -> Option<Card> {
 }
 
 /// Corner radius (mm), read from the four corners.
-fn radius(img: &Image16, mm: f32, it: &Item) -> f32 {
+fn radius(img: Pixels, mm: f32, it: &Item) -> f32 {
     let (s, c) = it.angle_deg.to_radians().sin_cos();
     let d = (0.045 * mm).max(0.5);
     let score = |r: f32| {
@@ -411,7 +415,8 @@ fn radius(img: &Image16, mm: f32, it: &Item) -> f32 {
 /// inside it, so neither shadow nor the scanner's own sharpening leaves a line along the edge,
 /// and the grain of the card goes on to its rim (one repeated color would turn each speck into a
 /// dash).
-pub fn cut_card(img: &Image16, dpi: f32, card: &Card) -> Image16 {
+pub fn cut_card<'a>(img: impl Into<Pixels<'a>>, dpi: f32, card: &Card) -> Image16 {
+    let img = img.into();
     let mm = dpi / 25.4;
     let it = &card.item;
     let std = if it.size[0] < it.size[1] { [CARD_MM[1], CARD_MM[0]] } else { CARD_MM };
@@ -450,7 +455,7 @@ pub fn cut_card(img: &Image16, dpi: f32, card: &Card) -> Image16 {
 }
 
 /// Catmull-Rom between pixels, as [`crate::straighten`] does it: keeps small print crisp.
-fn sharp(img: &Image16, x: f32, y: f32) -> [f32; 3] {
+fn sharp(img: Pixels, x: f32, y: f32) -> [f32; 3] {
     let (w, h) = (img.width as isize, img.height as isize);
     let (x, y) = (x - 0.5, y - 0.5);
     let (xi, yi) = (x.floor(), y.floor());
@@ -464,7 +469,7 @@ fn sharp(img: &Image16, x: f32, y: f32) -> [f32; 3] {
         let sy = (yi as isize - 1 + j as isize).clamp(0, h - 1);
         for (i, kx) in wx.iter().enumerate() {
             let sx = (xi as isize - 1 + i as isize).clamp(0, w - 1);
-            let p = &img.data[((sy * w + sx) * 4) as usize..][..3];
+            let p = img.at(sx as usize, sy as usize);
             for ch in 0..3 {
                 acc[ch] += p[ch] as f32 * kx * ky;
             }
@@ -477,7 +482,8 @@ fn sharp(img: &Image16, x: f32, y: f32) -> [f32; 3] {
 /// a standard (0 to 1): the chip's contacts at the left, a little above the middle (ISO/IEC
 /// 7816-2), or on the back the magnetic stripe along the top (ISO/IEC 7811). Cards printed
 /// upright have the same places when laid on their long side, so this alone can't tell those.
-pub fn card_marks(img: &Image16, dpi: f32) -> [f32; 4] {
+pub fn card_marks<'a>(img: impl Into<Pixels<'a>>, dpi: f32) -> [f32; 4] {
+    let img = img.into();
     let mut out = [0.0; 4];
     let mm = dpi / 25.4;
     let tall = img.height > img.width;
@@ -497,7 +503,7 @@ pub fn card_marks(img: &Image16, dpi: f32) -> [f32; 4] {
 }
 
 /// The contact plate: a rectangle with all four sides visible around the standard contacts.
-fn chip(img: &Image16, mm: f32, place: &(dyn Fn(f32, f32) -> [f32; 2] + Sync)) -> f32 {
+fn chip(img: Pixels, mm: f32, place: &(dyn Fn(f32, f32) -> [f32; 2] + Sync)) -> f32 {
     let d = 0.1 * mm;
     let origin = place(0.0, 0.0);
     let axis = |x: f32, y: f32| {
@@ -525,7 +531,7 @@ fn chip(img: &Image16, mm: f32, place: &(dyn Fn(f32, f32) -> [f32; 2] + Sync)) -
 }
 
 /// A dark, even band across the whole card where the stripe's tracks are.
-fn stripe(img: &Image16, place: &(dyn Fn(f32, f32) -> [f32; 2] + Sync)) -> f32 {
+fn stripe(img: Pixels, place: &(dyn Fn(f32, f32) -> [f32; 2] + Sync)) -> f32 {
     let mut dark = 0;
     let (mut n, mut sum, mut sq) = (0, 0.0f32, 0.0f32);
     for i in 0..60 {
@@ -755,7 +761,7 @@ mod tests {
                 if outside(u, v, [w, h], card.radius_mm * mm) > -rim {
                     continue;
                 }
-                let scan = sharp(&img, it.center[0] + u * c - v * s, it.center[1] + u * s + v * c);
+                let scan = sharp((&img).into(), it.center[0] + u * c - v * s, it.center[1] + u * s + v * c);
                 assert!((0..3).all(|ch| (p[ch] as f32 - scan[ch]).abs() < 26.0), "{turn}°, {u},{v}: {p:?} {scan:?}");
                 same += 1;
             }

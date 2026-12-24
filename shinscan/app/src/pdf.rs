@@ -22,7 +22,7 @@ use hayro::kurbo::Affine;
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 use hayro::{RenderCache, RenderSettings, render_into};
-use shinscan_image::{DepthProvenance, DpiProvenance, Image16, SourceColorModel, SourceFacts};
+use shinscan_image::{DepthProvenance, DpiProvenance, NativeImage, SourceColorModel, SourceFacts};
 
 /// Born-digital pages, and the fallback.
 pub const DEFAULT_DPI: f32 = 300.0;
@@ -224,7 +224,7 @@ pub fn inspect(pdf: &Pdf, bytes: &[u8]) -> Hidden {
     h
 }
 
-pub fn render_pages(bytes: Vec<u8>, hidden: impl FnOnce(Hidden), mut each: impl FnMut(usize, usize, Result<(Image16, SourceFacts), String>)) -> Result<(), String> {
+pub fn render_pages(bytes: Vec<u8>, hidden: impl FnOnce(Hidden), mut each: impl FnMut(usize, usize, Result<(NativeImage, SourceFacts), String>)) -> Result<(), String> {
     let pdf = Pdf::new(bytes).map_err(|e| match e {
         hayro::hayro_syntax::LoadPdfError::Decryption(_) => "it is password-protected".to_string(),
         other => format!("it isn't a PDF ShinScan can read ({other})"),
@@ -246,14 +246,7 @@ pub fn render_pages(bytes: Vec<u8>, hidden: impl FnOnce(Hidden), mut each: impl 
         let result = if w == 0 || h == 0 {
             Err(format!("page {} is empty", i + 1))
         } else {
-            // Convert rendered RGBA8 pixmap directly into RGBA16 without an extra RGB8 intermediate.
-            let mut data = Vec::with_capacity(w as usize * h as usize * 4);
-            for p in px.data() {
-                data.push(p.r as u16 * 257);
-                data.push(p.g as u16 * 257);
-                data.push(p.b as u16 * 257);
-                data.push(65535);
-            }
+            let bytes = px.data().iter().flat_map(|p| [p.r, p.g, p.b]).collect();
             let meta = SourceFacts {
                 dpi_x: dpi,
                 dpi_y: dpi,
@@ -268,7 +261,7 @@ pub fn render_pages(bytes: Vec<u8>, hidden: impl FnOnce(Hidden), mut each: impl 
                 source_note: (!from_picture).then(|| "rendered born-digital PDF page".into()),
                 pdf_page_mm: Some(page_mm),
             };
-            Ok((Image16 { width: w, height: h, data, srgb: true }, meta))
+            NativeImage::from_raw(w, h, shinscan_image::NativePixelLayout::Rgb8, true, bytes).map(|img| (img, meta))
         };
         each(i, count, result);
     }
@@ -304,7 +297,7 @@ mod tests {
         assert_eq!(meta.dpi_provenance, DpiProvenance::Confirmed);
         assert!(meta.pdf_page_mm.is_some());
         assert_eq!((img.width, img.height), (w, h));
-        let px = |x: u32, y: u32| { let i = ((y * w + x) * 4) as usize; [img.data[i] / 257, img.data[i + 1] / 257, img.data[i + 2] / 257] };
+        let px = |x: u32, y: u32| { let [r, g, b, _] = img.pixel_rgba16(x as usize, y as usize); [r / 257, g / 257, b / 257] };
         let near = |a: [u16; 3], b: [u16; 3]| a.iter().zip(b).all(|(p, q)| (*p as i32 - q as i32).abs() <= 3);
         assert!(near(px(300, 120), [30, 30, 30]), "bar {:?}", px(300, 120));
         assert!(near(px(250, 350), [210, 40, 50]), "stamp {:?}", px(250, 350));

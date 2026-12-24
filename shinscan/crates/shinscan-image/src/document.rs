@@ -13,10 +13,15 @@
 
 use rayon::prelude::*;
 
-use crate::Image16;
+use crate::{Image16, Pixels};
 use crate::planes::{brightness, higher};
 use crate::runs::Runs;
 use crate::wide::{to_u16, wide};
+
+thread_local! {
+    /// Where a packed row is unpacked, for readers that keep nothing between rows.
+    static ROOM: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Cleanup {
@@ -76,21 +81,22 @@ pub enum Ink {
 /// Classifies a page as printed, faint-only or blank. Print, even one line of 6 pt text, has
 /// thousands of pixels below half the paper level (black ink scans near 20%); the back of a
 /// printed sheet on the HP feeder had 4 in 10.7 million, with 0.4% faint marks (show-through).
-pub fn ink(img: &Image16) -> Ink {
-    let n = img.data.len() / 4;
+pub fn ink<'a>(img: impl Into<Pixels<'a>>) -> Ink {
+    let img = img.into();
+    let n = img.count();
     if n == 0 {
         return Ink::Blank;
     }
     let lum = |p: &[u16]| (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0;
     // Paper: the 90th percentile of a sample.
     let step = (n / 200_000).max(1);
-    let sample: Vec<f32> = (0..n.div_ceil(step)).into_par_iter().with_min_len(4096).map(|i| lum(&img.data[i * step * 4..])).collect();
+    let sample: Vec<f32> = (0..n.div_ceil(step)).into_par_iter().with_min_len(4096).map(|i| lum(&img.nth(i * step))).collect();
     let paper = nth(&sample, sample.len() * 9 / 10).max(0.05);
-    let (dark, faint) = img
-        .data
-        .par_chunks(4 * 4096)
-        .map(|c| {
-            c.chunks_exact(4).fold((0usize, 0usize), |(d, f), p| {
+    const PART: usize = 4096;
+    let (dark, faint) = (0..n.div_ceil(PART))
+        .into_par_iter()
+        .map_init(Vec::new, |room, i| {
+            img.run(i * PART, PART.min(n - i * PART), room).chunks_exact(4).fold((0usize, 0usize), |(d, f), p| {
                 let l = lum(p) / paper;
                 (d + (l < 0.5) as usize, f + (l < 0.94) as usize)
             })
@@ -329,11 +335,14 @@ fn box_blur(m: &mut [[f32; 3]], w: usize, h: usize, r: usize) {
 /// Moves everything printed to the middle of the page. `dpi` sizes the dust filter and the
 /// ignored border; returns the shift in pixels, or `None` when there is nothing to move.
 pub fn center_content(img: &mut Image16, dpi: f32) -> Option<(i64, i64)> {
-    center_content_with(img, dpi, None)
+    let (moved, lay) = centered(&*img, dpi)?;
+    lay.replace(img);
+    Some(moved)
 }
 
-/// [`center_content`], moving `also` (the same page in another state) exactly as far.
-pub fn center_content_with(img: &mut Image16, dpi: f32, also: Option<&mut Image16>) -> Option<(i64, i64)> {
+/// How far [`center_content`] moves a page, and the page it makes of it.
+pub fn centered<'a>(img: impl Into<Pixels<'a>>, dpi: f32) -> Option<((i64, i64), Lay)> {
+    let img = img.into();
     let (fw, fh) = (img.width as usize, img.height as usize);
     let cell = ((dpi / 25.4).round() as usize).max(1);
     let [cx0, cy0, cx1, cy1] = content_bounds(img, dpi)?;
@@ -343,33 +352,30 @@ pub fn center_content_with(img: &mut Image16, dpi: f32, also: Option<&mut Image1
         return None; // already centred to within a millimetre
     }
     // The new page is paper everywhere, with the content rectangle copied into place.
-    let fill = paper_rgb(img);
     let to = ((cx0 as i64 + dx) as usize, (cy0 as i64 + dy) as usize);
-    for img in [Some(img), also].into_iter().flatten() {
-        *img = laid_on(img, (fw, fh), fill, (cx0, cy0), to, (cx1 - cx0, cy1 - cy0));
-    }
-    Some((dx, dy))
+    Some(((dx, dy), Lay { sheet: (fw, fh), fill: paper_rgb(img), from: (cx0, cy0), to, size: (cx1 - cx0, cy1 - cy0) }))
 }
 
-/// A sheet of `w` × `h` filled with one color, with the part of `img` that starts at `from` laid
-/// on it at `to`.
-fn laid_on(img: &Image16, (w, h): (usize, usize), fill: [u16; 3], from: (usize, usize), to: (usize, usize), size: (usize, usize)) -> Image16 {
-    let fw = img.width as usize;
-    let paper = [fill[0], fill[1], fill[2], 65535];
-    let mut data = vec![0u16; w * h * 4];
-    data.par_chunks_mut(w * 4).enumerate().for_each(|(y, out)| {
-        let out = out.as_chunks_mut::<4>().0;
-        if !(to.1..to.1 + size.1).contains(&y) {
-            return out.fill(paper);
-        }
-        let (left, rest) = out.split_at_mut(to.0);
-        let (item, right) = rest.split_at_mut(size.0);
-        left.fill(paper);
-        right.fill(paper);
-        let at = ((from.1 + y - to.1) * fw + from.0) * 4;
-        item.as_flattened_mut().copy_from_slice(&img.data[at..][..size.0 * 4]);
-    });
-    Image16 { width: w as u32, height: h as u32, data, srgb: img.srgb }
+/// A page to make of another: a sheet filled with one color, with a part of the other page laid
+/// on it. Other states of that page can be laid on exactly the same spot.
+#[derive(Clone, Copy, Debug)]
+pub struct Lay {
+    pub(crate) sheet: (usize, usize),
+    pub(crate) fill: [u16; 3],
+    pub(crate) from: (usize, usize),
+    pub(crate) to: (usize, usize),
+    pub(crate) size: (usize, usize),
+}
+
+impl Lay {
+    /// The finished page, packed as it is written: it never exists at the full 16 bits.
+    pub fn of<'a>(&self, img: impl Into<Pixels<'a>>) -> crate::NativeImage {
+        crate::NativeImage::laid(img.into(), self)
+    }
+
+    fn replace(&self, img: &mut Image16) {
+        *img = self.of(&*img).to_rgba16().expect("a new page's pixels are all there");
+    }
 }
 
 /// The value that `k` others are not above, as sorting would give it, on all cores.
@@ -399,14 +405,13 @@ pub(crate) fn nth(values: &[f32], k: usize) -> f32 {
 }
 
 /// Every 97th pixel, and its brightness.
-fn sample(img: &Image16) -> (Vec<[u16; 4]>, Vec<f32>) {
-    let px = img.data.as_chunks::<4>().0;
-    let n = px.len().div_ceil(97);
+fn sample(img: Pixels) -> (Vec<[u16; 4]>, Vec<f32>) {
+    let n = img.count().div_ceil(97);
     (0..n)
         .into_par_iter()
         .with_min_len(4096)
         .map(|i| {
-            let p = px[i * 97];
+            let p = img.nth(i * 97);
             (p, (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0)
         })
         .unzip()
@@ -417,12 +422,12 @@ fn level_of(lum: &[f32]) -> f32 {
 }
 
 /// Typical paper brightness (luminance, 0..1): the 90th percentile of a sparse sample.
-pub(crate) fn paper_level(img: &Image16) -> f32 {
+pub(crate) fn paper_level(img: Pixels) -> f32 {
     level_of(&sample(img).1)
 }
 
 /// [`paper_level`], and the mean colour of the samples about that bright.
-pub(crate) fn paper(img: &Image16) -> (f32, [u16; 3]) {
+pub(crate) fn paper(img: Pixels) -> (f32, [u16; 3]) {
     let (px, lum) = sample(img);
     let level = level_of(&lum);
     let (mut s, mut n) = ([0u64; 3], 0u64);
@@ -437,7 +442,7 @@ pub(crate) fn paper(img: &Image16) -> (f32, [u16; 3]) {
     (level, if n == 0 { [65535; 3] } else { s.map(|v| (v / n) as u16) })
 }
 
-pub(crate) fn paper_rgb(img: &Image16) -> [u16; 3] {
+pub(crate) fn paper_rgb(img: Pixels) -> [u16; 3] {
     paper(img).1
 }
 
@@ -450,7 +455,7 @@ pub fn remove_stains(img: &mut Image16, dpi: f32) -> usize {
     let (w, h) = (img.width as usize, img.height as usize);
     let ppmm = dpi / 25.4;
     let max_area = (400.0 * ppmm * ppmm) as usize;
-    let (paper, fill) = paper(img);
+    let (paper, fill) = paper((&*img).into());
     // Of each run: how many pixels are tinted, and how many are ink.
     let runs = Runs::new(w, h, |y, out| tints(&img.data[y * w * 4..][..w * 4], paper, out), |classes| {
         classes.iter().fold((0u32, 0u32), |(warm, ink), &c| (warm + (c == TINT) as u32, ink + (c == INK) as u32))
@@ -531,7 +536,7 @@ pub fn clean_borders(img: &mut Image16, dpi: f32) -> usize {
     if max_depth < 2 {
         return 0;
     }
-    let (paper, fill) = paper(img);
+    let (paper, fill) = paper((&*img).into());
     if paper < 0.65 {
         return 0;
     }
@@ -687,7 +692,8 @@ pub fn clean_borders(img: &mut Image16, dpi: f32) -> usize {
 /// a sheet looks like a page edge when the sheet lies on a white background (a feeder, a white
 /// lid): if printing lies beyond a cut and the ground there is paper-bright, it was not the
 /// page's edge and that side is not cut. A dark lid or background beyond a real edge keeps it.
-pub fn keep_printing(fit: &mut crate::PageFit, img: &Image16, dpi: f32) {
+pub fn keep_printing<'a>(fit: &mut crate::PageFit, img: impl Into<Pixels<'a>>, dpi: f32) {
+    let img = img.into();
     if !fit.edges.iter().any(|&e| e) {
         return;
     }
@@ -705,7 +711,7 @@ pub fn keep_printing(fit: &mut crate::PageFit, img: &Image16, dpi: f32) {
             for x in x0..x1 {
                 i += 1;
                 if i % step == 0 {
-                    let p = &img.data[(y * fw + x) * 4..];
+                    let p = img.at(x, y);
                     v.push((0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0);
                 }
             }
@@ -752,7 +758,8 @@ wide! {
 
 /// The rectangle holding everything visible on the page, in pixels `[x0, y0, x1, y1)`, found on a
 /// 1 mm grid: marks smaller than 4 mm² and anything within 2 mm of the scan's edge are ignored.
-pub fn content_bounds(img: &Image16, dpi: f32) -> Option<[usize; 4]> {
+pub fn content_bounds<'a>(img: impl Into<Pixels<'a>>, dpi: f32) -> Option<[usize; 4]> {
+    let img = img.into();
     let (fw, fh) = (img.width as usize, img.height as usize);
     // 1 mm cells; a cell is ink when enough of its pixels are clearly darker than paper.
     let cell = ((dpi / 25.4).round() as usize).max(1);
@@ -761,9 +768,9 @@ pub fn content_bounds(img: &Image16, dpi: f32) -> Option<[usize; 4]> {
     let mut ink = vec![false; w * h];
     ink.par_chunks_mut(w).enumerate().for_each(|(gy, row)| {
         let ys = gy * cell..((gy + 1) * cell).min(fh);
-        let (mut dark, mut line) = (vec![0u32; w], vec![0u8; fw]);
+        let (mut dark, mut line, mut room) = (vec![0u32; w], vec![0u8; fw], Vec::new());
         for y in ys.clone() {
-            inked(&img.data[y * fw * 4..][..fw * 4], paper, &mut line);
+            inked(img.row(y, 0, fw, &mut room), paper, &mut line);
             line.chunks(cell).zip(&mut dark).for_each(|(px, n)| *n += px.iter().map(|&v| v as u32).sum::<u32>());
         }
         for (gx, on) in row.iter_mut().enumerate() {
@@ -865,7 +872,7 @@ pub fn place_on_paper(img: &mut Image16, dpi: f32, paper_mm: (f32, f32), item: O
 /// window starts centred instead of at the glass corner, and still moves only as far as needed
 /// to keep every printed mark.
 pub fn place_on_paper_fed(img: &mut Image16, dpi: f32, paper_mm: (f32, f32), item: Option<[usize; 4]>, fed: bool) -> Placement {
-    place_on_paper_axes(img, (dpi, dpi), paper_mm, item, fed, None)
+    laid(img, |px| place_on_paper_axes(px, (dpi, dpi), paper_mm, item, fed))
 }
 
 /// Keep the entire detected outline, even if its ink spans most of the sheet.
@@ -876,45 +883,51 @@ pub fn place_fitted(img: &mut Image16, dpi: f32, paper_mm: (f32, f32)) -> Placem
     let (w, h) = paper_mm;
     let px = |mm: f32| (mm / 25.4 * dpi).round() as u32;
     let paper_mm = if img.width > px(w) && img.width <= px(h) && img.height <= px(w) { (h, w) } else { paper_mm };
-    place(img, (dpi, dpi), paper_mm, Some(full), false, true, None)
+    laid(img, |px| place(px, (dpi, dpi), paper_mm, Some(full), false, true))
+}
+
+fn laid(img: &mut Image16, on: impl Fn(Pixels) -> (Placement, Option<Lay>)) -> Placement {
+    let (placed, lay) = on((&*img).into());
+    if let Some(lay) = lay {
+        lay.replace(img);
+    }
+    placed
 }
 
 /// Blends the whole item image onto a resolved white sheet buffer at `align`.
 pub fn place_on_sheet_aligned(img: &mut Image16, dpi: f32, sheet_mm: (f32, f32), align: crate::SheetAlign) -> Placement {
-    place_on_sheet_axes(img, (dpi, dpi), sheet_mm, align, None)
+    laid(img, |px| place_on_sheet_axes(px, (dpi, dpi), sheet_mm, align))
 }
 
-/// `also` is the same item in another state: it is laid on exactly the same spot.
-pub fn place_on_sheet_axes(
-    img: &mut Image16, axes: (f32, f32), sheet_mm: (f32, f32), align: crate::SheetAlign, also: Option<&mut Image16>,
-) -> Placement {
+/// Where [`place_on_sheet_aligned`] lays an item, when it fits.
+pub fn place_on_sheet_axes<'a>(
+    img: impl Into<Pixels<'a>>, axes: (f32, f32), sheet_mm: (f32, f32), align: crate::SheetAlign,
+) -> (Placement, Option<Lay>) {
+    let img = img.into();
     let (px, py) = (axes.0 / 25.4, axes.1 / 25.4);
     let (iw, ih) = (img.width as usize, img.height as usize);
     let item_mm = (iw as f32 / px, ih as f32 / py);
     let (pw, ph) = ((sheet_mm.0 * px).round() as usize, (sheet_mm.1 * py).round() as usize);
     if iw > pw || ih > ph {
-        return Placement::TooLarge { item_mm };
+        return (Placement::TooLarge { item_mm }, None);
     }
     let (ox_mm, oy_mm) = crate::sheet_offset_mm(sheet_mm, item_mm, align);
     let dx = (ox_mm * px).round().clamp(0.0, (pw - iw) as f32) as usize;
     let dy = (oy_mm * py).round().clamp(0.0, (ph - ih) as f32) as usize;
-    let fill = paper_rgb(img);
-    for img in [Some(img), also].into_iter().flatten() {
-        *img = laid_on(img, (pw, ph), fill, (0, 0), (dx, dy), (iw, ih));
-    }
-    Placement::Placed { item_mm }
+    let lay = Lay { sheet: (pw, ph), fill: paper_rgb(img), from: (0, 0), to: (dx, dy), size: (iw, ih) };
+    (Placement::Placed { item_mm }, Some(lay))
 }
 
-/// `also` is the same page in another state: it gets exactly the same place.
-pub fn place_on_paper_axes(
-    img: &mut Image16, axes: (f32, f32), paper_mm: (f32, f32), item: Option<[usize; 4]>, fed: bool, also: Option<&mut Image16>,
-) -> Placement {
-    place(img, axes, paper_mm, item, fed, false, also)
+/// Where [`place_on_paper_fed`] lays a page, when there is something that fits.
+pub fn place_on_paper_axes<'a>(
+    img: impl Into<Pixels<'a>>, axes: (f32, f32), paper_mm: (f32, f32), item: Option<[usize; 4]>, fed: bool,
+) -> (Placement, Option<Lay>) {
+    place(img.into(), axes, paper_mm, item, fed, false)
 }
 
 fn place(
-    img: &mut Image16, axes: (f32, f32), paper_mm: (f32, f32), item: Option<[usize; 4]>, fed: bool, fitted: bool, also: Option<&mut Image16>,
-) -> Placement {
+    img: Pixels, axes: (f32, f32), paper_mm: (f32, f32), item: Option<[usize; 4]>, fed: bool, fitted: bool,
+) -> (Placement, Option<Lay>) {
     let (px, py) = (axes.0 / 25.4, axes.1 / 25.4);
     let dpi = (axes.0 + axes.1) / 2.0;
     let (fw, fh) = (img.width as usize, img.height as usize);
@@ -924,7 +937,7 @@ fn place(
     let [x0, y0, x1, y1] = if let Some([a, b, c, d]) = item {
         [a.min(fw), b.min(fh), c.min(fw), d.min(fh)]
     } else if !fits {
-        let Some([a, b, c, d]) = content_bounds(img, dpi) else { return Placement::Empty };
+        let Some([a, b, c, d]) = content_bounds(img, dpi) else { return (Placement::Empty, None) };
         let (mx, my) = ((3.0 * px).round() as usize, (3.0 * py).round() as usize);
         [a.saturating_sub(mx), b.saturating_sub(my), (c + mx).min(fw), (d + my).min(fh)]
     } else {
@@ -933,7 +946,6 @@ fn place(
     let (iw, ih) = (x1 - x0, y1 - y0);
     let item_mm = (iw as f32 / px, ih as f32 / py);
     let (pw, ph) = ((paper_mm.0 * px).round() as usize, (paper_mm.1 * py).round() as usize);
-    let fill = paper_rgb(img);
     // A full page (the printing spans most of the sheet) scanned on a larger glass: frame a
     // sheet-sized window over the scan, starting at the glass corner the page lies against and
     // moving only as far as needed to keep every printed mark. Small items are centred instead.
@@ -945,7 +957,7 @@ fn place(
         let start = if fed { fw.saturating_sub(pw) / 2 } else { 0 };
         let [a, b, c, d] = content.unwrap_or([start, 0, start.min(fw), 0]);
         if c - a > pw || d - b > ph {
-            return Placement::TooLarge { item_mm: ((c - a) as f32 / px, (d - b) as f32 / py) };
+            return (Placement::TooLarge { item_mm: ((c - a) as f32 / px, (d - b) as f32 / py) }, None);
         }
         // Window origin: as near the corner (0, 0) as possible while containing the content
         // plus a small breathing margin (fed sheets: as near the centre of the scan width).
@@ -955,18 +967,16 @@ fn place(
         ((wx, wy), (0, 0), ((fw - wx).min(pw), (fh - wy).min(ph)))
     } else {
         if iw > pw || ih > ph {
-            return Placement::TooLarge { item_mm };
+            return (Placement::TooLarge { item_mm }, None);
         }
         ((x0, y0), ((pw - iw) / 2, (ph - ih) / 2), (iw, ih))
     };
-    for img in [Some(img), also].into_iter().flatten() {
-        *img = laid_on(img, (pw, ph), fill, src, dst, size);
-    }
-    if page_sized {
+    let placed = if page_sized {
         Placement::Framed { offset_mm: (src.0 as f32 / px, src.1 as f32 / py) }
     } else {
         Placement::Placed { item_mm }
-    }
+    };
+    (placed, Some(Lay { sheet: (pw, ph), fill: paper_rgb(img), from: src, to: dst, size }))
 }
 
 /// Where a small item (a receipt, a ticket) lies on a white lid: `rect` in pixels
@@ -1121,7 +1131,8 @@ impl Strengths {
 /// from the scanner, not an edge. The edge facing the lamp can shine instead (see [`lit_edge`]):
 /// it is looked for opposite a shadow. Torn or tilted edges are cut just inside, by 2 mm at most
 /// and never within 1 mm of the printing, so no part of the line stays on the page. Run it on the scan as acquired: cleaning whitens the shadows.
-pub fn find_item(img: &Image16, dpi: f32) -> Option<ItemEdges> {
+pub fn find_item<'a>(img: impl Into<Pixels<'a>>, dpi: f32) -> Option<ItemEdges> {
+    let img = img.into();
     let ppmm = dpi / 25.4;
     let (fw, fh) = (img.width as usize, img.height as usize);
     let [cx0, cy0, cx1, cy1] = content_bounds(img, dpi)?;
@@ -1129,7 +1140,7 @@ pub fn find_item(img: &Image16, dpi: f32) -> Option<ItemEdges> {
     let (rx0, ry0) = (cx0.saturating_sub(reach), cy0.saturating_sub(reach));
     let (rx1, ry1) = ((cx1 + reach).min(fw), (cy1 + reach).min(fh));
     let (w, h) = (rx1 - rx0, ry1 - ry0);
-    let row = |y: usize, out: &mut [f32]| brightness(&img.data[((ry0 + y) * fw + rx0) * 4..][..w * 4], out);
+    let row = |y: usize, out: &mut [f32]| ROOM.with_borrow_mut(|room| brightness(img.row(ry0 + y, rx0, rx1, room), out));
     let [hr, columns] = ridges(&row, w, h);
     let (lx0, lx1, ly0, ly1) = (cx0 - rx0, cx1 - rx0, cy0 - ry0, cy1 - ry0);
     let band = (1.0 * ppmm).ceil() as usize;
