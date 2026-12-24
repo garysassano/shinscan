@@ -2241,6 +2241,12 @@ mod tests {
         let initial_embed = s.embed_sheet.expect("receipt on A4 Embed must populate embed_sheet");
         assert!(initial_embed.offset_px.0 > 100.0 && initial_embed.offset_px.1 > 100.0);
         s.view = View { center: [1240.0, 1754.0], zoom: 0.24 };
+        // Items found on it are outlined and numbered on the canvas.
+        let region = shinscan_image::Item { center: [300.0, 300.0], size: [200.0, 100.0], angle_deg: 0.0 };
+        s.multi_items = Some((id, vec![multi::Candidate { region, kind: identify::Kind::Id, sure: true }]));
+        s.panel_tab = workspace::IDENTIFY;
+        let kit = ui::kit(true, false, 1.0);
+        assert_eq!(ui::over_page(&s, &kit, 800.0).len(), 1);
 
         // Start a second scan and stream its first live strip.
         s.busy = Busy::Scanning { fraction: Some(0.15) };
@@ -2250,6 +2256,8 @@ mod tests {
         assert_eq!(s.live_size, Some((1455, 2000)));
         assert_eq!(s.embed_sheet, None, "live scan must clear previous page's Embed-on-sheet layout");
         assert_eq!(s.active_embed_sheet(), None);
+        assert!(ui::over_page(&s, &kit, 800.0).is_empty(), "nothing of the previous page over the new scan");
+        s.multi_items = None;
         assert_eq!(s.view, View::default(), "live scan must reset view to fit the full streaming page");
         let shown = s.image.clone().unwrap();
         assert!(wide(&shown).data == live_strip.data);

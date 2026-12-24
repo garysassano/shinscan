@@ -112,6 +112,8 @@ pub(crate) fn build(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height:
         InspectorStyle::Tabs => section_panel(s, k, layer, panel_w, short, true),
         InspectorStyle::Rail => section_panel(s, k, layer, panel_w, short, false),
     };
+    // Its page is out of sight while a scan comes in: it stays readable, but changes nothing.
+    let away = |e: El| if s.live_size.is_some() { e.opacity(0.45).inert() } else { e };
     let mut content = row()
         .w_full()
         .grow(1.0)
@@ -124,9 +126,9 @@ pub(crate) fn build(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height:
         .child(grip(k, "recipe-grip", "Resize the settings panel", c.panel, true, |s, w| {
             s.recipe_w = w.map_or(crate::RECIPE_W, |w| w.clamp(crate::RECIPE_W_RANGE.0, crate::RECIPE_W_RANGE.1));
         }))
-        .child(right);
+        .child(away(right));
     if rail {
-        content = content.child(vline(k)).child(icon_bar(s, k, c.rail));
+        content = content.child(vline(k)).child(away(icon_bar(s, k, c.rail)));
     }
     col()
         .w_full()

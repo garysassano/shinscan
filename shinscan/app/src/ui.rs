@@ -27,7 +27,7 @@ pub(crate) const TEXT_SIZES: [(&str, f32); 4] = [("Small", 0.9), ("Normal", 1.0)
 
 /// Pure neutral monochrome palette (Vercel/shadcn style) cached per (dark, contrast, text scale).
 /// Uses upstream Rune `Kit::from_palette_focus` with `PaletteFocus::Ink` and contrasting switch knobs.
-fn kit(dark: bool, contrast: bool, scale: f32) -> Kit {
+pub(crate) fn kit(dark: bool, contrast: bool, scale: f32) -> Kit {
     static D: OnceLock<Kit> = OnceLock::new();
     static L: OnceLock<Kit> = OnceLock::new();
     thread_local! {
@@ -666,6 +666,23 @@ fn waiting(k: &Kit, title: &str, subtitle: &str, spin: bool) -> El {
     )
 }
 
+/// All that is drawn over the page and belongs to it. While a scan comes in, the canvas shows
+/// that instead, and nothing of the page before lies over it.
+pub(crate) fn over_page(s: &State, k: &Kit, available: f32) -> Vec<El> {
+    if s.live_size.is_some() {
+        return Vec::new();
+    }
+    [
+        bounds_overlay(s, k),
+        crate::brush::overlay(s),
+        crate::redact::overlay(s),
+        crate::redact::bar(s, k, available),
+        crate::multi::overlay(s, k),
+        crate::crop::overlay(s, k),
+        crate::crop::bar(s, k, available),
+    ].into_iter().flatten().collect()
+}
+
 pub(crate) fn canvas_stage(s: &State, k: &Kit, layer: &mut Vec<El>, dark: bool, stage: f32, short: bool) -> El {
     let available = stage - 32.0;
     let grey = canvas_grey(dark);
@@ -706,7 +723,7 @@ pub(crate) fn canvas_stage(s: &State, k: &Kit, layer: &mut Vec<El>, dark: bool, 
                 .w_full()
                 .grow(1.0),
         );
-        if s.compare != Look::After {
+        if s.compare != Look::After && s.live_size.is_none() {
             let ready = s.split.is_some() || crate::before::showing(s).is_some();
             stage_box = stage_box.child(canvas_badge(k, if ready { "Before" } else { "Preparing…" }, Some(12.0), None).key("before-badge"));
         }
@@ -715,27 +732,7 @@ pub(crate) fn canvas_stage(s: &State, k: &Kit, layer: &mut Vec<El>, dark: bool, 
         }
         attach_canvas_input(stage_box, s)
     };
-    if let Some(o) = bounds_overlay(s, k) {
-        area = area.child(o);
-    }
-    if let Some(o) = crate::brush::overlay(s) {
-        area = area.child(o);
-    }
-    if let Some(o) = crate::redact::overlay(s) {
-        area = area.child(o);
-    }
-    if let Some(b) = crate::redact::bar(s, k, available) {
-        area = area.child(b);
-    }
-    if let Some(o) = crate::multi::overlay(s, k) {
-        area = area.child(o);
-    }
-    if let Some(o) = crate::crop::overlay(s, k) {
-        area = area.child(o);
-    }
-    if let Some(b) = crate::crop::bar(s, k, available) {
-        area = area.child(b);
-    }
+    area = area.children(over_page(s, k, available));
     row()
         .key("canvas-stage")
         .w_full()
