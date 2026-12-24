@@ -735,14 +735,16 @@ pub(crate) fn layout_tab(s: &State, k: &Kit) -> El {
         .filter(|(sheet, _)| *sheet == (w, h)).map(|(_, placement)| placement));
     let output = page.output_pixels();
     let mm = |px: u32| px as f32 * 25.4 / dpi.max(1.0);
+    let too_large = matches!(placement, Some(shinscan_image::Placement::TooLarge { .. }));
+    // Measured on the page, whatever sheet it was last on.
+    let needs = page.placement.and_then(|(_, placed)| placed.needs_mm());
     let summary = if let Some((w, h)) = size {
         let name = options::PAPERS[options::paper_index(size)];
         use shinscan_image::Placement;
-        let item_mm = output.map(|(pw, ph)| (mm(pw), mm(ph))).unwrap_or((w, h));
-        let (sw, sh) = resolve_sheet_mm((w, h), o.sheet_orientation, item_mm);
+        let item_mm = needs.or(output.map(|(pw, ph)| (mm(pw), mm(ph)))).unwrap_or((w, h));
+        let (sw, sh) = crate::page_state::blended_sheet_mm_for(page).filter(|_| placement.is_some()).unwrap_or_else(|| resolve_sheet_mm((w, h), o.sheet_orientation, item_mm));
         let px = |m: f32| (m / 25.4 * dpi).round() as u32;
         let detail = match placement {
-            Some(Placement::TooLarge { .. }) => "Too large to fit on sheet. Kept the image size.".to_string(),
             Some(Placement::Empty) => "No separate item detected. Kept the scan size.".to_string(),
             _ if o.sheet_mode == SheetMode::Embed => match output {
                 Some((pw, ph)) => format!("Image on the sheet · {:.1} × {:.1} mm ({pw} × {ph} px)", mm(pw), mm(ph)),
@@ -754,7 +756,10 @@ pub(crate) fn layout_tab(s: &State, k: &Kit) -> El {
                 None => format!("{} × {} px at {dpi:.0} dpi", px(sw), px(sh)),
             },
         };
-        format!("{name}  ·  {sw} × {sh} mm\n{detail}")
+        match output.filter(|_| too_large) {
+            Some((pw, ph)) => format!("Larger than {name}, so the page keeps its own size: {:.0} × {:.0} mm.", mm(pw), mm(ph)),
+            None => format!("{name}  ·  {sw} × {sh} mm\n{detail}"),
+        }
     } else {
         match output {
             Some((pw, ph)) => format!("The page is as big as the item: {:.1} × {:.1} mm · {pw} × {ph} px.", mm(pw), mm(ph)),
@@ -791,12 +796,20 @@ pub(crate) fn layout_tab(s: &State, k: &Kit) -> El {
             SheetOrientation::Portrait => 1,
             SheetOrientation::Landscape => 2,
         };
-        let orient_ctl = settings::segments(
+        // Only one way may hold the page, as with a full A4 page on A4.
+        let holds = size.zip(needs).map(|((w, h), item)| [(w.min(h), w.max(h)), (w.max(h), w.min(h))].map(|sheet| shinscan_image::fits_sheet(sheet, item)));
+        let (off, only) = match holds {
+            Some([true, false]) => (Some(2), Some("This page only fits upright. To turn it, use the rotate button under its picture.")),
+            Some([false, true]) => (Some(1), Some("This page only fits sideways. To turn it, use the rotate button under its picture.")),
+            _ => (None, None),
+        };
+        let orient_ctl = settings::segments_without(
             k,
             "Sheet orientation",
             &["Auto", "Portrait", "Landscape"],
-            Some(orient_idx),
+            Some(if off == Some(orient_idx) { 0 } else { orient_idx }),
             &[],
+            off.as_slice(),
             |s: &mut State, x| {
                 let orient = match x {
                     1 => SheetOrientation::Portrait,
@@ -830,13 +843,18 @@ pub(crate) fn layout_tab(s: &State, k: &Kit) -> El {
             .child(crate::ui::reveal_form(col().w_full().gap(6.0)
                 .child(caption(k, "The image covers"))
                 .child(mode_ctl)
-                .child(hint(k, mode_hint))))
-            .child(crate::ui::reveal_form(col().w_full().gap(6.0)
-                .child(caption(k, "Orientation"))
-                .child(orient_ctl)))
-            .child(crate::ui::reveal_form(col().w_full().gap(6.0)
-                .child(caption(k, "Position"))
-                .child(align_ctl)));
+                .child(hint(k, mode_hint))));
+        // Without a sheet around it there is nothing to turn or to place.
+        if !too_large {
+            sheet_body = sheet_body
+                .child(crate::ui::reveal_form(col().w_full().gap(6.0)
+                    .child(caption(k, "Orientation"))
+                    .child(orient_ctl)
+                    .children(only.map(|why| hint(k, why)))))
+                .child(crate::ui::reveal_form(col().w_full().gap(6.0)
+                    .child(caption(k, "Position"))
+                    .child(align_ctl)));
+        }
     }
     let sheet_section = col().w_full().gap(12.0)
         .child(row().w_full().center_y().gap(px(20.0))

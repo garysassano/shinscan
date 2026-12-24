@@ -1097,19 +1097,22 @@ fn render_with(
             }
             let item_mm = (img.px().width as f32 * 25.4 / dx, img.px().height as f32 * 25.4 / dy);
             let sheet_mm = shinscan_image::resolve_sheet_mm(paper, o.sheet_orientation, item_mm);
-            let (placed, on) = match o.sheet_mode {
-                shinscan_image::SheetMode::Embed => {
-                    if item_mm.0 <= sheet_mm.0 + 0.5 && item_mm.1 <= sheet_mm.1 + 0.5 {
-                        (shinscan_image::Placement::Placed { item_mm }, None)
-                    } else {
-                        (shinscan_image::Placement::TooLarge { item_mm }, None)
-                    }
-                }
+            let lie = |sheet_mm| match o.sheet_mode {
+                shinscan_image::SheetMode::Embed if shinscan_image::fits_sheet(sheet_mm, item_mm) => (shinscan_image::Placement::Placed { item_mm }, None),
+                shinscan_image::SheetMode::Embed => (shinscan_image::Placement::TooLarge { item_mm }, None),
                 shinscan_image::SheetMode::Blend if fitted => shinscan_image::place_on_sheet_axes(img.px(), (dx, dy), sheet_mm, o.sheet_align),
                 shinscan_image::SheetMode::Blend => shinscan_image::place_on_paper_axes(img.px(), (dx, dy), sheet_mm, item_hint, o.fed),
             };
-            result.placed = Some(placed);
-            lay = on;
+            let mut laid = lie(sheet_mm);
+            // On a glass larger than the page only its content tells which way it fits.
+            if matches!(laid.0, shinscan_image::Placement::TooLarge { .. }) {
+                let other = lie((sheet_mm.1, sheet_mm.0));
+                if !matches!(other.0, shinscan_image::Placement::TooLarge { .. }) {
+                    laid = other;
+                }
+            }
+            result.placed = Some(laid.0);
+            lay = laid.1;
         } else if o.center {
             (result.moved, lay) = shinscan_image::centered(img.px(), dpi).unzip();
         }
@@ -2897,6 +2900,45 @@ mod tests {
         let a4_h = (297.0 / 25.4 * dpi).round() as u32;
         assert_eq!((out.width, out.height), (a4_w, a4_h), "turned receipt must sit upright on portrait A4, not rotate A4 into landscape");
         assert!(matches!(res.placed, Some(shinscan_image::Placement::Placed { .. })));
+    }
+
+    /// Landscape turns the sheet around what fits on it both ways. A full page keeps its sheet
+    /// upright instead of losing it.
+    #[test]
+    fn a_page_never_loses_its_sheet_to_the_wrong_orientation() {
+        let dpi = 100.0;
+        let px = |mm: f32| (mm / 25.4 * dpi).round() as u32;
+        let printed = |w: f32, h: f32, print: [f32; 4]| {
+            let (w, h) = (px(w), px(h));
+            let mut img = Image16 { width: w, height: h, data: vec![65_000; (w * h * 4) as usize], srgb: true };
+            for y in px(print[1])..px(print[3]) {
+                for x in (px(print[0])..px(print[2])).filter(|_| y % 12 < 6) {
+                    let o = ((y * w + x) * 4) as usize;
+                    img.data[o..o + 3].fill(5_000);
+                }
+            }
+            img
+        };
+        use shinscan_image::{SheetMode::{Blend, Embed}, SheetOrientation::{Landscape, Portrait}};
+        let a4 = (px(210.0), px(297.0));
+        let page = printed(216.0, 297.0, [15.0, 15.0, 195.0, 280.0]);
+        let wide = printed(297.0, 216.0, [15.0, 15.0, 280.0, 195.0]);
+        let receipt = printed(60.0, 100.0, [5.0, 5.0, 55.0, 95.0]);
+        for (img, alone, mode, way, size) in [
+            (&page, false, Blend, Landscape, a4),
+            (&page, false, Blend, Portrait, a4),
+            (&wide, false, Blend, Portrait, (a4.1, a4.0)),
+            (&receipt, true, Blend, Landscape, (a4.1, a4.0)),
+            (&receipt, true, Blend, Portrait, a4),
+            (&receipt, true, Embed, Landscape, (receipt.width, receipt.height)),
+        ] {
+            let opts = shinscan_image::PageOptions { paper: Some((210.0, 297.0)), sheet_mode: mode, sheet_orientation: way, ..Default::default() };
+            let (w, h) = (img.width as f32, img.height as f32);
+            let region = alone.then_some(shinscan_image::Item { center: [w / 2.0, h / 2.0], size: [w, h], angle_deg: 0.0 });
+            let (out, res) = super::render_page(img, region, Some(opts), 0, dpi);
+            assert_eq!((out.width, out.height), size, "{mode:?} {way:?} {:?}", res.placed);
+            assert!(!matches!(res.placed, Some(shinscan_image::Placement::TooLarge { .. })));
+        }
     }
 
     #[test]

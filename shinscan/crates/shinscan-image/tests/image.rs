@@ -327,7 +327,7 @@ fn a_full_page_on_a_bigger_glass_becomes_a4_without_scaling_or_loss() {
         let mut img = si::Image16::from_samples(w, h, 3, si::Samples::U8(&px)).unwrap();
         let before = img.clone();
         let p = si::place_on_paper(&mut img, dpi, (210.0, 297.0), None);
-        let si::Placement::Framed { offset_mm } = p else { panic!("{p:?}") };
+        let si::Placement::Framed { offset_mm, .. } = p else { panic!("{p:?}") };
         assert_eq!((img.width, img.height), ((210.0f32 / 25.4 * dpi).round() as u32, (297.0f32 / 25.4 * dpi).round() as u32));
         // Same scale and every dark pixel kept: the output is the scan shifted by a whole offset.
         let ox = (offset_mm.0 / 25.4 * dpi).round() as usize;

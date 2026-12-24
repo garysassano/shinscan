@@ -928,12 +928,22 @@ pub enum Placement {
     /// Centred at actual size; the item's size in mm.
     Placed { item_mm: (f32, f32) },
     /// A full page scanned on a larger glass: a sheet-sized window taken from this offset (mm),
-    /// pixels unchanged, nothing printed left out.
-    Framed { offset_mm: (f32, f32) },
+    /// pixels unchanged, nothing printed left out. `content_mm`: how large the printing is.
+    Framed { offset_mm: (f32, f32), content_mm: (f32, f32) },
     /// The item is larger than the paper: left as it was (never scaled).
     TooLarge { item_mm: (f32, f32) },
     /// Nothing visible was found to place.
     Empty,
+}
+
+impl Placement {
+    /// How much of the sheet is needed, in mm.
+    pub fn needs_mm(self) -> Option<(f32, f32)> {
+        match self {
+            Placement::Placed { item_mm: mm } | Placement::TooLarge { item_mm: mm } | Placement::Framed { content_mm: mm, .. } => Some(mm),
+            Placement::Empty => None,
+        }
+    }
 }
 
 /// Puts the item at its actual size in the middle of a sheet of `paper_mm` (e.g. a receipt on
@@ -1049,7 +1059,8 @@ fn place(
         ((x0, y0), ((pw - iw) / 2, (ph - ih) / 2), (iw, ih))
     };
     let placed = if page_sized {
-        Placement::Framed { offset_mm: (src.0 as f32 / px, src.1 as f32 / py) }
+        let content_mm = content.map_or((0.0, 0.0), |[a, b, c, d]| ((c - a) as f32 / px, (d - b) as f32 / py));
+        Placement::Framed { offset_mm: (src.0 as f32 / px, src.1 as f32 / py), content_mm }
     } else {
         Placement::Placed { item_mm }
     };

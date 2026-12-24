@@ -674,14 +674,30 @@ pub fn segments<S: 'static>(
     k: &Kit, title: &str, names: &[impl AsRef<str>], selected: Option<usize>,
     help: &[Option<&str>], pick: impl Fn(&mut S, usize) + 'static,
 ) -> El {
+    segments_without(k, title, names, selected, help, &[], pick)
+}
+
+/// [`segments`] of which `off` can't be chosen now. Say why next to it.
+pub fn segments_without<S: 'static>(
+    k: &Kit, title: &str, names: &[impl AsRef<str>], selected: Option<usize>,
+    help: &[Option<&str>], off: &[usize], pick: impl Fn(&mut S, usize) + 'static,
+) -> El {
     let ids: Vec<String> = (0..names.len()).map(|i| format!("segment{i}")).collect();
-    segments_with_ids(k, title, &ids, names, selected, help, pick)
+    track_of_segments(k, title, &ids, names, selected, help, off, pick)
 }
 
 /// [`segments`] whose choices have element keys of their own, for scripts.
 pub fn segments_with_ids<S: 'static>(
     k: &Kit, title: &str, ids: &[String], names: &[impl AsRef<str>], selected: Option<usize>,
     help: &[Option<&str>], pick: impl Fn(&mut S, usize) + 'static,
+) -> El {
+    track_of_segments(k, title, ids, names, selected, help, &[], pick)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn track_of_segments<S: 'static>(
+    k: &Kit, title: &str, ids: &[String], names: &[impl AsRef<str>], selected: Option<usize>,
+    help: &[Option<&str>], off: &[usize], pick: impl Fn(&mut S, usize) + 'static,
 ) -> El {
     use rune_kit::headless::{Segmented, SegmentedItem};
     let inset = px(k, 3.0);
@@ -694,16 +710,17 @@ pub fn segments_with_ids<S: 'static>(
     }
     let items = names.iter().enumerate().map(|(i, name)| {
         let active = selected == Some(i);
+        let closed = off.contains(&i);
         let name = name.as_ref();
         let id = ids[i].clone();
         let mut cell = row().key(id.clone()).grid_cell(i).min_w(0.0).h(h).px(3.0).center().radius(px(k, CONTROL_RADIUS - 3.0)).hover_group_pointer()
             .child(text(name).key("label").font(k.ty.ui).truncate()
-                .color(if active { k.c.text_base } else { k.c.text_muted })
-                .group_color(k.c.text_base).a11y_hidden());
+                .color(if active { k.c.text_base } else if closed { k.c.text_muted.alpha(0.45) } else { k.c.text_muted })
+                .group_color(if closed { k.c.text_muted.alpha(0.45) } else { k.c.text_base }).a11y_hidden());
         if let Some(Some(tip)) = help.get(i) {
             cell = cell.help(*tip);
         }
-        SegmentedItem::new(id, name).visual(k.focus_ring(cell, 2.0, -2.0))
+        SegmentedItem::new(id, name).disabled(closed).visual(k.focus_ring(cell, 2.0, -2.0))
     });
     Segmented::new("").label(title).selected_opt(selected).container(track).items(items)
         .on_select(move |s: &mut S, i, _| pick(s, i)).build()

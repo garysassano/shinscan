@@ -582,7 +582,7 @@ pub(crate) fn fit_note(r: &jobs::PageResult) -> Option<String> {
     }
     match r.placed {
         Some(shinscan_image::Placement::Placed { item_mm }) => parts.push(format!("placed {:.0}×{:.0} mm item on the page", item_mm.0, item_mm.1)),
-        Some(shinscan_image::Placement::Framed { offset_mm }) => parts.push(format!("framed on the page ({:.1}, {:.1} mm from the scan's top left)", offset_mm.0, offset_mm.1)),
+        Some(shinscan_image::Placement::Framed { offset_mm, .. }) => parts.push(format!("framed on the page ({:.1}, {:.1} mm from the scan's top left)", offset_mm.0, offset_mm.1)),
         Some(shinscan_image::Placement::TooLarge { item_mm }) => parts.push(format!("{:.0}×{:.0} mm: larger than the page, left as scanned", item_mm.0, item_mm.1)),
         Some(shinscan_image::Placement::Empty) => parts.push("nothing to place found".into()),
         None => {}

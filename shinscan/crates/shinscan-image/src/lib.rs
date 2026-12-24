@@ -64,7 +64,7 @@ pub use apart::{Look, Thing, fold, thing_in, thing_like, things};
 pub use items::{Item, cut_item, find_items, item_corners, lone_photo, suggest_area};
 pub use marks::{Canvas, Mark, apply_marks, burn_boxes};
 pub use orient::{Upright, upright};
-pub use page::{OutputColor, PageFit, PageOptions, SheetAlign, SheetMode, SheetOrientation, find_page, find_page_with, resolve_sheet_mm, sheet_offset_mm, straighten, to_black_and_white, to_gray};
+pub use page::{OutputColor, PageFit, PageOptions, SheetAlign, SheetMode, SheetOrientation, find_page, find_page_with, fits_sheet, resolve_sheet_mm, sheet_offset_mm, straighten, to_black_and_white, to_gray};
 
 use rayon::prelude::*;
 use std::path::Path;
