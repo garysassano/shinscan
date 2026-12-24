@@ -341,12 +341,12 @@ pub fn controls(s: &State, k: &Kit) -> El {
     let pending = active_brush(s).is_some_and(|b| !b.corners.is_empty());
     let mut actions = row().key("brush-actions").w_full().center_y().gap(crate::chrome::px(20.0))
         .child(Button::new("Undo").disabled(!pending && marks == 0)
-            .help("Undo a corner or the last edit (Ctrl+Z)").on_press(|s: &mut State| { undo(s); }).dress(k, Style::Text).key("undo-mark"))
+            .shortcut("Ctrl+Z").help("Undo a corner or the last edit").on_press(|s: &mut State| { undo(s); }).dress(k, Style::Text).key("undo-mark"))
         .child(Button::new("Clear all").disabled(marks + aside == 0)
             .help("Remove all manual cleanup on this page").on_press(clear).dress(k, Style::Text).key("clear-marks"));
     if active.is_some() {
         actions = actions.child(col().grow(1.0)).child(Button::new("Done")
-            .help("Return to moving the page (Esc)").on_press(end).dress(k, Style::Primary).key("finish-tool"));
+            .shortcut("Esc").help("Return to moving the page").on_press(end).dress(k, Style::Primary).key("finish-tool"));
     }
     body.child(crate::ui::reveal_form(actions))
 }
