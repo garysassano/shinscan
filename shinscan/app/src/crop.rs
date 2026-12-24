@@ -277,9 +277,9 @@ pub fn bar(s: &State, k: &Kit, available: f32) -> Option<El> {
     if !matches!(s.tool, CanvasTool::Crop(_)) { return None; }
     let item = matches!(s.tool, CanvasTool::Crop(e) if e.item);
     let (name, hint, reset, cancel, done) = if item {
-        ("Add an item", "Drag a box around it", "The whole glass", "Add nothing (Esc)", "Add what is in the box (Enter)")
+        ("Add an item", "Drag a box around it", "The whole glass", "Add nothing", "Add what is in the box")
     } else {
-        ("Crop", "Drag the edges, or draw a new box", "Show the whole page", "Leave the page as it was (Esc)", "Keep this crop (Enter)")
+        ("Crop", "Drag the edges, or draw a new box", "Show the whole page", "Leave the page as it was", "Keep this crop")
     };
     Some(
         row()
@@ -305,7 +305,7 @@ pub fn bar(s: &State, k: &Kit, available: f32) -> Option<El> {
                         }
                     }).dress_small(k, Style::Quiet))
                     .child(if narrow {
-                        rune_kit::IconButton::new(&rune_kit::glyphs::CLOSE).label("Cancel").help(cancel)
+                        rune_kit::IconButton::new(&rune_kit::glyphs::CLOSE).label("Cancel").shortcut("Esc").help(cancel)
                             .on_press(|s: &mut State| finish(s, false)).build(k)
                     } else { Button::new("Cancel").shortcut("Esc").help(cancel).on_press(|s: &mut State| finish(s, false)).dress(k, Style::Quiet) })
                     .child(Button::new("Done").shortcut("Enter").help(done).on_press(|s: &mut State| finish(s, true)).dress(k, Style::Primary).key("crop-done")),
