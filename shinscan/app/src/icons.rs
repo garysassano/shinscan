@@ -17,6 +17,9 @@ icon!(REFRESH, "ss-refresh", r#"<path d="M14 2.5V6H10.5M14 6A6.2 6.2 0 0 0 2.2 6
 // A brush: handle, ferrule and a bristle tip.
 icon!(BRUSH, "ss-brush", r#"<path d="M14.5 1.5L8 8M9.5 9.5L6.5 6.5M6.5 6.5C4.5 6.5 3.5 7.5 3.5 9.5C3.5 11.5 2.5 12.5 1.5 13.5C3.5 14.5 7.5 14.5 8.5 12.5C9.2 11.2 9.5 10.5 9.5 9.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#);
 
+// A plaster lying across, with its pad: heals a spot.
+icon!(BANDAGE, "ss-bandage", r#"<g transform="rotate(-45 8 8)"><rect x="0.8" y="4.8" width="14.4" height="6.4" rx="3.2" stroke="currentColor" fill="none"/><path d="M5 4.8V11.2M11 4.8V11.2" stroke="currentColor"/><g fill="currentColor"><circle cx="7" cy="7" r="0.65"/><circle cx="9" cy="7" r="0.65"/><circle cx="7" cy="9" r="0.65"/><circle cx="9" cy="9" r="0.65"/></g></g>"#);
+
 icon!(ERASER, "ss-eraser", r#"<path d="M1.5 10L10 1.5L14.5 6L6.5 14H5.5ZM5 6.5L9.5 11M6 14H14.5" stroke="currentColor" stroke-linejoin="round" fill="none"/>"#);
 icon!(CORNERS, "ss-four", r#"<path d="M4 3L12 3L14 13H2Z" stroke="currentColor" fill="none"/><g fill="currentColor"><circle cx="4" cy="3" r="1.6"/><circle cx="12" cy="3" r="1.6"/><circle cx="14" cy="13" r="1.6"/><circle cx="2" cy="13" r="1.6"/></g>"#);
 

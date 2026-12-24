@@ -23,7 +23,7 @@ Rule: **Every setting or action has ONE canonical UI home and ONE state mutation
 | Crop edges, Straighten | `Page.opts` + `Page.manual` | **Crop and straighten** | Item geometry only; turns run before sheet placement. Without a type, Crop edges cuts at the edges of what was recognized. Centering has no switch; pages saved with it keep it until **Reset** |
 | Output size (A4, A5, Item size, Presets, Custom) | `Page.opts.paper` | **Page layout** | Only sheet selector in the app |
 | The image covers (`Just the item` / `The whole sheet`), Orientation, Position | `Page.opts.sheet_mode`, `sheet_orientation`, `sheet_align` | **Page layout** | Synchronous `PageEdit` |
-| Manual cleanup tools (Spot remover, Eraser, Select an area, Radius, Undo, Clear) | `CanvasTool::Brush`, `Page.marks` | **Clean up** | `Ctrl+Z`, `[`, `]`, `Esc`. A selected area is erased with `Delete` or **Erase area**, never by letting go of the mouse; `Esc` first lets go of it |
+| Manual cleanup tools (Spot remover, Eraser, Select an area, Radius, Undo, Clear) | `CanvasTool::Brush`, `Page.marks` | **Clean up** | `Ctrl+Z`, `[`, `]`, `Esc`. A selected area is erased with `Delete` or **Erase area**, never by letting go of the mouse; near a corner its handle grows and the pointer becomes a two-way arrow, as on the crop box; `Esc` first lets go of it |
 | Redact: Black out an area, list (hover highlight, remove) | `CanvasTool::Redact`, `Page.redactions` | **Clean up** | `Ctrl+Z`, `Esc` |
 | Whiten paper, Remove dust and hairs, Rust & stains | `Page.opts` + `Page.manual` | **Clean up**. Whiten paper never changes ink or colors | Synchronous `PageEdit` |
 | Darken text | `Page.opts` + `Page.manual` | **Light and color** | Synchronous `PageEdit` |

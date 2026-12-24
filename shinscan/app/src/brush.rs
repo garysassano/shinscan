@@ -24,7 +24,7 @@ struct Hold { corner: Option<usize>, area: Area, from: [f32; 2] }
 type Area = [[f32; 2]; 4];
 
 /// How near a corner has to be to take it, in points.
-const REACH: f32 = 12.0;
+const REACH: f32 = 14.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Brush {
@@ -170,8 +170,7 @@ fn select(s: &mut State, phase: Phase, cancelled: bool, p: [f32; 2]) {
         Phase::Down => {
             let area = active_brush(s).and_then(|b| b.area);
             let hold = area.and_then(|area| {
-                let far = |q: [f32; 2]| to_screen(s, q).map_or(f32::MAX, |q| (q[0] - p[0]).hypot(q[1] - p[1]));
-                let near = (0..4).min_by(|&i, &j| far(area[i]).total_cmp(&far(area[j]))).filter(|&i| far(area[i]) <= REACH);
+                let near = corner_at(s, &area, p);
                 (near.is_some() || holds(&area, at)).then_some(Hold { corner: near, area, from: at })
             });
             let Some(b) = active_brush_mut(s) else { return };
@@ -216,6 +215,32 @@ fn select(s: &mut State, phase: Phase, cancelled: bool, p: [f32; 2]) {
             if let Some(brush) = active_brush_mut(s).filter(|_| convex(&area)) { brush.area = Some(area); }
         }
     }
+}
+
+/// The corner a press at `p` (canvas points) takes.
+fn corner_at(s: &State, area: &Area, p: [f32; 2]) -> Option<usize> {
+    let far = |i: usize| to_screen(s, area[i]).map_or(f32::MAX, |q| (q[0] - p[0]).hypot(q[1] - p[1]));
+    (0..4).min_by(|&i, &j| far(i).total_cmp(&far(j))).filter(|&i| far(i) <= REACH)
+}
+
+/// The corner that is dragged, or that a press would take now.
+fn lit_corner(s: &State, b: &Brush) -> Option<usize> {
+    match b.hold {
+        Some(hold) => hold.corner,
+        None => b.area.as_ref().zip(b.hover).filter(|_| b.stroke.is_empty()).and_then(|(area, p)| corner_at(s, area, p)),
+    }
+}
+
+/// What a drag from here does: pull a corner, move the area, or draw.
+pub(crate) fn cursor(s: &State) -> rune::Cursor {
+    let Some((b, area)) = active_brush(s).and_then(|b| Some((b, b.area?))) else { return rune::Cursor::Crosshair };
+    if let Some(i) = lit_corner(s, b) {
+        // Along the line from the middle of the area through its corner.
+        let mid = |k: usize| area.iter().map(|q| q[k]).sum::<f32>() / 4.0;
+        return crate::crop::diagonal((area[i][0] > mid(0)) == (area[i][1] > mid(1)));
+    }
+    let inside = b.hold.is_some() || b.hover.and_then(|p| to_page(s, p)).is_some_and(|p| holds(&area, p));
+    if inside { rune::Cursor::Move } else { rune::Cursor::Crosshair }
 }
 
 /// On which side of each edge `at` lies.
@@ -323,6 +348,7 @@ pub fn overlay(s: &State) -> Option<El> {
 /// The selected area stays on its place of the page when the view zooms.
 fn shape_preview(s: &State, brush: &Brush, overlay: El) -> El {
     let ink = rune::color::hex("#18181b").unwrap();
+    let blue = rune::color::hex("#2563eb").unwrap();
     let pts: Vec<[f32; 2]> = match (brush.stroke.first(), brush.hover, brush.area) {
         (Some(&[x, y]), Some(p), _) => vec![[x, y], [p[0], y], p, [x, p[1]]],
         (_, _, Some(area)) => area.iter().filter_map(|&p| to_screen(s, p)).collect(),
@@ -330,8 +356,13 @@ fn shape_preview(s: &State, brush: &Brush, overlay: El) -> El {
     };
     let mut handles = Vec::new();
     if brush.stroke.is_empty() {
-        for &[x, y] in &pts {
-            handles.push(el().absolute(x - 5.0, y - 5.0).w(10.0).h(10.0).radius(5.0).fill(rune::Color::WHITE).border(2.0, ink));
+        let lit = lit_corner(s, brush);
+        for (i, &[x, y]) in pts.iter().enumerate() {
+            // Blue in white in a dark line: found on paper and on ink. Larger once it can be taken.
+            let r = if lit == Some(i) { 11.0 } else { 7.0 };
+            let disc = |r: f32| el().absolute(x - r, y - r).w(2.0 * r).h(2.0 * r).radius(r);
+            handles.push(disc(r + 1.0).fill(ink.alpha(0.55)));
+            handles.push(disc(r).fill(blue).border(2.0, rune::Color::WHITE));
         }
     }
     let paint = canvas_with(move |_, _| {
@@ -339,7 +370,7 @@ fn shape_preview(s: &State, brush: &Brush, overlay: El) -> El {
         for &p in &pts[1..] { path = path.line_to(p); }
         let path = path.close();
         // Dark on light, so it shows on paper and on ink.
-        Shape::new().fill_path(&path, rune::color::hex("#3b82f6").unwrap().alpha(0.18))
+        Shape::new().fill_path(&path, blue.alpha(0.18))
             .stroke_path(&path, 3.0, LineCap::Round, rune::Color::WHITE)
             .stroke_path(&path, 1.5, LineCap::Round, ink)
     });
@@ -352,7 +383,7 @@ pub fn controls(s: &State, k: &Kit) -> El {
     let (marks, aside) = doc::shown(s).map_or((0, 0), |p| (p.marks.len(), p.marks_aside.len()));
     let active = active_brush(s).map(|b| b.tool);
     let tools = [
-        (Tool::Heal, "Spot remover", "tool-heal", &icons::BRUSH),
+        (Tool::Heal, "Spot remover", "tool-heal", &icons::BANDAGE),
         (Tool::Erase, "Eraser", "tool-erase", &icons::ERASER),
         (Tool::Area, "Select an area", "tool-area", &icons::CORNERS),
     ];
@@ -375,7 +406,7 @@ pub fn controls(s: &State, k: &Kit) -> El {
         let help = match b.tool {
             Tool::Heal => "Brush over a mark. The paper around it fills the spot.",
             Tool::Erase => "Brush over anything to paint it white.",
-            Tool::Area if b.area.is_some() => "Drag a corner to fit a slanted edge, or drag inside to move it all.",
+            Tool::Area if b.area.is_some() => "Drag a blue corner to fit a slanted edge, or drag inside to move it all.",
             Tool::Area => "Drag a box around what should go, then press Delete.",
         };
         body = body.child(crate::ui::reveal_form(hint(k, help).key(format!("help-{:?}", b.tool))));
@@ -447,6 +478,13 @@ mod tests {
 
         drag(&mut s, [60.0, 70.0], [20.0, 30.0], false);
         assert_eq!(area(&s), Some([[20, 30], [60, 30], [60, 70], [20, 70]]), "drawn from any corner");
+        // The pointer tells what a drag from there does.
+        use rune::Cursor::{Crosshair, Move, ResizeNesw, ResizeNwse};
+        for (at, corner, shape) in [([20.0, 30.0], Some(0), ResizeNwse), ([60.0, 31.0], Some(1), ResizeNesw), ([61.0, 72.0], Some(2), ResizeNwse),
+            ([40.0, 50.0], None, Move), ([90.0, 90.0], None, Crosshair)] {
+            active_brush_mut(&mut s).unwrap().hover = Some(at);
+            assert_eq!((lit_corner(&s, active_brush(&s).unwrap()), cursor(&s)), (corner, shape), "{at:?}");
+        }
         drag(&mut s, [60.0, 31.0], [60.0, 41.0], false);
         let slanted = Some([[20, 30], [60, 41], [60, 70], [20, 70]]);
         assert_eq!(area(&s).map(|q| q[0]), slanted.map(|q| q[0]));
@@ -473,5 +511,14 @@ mod tests {
         drag(&mut s, [20.0, 20.0], [40.0, 40.0], false);
         drag(&mut s, [80.0, 80.0], [80.0, 80.0], false);
         assert_eq!(area(&s), None);
+
+        // The crop box has the same pointers.
+        crate::crop::begin_with(&mut s, [0.2, 0.2, 0.8, 0.8]);
+        s.view = View { center: [50.0, 50.0], zoom: 1.0 };
+        for (at, shape) in [([21.0, 79.0], ResizeNesw), ([80.0, 81.0], ResizeNwse), ([20.0, 50.0], rune::Cursor::ResizeEw),
+            ([50.0, 80.0], rune::Cursor::ResizeNs), ([50.0, 50.0], Move), ([5.0, 5.0], Crosshair)] {
+            crate::crop::hover(&mut s, Some(at));
+            assert_eq!(crate::crop::cursor(&s), shape, "{at:?}");
+        }
     }
 }

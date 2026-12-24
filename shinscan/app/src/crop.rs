@@ -27,6 +27,8 @@ pub(crate) struct CropEdit {
     /// The rect when the drag started, and the page point (fractions) under the press.
     start: CropRect,
     at: [f32; 2],
+    /// Where the pointer is over the canvas.
+    hover: Option<[f32; 2]>,
     /// The box goes around an item to add, and crops nothing.
     pub(crate) item: bool,
 }
@@ -51,7 +53,7 @@ pub fn begin_with(s: &mut State, rect: CropRect) {
     if p.rendered.is_none() {
         return;
     }
-    crate::page_state::set_tool(s, CanvasTool::Crop(CropEdit { rect, grab: Grab::None, start: rect, at: [0.0; 2], item: false }));
+    crate::page_state::set_tool(s, CanvasTool::Crop(CropEdit { rect, grab: Grab::None, start: rect, at: [0.0; 2], hover: None, item: false }));
     doc::refresh_image(s, true);
 }
 
@@ -145,29 +147,61 @@ fn to_page(s: &State, p: [f32; 2]) -> Option<[f32; 2]> {
     Some([i[0] / w as f32, i[1] / h as f32])
 }
 
+/// What a press at a canvas point takes.
+fn grab_at(s: &State, rect: CropRect, [x, y]: [f32; 2]) -> Option<Grab> {
+    let (a, b) = (to_screen(s, [rect[0], rect[1]])?, to_screen(s, [rect[2], rect[3]])?);
+    let within_y = y > a[1] - REACH && y < b[1] + REACH;
+    let within_x = x > a[0] - REACH && x < b[0] + REACH;
+    let edges = [
+        within_y && (x - a[0]).abs() < REACH,
+        within_x && (y - a[1]).abs() < REACH,
+        within_y && (x - b[0]).abs() < REACH,
+        within_x && (y - b[1]).abs() < REACH,
+    ];
+    Some(if edges.iter().any(|&t| t) {
+        Grab::Edges(edges)
+    } else if x > a[0] && x < b[0] && y > a[1] && y < b[1] {
+        Grab::Move
+    } else {
+        Grab::New
+    })
+}
+
+pub(crate) fn hover(s: &mut State, p: Option<[f32; 2]>) {
+    if let CanvasTool::Crop(e) = &mut s.tool {
+        e.hover = p;
+    }
+}
+
+/// The two-way arrow for a corner: down to the right, or up to the right.
+pub(crate) fn diagonal(down: bool) -> rune::Cursor {
+    if down { rune::Cursor::ResizeNwse } else { rune::Cursor::ResizeNesw }
+}
+
+/// What a drag from here does: pull an edge or a corner, move the box, or draw a new one.
+pub(crate) fn cursor(s: &State) -> rune::Cursor {
+    let CanvasTool::Crop(e) = s.tool else { return rune::Cursor::Crosshair };
+    let grab = if e.grab == Grab::None { e.hover.and_then(|p| grab_at(s, e.rect, p)) } else { Some(e.grab) };
+    match grab {
+        Some(Grab::Edges([l, t, r, b])) => match (l || r, t || b) {
+            (true, true) => diagonal((l && t) || (r && b)),
+            (true, false) => rune::Cursor::ResizeEw,
+            _ => rune::Cursor::ResizeNs,
+        },
+        Some(Grab::Move) => rune::Cursor::Move,
+        _ => rune::Cursor::Crosshair,
+    }
+}
+
 /// The canvas's drag while the tool is open.
 pub fn drag(s: &mut State, d: &Drag) {
     let CanvasTool::Crop(mut e) = s.tool else { return };
     let Some(f) = to_page(s, [d.x, d.y]) else { return };
+    e.hover = Some([d.x, d.y]);
     match d.phase {
         Phase::Down => {
-            let (Some(a), Some(b)) = (to_screen(s, [e.rect[0], e.rect[1]]), to_screen(s, [e.rect[2], e.rect[3]])) else { return };
-            let (x, y) = (d.x, d.y);
-            let within_y = y > a[1] - REACH && y < b[1] + REACH;
-            let within_x = x > a[0] - REACH && x < b[0] + REACH;
-            let edges = [
-                within_y && (x - a[0]).abs() < REACH,
-                within_x && (y - a[1]).abs() < REACH,
-                within_y && (x - b[0]).abs() < REACH,
-                within_x && (y - b[1]).abs() < REACH,
-            ];
-            e.grab = if edges.iter().any(|&t| t) {
-                Grab::Edges(edges)
-            } else if x > a[0] && x < b[0] && y > a[1] && y < b[1] {
-                Grab::Move
-            } else {
-                Grab::New
-            };
+            let Some(grab) = grab_at(s, e.rect, [d.x, d.y]) else { return };
+            e.grab = grab;
             e.start = e.rect;
             e.at = [f[0].clamp(0.0, 1.0), f[1].clamp(0.0, 1.0)];
         }

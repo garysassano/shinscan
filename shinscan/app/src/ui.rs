@@ -546,6 +546,8 @@ fn attach_canvas_input(el: El, s: &State) -> El {
         });
     if matches!(s.tool, CanvasTool::Brush(_)) {
         area = area.on_pointer_move_local(crate::brush::hover);
+    } else if matches!(s.tool, CanvasTool::Crop(_)) {
+        area = area.on_pointer_move_local(|s: &mut State, p: rune::PointerEvent, _: &mut Tx| crate::crop::hover(s, Some([p.x, p.y])));
     }
     area.cursor(if s.panning {
         rune::Cursor::Grabbing
@@ -553,12 +555,14 @@ fn attach_canvas_input(el: El, s: &State) -> El {
         rune::Cursor::Grab
     } else if let CanvasTool::Sample(which) = s.tool {
         rune::Cursor::Image(which.pointer())
+    } else if matches!(s.tool, CanvasTool::Crop(_)) {
+        crate::crop::cursor(s)
     } else {
-        rune::Cursor::Crosshair
+        crate::brush::cursor(s)
     })
     .on_hover_change(|s: &mut State, inside, _| {
         s.over_canvas = inside;
-        if !inside { crate::brush::leave(s); }
+        if !inside { crate::brush::leave(s); crate::crop::hover(s, None); }
     })
 }
 
