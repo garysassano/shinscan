@@ -70,6 +70,31 @@ struct Line {
     end: usize,
 }
 
+/// Brightness and tint added up over the paper and lid of a strip, without the print. Whole
+/// numbers, so taking one sum from another leaves exactly what adding up the rest would give.
+#[derive(Clone, Copy, Default)]
+struct Surface {
+    lum: i64,
+    cb: i64,
+    cg: i64,
+    n: i64,
+}
+
+impl Surface {
+    fn plus(self, o: Self) -> Self {
+        Self { lum: self.lum + o.lum, cb: self.cb + o.cb, cg: self.cg + o.cg, n: self.n + o.n }
+    }
+
+    fn minus(self, o: Self) -> Self {
+        Self { lum: self.lum - o.lum, cb: self.cb - o.cb, cg: self.cg - o.cg, n: self.n - o.n }
+    }
+
+    fn mean(self) -> Option<(f32, f32, f32)> {
+        let mean = |v: i64| (v as f64 / self.n as f64) as f32;
+        (self.n > 0).then(|| (mean(self.lum), mean(self.cb), mean(self.cg)))
+    }
+}
+
 /// Straightened search window keeping full 16-bit luma and RGB chroma so
 /// white paper on a white scanner lid can be separated by shadow ridges,
 /// subtle tint differences (e.g. optical brighteners), or clipped-lid dips.
@@ -103,25 +128,43 @@ impl WowGrid {
         dl.max(db * 2).max(dg * 2)
     }
 
-    fn strip_mean(&self, vertical: bool, a0: usize, a1: usize, b0: usize, b1: usize) -> Option<(f32, f32, f32)> {
-        if a1 <= a0 || b1 <= b0 {
-            return None;
+    /// Dark printed ink says nothing about the brightness and tint of the surface.
+    #[inline]
+    fn surface(&self, i: usize) -> Surface {
+        if self.gray[i] < 190 {
+            return Surface::default();
         }
-        let (mut sl, mut sb, mut sg, mut n) = (0.0f64, 0.0f64, 0.0f64, 0usize);
-        for b in b0..b1 {
-            for a in a0..a1 {
-                let i = self.idx(vertical, a, b);
-                // Exclude dark printed ink from surface brightness/tint averaging.
-                if self.gray[i] < 190 {
-                    continue;
+        Surface { lum: self.lum[i] as i64, cb: self.cb[i] as i64, cg: self.cg[i] as i64, n: 1 }
+    }
+
+    fn strip_mean(&self, vertical: bool, a0: usize, a1: usize, b0: usize, b1: usize) -> Option<(f32, f32, f32)> {
+        let line = |b| (a0..a1).fold(Surface::default(), |sum, a| sum.plus(self.surface(self.idx(vertical, a, b))));
+        (b0..b1).fold(Surface::default(), |sum, b| sum.plus(line(b))).mean()
+    }
+
+    /// Running totals of the lines `across`, each over `along`: entry `k` holds the first `k`
+    /// lines, so a strip of any width is one subtraction. Reads row after row in both directions.
+    fn running_totals(&self, vertical: bool, along: std::ops::Range<usize>, across: std::ops::Range<usize>) -> Vec<Surface> {
+        let mut lines = vec![Surface::default(); across.len()];
+        if vertical {
+            for a in along {
+                let row = a * self.w;
+                for (sum, b) in lines.iter_mut().zip(across.clone()) {
+                    *sum = sum.plus(self.surface(row + b));
                 }
-                sl += self.lum[i] as f64;
-                sb += self.cb[i] as f64;
-                sg += self.cg[i] as f64;
-                n += 1;
+            }
+        } else {
+            for (sum, b) in lines.iter_mut().zip(across) {
+                *sum = along.clone().fold(*sum, |s, a| s.plus(self.surface(b * self.w + a)));
             }
         }
-        (n > 0).then(|| ((sl / n as f64) as f32, (sb / n as f64) as f32, (sg / n as f64) as f32))
+        let mut total = Surface::default();
+        std::iter::once(total)
+            .chain(lines.into_iter().map(|line| {
+                total = total.plus(line);
+                total
+            }))
+            .collect()
     }
 }
 
@@ -158,13 +201,8 @@ fn trace_ridge(
         g.ch_diff(i, lo).max(g.ch_diff(i, hi)) >= thr16
     };
     let min_score = (15 * mm).min(min_span / 2).max(1);
-    let mut scores = Vec::with_capacity(range.len());
-    let mut max_score = 0usize;
-    for b in range.clone() {
-        let count = along_range.clone().filter(|&a| response(a, b)).count();
-        max_score = max_score.max(count);
-        scores.push((b, count));
-    }
+    let scores: Vec<(usize, usize)> = range.into_par_iter().map(|b| (b, along_range.clone().filter(|&a| response(a, b)).count())).collect();
+    let max_score = scores.iter().map(|s| s.1).max().unwrap_or(0);
     if max_score < min_score {
         return None;
     }
@@ -253,6 +291,10 @@ fn trace_step(
     if lo >= hi {
         return None;
     }
+    // The strips of neighbouring positions differ by two lines only, so each line is added up once.
+    let from = lo - band;
+    let totals = g.running_totals(vertical, along_range.clone(), from..hi + band);
+    let strip = |r: &std::ops::Range<usize>| totals[r.end - from].minus(totals[r.start - from]).mean();
     let mut best_pos = 0usize;
     let mut best_step = 0.0f32;
     let mut best_signed = (0.0f32, 0.0f32, 0.0f32);
@@ -263,10 +305,7 @@ fn trace_step(
         } else {
             (b + 1..b + 1 + band, b - band..b)
         };
-        let (Some(m_out), Some(m_in)) = (
-            g.strip_mean(vertical, along_range.start, along_range.end, out_r.start, out_r.end),
-            g.strip_mean(vertical, along_range.start, along_range.end, in_r.start, in_r.end),
-        ) else {
+        let (Some(m_out), Some(m_in)) = (strip(&out_r), strip(&in_r)) else {
             continue;
         };
         let step = mean_diff(m_out, m_in);
@@ -509,11 +548,10 @@ fn fit_outline(
     let mut cb = vec![0i16; w * h];
     let mut cg = vec![0i16; w * h];
     let mut gray = vec![255u8; w * h];
-    let mut hist = [0usize; 256];
-    let mut bounds = [w, h, 0, 0];
-    let (mut lid_l, mut lid_b, mut lid_g, mut lid_n) = (0.0f64, 0.0f64, 0.0f64, 0usize);
     let rim = (3 * mm).min(w / 6).min(h / 6).max(1);
-    for y in 0..h {
+    let rows = lum.par_chunks_mut(w).zip(cb.par_chunks_mut(w)).zip(cg.par_chunks_mut(w)).zip(gray.par_chunks_mut(w)).enumerate();
+    let empty = || ([0usize; 256], [w, h, 0, 0], Surface::default());
+    let (hist, bounds, lid) = rows.with_min_len(16).fold(empty, |(mut hist, mut bounds, mut lid), (y, (((lum, cb), cg), gray))| {
         let dy = (y + oy) as f32 + 0.5 - cy;
         let on_rim_y = y < rim || y + rim >= h;
         for x in 0..w {
@@ -532,17 +570,13 @@ fn fit_outline(
             let b16 = ((pb - pr) / 2) as i16;
             let g16 = ((2 * pg - pr - pb) / 4) as i16;
             let value = ((pr as u32 + 2 * pg as u32 + pb as u32) / 1028) as u8;
-            let i = y * w + x;
-            lum[i] = l16;
-            cb[i] = b16;
-            cg[i] = g16;
-            gray[i] = value;
+            lum[x] = l16;
+            cb[x] = b16;
+            cg[x] = g16;
+            gray[x] = value;
             hist[value as usize] += 1;
             if (on_rim_y || x < rim || x + rim >= w) && value >= 190 {
-                lid_l += l16 as f64;
-                lid_b += b16 as f64;
-                lid_g += g16 as f64;
-                lid_n += 1;
+                lid = lid.plus(Surface { lum: l16 as i64, cb: b16 as i64, cg: g16 as i64, n: 1 });
             }
             if value < 190 && (l..r).contains(&u) && (t..b).contains(&v) {
                 bounds = [
@@ -553,17 +587,17 @@ fn fit_outline(
                 ];
             }
         }
-    }
+        (hist, bounds, lid)
+    }).reduce(empty, |(mut hist, p, lid), (more, q, other)| {
+        hist.iter_mut().zip(more).for_each(|(n, k)| *n += k);
+        (hist, [p[0].min(q[0]), p[1].min(q[1]), p[2].max(q[2]), p[3].max(q[3])], lid.plus(other))
+    });
     if bounds[2] == 0 {
         return None;
     }
     let clipped_lid = hist[240..].iter().max().copied()? > w * h * 2 / 3;
     let background = (240..=255).max_by_key(|&i| hist[i]).unwrap_or(255) as u8;
-    let lid = if lid_n > 0 {
-        ((lid_l / lid_n as f64) as f32, (lid_b / lid_n as f64) as f32, (lid_g / lid_n as f64) as f32)
-    } else {
-        (background as f32 * 257.0, 0.0, 0.0)
-    };
+    let lid = lid.mean().unwrap_or((background as f32 * 257.0, 0.0, 0.0));
     let grid = WowGrid { w, h, lum, cb, cg, gray, clipped_lid, background, lid };
 
     let d_stencil = (mm / 4).max(1);
@@ -986,35 +1020,69 @@ mod tests {
         assert_eq!(fit.edges, [true, true, true, true]);
     }
 
+    /// Lines of print on a lid, and under them paper that differs from it by a tint alone, or none.
+    fn tinted(paper: bool) -> Image16 {
+        let (w, h) = (470usize, 760usize);
+        let mut img = Image16 { width: w as u32, height: h as u32, srgb: true, data: vec![65535; w * h * 4] };
+        for (i, p) in img.data.chunks_exact_mut(4).enumerate() {
+            let (x, y) = (i % w, i / w);
+            let color = if (150..320).contains(&x) && (288..560).contains(&y) && y % 30 < 5 {
+                [40; 3]
+            } else if paper && (120..350).contains(&x) && (120..640).contains(&y) {
+                [251, 253, 255]
+            } else {
+                [254, 253, 250]
+            };
+            p[..3].copy_from_slice(&color.map(|c| c * 257));
+        }
+        img
+    }
+
     #[test]
     fn white_on_white_chroma_tint_detects_all_four_edges_without_shadows() {
-        // Pure white-on-white thermal receipt: lid and paper have IDENTICAL 8-bit luma (253),
-        // ZERO edge shadow pixels, and differ only by a subtle cool-blue optical-brightener
-        // tint on the paper vs neutral-warm white lid.
-        let (rw, rh) = (230usize, 520usize); // 57.5 × 130 mm, including 42 mm blank top margin
-        let (w, h) = (rw + 240, rh + 240);
-        let (ox, oy) = (120usize, 120usize);
-        let mut img = Image16 { width: w as u32, height: h as u32, srgb: true, data: vec![65535; w * h * 4] };
-        let lid = [254 * 257, 253 * 257, 250 * 257];
-        let paper = [251 * 257, 253 * 257, 255 * 257];
-        for y in 0..h {
-            for x in 0..w {
-                let p = &mut img.data[(y * w + x) * 4..];
-                let on_paper = (ox..ox + rw).contains(&x) && (oy..oy + rh).contains(&y);
-                let ink = (ox + 30..ox + rw - 30).contains(&x) && (oy + 168..oy + rh - 80).contains(&y) && y % 30 < 5;
-                if ink {
-                    p[..3].fill(40 * 257);
-                } else if on_paper {
-                    p[..3].copy_from_slice(&paper);
-                } else {
-                    p[..3].copy_from_slice(&lid);
+        for turns in 0..2 {
+            let opts = page::PageOptions { crop: true, straighten: true, ..Default::default() };
+            let (fit, outlined) = fit_scan(&rotate_quarters(&tinted(true), turns), DPI, opts);
+            assert!(outlined && fit.edges == [true; 4], "{fit:?}");
+            let (short, long) = if turns == 0 { ([fit.crop[0], fit.crop[2]], [fit.crop[1], fit.crop[3]]) } else { ([fit.crop[1], fit.crop[3]], [fit.crop[0], fit.crop[2]]) };
+            assert!((short[1] - short[0] - 230.0).abs() <= 2.0 && (long[1] - long[0] - 520.0).abs() <= 2.0, "{fit:?}");
+        }
+    }
+
+    #[test]
+    fn print_without_an_edge_stays_whole_crisp_and_upright() {
+        for turns in 0..2 {
+            let img = rotate_quarters(&tinted(false), turns);
+            let (fit, outlined) = fit_scan(&img, DPI, page::PageOptions { crop: true, straighten: true, ..Default::default() });
+            assert!(!outlined && fit.is_noop(&img), "{fit:?}");
+            assert!(straighten(&img, &fit).data == img.data);
+        }
+    }
+
+    #[test]
+    fn running_totals_give_every_strip_its_own_mean() {
+        let (w, h) = (23usize, 17usize);
+        let any = |i: usize, k: usize| (i * 7919 + k * 104_729) % 65_521;
+        let g = WowGrid {
+            w,
+            h,
+            lum: (0..w * h).map(|i| any(i, 1) as u16).collect(),
+            cb: (0..w * h).map(|i| any(i, 2) as u16 as i16).collect(),
+            cg: (0..w * h).map(|i| any(i, 3) as u16 as i16).collect(),
+            // The first lines are all print, which leaves nothing to average.
+            gray: (0..w * h).map(|i| if i % w < 6 || i / w < 6 { 40 } else { 150 + (any(i, 4) % 100) as u8 }).collect(),
+            clipped_lid: false,
+            background: 253,
+            lid: (0.0, 0.0, 0.0),
+        };
+        for (vertical, along, across) in [(true, 2..h - 1, 1..w), (false, 3..w, 2..h - 2)] {
+            let totals = g.running_totals(vertical, along.clone(), across.clone());
+            for from in across.clone() {
+                for to in from..=across.end {
+                    let strip = totals[to - across.start].minus(totals[from - across.start]).mean();
+                    assert_eq!(strip, g.strip_mean(vertical, along.start, along.end, from, to), "{vertical} {from}..{to}");
                 }
             }
         }
-        let fit = fit_profile(&img, DPI, ItemProfile::Receipt, false).unwrap();
-        let out = straighten(&img, &fit);
-        assert!(out.width.abs_diff(rw as u32) <= 2, "width {} vs {rw}", out.width);
-        assert!(out.height.abs_diff(rh as u32) <= 2, "height {} vs {rh}", out.height);
-        assert_eq!(fit.edges, [true, true, true, true]);
     }
 }

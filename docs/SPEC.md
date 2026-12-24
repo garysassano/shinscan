@@ -51,7 +51,7 @@ All app state lives in `shinscan/app/src/page_state.rs`, `doc.rs`, and `main.rs`
   cd third_party/rune
   git fetch --depth 1 origin dev
   git checkout -B shinscan FETCH_HEAD
-  # Check third_party/rune/Cargo.toml for any [patch.crates-io] overrides to sync into shinscan/Cargo.toml (none as of e03219e4b)
+  # Check third_party/rune/Cargo.toml for any [patch.crates-io] overrides to sync into shinscan/Cargo.toml (none as of fe9b5cfd5)
   cd ../../shinscan
   cargo test --release -j 6 -p shinscan -p shinscan-image -- --test-threads=3
   ```
