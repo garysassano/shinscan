@@ -16,6 +16,8 @@ mod capture;
 mod chrome;
 mod desktop;
 mod doc;
+#[cfg(test)]
+mod document_tests;
 mod earlier;
 mod earlier_ui;
 mod export_ui;

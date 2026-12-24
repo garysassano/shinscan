@@ -6,7 +6,7 @@ use shinscan_image::Image16;
 /// Worth of a word that can only be read the right way up, in letters.
 const TELLING: f32 = 40.0;
 
-/// Words found on bank, identity, health and driving cards, without accents. Print that is
+/// Words found on bank, identity, health and driving cards and on passports, without accents. Print that is
 /// upside down is often read as *some* letters, but not as these.
 const WORDS: &[&str] = &[
     "TESSERA", "SANITARIA", "EUROPEA", "EUROPEAN", "HEALTH", "INSURANCE", "ASSICURAZIONE", "MALATTIA", "CARTA", "CARTE", "CARD",
@@ -17,10 +17,18 @@ const WORDS: &[&str] = &[
     "NASCITA", "PROVINCIA", "BIRTH", "DATE", "DATA", "SCADENZA", "EXPIRY", "EXPIRES", "MINISTERO", "INTERNO", "COMUNE", "SIGNATURE",
     "AUTHORIZED", "AUTHORISED", "FIRMA", "VALID", "THRU", "MONTH", "YEAR", "MEMBER", "SINCE", "BANK", "BANCA", "BANCO", "BANQUE",
     "DEBIT", "CREDIT", "DEBITO", "CREDITO", "VISA", "MASTERCARD", "MAESTRO", "ELECTRONIC", "BUSINESS", "PREPAID", "POSTEPAY",
-    "CUSTOMER", "SERVICE", "SERVIZIO", "PROPERTY", "ISSUED",
+    "CUSTOMER", "SERVICE", "SERVIZIO", "PROPERTY", "ISSUED", "PASSPORT", "PASSAPORTO", "PASSEPORT", "PASAPORTE", "REISEPASS",
 ];
 
-/// A known card word (one wrong letter allowed in long ones), a date, or the `<<` of a
+/// Words found on receipts and invoices, without accents.
+const SHOP_WORDS: &[&str] = &[
+    "TOTAL", "TOTALE", "SUBTOTAL", "SUBTOTALE", "SUMME", "GESAMT", "INVOICE", "FATTURA", "FACTURE", "FACTURA", "RECHNUNG", "RECEIPT",
+    "RICEVUTA", "SCONTRINO", "DOCUMENTO", "COMMERCIALE", "QUITTUNG", "TICKET", "AMOUNT", "IMPORTO", "MONTANT", "IMPORTE", "BETRAG",
+    "CASH", "CONTANTE", "CONTANTI", "RESTO", "CHANGE", "PAID", "PAGATO", "PAGAMENTO", "PAYMENT", "PRICE", "PREZZO", "QUANTITY",
+    "EURO", "THANK", "GRAZIE", "MERCI", "DANKE", "GRACIAS",
+];
+
+/// A known word (one wrong letter allowed in long ones), a date, or the `<<` of a
 /// passport-style machine line.
 fn telling(word: &str) -> bool {
     let up: String = word
@@ -36,12 +44,16 @@ fn telling(word: &str) -> bool {
         })
         .collect();
     let known = |t: &str| {
-        WORDS.iter().any(|w| {
+        WORDS.iter().chain(SHOP_WORDS).any(|w| {
             let wrong = w.len().abs_diff(t.chars().count()) == 0 && w.chars().zip(t.chars()).filter(|(a, b)| a != b).count() <= usize::from(w.len() >= 7);
             *w == t || wrong
         })
     };
     if up.contains("<<") || up.split(|c: char| !c.is_alphabetic()).any(|t| t.len() >= 4 && known(t)) {
+        return true;
+    }
+    // An address on the internet.
+    if up.starts_with("WWW.") || up.split_once('@').is_some_and(|(name, host)| name.len() >= 2 && host.split('.').filter(|p| p.len() >= 2).count() >= 2) {
         return true;
     }
     let parts: Vec<&str> = up.trim_matches(|c: char| !c.is_ascii_digit()).split(['/', '.', '-']).collect();
@@ -69,6 +81,23 @@ pub(crate) fn card_turns(img: &Image16, dpi: f32) -> Option<u8> {
 pub(crate) fn passport_turns(img: &Image16, dpi: f32) -> Option<u8> {
     static SEEN: Seen = Seen::new(Vec::new());
     remembered(&SEEN, img, || clear_best(texts(img, dpi), &[0, 1, 2, 3]))
+}
+
+/// Quarter turns clockwise that put a page or a receipt the right way up, or `None` when too little
+/// can be read or it reads as well another way.
+pub(crate) fn page_turns(img: &Image16, dpi: f32) -> Option<u8> {
+    static SEEN: Seen = Seen::new(Vec::new());
+    let read = |q: u8| readable(&shinscan_image::rotate_quarters(img, q), dpi).unwrap_or(0.0);
+    let both = |a: u8, b: u8| std::thread::scope(|s| {
+        let other = s.spawn(|| read(b));
+        (read(a), other.join().unwrap_or(0.0))
+    });
+    remembered(&SEEN, img, || {
+        // Hardly anything can be read across the lines, so much of it means they lie level.
+        let (up, down) = both(0, 2);
+        let (right, left) = if up.max(down) >= 4.0 * ENOUGH { (0.0, 0.0) } else { both(1, 3) };
+        clear_best([up, right, down, left], &[0, 1, 2, 3])
+    })
 }
 
 /// Whether clearly more of a page can be read after `turns` quarter turns than as it lies.
@@ -190,10 +219,10 @@ mod tests {
 
     #[test]
     fn card_words_dates_and_machine_lines_are_told_from_scraps() {
-        for w in ["Name", "CARD", "TESSERA", "SANITARlA", "identità", "01/02/2030", "12/29", "P<<ROSSI"] {
+        for w in ["Name", "CARD", "TESSERA", "SANITARlA", "identità", "01/02/2030", "12/29", "P<<ROSSI", "Total", "FATTURA", "sam@garden.example", "www.garden.example"] {
             assert!(telling(w), "{w}");
         }
-        for w in ["", "VW", "ƎWVN", "GYVO", "99/99/2030", "1/2", "ABCDEFG", "1234", "TH", "00/31"] {
+        for w in ["", "VW", "ƎWVN", "GYVO", "99/99/2030", "1/2", "ABCDEFG", "1234", "TH", "00/31", "@", "a@b", "IBIOI"] {
             assert!(!telling(w), "{w}");
         }
     }

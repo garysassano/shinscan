@@ -170,7 +170,7 @@ impl Kind {
         } else {
             shinscan_image::OutputColor::Color
         };
-        o.upright = (o.clean && self != Notes) || matches!(self, Id | Passport);
+        o.upright = (o.clean && self != Notes) || matches!(self, Id | Business | Passport);
         o.strength = match self {
             Faded => Strength::Strong,
             Notes => Strength::Gentle,

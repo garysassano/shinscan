@@ -123,10 +123,29 @@ pub fn nothing_else<'a>(img: impl Into<Pixels<'a>>, dpi: f32, cards: &[Card]) ->
         })
         .collect();
     // Print stands together, dust lies apart.
-    let print = (0..cw * ch)
-        .filter(|&i| marked[i] && [1, cw - 1, cw, cw + 1].iter().filter(|&&d| marked[i - d] || marked[i + d]).count() >= 2)
-        .count();
-    print < 12
+    let print = |marked: &[bool]| {
+        (0..cw * ch)
+            .filter(|&i| marked[i] && [1, cw - 1, cw, cw + 1].iter().filter(|&&d| marked[i - d] || marked[i + d]).count() >= 2)
+            .count()
+            < 12
+    };
+    if print(&marked) {
+        return true;
+    }
+    // A few hairs hold together too.
+    let parts = crate::apart::groups(&marked, cw, ch, 1);
+    let large: Vec<_> = parts.iter().filter(|p| p.2 >= 4).collect();
+    if large.len() > 12 {
+        return false;
+    }
+    let paper = crate::document::paper_level(img);
+    let mut marked = marked;
+    for ([x0, y0, x1, y1], ..) in large {
+        if crate::dust::only_hair(img, dpi, [x0 * cell, y0 * cell, x1 * cell, y1 * cell], paper) {
+            (*y0..*y1).for_each(|y| marked[y * cw + x0..y * cw + x1].fill(false));
+        }
+    }
+    print(&marked)
 }
 
 impl Card {

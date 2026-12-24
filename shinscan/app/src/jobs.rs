@@ -712,24 +712,7 @@ pub fn process(job: RenderJob) {
                         if q.is_empty() { None } else { Some(q.remove(0)) }
                     };
                     let Some(j) = next else { break };
-                    let scan = &j.capture.native;
-                    // A newly acquired page is its scan while no fixes apply.
-                    let (img, result) = if j.opts.is_none() && j.region.is_none() && j.turns.own == 0 && j.turns.found.unwrap_or(0) == 0 {
-                        let ink = shinscan_image::ink(scan);
-                        let (mut detected_rect, suggested_kind, apart) = recognize(scan.into(), j.dpi, ink);
-                        let mut img = scan.clone();
-                        let mut upright = 0;
-                        if j.turns.found.is_none() && as_it_is(suggested_kind, &apart) {
-                            upright = surely_upright(&Working::Scan(scan.clone()), j.dpi);
-                        }
-                        if upright != 0 {
-                            img = Arc::new(scan.rotate_quarters(upright));
-                            detected_rect = detected_rect.map(|r| rotate_frac_rect(r, upright));
-                        }
-                        (img, PageResult { ink, detected_rect, suggested_kind, apart, upright, ..Default::default() })
-                    } else {
-                        render_page_axes(scan, j.region, j.opts, j.turns, j.dpi, j.axes)
-                    };
+                    let (img, result) = render_job(&j);
                     let small = Arc::new(img.reduce(THUMB_MAX));
                     send(Event::Processed { id: j.id, rev: j.rev, image: img, small, result });
                 }
@@ -738,6 +721,28 @@ pub fn process(job: RenderJob) {
         tx
     });
     let _ = wake.send(());
+}
+
+/// One render, as the worker does it.
+pub(crate) fn render_job(j: &RenderJob) -> (Arc<NativeImage>, PageResult) {
+    let scan = &j.capture.native;
+    // A newly acquired page is its scan while no fixes apply.
+    if j.opts.is_none() && j.region.is_none() && j.turns.own == 0 && j.turns.found.unwrap_or(0) == 0 {
+        let ink = shinscan_image::ink(scan);
+        let (mut detected_rect, suggested_kind, apart) = recognize(scan.into(), j.dpi, ink);
+        let mut img = scan.clone();
+        let mut upright = 0;
+        if j.turns.found.is_none() && as_it_is(suggested_kind, &apart) {
+            upright = surely_upright(&Working::Scan(scan.clone()), j.dpi);
+        }
+        if upright != 0 {
+            img = Arc::new(scan.rotate_quarters(upright));
+            detected_rect = detected_rect.map(|r| rotate_frac_rect(r, upright));
+        }
+        (img, PageResult { ink, detected_rect, suggested_kind, apart, upright, ..Default::default() })
+    } else {
+        render_page_axes(scan, j.region, j.opts, j.turns, j.dpi, j.axes)
+    }
 }
 
 /// What the page step did to one page.
@@ -832,14 +837,19 @@ fn surely_upright(img: &Working, dpi: f32) -> u8 {
     if turns == 0 {
         return 0;
     }
-    // Reading needs no more than about 300 dpi.
-    let k = ((dpi / 300.0).round() as u32).max(1);
-    let max = img.px().width.max(img.px().height).div_ceil(k);
+    let (small, dpi) = for_reading(img, dpi, 300.0);
+    if crate::ocr::reads_better(&small, dpi, turns) { turns } else { 0 }
+}
+
+/// The picture for text recognition, at no more than about `most` dpi.
+fn for_reading(img: &Working, dpi: f32, most: f32) -> (Image16, f32) {
+    let k = (dpi / most).max(1.0);
+    let max = (img.px().width.max(img.px().height) as f32 / k).ceil() as u32;
     let small = match img {
         Working::Scan(n) => n.reduce(max),
         Working::Full(i) => shinscan_image::reduce(i, max),
     };
-    if crate::ocr::reads_better(&small, dpi / k as f32, turns) { turns } else { 0 }
+    (small, dpi / k)
 }
 
 /// The type of one thing among others, when its own edges leave no doubt.
@@ -1055,7 +1065,15 @@ fn render_with(
     } else if let Some(turns) = opts.filter(|o| o.profile == shinscan_image::ItemProfile::Passport).and_then(|_| crate::ocr::passport_turns(&img.full(), dpi)) {
         turns
     } else {
-        shinscan_image::upright(img.px(), dpi).map_or(0, |u| u.turns)
+        let shape = shinscan_image::upright(img.px(), dpi).map(|u| u.turns);
+        if shape == Some(0) || result.ink == shinscan_image::Ink::Blank {
+            0
+        } else {
+            // Capitals and digits have no shape that tells, a few lines are too few to vote, and
+            // pictures can look like lines. What can be read decides.
+            let (small, dpi) = for_reading(&img, dpi, 200.0);
+            crate::ocr::page_turns(&small, dpi).or(shape).unwrap_or(0)
+        }
     };
     let total_turns = (result.upright + turns.own) % 4;
     if total_turns != 0 {
@@ -1101,7 +1119,7 @@ fn render_with(
                 shinscan_image::SheetMode::Embed if shinscan_image::fits_sheet(sheet_mm, item_mm) => (shinscan_image::Placement::Placed { item_mm }, None),
                 shinscan_image::SheetMode::Embed => (shinscan_image::Placement::TooLarge { item_mm }, None),
                 shinscan_image::SheetMode::Blend if fitted => shinscan_image::place_on_sheet_axes(img.px(), (dx, dy), sheet_mm, o.sheet_align),
-                shinscan_image::SheetMode::Blend => shinscan_image::place_on_paper_axes(img.px(), (dx, dy), sheet_mm, item_hint, o.fed),
+                shinscan_image::SheetMode::Blend => shinscan_image::place_on_paper_axes(img.px(), (dx, dy), sheet_mm, item_hint, o.fed, total_turns),
             };
             let mut laid = lie(sheet_mm);
             // On a glass larger than the page only its content tells which way it fits.

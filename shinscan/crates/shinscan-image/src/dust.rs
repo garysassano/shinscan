@@ -48,6 +48,46 @@ impl Ink {
     }
 }
 
+/// Whether all that a small box `[x0, y0, x1, y1)` holds is hair, apart from specks. For telling
+/// what lies on the glass from the dirt on it, so ask only about marks that stand alone.
+pub(crate) fn only_hair(img: crate::Pixels, dpi: f32, [x0, y0, x1, y1]: [usize; 4], paper: f32) -> bool {
+    let mm = dpi / 25.4;
+    let asked = [x0, y0, x1, y1];
+    // A hair can go on, fainter, where the box ends.
+    let around = (12.0 * mm) as usize;
+    let (x0, y0) = (x0.saturating_sub(around), y0.saturating_sub(around));
+    let (x1, y1) = ((x1 + around).min(img.width as usize), (y1 + around).min(img.height as usize));
+    if dpi < 190.0 || x1 <= x0 || y1 <= y0 || (x1 - x0).max(y1 - y0) as f32 > (HAIR[1] + 24.0) * mm {
+        return false;
+    }
+    let (w, h) = (x1 - x0, y1 - y0);
+    let mut data = Vec::with_capacity(w * h * 4);
+    let mut room = Vec::new();
+    for y in y0..y1 {
+        data.extend_from_slice(img.row(y, x0, x1, &mut room));
+    }
+    let page = Page { data: &data, w, h, paper, mm };
+    let runs = Runs::new(w, h, |y, out| out.iter_mut().enumerate().for_each(|(x, o)| *o = (page.dark(x, y) > 0.1) as u8), |_| ());
+    let first = runs.marks();
+    let mut marks: std::collections::BTreeMap<u32, Mark> = std::collections::BTreeMap::new();
+    for y in 0..h {
+        for i in runs.row(y) {
+            let r = runs.runs[i];
+            let m = marks.entry(first[i]).or_insert(Mark { b: [usize::MAX, usize::MAX, 0, 0], rows: Vec::new() });
+            m.b = [m.b[0].min(r.from as usize), m.b[1].min(y), m.b[2].max(r.to as usize - 1), y];
+            m.rows.push((y, r));
+        }
+    }
+    let mut hairs = 0;
+    let reaches = |m: &&Mark| m.b[0] + x0 < asked[2] && m.b[2] + x0 >= asked[0] && m.b[1] + y0 < asked[3] && m.b[3] + y0 >= asked[1];
+    marks.values().filter(reaches).all(|m| {
+        let (a, b) = m.sides();
+        let hair = a.max(b) > 1.5 * SPECK * mm;
+        hairs += hair as usize;
+        !hair || matches!(page.shape(m), Shape::Hair { .. }) && page.on_paper(m, true)
+    }) && hairs > 0
+}
+
 /// Whitens dust, specks, hairs and fibres. Run after [`crate::clean_document`]. Returns how many
 /// marks were removed. The holes of a pulled staple stay: nothing tells them from two small
 /// characters, so they are for the brush.
@@ -265,7 +305,13 @@ fn remove_faint(img: &mut Image16, mm: f32, paper: f32, fill: &[u16; 3]) -> usiz
     ink.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     let (all, mut seen) = (ink.iter().map(|i| i.1).sum::<usize>(), 0);
     let usual = ink.iter().find(|i| { seen += i.1; seen * 2 >= all }).map_or(1.0, |i| i.0);
-    let maybe: Vec<bool> = marks.par_iter().with_min_len(64).map(|(m, peak, _)| small(m) && *peak < 0.7 * usual && page.wispy(m, cell, limit)).collect();
+    // A longer one is only followed when it is nothing but a thread.
+    let thread = |m: &Mark, n: usize| {
+        let long = m.sides().0.max(m.sides().1);
+        long * cell as f32 <= HAIR[1] * mm && n as f32 <= 4.0 * long
+            && only_hair((&*img).into(), mm * 25.4, [m.b[0] * cell, m.b[1] * cell, ((m.b[2] + 1) * cell).min(w), ((m.b[3] + 1) * cell).min(h)], paper)
+    };
+    let maybe: Vec<bool> = marks.par_iter().with_min_len(64).map(|(m, peak, n)| *peak < 0.7 * usual && if small(m) { page.wispy(m, cell, limit) } else { thread(m, *n) }).collect();
     let mut content = vec![false; cw * ch];
     for ((m, ..), _) in marks.iter().zip(&maybe).filter(|(_, maybe)| !**maybe) {
         m.rows.iter().for_each(|&(y, r)| content[y * cw + r.from as usize..y * cw + r.to as usize].fill(true));
@@ -694,6 +740,27 @@ mod tests {
             remove_dust(&mut s.img, dpi);
             let left = s.img.data.iter().zip(&clean).filter(|(a, b)| a.abs_diff(**b) > 1500).count();
             assert_eq!(left, 0, "{dpi} dpi");
+        }
+    }
+
+    #[test]
+    fn a_long_faint_hair_goes_and_a_long_faint_line_stays() {
+        let gray = [0.76; 3];
+        for dpi in DPI {
+            let mut s = Sheet::new(dpi);
+            s.line(&[[10.0, 30.0], [30.0, 30.0]], 5.0);
+            let clean = s.img.data.clone();
+            s.colored(&curve(42.0, 48.0, 24.0, 0.06, -0.5), 0.08, gray);
+            remove_dust(&mut s.img, dpi);
+            let left = s.img.data.iter().zip(&clean).filter(|(a, b)| a.abs_diff(**b) > 1500).count();
+            // At 200 dpi it is no darker than the grain of paper.
+            assert!(left == 0 || dpi < 300.0, "{dpi} dpi");
+            s.colored(&[[10.0, 45.0], [34.0, 45.0]], 0.08, gray); // a hairline rule
+            s.colored(&curve(42.0, 48.0, 24.0, 0.06, -0.5), 0.35, gray); // a pencil's curve
+            s.colored(&[[70.0, 40.0], [75.0, 52.0], [80.0, 40.0]], 0.08, gray); // a corner
+            let before = s.img.data.clone();
+            remove_dust(&mut s.img, dpi);
+            assert!(s.img.data == before, "{dpi} dpi");
         }
     }
 

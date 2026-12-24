@@ -1772,6 +1772,7 @@ dependencies = [
  "bytemuck",
  "hayro",
  "png",
+ "rayon",
  "rune",
  "rune-kit",
  "serde",

@@ -426,7 +426,9 @@ pub fn fit_scan<'a>(img: impl Into<Pixels<'a>>, dpi: f32, opts: page::PageOption
         if guided || compact {
             let measured = page::item_skew(img, ink);
             let profile = if guided { opts.profile } else { ItemProfile::Receipt };
-            if opts.crop && let Some(fit) = fit_outline(img, dpi, profile, opts.straighten, ink, measured) {
+            // The sizes of a business card are as telling as the width of a roll.
+            let also = (!guided).then_some(ItemProfile::BusinessCard);
+            if opts.crop && let Some(fit) = [profile].into_iter().chain(also).find_map(|p| fit_outline(img, dpi, p, opts.straighten, ink, measured)) {
                 return (fit, true);
             }
             if (compact || guided) && measured.abs() >= 0.05 {
@@ -644,8 +646,11 @@ fn fit_outline(
             let span_in = (first.pos + mm)..last.pos.saturating_sub(mm);
             let min_short = (roll_w * 2 / 3).max(20 * mm);
             let perp = !vertical;
-            let p_before = mm..a.saturating_sub(guard);
-            let p_after = c + guard..along.saturating_sub(mm);
+            // Along the glass's own ends lies the scanner's frame, and not the end of a slip.
+            let (from, all) = if perp { (ox, fw) } else { (oy, fh) };
+            let frame = (2.5 * scale) as usize;
+            let p_before = mm.max(frame.saturating_sub(from))..a.saturating_sub(guard);
+            let p_after = c + guard..along.saturating_sub(mm).min(all.saturating_sub(frame + from));
             let mut p_first = find_edge(perp, p_before.clone(), span_in.clone(), min_short, true);
             let mut p_last = find_edge(perp, p_after.clone(), span_in.clone(), min_short, false);
             if p_first.is_none() && grid.clipped_lid {
@@ -725,12 +730,17 @@ fn fit_outline(
             _ => continue,
         };
         let tolerance = 3 * mm;
-        if first.start.abs_diff(last.start) > tolerance || first.end.abs_diff(last.end) > tolerance
-        {
+        let agree = |p: usize, q: usize| p.abs_diff(q) <= tolerance;
+        // Dust beside a corner makes a line longer, never shorter, and a known size tells.
+        let sized = !profile.sizes().is_empty();
+        if !sized && !(agree(first.start, last.start) && agree(first.end, last.end)) {
             continue;
         }
-        let start = (first.start + last.start) / 2;
-        let end = (first.end + last.end) / 2;
+        let start = if agree(first.start, last.start) { (first.start + last.start) / 2 } else { first.start.max(last.start) };
+        let end = if agree(first.end, last.end) { (first.end + last.end) / 2 } else { first.end.min(last.end) };
+        if end <= start {
+            continue;
+        }
         let span = end - start;
         let depth = last.pos - first.pos;
         let (width, height) = match profile {
@@ -753,7 +763,9 @@ fn fit_outline(
         let left = ((start + end).saturating_sub(width)) / 2;
         let top = ((first.pos + last.pos).saturating_sub(height)) / 2;
         let (right, bottom) = (left + width, top + height);
-        if left > a || right < c || top > b || bottom < d_ink || right > along || bottom > across {
+        // A speck on the very edge looks like print beside it.
+        let slack = if sized { mm } else { 0 };
+        if left > a + slack || right + slack < c || top > b + slack || bottom + slack < d_ink || right > along || bottom > across {
             continue;
         }
         let (crop, edges) = if vertical {
@@ -1047,6 +1059,23 @@ mod tests {
             let (short, long) = if turns == 0 { ([fit.crop[0], fit.crop[2]], [fit.crop[1], fit.crop[3]]) } else { ([fit.crop[1], fit.crop[3]], [fit.crop[0], fit.crop[2]]) };
             assert!((short[1] - short[0] - 230.0).abs() <= 2.0 && (long[1] - long[0] - 520.0).abs() <= 2.0, "{fit:?}");
         }
+    }
+
+    /// A box of a business card's size, with print in it and `below` it.
+    #[test]
+    fn a_printed_box_is_not_cut_out_as_a_business_card() {
+        let (w, h) = (864usize, 1188usize);
+        let mut img = Image16 { width: w as u32, height: h as u32, data: vec![65535; w * h * 4], srgb: true };
+        for (i, p) in img.data.chunks_exact_mut(4).enumerate() {
+            let (x, y) = (i % w, i / w);
+            let frame = (200..540).contains(&x) && (300..520).contains(&y) && !(202..538).contains(&x) | !(302..518).contains(&y);
+            let print = (230..500).contains(&x) && ((330..480).contains(&y) || (700..850).contains(&y)) && y % 24 < 9 && x % 7 < 3;
+            if frame || print {
+                p[..3].fill(9000);
+            }
+        }
+        let (fit, _) = fit_scan(&img, DPI, page::PageOptions { crop: true, straighten: true, ..Default::default() });
+        assert!(fit.crop[3] - fit.crop[1] > 560.0, "{fit:?}");
     }
 
     #[test]

@@ -88,6 +88,9 @@ pub fn ink<'a>(img: impl Into<Pixels<'a>>) -> Ink {
         return Ink::Blank;
     }
     let lum = |p: &[u16]| (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0;
+    // Glass is dark at its ends, about 2 mm on the HP flatbed, and that is no print.
+    let (w, h) = (img.width as usize, img.height as usize);
+    let rim = w.min(h) / 80;
     // Paper: the 90th percentile of a sample.
     let step = (n / 200_000).max(1);
     let sample: Vec<f32> = (0..n.div_ceil(step)).into_par_iter().with_min_len(4096).map(|i| lum(&img.nth(i * step))).collect();
@@ -96,7 +99,12 @@ pub fn ink<'a>(img: impl Into<Pixels<'a>>) -> Ink {
     let (dark, faint) = (0..n.div_ceil(PART))
         .into_par_iter()
         .map_init(Vec::new, |room, i| {
-            img.run(i * PART, PART.min(n - i * PART), room).chunks_exact(4).fold((0usize, 0usize), |(d, f), p| {
+            let from = i * PART;
+            img.run(from, PART.min(n - from), room).chunks_exact(4).enumerate().fold((0usize, 0usize), |(d, f), (k, p)| {
+                let (x, y) = ((from + k) % w, (from + k) / w);
+                if x < rim || y < rim || x + rim >= w || y + rim >= h {
+                    return (d, f);
+                }
                 let l = lum(p) / paper;
                 (d + (l < 0.5) as usize, f + (l < 0.94) as usize)
             })
@@ -851,7 +859,8 @@ pub fn content_bounds<'a>(img: impl Into<Pixels<'a>>, dpi: f32) -> Option<[usize
     let cell = ((dpi / 25.4).round() as usize).max(1);
     let (w, h) = (fw.div_ceil(cell), fh.div_ceil(cell));
     let paper = paper_level(img);
-    let mut ink = vec![false; w * h];
+    // How much of each cell is ink, in hundredths; 0 where too little to count.
+    let mut ink = vec![0u8; w * h];
     ink.par_chunks_mut(w).enumerate().for_each(|(gy, row)| {
         let ys = gy * cell..((gy + 1) * cell).min(fh);
         let (mut dark, mut line, mut room) = (vec![0u32; w], vec![0u8; fw], Vec::new());
@@ -861,30 +870,42 @@ pub fn content_bounds<'a>(img: impl Into<Pixels<'a>>, dpi: f32) -> Option<[usize
         }
         for (gx, on) in row.iter_mut().enumerate() {
             let n = ys.len() * cell.min(fw - gx * cell);
-            *on = dark[gx] as usize * 33 >= n; // ≥ 3 % of the cell (catches fine light-blue footers too)
+            // ≥ 3 % of the cell (catches fine light-blue footers too)
+            *on = if dark[gx] as usize * 33 >= n { (dark[gx] as usize * 100 / n).max(1) as u8 } else { 0 };
         }
     });
     // Ignore the outer 2 mm (scanner edge, lid shadow) and specks smaller than 4 mm².
     let margin = 2;
+    // The scanner's frame and shadows stay close to the edge.
+    let deep = 15;
     let mut seen = vec![false; w * h];
     let mut comps: Vec<(usize, [usize; 4])> = Vec::new();
     let mut stack = Vec::new();
     for start in 0..w * h {
-        if !ink[start] || seen[start] {
+        if ink[start] == 0 || seen[start] {
             continue;
         }
         let (mut cells, mut b) = (0, [usize::MAX, usize::MAX, 0, 0]);
+        // Its cells far from the edge, their ink, and the box of all that is not at the very edge.
+        let (mut far, mut share, mut own) = (0, 0, [usize::MAX, usize::MAX, 0, 0]);
         seen[start] = true;
         stack.push(start);
         while let Some(i) = stack.pop() {
             let (x, y) = (i % w, i / w);
             cells += 1;
             b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+            let edge = x.min(y).min(w - 1 - x).min(h - 1 - y);
+            if edge >= margin {
+                own = [own[0].min(x), own[1].min(y), own[2].max(x), own[3].max(y)];
+            }
+            if edge >= deep {
+                (far, share) = (far + 1, share + ink[i] as usize);
+            }
             for (dx, dy) in [(-1i64, -1i64), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
                 let (nx, ny) = (x as i64 + dx, y as i64 + dy);
                 if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
                     let j = ny as usize * w + nx as usize;
-                    if ink[j] && !seen[j] {
+                    if ink[j] != 0 && !seen[j] {
                         seen[j] = true;
                         stack.push(j);
                     }
@@ -894,10 +915,26 @@ pub fn content_bounds<'a>(img: impl Into<Pixels<'a>>, dpi: f32) -> Option<[usize
         let inside = b[0] >= margin && b[1] >= margin && b[2] + margin < w && b[3] + margin < h;
         if cells >= 4 && inside {
             comps.push((cells, b));
+        } else if far >= 80 && share < 40 * far {
+            // Lines that run off the sheet, such as squared paper, hold what is written on them
+            // together. A dark lid around the page is dark all over.
+            comps.push((cells, own));
         }
     }
     if comps.is_empty() {
         return None;
+    }
+    // A hair on the glass, 5 mm or more from everything else, is no content either.
+    let gap = |a: [usize; 4], b: [usize; 4]| (0..2).map(|k| b[k].saturating_sub(a[k + 2]).max(a[k].saturating_sub(b[k + 2]))).max().unwrap_or(0);
+    let hairs: Vec<bool> = comps.iter().enumerate().map(|(i, &(cells, b))| {
+        (5..=75).contains(&cells)
+            && (b[2] - b[0]).max(b[3] - b[1]) >= 4
+            && comps.iter().enumerate().all(|(j, &(n, o))| i == j || n < 16 || gap(b, o) >= 5)
+            && crate::dust::only_hair(img, dpi, [b[0] * cell, b[1] * cell, (b[2] + 1) * cell, (b[3] + 1) * cell], paper)
+    }).collect();
+    if hairs.contains(&false) {
+        let mut hairs = hairs.iter();
+        comps.retain(|_| !hairs.next().unwrap());
     }
     // Exclude tiny isolated dust/lint crumbs on the empty flatbed glass (<= 12 mm², <= 5×5 mm,
     // sitting >= 15 mm from any substantial content block) when substantial content (>= 80 mm²)
@@ -905,11 +942,6 @@ pub fn content_bounds<'a>(img: impl Into<Pixels<'a>>, dpi: f32) -> Option<[usize
     // on sparse pages are always preserved.
     let substantial: Vec<[usize; 4]> = comps.iter().filter(|&&(c, _)| c >= 16).map(|&(_, b)| b).collect();
     let substantial_cells: usize = comps.iter().filter(|&&(c, _)| c >= 16).map(|&(c, _)| c).sum();
-    let box_gap = |a: [usize; 4], b: [usize; 4]| -> usize {
-        let gx = if a[2] < b[0] { b[0] - a[2] } else if b[2] < a[0] { a[0] - b[2] } else { 0 };
-        let gy = if a[3] < b[1] { b[1] - a[3] } else if b[3] < a[1] { a[1] - b[3] } else { 0 };
-        gx.max(gy)
-    };
     let mut bbox: Option<[usize; 4]> = None;
     for (cells, b) in comps {
         let bw = b[2] - b[0] + 1;
@@ -918,7 +950,7 @@ pub fn content_bounds<'a>(img: impl Into<Pixels<'a>>, dpi: f32) -> Option<[usize
             && cells <= 12
             && bw <= 5
             && bh <= 5
-            && substantial.iter().all(|&s| box_gap(b, s) >= 15);
+            && substantial.iter().all(|&s| gap(b, s) >= 15);
         if isolated_speck {
             continue;
         }
@@ -968,7 +1000,7 @@ pub fn place_on_paper(img: &mut Image16, dpi: f32, paper_mm: (f32, f32), item: O
 /// window starts centred instead of at the glass corner, and still moves only as far as needed
 /// to keep every printed mark.
 pub fn place_on_paper_fed(img: &mut Image16, dpi: f32, paper_mm: (f32, f32), item: Option<[usize; 4]>, fed: bool) -> Placement {
-    laid(img, |px| place_on_paper_axes(px, (dpi, dpi), paper_mm, item, fed))
+    laid(img, |px| place_on_paper_axes(px, (dpi, dpi), paper_mm, item, fed, 0))
 }
 
 /// Keep the entire detected outline, even if its ink spans most of the sheet.
@@ -979,7 +1011,7 @@ pub fn place_fitted(img: &mut Image16, dpi: f32, paper_mm: (f32, f32)) -> Placem
     let (w, h) = paper_mm;
     let px = |mm: f32| (mm / 25.4 * dpi).round() as u32;
     let paper_mm = if img.width > px(w) && img.width <= px(h) && img.height <= px(w) { (h, w) } else { paper_mm };
-    laid(img, |px| place(px, (dpi, dpi), paper_mm, Some(full), false, true))
+    laid(img, |px| place(px, (dpi, dpi), paper_mm, Some(full), Lies::Corner(0), true))
 }
 
 fn laid(img: &mut Image16, on: impl Fn(Pixels) -> (Placement, Option<Lay>)) -> Placement {
@@ -1014,15 +1046,25 @@ pub fn place_on_sheet_axes<'a>(
     (Placement::Placed { item_mm }, Some(lay))
 }
 
-/// Where [`place_on_paper_fed`] lays a page, when there is something that fits.
+/// Where [`place_on_paper_fed`] lays a page, when there is something that fits. `turns`: quarter
+/// turns clockwise since it lay on the glass, whose corner has moved with it.
 pub fn place_on_paper_axes<'a>(
-    img: impl Into<Pixels<'a>>, axes: (f32, f32), paper_mm: (f32, f32), item: Option<[usize; 4]>, fed: bool,
+    img: impl Into<Pixels<'a>>, axes: (f32, f32), paper_mm: (f32, f32), item: Option<[usize; 4]>, fed: bool, turns: u8,
 ) -> (Placement, Option<Lay>) {
-    place(img.into(), axes, paper_mm, item, fed, false)
+    place(img.into(), axes, paper_mm, item, if fed { Lies::Fed } else { Lies::Corner(turns % 4) }, false)
+}
+
+/// Where on the scan a whole sheet lies.
+#[derive(Clone, Copy, PartialEq)]
+enum Lies {
+    /// In the middle of the width.
+    Fed,
+    /// Against the glass corner, which is at the top left before these quarter turns clockwise.
+    Corner(u8),
 }
 
 fn place(
-    img: Pixels, axes: (f32, f32), paper_mm: (f32, f32), item: Option<[usize; 4]>, fed: bool, fitted: bool,
+    img: Pixels, axes: (f32, f32), paper_mm: (f32, f32), item: Option<[usize; 4]>, lies: Lies, fitted: bool,
 ) -> (Placement, Option<Lay>) {
     let (px, py) = (axes.0 / 25.4, axes.1 / 25.4);
     let dpi = (axes.0 + axes.1) / 2.0;
@@ -1048,18 +1090,22 @@ fn place(
     let content = if fitted { None } else { content_bounds(img, dpi) };
     // A fed sheet is a whole sheet: its layout stays as printed (a lone note is not an "item"
     // to centre), so it is always framed, even when blank.
+    let fed = lies == Lies::Fed;
     let page_sized = fed || content.is_some_and(|[a, b, c, d]| (c - a) * 100 >= pw * 70 || (d - b) * 100 >= ph * 70);
     let (src, dst, size) = if page_sized {
-        let start = if fed { fw.saturating_sub(pw) / 2 } else { 0 };
+        let (start, top) = match lies {
+            Lies::Fed => (fw.saturating_sub(pw) / 2, 0),
+            Lies::Corner(q) => (if matches!(q, 1 | 2) { fw.saturating_sub(pw) } else { 0 }, if q >= 2 { fh.saturating_sub(ph) } else { 0 }),
+        };
         let [a, b, c, d] = content.unwrap_or([start, 0, start.min(fw), 0]);
         if c - a > pw || d - b > ph {
             return (Placement::TooLarge { item_mm: ((c - a) as f32 / px, (d - b) as f32 / py) }, None);
         }
-        // Window origin: as near the corner (0, 0) as possible while containing the content
+        // Window origin: as near the corner as possible while containing the content
         // plus a small breathing margin (fed sheets: as near the centre of the scan width).
         let c_pad = (c + (3.0 * px).round() as usize).min(fw);
         let d_pad = (d + (3.0 * py).round() as usize).min(fh);
-        let (wx, wy) = (start.max(c_pad.saturating_sub(pw)).min(a), d_pad.saturating_sub(ph).min(b));
+        let (wx, wy) = (start.max(c_pad.saturating_sub(pw)).min(a), top.max(d_pad.saturating_sub(ph)).min(b));
         ((wx, wy), (0, 0), ((fw - wx).min(pw), (fh - wy).min(ph)))
     } else {
         if iw > pw || ih > ph {
@@ -1676,5 +1722,89 @@ mod item_edge_tests {
             let [a, b] = if e.rect[2] - e.rect[0] < e.rect[3] - e.rect[1] { [[260, 440], [300, 600]] } else { [[300, 600], [260, 440]] };
             assert!(e.rect[0] <= a[0] && e.rect[2] >= a[1] - 3 && e.rect[1] <= b[0] && e.rect[3] >= b[1] - 12, "{e:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod dirt_tests {
+    use super::*;
+
+    const MM: f32 = 300.0 / 25.4;
+
+    /// White paper, 150 × 200 mm.
+    fn sheet() -> Image16 {
+        let (w, h) = ((150.0 * MM) as u32, (200.0 * MM) as u32);
+        Image16 { width: w, height: h, data: vec![u16::MAX; (w * h * 4) as usize], srgb: true }
+    }
+
+    fn fill(img: &mut Image16, [x0, y0, x1, y1]: [f32; 4], v: u16) {
+        let w = img.width as usize;
+        for y in (y0 * MM) as usize..((y1 * MM) as usize).min(img.height as usize) {
+            for x in (x0 * MM) as usize..((x1 * MM) as usize).min(w) {
+                img.data[(y * w + x) * 4..][..3].fill(v * 257);
+            }
+        }
+    }
+
+    /// Words of short strokes from 30 to 110 mm across.
+    fn print(img: &mut Image16, y: f32) {
+        for n in 0..60 {
+            let x = 30.0 + n as f32 * 1.35;
+            fill(img, [x, y, x + 0.35, y + 2.5], 20);
+        }
+    }
+
+    /// A bent stroke, `wide` mm across.
+    fn stroke(img: &mut Image16, x: f32, y: f32, wide: f32, v: u16) {
+        for n in 0..400 {
+            let t = n as f32 / 20.0;
+            let v0 = y + 3.0 * (t / 5.0).sin();
+            fill(img, [x + t, v0, x + t + 0.1, v0 + wide], v);
+        }
+    }
+
+    fn ends(img: &Image16) -> [f32; 4] {
+        content_bounds(img, 300.0).unwrap().map(|v| v as f32 / MM)
+    }
+
+    #[test]
+    fn a_hair_is_no_content_and_a_pen_stroke_is() {
+        let mut img = sheet();
+        (0..6).for_each(|n| print(&mut img, 40.0 + n as f32 * 6.0));
+        let page = ends(&img);
+        stroke(&mut img, 60.0, 150.0, 0.09, 130);
+        assert_eq!(ends(&img), page);
+        stroke(&mut img, 60.0, 150.0, 0.5, 60);
+        assert!(ends(&img)[3] > 152.0, "a signature below the text");
+    }
+
+    #[test]
+    fn squared_paper_is_content_and_a_dark_lid_is_not() {
+        let mut squares = sheet();
+        for n in 0..30 {
+            let at = n as f32 * 7.0;
+            fill(&mut squares, [0.0, at, 150.0, at + 0.2], 190);
+            fill(&mut squares, [at, 0.0, at + 0.2, 200.0], 190);
+        }
+        print(&mut squares, 90.0);
+        let [x0, y0, x1, y1] = ends(&squares);
+        assert!(x0 < 30.0 && y0 < 90.0 && x1 > 110.0 && y1 > 92.0);
+
+        let mut dark = sheet();
+        fill(&mut dark, [110.0, 0.0, 150.0, 200.0], 10);
+        fill(&mut dark, [0.0, 150.0, 150.0, 200.0], 10);
+        (0..6).for_each(|n| fill(&mut dark, [20.0, 40.0 + n as f32 * 6.0, 80.0, 42.0 + n as f32 * 6.0], 20));
+        let [.., x1, y1] = ends(&dark);
+        assert!(x1 < 90.0 && y1 < 80.0, "{x1} {y1}");
+    }
+
+    #[test]
+    fn dark_ends_of_the_glass_are_no_ink_and_a_small_line_is() {
+        let mut img = sheet();
+        fill(&mut img, [0.0, 0.0, 0.8, 200.0], 30);
+        fill(&mut img, [0.0, 198.5, 150.0, 200.0], 60);
+        assert_eq!(ink(&img), Ink::Blank);
+        print(&mut img, 190.0);
+        assert_eq!(ink(&img), Ink::Printed);
     }
 }

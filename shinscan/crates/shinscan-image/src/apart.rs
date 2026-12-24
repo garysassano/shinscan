@@ -27,21 +27,35 @@ pub enum Look {
 
 /// The one thing on the glass, cut at its own edges, when it is printed or tinted all over.
 pub(crate) fn lone_solid(img: Pixels, dpi: f32) -> Option<Item> {
-    let parts = parts(img, dpi, &[]);
+    let parts = parts(img, dpi, Cells::new(img, dpi).as_ref(), &[], false);
     matches!(parts[..], [Part { solid: true, .. }]).then(|| trim(img, dpi, &parts, 0)).flatten()
 }
 
 /// Everything on the glass, in reading order. `cards`: what [`crate::find_cards`] finds there.
 pub fn things<'a>(img: impl Into<Pixels<'a>>, dpi: f32, cards: &[crate::Card]) -> Vec<Thing> {
     let img = img.into();
+    let cells = Cells::new(img, dpi);
+    let cells = cells.as_ref();
+    let found = apart(img, dpi, cells, cards, false);
+    if found.iter().all(|t| t.sure) || parts(img, dpi, cells, &[], false) == parts(img, dpi, cells, &[], true) {
+        return found;
+    }
+    // Dust can join what lies apart, or move an edge. Sparse print looks the same, so it is only
+    // left out when that settles everything.
+    let clean = apart(img, dpi, cells, cards, true);
+    if !clean.is_empty() && clean.iter().all(|t| t.sure) { clean } else { found }
+}
+
+/// [`things`], with or without what may be dust.
+fn apart(img: Pixels, dpi: f32, cells: Option<&Cells>, cards: &[crate::Card], no_dust: bool) -> Vec<Thing> {
     let mm = dpi / 25.4;
-    let first = parts(img, dpi, &[]);
+    let first = parts(img, dpi, cells, &[], no_dust);
     // A pattern on something larger can look like a card, corners and all.
     let on_larger = |c: [f32; 2]| first.iter().any(|p| {
         p.solid && p.item.size[0].min(p.item.size[1]) > 60.0 * mm && (0..2).all(|k| c[k] > p.rect[k] && c[k] < p.rect[k + 2])
     });
-    let cards: Vec<Item> = cards.iter().filter(|c| c.radius_mm > 0.0 && !on_larger(c.item.center)).map(|c| c.item).collect();
-    let parts = if cards.is_empty() { first } else { parts(img, dpi, &cards) };
+    let cards: Vec<Item> = cards.iter().filter(|c| c.radius_mm > 0.0 && !on_larger(c.item.center) && !on_squares(img, mm, &c.item)).map(|c| c.item).collect();
+    let parts = if cards.is_empty() { first } else { parts(img, dpi, cells, &cards, no_dust) };
     let mut things: Vec<Thing> = cards.iter().map(|&item| Thing { item, look: Look::Card, sure: true }).collect();
     let taken: Vec<Part> = parts.iter().copied().chain(cards.iter().map(|&item| Part { rect: bounds(&item), item, solid: true })).collect();
     things.extend(parts.iter().enumerate().map(|(i, p)| {
@@ -52,6 +66,33 @@ pub fn things<'a>(img: impl Into<Pixels<'a>>, dpi: f32, cards: &[crate::Card]) -
     let row = |t: &Thing| ((t.item.center[1] - t.item.size[1] / 2.0) / (40.0 * mm)) as i32;
     things.sort_by(|a, b| row(a).cmp(&row(b)).then(a.item.center[0].total_cmp(&b.item.center[0])));
     things
+}
+
+/// Whether a rectangle is one of the squares of a pattern: at one of its corners, both sides run on
+/// as thin lines with the same paper on either side. A thing's own sides end at its corners.
+fn on_squares(img: Pixels, mm: f32, it: &Item) -> bool {
+    let (s, c) = it.angle_deg.to_radians().sin_cos();
+    let light = |u: f32, v: f32| -> Option<f32> {
+        let (x, y) = (it.center[0] + u * c - v * s, it.center[1] + u * s + v * c);
+        let inside = x >= 0.0 && y >= 0.0 && x < img.width as f32 && y < img.height as f32;
+        inside.then(|| img.at(x as usize, y as usize)[1] as f32 / 257.0)
+    };
+    // The side at right angles to axis `k`, from 2.5 to 8.5 mm past a corner.
+    let runs_on = |k: usize, corner: [f32; 2]| {
+        let across = |off: f32| {
+            let seen: Vec<f32> = (0..60).filter_map(|t| {
+                let mut at = [0, 1].map(|a| corner[a] * it.size[a] / 2.0);
+                at[k] += off * mm;
+                at[1 - k] += corner[1 - k] * (2.5 + t as f32 * 0.1) * mm;
+                light(at[0], at[1])
+            }).collect();
+            (seen.len() == 60).then(|| seen.iter().sum::<f32>() / 60.0)
+        };
+        let (Some(a), Some(b)) = (across(-0.9), across(0.9)) else { return false };
+        let line = (-10..=10).filter_map(|o| across(o as f32 * 0.05)).fold(f32::MAX, f32::min);
+        (a - b).abs() < 6.0 && a.min(b) - line > 4.0
+    };
+    [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0], [1.0, 1.0]].into_iter().any(|corner| runs_on(0, corner) && runs_on(1, corner))
 }
 
 /// The thing inside a box drawn around it (pixels), cut at its own edges when they can be seen,
@@ -190,6 +231,28 @@ struct Cell {
     color: f32,
 }
 
+/// The whole scan in cells.
+struct Cells {
+    w: usize,
+    h: usize,
+    /// Pixels along each side of a cell.
+    cell: f32,
+    cells: Vec<Cell>,
+    /// Luminance and chroma of the lid (0–1).
+    lid: [f32; 2],
+}
+
+impl Cells {
+    fn new(img: Pixels, dpi: f32) -> Option<Self> {
+        if !(75.0..=4800.0).contains(&dpi) {
+            return None;
+        }
+        let lid = crate::items::Glass::new(img, dpi)?.lid;
+        let (w, h, cell, cells) = cells(img, dpi);
+        Some(Self { w, h, cell, cells, lid })
+    }
+}
+
 fn cells(img: Pixels, dpi: f32) -> (usize, usize, f32, Vec<Cell>) {
     // Four small squares to a millimetre each way, against noise.
     let k = ((dpi / 25.4 / 4.0).round() as usize).max(1);
@@ -229,7 +292,7 @@ fn cells(img: Pixels, dpi: f32) -> (usize, usize, f32, Vec<Cell>) {
 
 /// Groups of cells no more than `gap` cells apart: the bounds `[x0, y0, x1, y1)`, the rectangle as
 /// it lies (in cells), and how many cells.
-fn groups(on: &[bool], w: usize, h: usize, gap: usize) -> Vec<([usize; 4], Item, usize)> {
+pub(crate) fn groups(on: &[bool], w: usize, h: usize, gap: usize) -> Vec<([usize; 4], Item, usize)> {
     let mut seen = vec![false; on.len()];
     let mut out = Vec::new();
     for start in 0..on.len() {
@@ -265,19 +328,15 @@ fn groups(on: &[bool], w: usize, h: usize, gap: usize) -> Vec<([usize; 4], Item,
 
 /// Where print, tint or grain lies outside the `known` items. Specks and what the scanner's own
 /// frame shows are left out.
-fn parts(img: Pixels, dpi: f32, known: &[Item]) -> Vec<Part> {
-    if !(75.0..=4800.0).contains(&dpi) {
-        return Vec::new();
-    }
-    let (w, h, cell, cells) = cells(img, dpi);
+fn parts(img: Pixels, dpi: f32, cells: Option<&Cells>, known: &[Item], no_dust: bool) -> Vec<Part> {
+    let Some(&Cells { w, h, cell, ref cells, lid: glass }) = cells else { return Vec::new() };
     let rim = 2;
     if w <= 4 * rim + 5 || h <= 4 * rim + 5 {
         return Vec::new();
     }
     let mut on: Vec<bool> = cells.iter().map(|v| v.grain > GRAIN).collect();
     // Plain and unlike the lid across 5 mm; the darkest shadows beside things are 3 mm wide.
-    let Some(glass) = crate::items::Glass::new(img, dpi) else { return Vec::new() };
-    let lid = glass.lid.map(|v| v * 255.0);
+    let lid = glass.map(|v| v * 255.0);
     let plain: Vec<bool> = cells.iter().zip(&on).map(|(v, &on)| on || v.light < lid[0] - 60.0 || v.color > lid[1] + 30.0).collect();
     for y in rim..h - rim - 4 {
         for x in rim..w - rim - 4 {
@@ -312,9 +371,19 @@ fn parts(img: Pixels, dpi: f32, known: &[Item]) -> Vec<Part> {
             }
         }
     }
+    // Dust: up to four cells with hardly another one within 4 mm. Print, however sparse, has more.
+    let set = if no_dust { on.clone() } else { vec![false; w * h] };
+    for ([x0, y0, x1, y1], ..) in groups(&set, w, h, 1).into_iter().filter(|g| g.2 <= 4) {
+        let r = (4.0 * dpi / 25.4 / cell).round() as usize;
+        let around: usize = (y0.saturating_sub(r)..(y1 + r).min(h)).map(|y| set[y * w..][x0.saturating_sub(r)..(x1 + r).min(w)].iter().filter(|&&v| v).count()).sum();
+        if around <= 6 {
+            (y0..y1).for_each(|y| on[y * w..][x0..x1].fill(false));
+        }
+    }
     // Then print, whose lines stand up to a centimetre apart.
     for (b, it, n) in groups(&on, w, h, 10) {
-        if n >= 12 && (b[2] - b[0]).max(b[3] - b[1]) >= 8 {
+        let px = b.map(|v| (v as f32 * cell) as usize);
+        if n >= 12 && (b[2] - b[0]).max(b[3] - b[1]) >= 8 && !(n <= 75 && crate::dust::only_hair(img, dpi, px, glass[0])) {
             parts.push(Part { rect: full(b), item: whole(it), solid: false });
         }
     }

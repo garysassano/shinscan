@@ -204,12 +204,63 @@ pub fn lone_photo<'a>(img: impl Into<Pixels<'a>>, dpi: f32) -> Option<Item> {
         if rim {
             continue;
         }
+        let c = crate::item_corners(&it);
+        let bound = |k: usize| c.iter().fold([f32::MAX, 0.0f32], |b, p| [b[0].min(p[k]), b[1].max(p[k])]);
+        let ([x0, x1], [y0, y1]) = (bound(0), bound(1));
+        // What it covers is what a hair can: a thin line, wherever its box lies.
+        if it.size[0] * it.size[1] * covered < 60.0 * mm * mm && crate::dust::only_hair(img, dpi, [x0, y0, x1, y1].map(|v| v.max(0.0) as usize), glass.lid[0]) {
+            continue;
+        }
         if lone.is_some() || short < MIN_SIDE_MM || area < MIN_AREA_MM2 || covered < 0.93 || it.size[0] * it.size[1] > 0.85 * w * h {
             return None;
         }
         lone = Some(it);
     }
-    lone.map(|it| sharpen_edges(img, mm, glass.lid, it))
+    lone.map(|it| {
+        let it = sharpen_edges(img, mm, glass.lid, without_specks(img, mm, glass.lid, it));
+        // A speck can also turn the rectangle a little, and only shows once that is put right.
+        let again = without_specks(img, mm, glass.lid, it);
+        if again == it { it } else { sharpen_edges(img, mm, glass.lid, again) }
+    })
+}
+
+/// Takes back what a speck close to a side added to the rectangle: up to 4.5 mm in which all that
+/// is unlike the lid lies in one small spot.
+fn without_specks(img: Pixels, mm: f32, lid: [f32; 2], it: Item) -> Item {
+    let (s, c) = it.angle_deg.to_radians().sin_cos();
+    let q = mm / 6.0;
+    let shrink: [f32; 4] = std::array::from_fn(|side| {
+        let (k, sign) = (side % 2, if side < 2 { -1.0 } else { 1.0 });
+        let half = it.size[1 - k] / 2.0;
+        let mut spot = [f32::MAX, f32::MIN];
+        let steps = (4.5 * mm / q) as usize;
+        for d in 0..steps {
+            let far = sign * (it.size[k] / 2.0 - (d as f32 + 0.5) * q);
+            for i in 0..(2.0 * half / q) as usize {
+                let t = (i as f32 + 0.5) * q - half;
+                let (u, v) = if k == 0 { (far, t) } else { (t, far) };
+                let (x, y) = (it.center[0] + u * c - v * s, it.center[1] + u * s + v * c);
+                if x < 0.0 || y < 0.0 || x >= img.width as f32 || y >= img.height as f32 {
+                    continue;
+                }
+                let [r, g, b] = [0, 1, 2].map(|n| img.at(x as usize, y as usize)[n] as f32 / 65535.0);
+                if (0.2126 * r + 0.7152 * g + 0.0722 * b - lid[0]).abs() > 0.06 || r.max(g).max(b) - r.min(g).min(b) - lid[1] > 0.08 {
+                    spot = [spot[0].min(t), spot[1].max(t)];
+                }
+            }
+            if spot[1] - spot[0] > 1.5 * mm {
+                // Only a side's own roughness, or something to keep.
+                return if d as f32 * q > mm { d as f32 * q } else { 0.0 };
+            }
+        }
+        0.0
+    });
+    let (dx, dy) = ((shrink[0] - shrink[2]) / 2.0, (shrink[1] - shrink[3]) / 2.0);
+    Item {
+        center: [it.center[0] + dx * c - dy * s, it.center[1] + dx * s + dy * c],
+        size: [it.size[0] - shrink[0] - shrink[2], it.size[1] - shrink[1] - shrink[3]],
+        ..it
+    }
 }
 
 /// Moves a roughly known rectangle onto the edges of what lies there, to a fraction of a
@@ -741,6 +792,23 @@ mod tests {
         // Dust and the scanner's frame are not something else on the glass.
         let img = scan(|x, y| if x < 0.8 || (x - 180.0).hypot(y - 250.0) < 0.6 { Some([0.2; 3]) } else { PRINT.color(x, y) });
         assert!((lone_photo(&img, 200.0).expect("a photo").size[0] / mm - 150.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn dirt_beside_a_photo_is_not_part_of_it_and_a_tab_is() {
+        let p = Print { turn: 0.0, ..PRINT };
+        let right = p.center[0] + p.size[0] / 2.0;
+        let size = |extra: &(dyn Fn(f32, f32) -> bool + Sync)| {
+            let img = scan(|x, y| p.color(x, y).or(extra(x, y).then_some([0.3; 3])));
+            lone_photo(&img, 200.0).map(|it| it.size[0] * 25.4 / 200.0)
+        };
+        let alone = size(&|_, _| false).unwrap();
+        let speck = size(&|x, y| (x - right - 2.0).hypot(y - p.center[1]) < 0.35).unwrap();
+        assert!((speck - alone).abs() < 0.5, "{alone} mm, {speck} mm with a speck");
+        let hair = size(&|x, y| (230.0..250.0).contains(&y) && (x - 100.0 - 4.0 * (y / 5.0).sin()).abs() < 0.07).unwrap();
+        assert!((hair - alone).abs() < 0.5, "{alone} mm, {hair} mm with a hair");
+        let tab = size(&|x, y| x >= right && x < right + 4.0 && (y - p.center[1]).abs() < 10.0);
+        assert!(tab.is_none_or(|tab| tab > alone + 3.0), "{alone} mm, {tab:?} with a tab");
     }
 
     #[test]

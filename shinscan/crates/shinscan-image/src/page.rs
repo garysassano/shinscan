@@ -430,7 +430,18 @@ pub(crate) fn find_page_at(img: Pixels, opts: PageOptions, local_angle: Option<f
         return PageFit { measured_deg: 0.0, angle_deg: 0.0, crop: full, edges: [false; 4] };
     }
     let pts = edges(&wk);
-    let measured = local_angle.unwrap_or_else(|| skew(&pts, &wk));
+    let measured = local_angle.unwrap_or_else(|| {
+        let all = skew(&pts, &wk);
+        // Glass ends in dark straight lines, and they outvote a sheet with little on it.
+        let rim = (wk.w.min(wk.h) / 80) as f32;
+        let own = |p: &(f32, f32, bool)| p.0 >= rim && p.1 >= rim && p.0 < wk.w as f32 - rim && p.1 < wk.h as f32 - rim;
+        if opts.fed || all.abs() >= 0.2 || pts.iter().filter(|p| !own(p)).count() * 20 < pts.len() {
+            return all;
+        }
+        let own: Vec<_> = pts.iter().copied().filter(own).collect();
+        let tilt = skew(&own, &wk);
+        if tilt.abs() >= 0.3 { tilt } else { all }
+    });
     let angle = if opts.straighten { measured } else { 0.0 };
     if !opts.crop {
         return PageFit { measured_deg: measured, angle_deg: angle, crop: full, edges: [false; 4] };
