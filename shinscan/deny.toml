@@ -1,0 +1,40 @@
+# cargo-deny configuration: https://embarkstudios.github.io/cargo-deny/
+# The graph covers every target so platform-specific crates are checked too.
+
+[graph]
+all-features = true
+
+[advisories]
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+ignore = []
+
+[licenses]
+# Licenses compatible with shipping the binaries.
+allow = [
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-3-Clause",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "MIT",
+  # The fonts Rune embeds.
+  "OFL-1.1",
+  "Unicode-3.0",
+  "Unlicense",
+  "Zlib",
+]
+confidence-threshold = 0.93
+
+# ShinScan's own crates declare no license.
+private = { ignore = true }
+
+[bans]
+multiple-versions = "warn"
+# Rune is a submodule whose public crates depend on each other by path, which counts as a wildcard.
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
