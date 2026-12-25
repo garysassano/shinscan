@@ -10,7 +10,8 @@
 //! scanner's page half read, as the live view draws it mid-scan; `SHINSCAN_DEMO=glass` is `1`
 //! with the test scanner's glass (a printed page) instead of its film, so the paper settings
 //! show (used by `tools/ui-test.ps1`); one or more files, separated by `;`, open as pages with
-//! the test scanner ready (`SHINSCAN_DPI` when they don't say their resolution).
+//! the test scanner ready (`SHINSCAN_DPI` when they don't say their resolution);
+//! `SHINSCAN_DEMO=none` has no scanner, and looking again finds none.
 
 mod capture;
 mod chrome;
@@ -300,6 +301,9 @@ pub struct State {
     devices: Vec<Device>,
     device: Option<usize>,
     caps: Option<Capabilities>,
+    /// The last search ended without a scanner to use. Stays set while looking again, so the
+    /// screen that says so keeps still until there is one.
+    no_scanner: bool,
     busy: Busy,
     status: String,
     cancel: Arc<AtomicBool>,
@@ -411,6 +415,7 @@ fn initial_state() -> State {
         devices: Vec::new(),
         device: None,
         caps: None,
+        no_scanner: false,
         busy: Busy::Discovering,
         status: "Looking for scanners…".into(),
         cancel: Arc::new(AtomicBool::new(false)),
@@ -460,6 +465,10 @@ fn init() -> State {
             // Headless startup-silhouette demo: stays in Discovering with no scanner yet.
             s.busy = Busy::Discovering;
             s.status = "Looking for scanners…".into();
+        } else if d == "none" {
+            s.busy = Busy::Idle;
+            s.no_scanner = true;
+            s.status = "No scanners found.".into();
         } else if std::env::split_paths(&d).all(|p| p.is_file()) {
             demo_scanner(&mut s, false, Source::Flatbed);
             s.busy = Busy::Idle;
@@ -1037,7 +1046,11 @@ fn handle(s: &mut State, e: Event) {
                 // The scanner used last time, if it is here.
                 let last = s.last_device.as_ref().and_then(|id| s.devices.iter().position(|d| &d.identity == id));
                 select_device(s, last.unwrap_or(0));
+            } else if let Some(i) = s.device.filter(|_| s.caps.is_none()) {
+                // Found before, but it didn't answer.
+                select_device(s, i);
             }
+            s.no_scanner |= s.device.is_none();
         }
         Event::Caps { identity, result } => {
             if device(s).map(|d| &d.identity) != Some(&identity) {
@@ -1049,6 +1062,7 @@ fn handle(s: &mut State, e: Event) {
                     options::apply_caps(&mut s.panel, &caps);
                     s.panel.take_changes();
                     s.caps = Some(caps);
+                    s.no_scanner = false;
                     // What was saved: the options once, and this scanner's own source, colour,
                     // resolution and depth every time it opens.
                     if let Some(r) = s.restore.take() {
@@ -1074,7 +1088,10 @@ fn handle(s: &mut State, e: Event) {
                     }
                     watch_feeder(s);
                 }
-                Err(e) => s.status = format!("Couldn't open the scanner: {}", e.message),
+                Err(e) => {
+                    s.no_scanner = true;
+                    s.status = format!("Couldn't open the scanner: {}", e.message);
+                }
             }
         }
         Event::Feeder { identity, loaded, era } => {
@@ -2087,6 +2104,9 @@ pub fn run() {
         backends.push(Arc::new(shinscan_devices::twain::TwainBackend));
         backends.push(Arc::new(shinscan_devices::wia::WiaBackend));
     }
+    if std::env::var_os("SHINSCAN_DEMO").is_some_and(|d| d == "none") {
+        backends.clear();
+    }
     jobs::init(app.handle(), Registry::new(backends));
     prefs::remember_failures(&failures);
     let host = GpuHost::new(gpu::build)
@@ -2111,6 +2131,31 @@ mod tests {
     fn queue() -> std::sync::MutexGuard<'static, ()> {
         static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         ONE.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    #[test]
+    fn looking_again_keeps_the_screen_and_connects_to_a_scanner_that_did_not_answer() {
+        let _queue = queue();
+        jobs::init_headless(Registry::new(Vec::new()));
+        let mut s = initial_state();
+        assert!(!s.no_scanner, "the first search shows what is to come");
+        handle(&mut s, Event::Devices(Vec::new()));
+        assert!(s.no_scanner && s.busy == Busy::Idle);
+        s.busy = Busy::Discovering;
+        // Found, but it can't be reached: it stays listed, and looking again tries it again.
+        let found = Device { identity: "test:silent".into(), make: String::new(), model: "Silent".into(), routes: Vec::new() };
+        for _ in 0..2 {
+            handle(&mut s, Event::Devices(vec![found.clone()]));
+            assert!(s.no_scanner && s.busy == Busy::Opening);
+            let answer = loop {
+                if let Some(e) = jobs::drain().into_iter().find(|e| matches!(e, Event::Caps { .. })) {
+                    break e;
+                }
+                std::thread::yield_now();
+            };
+            handle(&mut s, answer);
+            assert!(s.no_scanner && s.busy == Busy::Idle && s.caps.is_none());
+        }
     }
 
     #[test]

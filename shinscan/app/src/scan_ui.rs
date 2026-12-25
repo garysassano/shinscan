@@ -54,6 +54,12 @@ fn finding(s: &State) -> bool {
     s.caps.is_none() && matches!(s.busy, Busy::Discovering | Busy::Opening)
 }
 
+/// The first search, or connecting to another scanner: the controls are about to appear, so
+/// their outline is shown. Looking again after finding nothing keeps the screen as it is.
+fn outlined(s: &State) -> bool {
+    finding(s) && !s.no_scanner
+}
+
 fn find_scanners(s: &mut State) {
     if s.busy == Busy::Idle {
         s.busy = Busy::Discovering;
@@ -155,7 +161,7 @@ fn menu_body(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         if let Some(more) = more(s, k, layer) {
             body = body.child(more);
         }
-    } else if finding(s) {
+    } else if outlined(s) {
         body = body.child(skeleton(k));
     } else {
         body = body.child(hint(k, "Check the cable or the network, then look for scanners again. You can still open images and PDFs."));
@@ -389,11 +395,15 @@ fn short_switch(s: &State, k: &Kit, id: &'static str, title: &str, layer: &mut V
 
 /// The canvas before there is a page: what to do, how to scan it, and the two ways to start.
 /// Finding a scanner shows the same block with the controls still to come, so nothing moves
-/// when it answers.
+/// when it answers. Looking again after finding none changes the button only.
 pub(crate) fn first_scan(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let source = current_source(s);
-    let (title, note) = if finding(s) {
+    let (title, note) = if outlined(s) {
         ("Looking for scanners…", "You can open images and PDFs in the meantime.")
+    } else if s.caps.is_none() && s.busy == Busy::Opening {
+        ("Scanner found", "Connecting to it. You can open images and PDFs in the meantime.")
+    } else if s.caps.is_none() && device(s).is_some() {
+        ("Scanner not connected", "Check that it is on and connected, or open images and PDFs.")
     } else if s.caps.is_none() {
         ("No scanner found", "Check the cable or the network, or open images and PDFs.")
     } else {
@@ -404,7 +414,7 @@ pub(crate) fn first_scan(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         }
     };
     let mut head = row().w_full().gap(px(12.0)).center_y();
-    if finding(s) {
+    if outlined(s) {
         head = head.key("loading-silhouette").child(rune_kit::Loader::new().size(px(20.0)).essential(true).build(k));
     }
     let head = head.child(text(title).font(font(26.0, 600.0).lh(px(34.0))).color(k.c.text_base).role("heading").wrap().shrink());
@@ -415,12 +425,24 @@ pub(crate) fn first_scan(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         body = body
             .child(section(k, "Source", self::source(s, k, layer, true)))
             .child(section(k, "Detail", detail(s, k, layer, true)));
-    } else if finding(s) {
+    } else if outlined(s) {
         body = body.child(skeleton(k));
     }
     let feeder = matches!(source, Some(Source::Adf | Source::AdfDuplex));
-    let first = if s.caps.is_none() && !finding(s) {
-        button(k, Button::new("Look again").icon(&icons::REFRESH).on_press(find_scanners).disabled(s.busy != Busy::Idle), Style::Primary, Size::Big)
+    let first = if s.caps.is_none() && !outlined(s) {
+        let again = Button::new(match s.busy {
+            Busy::Discovering => "Looking…",
+            Busy::Opening => "Connecting…",
+            _ => "Look again",
+        });
+        // Not faded and still focused while it works; `find_scanners` ignores further presses.
+        let again = if finding(s) {
+            let kit = k.clone();
+            again.leading_with(move |ink| rune_kit::Loader::new().size(px(16.0)).color(ink).essential(true).build(&kit))
+        } else {
+            again.icon(&icons::REFRESH)
+        };
+        button(k, again.on_press(find_scanners), Style::Primary, Size::Big).key("look-again")
     } else {
         button(k, Button::new(if feeder { "Scan pages" } else { "Scan page" }).icon(&icons::SCAN).shortcut("Ctrl+Enter")
             .disabled(s.caps.is_none() || s.busy != Busy::Idle)

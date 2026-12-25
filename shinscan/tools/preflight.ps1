@@ -16,7 +16,7 @@
        - Asserts the top bar height, canvas, page list and canvas tools are identical in all three styles.
        - Asserts tool-bounds lives on the canvas toolbar and remains visible on Clean up.
        - Asserts concise status bar (<= 75 chars) and Clean up Advanced collapsed by default.
-    5. Startup loading silhouette checks (SHINSCAN_DEMO=loading).
+    5. Startup loading silhouette checks (SHINSCAN_DEMO=loading), and nothing moves while looking again for a scanner (=none).
     6. Narrow-window (900x600) before/after & minimum-window (720x500) sanity checks.
     7. ExportDialog end-to-end flow (scope toggle, format/DPI/encoding matrix, disabled states,
        Escape cleanup, real file export) and Light-theme visual check.
@@ -237,6 +237,30 @@ if ($code -eq 0) {
   Check ($null -ne ((Find-Key $lt 'scanner-loading') | Select-Object -First 1)) "[startup] scanner connecting pill shown"
   Check ($null -ne ((Find-Key $lt 'capture-skeleton') | Select-Object -First 1)) "[startup] capture control skeletons shown"
 }
+
+# Looking again after finding no scanner changes the button only; nothing on the screen moves.
+$again = [ordered]@{}
+foreach ($step in @(@{ tag = 'none'; at = 0.4 }, @{ tag = 'looking'; at = 0.7 }, @{ tag = 'none-again'; at = 2.2 })) {
+  $tag = $step.tag
+  $events = @(if ($tag -eq 'none') { @{ t = 0.1; type = 'move'; x = 10; y = 10 } } else { @{ t = 0.4; type = 'click'; key = 'look-again'; wait_s = 3 } })
+  $script = Join-Path $tmp "$tag.json"
+  ConvertTo-Json -InputObject $events -Depth 4 | Set-Content -Encoding utf8 $script
+  $env:SHINSCAN_DEMO = 'none'
+  $env:SHINSCAN_FOLDER = Join-Path $tmp 'folder'
+  $env:RUNE_PREFS_DIR = Join-Path $tmp 'prefs'
+  $tree = Join-Path $tmp "$tag.tree.json"
+  $log = & $Exe --script $script --realtime --at $step.at --snap (Join-Path $Out "stress-scanner-$tag.png") --tree $tree --size 1366x768 --scale 1 --theme dark --text-scale 1 2>&1 | ForEach-Object { $_ }
+  $code = $LASTEXITCODE
+  Remove-Item Env:SHINSCAN_DEMO, Env:SHINSCAN_FOLDER, Env:RUNE_PREFS_DIR -ErrorAction SilentlyContinue
+  Check ($code -eq 0) "[scanner $tag] rendered cleanly (exit $code)"
+  if ($code -ne 0) { continue }
+  $st = Get-Content -Raw $tree | ConvertFrom-Json -Depth 200
+  Check-TreeWarnings $st "scanner $tag"
+  $busy = $null -ne ((Find-Key $st 'scanner-loading') | Select-Object -First 1)
+  Check ($busy -eq ($tag -eq 'looking')) "[scanner $tag] searching: $busy"
+  $again[$tag] = (@('first-scan', 'look-again', 'first-scan-open') | ForEach-Object { ((Find-Key $st $_) | Select-Object -First 1).rect -join ',' }) -join ' | '
+}
+Check ($again.Count -eq 3 -and $again['none'] -notmatch '^ \||\| \||\| $' -and @($again.Values | Select-Object -Unique).Count -eq 1) "looking again for a scanner moves nothing ($($again['none']))"
 
 Write-Host '=== 6. Narrow (900x600) Before/After & Minimum (720x500) Window Checks ==='
 $beforeEvents = @(

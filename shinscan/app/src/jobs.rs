@@ -178,7 +178,15 @@ pub fn drain() -> Vec<Event> {
 }
 
 pub fn discover() {
-    std::thread::spawn(|| send(Event::Devices(registry().discover(Duration::from_secs(2)))));
+    std::thread::spawn(|| {
+        let start = std::time::Instant::now();
+        let found = registry().discover(Duration::from_secs(2));
+        if found.is_empty() {
+            // Without a network this ends at once, and looking again would seem to do nothing.
+            std::thread::sleep(Duration::from_millis(700).saturating_sub(start.elapsed()));
+        }
+        send(Event::Devices(found));
+    });
 }
 
 pub fn open(device: Device) {
