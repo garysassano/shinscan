@@ -327,12 +327,12 @@ fn has_bounds(s: &State) -> bool {
 
 /// Red outline showing the exact raster image bounds stored in the exported PDF.
 /// Shown on all pages and workspaces while `Show image bounds` is enabled, and hidden
-/// everywhere when disabled (or while an interactive canvas tool / compare mode is active).
+/// everywhere when disabled (or while an interactive canvas tool is active). Before and After lie
+/// on each other, so it is the same in both; in Split the corners name the sides instead.
 /// A page that is one image from edge to edge has nothing to outline.
 fn bounds_overlay(s: &State, k: &Kit) -> Option<El> {
     if !s.show_bounds
         || !has_bounds(s)
-        || s.compare != Look::After
         || !matches!(s.tool, CanvasTool::Move)
         || s.live_size.is_some()
     {
@@ -343,31 +343,22 @@ fn bounds_overlay(s: &State, k: &Kit) -> Option<El> {
     let dpi = page.dpi().max(1.0);
     let mm = |px: f32| px * 25.4 / dpi;
     let red = rune::color::hex("#ef4444").unwrap();
-    let (rect_px, tag, sheet_tag) = if let Some(sh) = s.embed_sheet {
+    let (rect_px, (w, h)) = if let Some(sh) = s.embed_sheet {
         let item_rect = [
             sh.offset_px.0,
             sh.offset_px.1,
             sh.offset_px.0 + sh.item_px.0,
             sh.offset_px.1 + sh.item_px.1,
         ];
-        let tag = format!("PDF image · {:.0} × {:.0} mm", mm(sh.item_px.0), mm(sh.item_px.1));
-        let sheet_name = options::PAPERS[options::paper_index(page.effective_opts().paper)];
-        let sheet_rect = canvas_rect(s, [0.0, 0.0, sh.sheet_px.0, sh.sheet_px.1]);
-        let stag = sheet_rect.map(|r| (r, format!("{sheet_name} sheet · {:.0} × {:.0} mm", mm(sh.sheet_px.0), mm(sh.sheet_px.1))));
-        (item_rect, tag, stag)
+        (item_rect, sh.item_px)
     } else {
         let (w, h) = (img.width as f32, img.height as f32);
-        let tag = if page.effective_opts().paper.is_some() {
-            format!("PDF image · {:.0} × {:.0} mm", mm(w), mm(h))
-        } else {
-            format!("PDF image · {:.0} × {:.0} mm", mm(w), mm(h))
-        };
-        ([0.0, 0.0, w, h], tag, None)
+        ([0.0, 0.0, w, h], (w, h))
     };
     // Two items on one sheet are two images.
     let parts = sides::parts(page);
     let boxes: Vec<([f32; 4], String)> = if parts.is_empty() {
-        vec![(rect_px, tag)]
+        vec![(rect_px, format!("PDF image · {:.0} × {:.0} mm", mm(w), mm(h)))]
     } else {
         let [l, t, r, b] = rect_px;
         let at = |f: shinscan_image::CropRect| [l + f[0] * (r - l), t + f[1] * (b - t), l + f[2] * (r - l), t + f[3] * (b - t)];
@@ -387,20 +378,6 @@ fn bounds_overlay(s: &State, k: &Kit) -> Option<El> {
         .instant_changes()
         .inert()
         .a11y_hidden();
-    if let Some(([sx, sy, _, _], label_text)) = sheet_tag {
-        let sx = sx.clamp(6.0, (sw - 120.0).max(6.0));
-        let ty = if sy >= 24.0 { sy - 22.0 } else { sy.max(0.0) + 6.0 };
-        layer = layer.child(
-            row()
-                .absolute(sx, ty.clamp(4.0, (sh_pt - 24.0).max(4.0)))
-                .px(6.0)
-                .py(2.0)
-                .radius(4.0)
-                .fill(k.c.bg_base.alpha(0.9))
-                .border(1.0, k.c.border_base)
-                .child(text(label_text).font(k.ty.text_xsmall_medium).color(k.c.text_muted)),
-        );
-    }
     let mut seen = false;
     for (n, (rect, tag)) in boxes.into_iter().enumerate() {
         let [x, y, w, h] = canvas_rect(s, rect)?;
@@ -413,9 +390,9 @@ fn bounds_overlay(s: &State, k: &Kit) -> Option<El> {
         seen = true;
         let tag_y = (if y0 >= 24.0 { y0 - 22.0 } else { y0 + 6.0 }).clamp(4.0, (sh_pt - 24.0).max(4.0));
         let tag_x = (if y0 >= 24.0 { x0 } else { x0 + 6.0 }).clamp(6.0, (sw - 120.0).max(6.0));
-        layer = layer
-            .child(rune::el().key(format!("pdf-bounds-stroke-{n}")).absolute(x0, y0).w(cw).h(ch).border(2.0, red))
-            .child(
+        layer = layer.child(rune::el().key(format!("pdf-bounds-stroke-{n}")).absolute(x0, y0).w(cw).h(ch).border(2.0, red));
+        if s.compare != Look::Split {
+            layer = layer.child(
                 row()
                     .key(format!("pdf-bounds-tag-{n}"))
                     .absolute(tag_x, tag_y)
@@ -425,6 +402,7 @@ fn bounds_overlay(s: &State, k: &Kit) -> Option<El> {
                     .fill(red.alpha(0.92))
                     .child(text(tag).font(k.ty.text_xsmall_medium).color(rune::Color::WHITE)),
             );
+        }
     }
     seen.then_some(layer)
 }
@@ -727,12 +705,12 @@ pub(crate) fn canvas_stage(s: &State, k: &Kit, layer: &mut Vec<El>, dark: bool, 
                 .w_full()
                 .grow(1.0),
         );
-        if s.compare != Look::After && s.live_size.is_none() {
-            let ready = s.split.is_some() || crate::before::showing(s).is_some();
-            stage_box = stage_box.child(canvas_badge(k, if ready { "Before" } else { "Preparing…" }, Some(12.0), None).key("before-badge"));
+        // The tool bar says which one is shown; only the two halves of Split need their names.
+        if s.compare != Look::After && s.live_size.is_none() && s.split.is_none() && crate::before::showing(s).is_none() {
+            stage_box = stage_box.child(canvas_badge(k, "Preparing…", Some(12.0), None).key("before-preparing"));
         }
         if let Some(d) = divider(s, k) {
-            stage_box = stage_box.child(d).child(canvas_badge(k, "After", None, Some(12.0)).key("after-badge"));
+            stage_box = stage_box.child(d).child(canvas_badge(k, "Before", Some(12.0), None).key("before-badge")).child(canvas_badge(k, "After", None, Some(12.0)).key("after-badge"));
         }
         attach_canvas_input(stage_box, s)
     };

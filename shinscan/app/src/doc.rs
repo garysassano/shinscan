@@ -686,7 +686,6 @@ pub fn refresh_image(s: &mut State, refit: bool) {
     };
     let what = format!("Page {number} of {count}");
     let src = if p.name.is_empty() { String::new() } else { format!(" · {}", p.name) };
-    let compare_note = if before.is_some() && s.compare == Look::Before { " · Before" } else { "" };
     // Embed-sheet live canvas layout is active whenever not cropping or reviewing items.
     let next_embed = if !cropping && !glass {
         crate::page_state::embed_sheet_px(p)
@@ -701,7 +700,7 @@ pub fn refresh_image(s: &mut State, refit: bool) {
             let dims = match next_embed {
                 Some(_) => {
                     let sheet = crate::options::PAPERS[crate::options::paper_index(p.effective_opts().paper)];
-                    format!("{sheet} ({mm_w:.0} × {mm_h:.0} mm)")
+                    format!("{mm_w:.0} × {mm_h:.0} mm on {sheet}")
                 }
                 None => format!("{mm_w:.0} × {mm_h:.0} mm"),
             };
@@ -713,9 +712,7 @@ pub fn refresh_image(s: &mut State, refit: bool) {
                 ""
             };
             let dpi_text = p.source_meta.dpi_label();
-            let compact = if !compare_note.is_empty() {
-                format!("{what} · {dims}{compare_note}")
-            } else if !cropped.is_empty() {
+            let compact = if !cropped.is_empty() {
                 format!("{what} · {dims}{cropped}")
             } else {
                 format!("{what} · {dims} · {dpi_text}{warn}")

@@ -80,7 +80,9 @@ $results = 'rail', 'tabs', 'accordion' | ForEach-Object -ThrottleLimit 3 -Parall
     }
     if ($s.Key -eq 'ws-light') {
       Press 'segment1' 'gray'
-      Press 'look-split' 'split'
+      Press 'look-split'
+      # The divider comes with the picture of the page before its changes, so this waits for it.
+      Press 'look-divider' 'split'
       Press 'look-before' 'before'
       Press 'look-after' 'after'
       # In a small window it is below the fold.
@@ -168,7 +170,9 @@ $results = 'rail', 'tabs', 'accordion' | ForEach-Object -ThrottleLimit 3 -Parall
   $rows = @($trees['scan'] | Where-Object { $_.path -like '*scan-menu*' -and ($_.key -match '^detail-\d+$' -or $_.key -eq 'input.resolution-trigger') -and $_.rect } | ForEach-Object { ($_.rect[0, 2, 3] | ForEach-Object { [math]::Round($_, 1) }) -join ' ' } | Sort-Object -Unique)
   Check ($rows.Count -eq 1) "Other resolutions is a row like the ones above it ($($rows -join ' | '))"
 
-  Check ((Has 'before' 'before-badge') -and (Has 'split' 'before-badge') -and !(Has 'after' 'before-badge')) 'the page says what it shows in Before and Split'
+  Check ((Has 'split' 'before-badge') -and (Has 'split' 'after-badge') -and !(@('before', 'after') | Where-Object { (Has $_ 'before-badge') -or (Has $_ 'after-badge') })) 'the two sides of Split have their names, and Before and After alone have none'
+  $said = @('before', 'after' | ForEach-Object { $shot = $_; ($trees[$shot] | Where-Object { $_.path -like '*status-bar*' -and $_.text -like 'Page *' } | Select-Object -First 1).text })
+  Check ($said[0] -and $said[0] -eq $said[1]) "the status line is the same in Before and After ($($said -join ' | '))"
   Check (!(Has 'ws-light' 'hist') -and (Has 'light-more' 'hist') -and (Has 'light-more' 'curve-plot')) 'the histogram and curve are under Advanced in Light and color'
 
   for ($n = 0; $n -lt 3; $n++) {
