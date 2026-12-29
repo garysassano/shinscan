@@ -140,7 +140,7 @@ impl ColorMode {
     pub fn label(self) -> &'static str {
         match self {
             ColorMode::Color => "Color",
-            ColorMode::Gray => "Gray",
+            ColorMode::Gray => "Grayscale",
             ColorMode::BlackWhite => "Black & white",
         }
     }

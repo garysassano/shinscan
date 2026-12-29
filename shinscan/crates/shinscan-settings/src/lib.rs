@@ -683,11 +683,36 @@ pub fn segments_with_ids<S: 'static>(
     k: &Kit, title: &str, ids: &[String], names: &[impl AsRef<str>], selected: Option<usize>,
     help: &[Option<&str>], pick: impl Fn(&mut S, usize) + 'static,
 ) -> El {
+    segments_inner(k, title, ids, names, selected, help, false, pick)
+}
+
+/// Like [`segments_with_ids`], sizing each cell proportionally to its label length so longer
+/// choices such as `"Grayscale 16"` stay untruncated alongside short labels like `"B&W"`.
+pub fn segments_proportional_with_ids<S: 'static>(
+    k: &Kit, title: &str, ids: &[String], names: &[impl AsRef<str>], selected: Option<usize>,
+    help: &[Option<&str>], pick: impl Fn(&mut S, usize) + 'static,
+) -> El {
+    segments_inner(k, title, ids, names, selected, help, true, pick)
+}
+
+fn segments_inner<S: 'static>(
+    k: &Kit, title: &str, ids: &[String], names: &[impl AsRef<str>], selected: Option<usize>,
+    help: &[Option<&str>], proportional: bool, pick: impl Fn(&mut S, usize) + 'static,
+) -> El {
     use rune_kit::headless::{Segmented, SegmentedItem};
     let inset = px(k, 3.0);
     let h = px(k, CONTROL_H) - 2.0 * inset;
-    let track = row().w_full().h(h + 2.0 * inset).padding(inset).equal_columns(names.len().max(1))
-        .radius(px(k, CONTROL_RADIUS)).fill(k.c.layer_01);
+    let mut track = row().w_full().h(h + 2.0 * inset).padding(inset);
+    if proportional && !names.is_empty() {
+        let tracks: Vec<rune::GridTrack> = names
+            .iter()
+            .map(|n| rune::GridTrack::fr(n.as_ref().chars().count() as f32 + 3.5))
+            .collect();
+        track = track.grid_columns(&tracks);
+    } else {
+        track = track.equal_columns(names.len().max(1));
+    }
+    let track = track.radius(px(k, CONTROL_RADIUS)).fill(k.c.layer_01);
     let mut track = k.elevate(track, k.elevation.input());
     if let Some(i) = selected.filter(|i| *i < names.len()) {
         track = track.child(selection(k).grid_cell(i).h(h));

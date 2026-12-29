@@ -67,7 +67,7 @@ impl SourceColorModel {
     pub fn label(self) -> &'static str {
         match self {
             Self::Rgb => "RGB",
-            Self::Gray => "Gray",
+            Self::Gray => "Grayscale",
             Self::BlackWhite => "B&W",
         }
     }

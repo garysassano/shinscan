@@ -1606,8 +1606,8 @@ fn handle(s: &mut State, e: Event) {
         Event::EarlierPicture { turn, index, picture } => earlier::drawn(s, turn, index, picture),
         Event::EarlierLoaded { path, result } => earlier::loaded(s, path, result),
         Event::EarlierChanged => earlier::refresh(s),
-        Event::ExportPreviewReady { seq, page_count, bytes_first_page, loupe } => {
-            export_ui::preview_ready(s, seq, page_count, bytes_first_page, loupe);
+        Event::ExportPreviewReady { seq, page_count, bytes_first_page } => {
+            export_ui::preview_ready(s, seq, page_count, bytes_first_page);
         }
         Event::DetachedPreviewReady { seq, w, h, rgba } => {
             preview_win::ready(s, seq, w, h, rgba);

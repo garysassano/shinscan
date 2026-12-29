@@ -228,8 +228,8 @@ impl ExportEncoding {
             Self::MatchPage => "Match page",
             Self::Rgb8 => "RGB 8",
             Self::Rgb16 => "RGB 16",
-            Self::Gray8 => "Gray 8",
-            Self::Gray16 => "Gray 16",
+            Self::Gray8 => "Grayscale 8",
+            Self::Gray16 => "Grayscale 16",
             Self::Bw1 => "B&W 1",
         }
     }

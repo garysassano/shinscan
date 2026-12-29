@@ -386,7 +386,7 @@ if ($code -ne 0) {
   Check ($sum1 -like '*-p*.jpg | 1 page*') "[export-dialog] single-page JPEG scope updates summary ($sum1)"
 
   $sum2 = & $SumText $e2
-  Check ($sum2 -like '*.png | 1 page*, gray') "[export-dialog] PNG + Gray updates summary ($sum2)"
+  Check ($sum2 -like '*.png | 1 page*, grayscale') "[export-dialog] PNG + Grayscale updates summary ($sum2)"
   $offered = @($e2.elements | Where-Object { $_.path -match '/export-enc-[a-z0-9]+$' }).Count
   Check ($offered -eq 6) "[export-dialog] PNG offers all six ways to store color ($offered)"
   $dlg = (Find-Key $e2 'export-body') | Select-Object -First 1
