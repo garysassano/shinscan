@@ -1,0 +1,144 @@
+name: Build
+
+# Builds ShinScan release archives for Windows x64, macOS arm64, and Linux x64.
+# release.yml calls this workflow to publish a tagged release, and ci.yml calls
+# it as a dry run whenever packaging or release inputs change.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Version label in archive names, such as v0.1.0 or dev
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  # Rune pins its own toolchain; keep ShinScan's release toolchain in one place.
+  RUSTUP_TOOLCHAIN: 1.100.1
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: Package (Windows x64)
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+          persist-credentials: false
+      # No Actions cache in a workflow that builds release binaries.
+      - name: Setup tools
+        uses: jdx/mise-action@v5
+        env:
+          MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
+        with:
+          cache: false
+          mise_dir: ${{ runner.temp }}/mise
+          mise_toml: |
+            [tools]
+            rust = { version = "1.100.1", profile = "minimal", targets = "x86_64-pc-windows-msvc,i686-pc-windows-msvc" }
+      - name: Build and package Windows archive
+        env:
+          VERSION: ${{ inputs.version }}
+        run: ./shinscan/tools/package.ps1 -Jobs 4 -Version $env:VERSION
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ShinScan-windows-x64
+          path: shinscan/target/package/ShinScan-*-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  macos:
+    name: Package (macOS arm64)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+          persist-credentials: false
+      # No Actions cache in a workflow that builds release binaries.
+      - name: Setup tools
+        uses: jdx/mise-action@v5
+        env:
+          MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
+        with:
+          cache: false
+          mise_dir: ${{ runner.temp }}/mise
+          mise_toml: |
+            [tools]
+            rust = { version = "1.100.1", profile = "minimal" }
+      - name: Build dist binary
+        working-directory: shinscan
+        run: cargo build --locked --profile dist --no-default-features -p shinscan
+      - name: Bundle macOS app archive via rune bundle
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          cargo run --manifest-path third_party/rune/Cargo.toml --locked --release -p rune-cli -- bundle \
+            --manifest-path shinscan/app/Cargo.toml \
+            --bin-path shinscan/target/dist/shinscan \
+            --format app-zip \
+            --out-dir shinscan/target/package
+          shopt -s nullglob
+          files=(shinscan/target/package/*.app.zip)
+          test "${#files[@]}" -eq 1 || { echo "::error::expected 1 .app.zip archive, found ${#files[@]}"; exit 1; }
+          mv "${files[0]}" "shinscan/target/package/ShinScan-${VERSION}-macos-arm64.zip"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ShinScan-macos-arm64
+          path: shinscan/target/package/ShinScan-*-macos-arm64.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  linux:
+    name: Package (Linux x64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+          persist-credentials: false
+      # No Actions cache in a workflow that builds release binaries.
+      - name: Setup tools
+        uses: jdx/mise-action@v5
+        env:
+          MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
+        with:
+          cache: false
+          mise_dir: ${{ runner.temp }}/mise
+          mise_toml: |
+            [tools]
+            rust = { version = "1.100.1", profile = "minimal" }
+      - name: Build dist binary
+        working-directory: shinscan
+        run: cargo build --locked --profile dist --no-default-features -p shinscan
+      - name: Bundle Linux archive via rune bundle
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          cargo run --manifest-path third_party/rune/Cargo.toml --locked --release -p rune-cli -- bundle \
+            --manifest-path shinscan/app/Cargo.toml \
+            --bin-path shinscan/target/dist/shinscan \
+            --format tar-gz \
+            --out-dir shinscan/target/package
+          shopt -s nullglob
+          files=(shinscan/target/package/*.tar.gz)
+          test "${#files[@]}" -eq 1 || { echo "::error::expected 1 .tar.gz archive, found ${#files[@]}"; exit 1; }
+          mv "${files[0]}" "shinscan/target/package/ShinScan-${VERSION}-linux-x64.tar.gz"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ShinScan-linux-x64
+          path: shinscan/target/package/ShinScan-*-linux-x64.tar.gz
+          if-no-files-found: error
+          retention-days: 7

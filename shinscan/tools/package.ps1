@@ -1,7 +1,7 @@
 # Builds the ready-to-run Windows download: a zip with the app, its helpers and the licenses.
-# Used by .github/workflows/release.yml, and works the same on any computer that can build ShinScan.
-#   pwsh -File shinscan/tools/package.ps1            -> shinscan/target/package/ShinScan-<version>-windows-x64.zip
-param([int]$Jobs = 6, [switch]$SkipBuild, [switch]$IncludeDxc)
+# Used by .github/workflows/build.yml, and works the same on any computer that can build ShinScan.
+#   pwsh -File shinscan/tools/package.ps1            -> shinscan/target/package/ShinScan-v<version>-windows-x64.zip
+param([int]$Jobs = 6, [string]$Version = '', [switch]$SkipBuild, [switch]$IncludeDxc)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $root = Split-Path $PSScriptRoot
@@ -11,6 +11,7 @@ Push-Location $root
 try {
   $meta = cargo metadata --format-version 1 --locked --filter-platform $x64 | ConvertFrom-Json -Depth 100
   $version = ($meta.packages | Where-Object name -eq 'shinscan').version
+  $label = if ($Version) { $Version } else { "v$version" }
 
   # The C runtime goes into the programs: a fresh Windows does not have VCRUNTIME140.dll.
   if (!$SkipBuild) {
@@ -22,7 +23,7 @@ try {
     } finally { $env:RUSTFLAGS = $flags }
   }
 
-  $name = "ShinScan-$version-windows-x64"
+  $name = "ShinScan-$label-windows-x64"
   $dir = Join-Path $out $name
   if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
   New-Item -ItemType Directory -Force $dir | Out-Null
