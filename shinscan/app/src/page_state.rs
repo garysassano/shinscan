@@ -119,6 +119,7 @@ pub(crate) enum ActiveModal {
 
     ExportDialog,
     ExportHidden(hidden::Check),
+    PrintDialog,
     Settings(SettingsPage),
     /// Earlier scans, to open again.
     Earlier,

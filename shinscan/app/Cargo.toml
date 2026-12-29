@@ -9,7 +9,7 @@ publish = false
 
 [features]
 # rune's agent/dev flags (--snap, --tree, --script) in optimised builds; debug builds always have them.
-dev-tools = ["rune/tooling"]
+dev-tools = ["rune/tooling", "procwatch/release-gauges"]
 default = ["dev-tools"]
 
 [dependencies]
@@ -21,6 +21,8 @@ rune = { workspace = true }
 rune-kit = { workspace = true }
 rune-fs-watch = { workspace = true }
 rune-notify = { workspace = true }
+rune-update = { workspace = true }
+procwatch = { workspace = true }
 bytemuck = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -28,8 +30,34 @@ hayro = "0.10"
 png = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Foundation", "Foundation_Collections", "Globalization", "Graphics_Imaging", "Media_Ocr", "Storage_Streams", "Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+windows = { version = "0.62", features = ["Foundation", "Foundation_Collections", "Globalization", "Graphics_Imaging", "Media_Ocr", "Storage_Streams", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Printing", "Win32_Security", "Win32_Storage_Xps", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse"] }
 
 [dev-dependencies]
 rayon = { workspace = true }
 png = { workspace = true }
+
+[package.metadata.rune.bundle]
+name = "ShinScan"
+id = "io.github.garysassano.shinscan"
+bin = "shinscan"
+no_default_features = true
+icon = "assets/shinscan-icon.png"
+category = "Graphics"
+copyright = "Copyright (c) Gary Sassano"
+min_macos = "13.0"
+publisher = "CN=Gary Sassano"
+shortcut_basename = "ShinScan"
+file_types = [
+    "pdf:application/pdf:com.adobe.pdf:Editor",
+    "png:image/png:public.png:Editor",
+    "jpg:image/jpeg:public.jpeg:Editor",
+    "jpeg:image/jpeg:public.jpeg:Editor",
+    "tif:image/tiff:public.tiff:Editor",
+    "tiff:image/tiff:public.tiff:Editor",
+    "bmp:image/bmp:com.microsoft.bmp:Viewer",
+    "webp:image/webp:org.webmproject.webp:Viewer",
+    "avif:image/avif:public.avif:Viewer",
+    "heic:image/heic:public.heic:Viewer",
+    "heif:image/heif:public.heif:Viewer",
+    "jxl:image/jxl:public.jxl:Viewer",
+]

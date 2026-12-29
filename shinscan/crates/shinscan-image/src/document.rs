@@ -453,6 +453,11 @@ pub struct Lay {
 }
 
 impl Lay {
+    pub fn sheet(&self) -> (usize, usize) { self.sheet }
+    pub fn from(&self) -> (usize, usize) { self.from }
+    pub fn to(&self) -> (usize, usize) { self.to }
+    pub fn size(&self) -> (usize, usize) { self.size }
+
     /// The same page with all that is laid on it at another place of the sheet.
     pub fn aligned(self, axes: (f32, f32), align: crate::SheetAlign) -> Self {
         let per_mm = [axes.0 / 25.4, axes.1 / 25.4];

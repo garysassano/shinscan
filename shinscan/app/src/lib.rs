@@ -46,6 +46,8 @@ mod crop;
 mod curves;
 mod panels;
 mod preview_win;
+mod print_ui;
+mod print_win;
 mod redact;
 mod scan_ui;
 mod settings_ui;
@@ -54,6 +56,7 @@ mod pdf;
 mod prefs;
 pub mod tile_cache;
 mod ui;
+mod updater;
 mod workspace;
 
 use std::path::PathBuf;
@@ -62,6 +65,7 @@ use std::sync::{Arc, OnceLock};
 
 use rune::{App, AppSpec, Tx};
 use shinscan_devices::escl::EsclBackend;
+use shinscan_devices::escl_usb::EsclUsbBackend;
 use shinscan_devices::synthetic::SyntheticBackend;
 use shinscan_devices::{Capabilities, Device, Registry, Source};
 use shinscan_gpu::{self as gw, GpuHost, Ready};
@@ -81,6 +85,16 @@ static STARTUP: OnceLock<prefs::Saved> = OnceLock::new();
 static COLD_ARGS: OnceLock<(Vec<std::ffi::OsString>, Option<PathBuf>)> = OnceLock::new();
 
 pub(crate) const LENS: Lens<State> = Lens { get: |s| &s.panel, get_mut: |s| &mut s.panel };
+
+/// Pending simplex-ADF duplex workflow: tracks the fronts just scanned and optional back-side
+/// pass to interleave into `[F1, B1, F2, B2, ...]`.
+#[derive(Clone, Debug)]
+pub(crate) enum DuplexState {
+    /// Fronts just finished scanning on a simplex ADF; offers one-click "Scan backs".
+    ReadyForBacks { fronts: Vec<u64>, reverse_backs: bool },
+    /// Currently scanning back sides to interleave into `fronts`.
+    ScanningBacks { fronts: Vec<u64>, backs: Vec<u64>, reverse_backs: bool },
+}
 
 /// A colour picker waiting for a click on the image.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -219,6 +233,18 @@ pub struct State {
     next_id: Arc<std::sync::atomic::AtomicU64>,
     /// Number of pages accepted so far in the currently active scan job.
     active_scan_delivered: usize,
+    /// Stable IDs of pages delivered in the currently active scan job.
+    active_scan_ids: Vec<u64>,
+    /// Optional simplex-ADF duplex interleave workflow state.
+    pub(crate) duplex: Option<DuplexState>,
+    /// User-entered manual network scanner IPs/URLs (`prefs`).
+    pub(crate) manual_scanners: Vec<String>,
+    /// Whether the "Add network scanner" inline editor is expanded inside the Scanner popover.
+    pub(crate) manual_scanner_open: bool,
+    /// Text input buffer for adding a manual network scanner IP/URL.
+    pub(crate) manual_scanner_input: rune::TextEdit,
+    /// Self-updater state (`rune-update`, suppressed in headless/demo/test runs).
+    pub(crate) updater: updater::UpdaterState,
     /// Bumped per render request; older results are dropped.
     render_rev: u64,
     /// The canvas shows the page before its changes (see `before.rs`), and that picture.
@@ -279,6 +305,8 @@ pub struct State {
     pub(crate) export_page_ids: Option<Vec<u64>>,
     /// What the Export dialog shows besides the options.
     pub(crate) export_flow: export_ui::Flow,
+    /// In-app Print Preview modal state (live paginated sheet preview + printer settings).
+    pub(crate) print_flow: print_ui::PrintFlow,
     /// Cross-page `Ctrl+F` OCR text search state.
     pub(crate) find: find::FindState,
     /// The edits kept beside the originals, and the dialog that opens them again.
@@ -406,6 +434,12 @@ fn initial_state() -> State {
         preview_win: preview_win::PreviewWindow::default(),
         next_id: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         active_scan_delivered: 0,
+        active_scan_ids: Vec::new(),
+        duplex: None,
+        manual_scanners: Vec::new(),
+        manual_scanner_open: false,
+        manual_scanner_input: rune::TextEdit::default(),
+        updater: updater::UpdaterState::default(),
         render_rev: 0,
         compare: before::Look::After,
         split: None,
@@ -436,6 +470,7 @@ fn initial_state() -> State {
         export_opts: shinscan_image::ExportOptions::default(),
         export_page_ids: None,
         export_flow: export_ui::Flow::default(),
+        print_flow: print_ui::PrintFlow::default(),
         find: find::FindState::default(),
         earlier: earlier::Earlier::default(),
         auto_started: false,
@@ -546,6 +581,9 @@ fn init() -> State {
     } else {
         jobs::discover();
     }
+    let headless = window_frame::headless();
+    let demo_mode = std::env::var_os("SHINSCAN_DEMO").is_some();
+    s.updater.init(headless, demo_mode, jobs::wake);
     // Test hook: a demo run exports here once its page is ready (shows the export toast).
     if std::env::var_os("SHINSCAN_DEMO").is_some() {
         s.auto_export = std::env::var_os("SHINSCAN_AUTO_EXPORT").map(PathBuf::from);
@@ -759,6 +797,11 @@ pub(crate) fn start_scan(s: &mut State) {
     let feeder = req.source == Source::Adf || req.source == Source::AdfDuplex;
     s.live_tone = tone_for(Some(req.source));
     s.active_scan_delivered = 0;
+    s.active_scan_ids.clear();
+    if matches!(s.duplex, Some(DuplexState::ReadyForBacks { .. })) {
+        // Starting a fresh regular scan dismisses any previous unstarted back-side offer.
+        s.duplex = None;
+    }
     s.status = format!("{} at {} dpi…", if feeder { "Scanning the feeder" } else { "Scanning" }, req.resolution);
     let policy = s.capture_policy();
     let (scan_h, orig_h) = jobs::scan(
@@ -1098,6 +1141,62 @@ pub(crate) fn save_plan(s: &State) -> jobs::SavePlan {
     }
 }
 
+/// Transitions a pending simplex-ADF front batch into scanning backs and interleaving.
+pub(crate) fn start_duplex_backs(s: &mut State) {
+    let Some(DuplexState::ReadyForBacks { fronts, reverse_backs }) = s.duplex.take() else {
+        return;
+    };
+    s.duplex = Some(DuplexState::ScanningBacks { fronts, backs: Vec::new(), reverse_backs });
+    start_scan(s);
+}
+
+/// Copies a sanitized scanner diagnostics report to the OS clipboard and shows a toast.
+pub(crate) fn copy_scanner_diagnostics(s: &mut State, tx: &mut Tx) {
+    let report = jobs::diagnostics_report(env!("CARGO_PKG_VERSION"), &s.devices);
+    tx.copy(report);
+    s.status = "Scanner diagnostics copied to clipboard.".into();
+    s.push_toast(
+        "diagnostics-copied",
+        ToastItem {
+            title: "Scanner diagnostics copied".into(),
+            detail: "Includes device capabilities and route info only (no images or paths).".into(),
+            error: false,
+            path: None,
+            duration_secs: TOAST_SECS,
+        },
+    );
+}
+
+/// Manually checks GitHub Releases for a newer version of ShinScan.
+pub(crate) fn check_for_updates(s: &mut State) {
+    if s.updater.check_now() {
+        s.status = "Checking for updates…".into();
+    } else {
+        s.status = "Automatic updates are disabled in this session.".into();
+    }
+}
+
+/// Installs a staged update after ensuring no scan or export is currently in flight.
+pub(crate) fn install_update(s: &mut State) {
+    let busy = saves_pending(s) || s.busy != Busy::Idle;
+    match s.updater.install_now(busy) {
+        Ok(()) => s.status = "Applying update and restarting ShinScan…".into(),
+        Err(msg) => {
+            s.status = msg.into();
+            s.push_toast(
+                "update-deferred",
+                ToastItem {
+                    title: "Can't restart yet".into(),
+                    detail: msg.into(),
+                    error: true,
+                    path: None,
+                    duration_secs: ERROR_TOAST_SECS,
+                },
+            );
+        }
+    }
+}
+
 /// Restores the most recently skipped blank feeder page back into the document.
 pub(crate) fn restore_last_blank(s: &mut State) -> bool {
     let Some(page) = s.skipped_blanks.pop() else {
@@ -1256,6 +1355,10 @@ fn handle(s: &mut State, e: Event) {
                 o.back = Some(id);
             }
             s.active_scan_delivered += 1;
+            s.active_scan_ids.push(id);
+            if let Some(DuplexState::ScanningBacks { backs, .. }) = &mut s.duplex {
+                backs.push(id);
+            }
             let idx = s.pages.len();
             s.pages.push(page);
             doc::render(s, id);
@@ -1275,6 +1378,7 @@ fn handle(s: &mut State, e: Event) {
             s.workers.scan.take();
             s.busy = Busy::Idle;
             let delivered_in_job = std::mem::take(&mut s.active_scan_delivered);
+            let job_page_ids = std::mem::take(&mut s.active_scan_ids);
             // A failed or cancelled scan brought no other side.
             s.other_side = s.other_side.filter(|o| o.back.is_some());
             // Even unchanged readings must be reported again after a scan.
@@ -1284,6 +1388,7 @@ fn handle(s: &mut State, e: Event) {
             if s.live_size.take().is_some() {
                 doc::refresh_image(s, true);
             }
+            let scanning_backs = matches!(s.duplex, Some(DuplexState::ScanningBacks { .. })).then(|| s.duplex.take()).flatten();
             match result {
                 Ok(comp) => {
                     if total_mp > 0.3 && comp.pages_delivered > 0 {
@@ -1307,7 +1412,23 @@ fn handle(s: &mut State, e: Event) {
                             p.failover = failover.clone();
                         }
                     }
-                    if let Some(err) = comp.interrupted {
+                    if let Some(DuplexState::ScanningBacks { fronts, backs, reverse_backs }) = scanning_backs {
+                        if !backs.is_empty() {
+                            let total = doc::interleave_duplex_batches(s, &fronts, &backs, reverse_backs);
+                            if total > 0 {
+                                s.push_toast(
+                                    "duplex-interleave",
+                                    ToastItem {
+                                        title: format!("Interleaved {total} duplex pages"),
+                                        detail: "Press Ctrl+Z to undo.".into(),
+                                        error: false,
+                                        path: None,
+                                        duration_secs: TOAST_SECS,
+                                    },
+                                );
+                            }
+                        }
+                    } else if let Some(err) = comp.interrupted {
                         if err.kind == shinscan_devices::ErrorKind::Cancelled {
                             s.status = format!(
                                 "Scan cancelled after {} page{} (completed pages kept).",
@@ -1325,13 +1446,21 @@ fn handle(s: &mut State, e: Event) {
                         }
                     } else if comp.pages_delivered == 0 {
                         s.status = "The scanner sent no pages (is the feeder empty?).".into();
-                    } else if comp.pages_delivered > 1 {
-                        s.status = format!("{} pages scanned. Choose a type for each page.", comp.pages_delivered);
-                        s.pending_bg_notify = Some((
-                            "scan-complete",
-                            format!("{} pages scanned", comp.pages_delivered),
-                            "Ready to review and export in ShinScan.".into(),
-                        ));
+                    } else {
+                        if req.source == Source::Adf && !job_page_ids.is_empty() {
+                            s.duplex = Some(DuplexState::ReadyForBacks {
+                                fronts: job_page_ids,
+                                reverse_backs: true,
+                            });
+                        }
+                        if comp.pages_delivered > 1 {
+                            s.status = format!("{} pages scanned. Choose a type for each page.", comp.pages_delivered);
+                            s.pending_bg_notify = Some((
+                                "scan-complete",
+                                format!("{} pages scanned", comp.pages_delivered),
+                                "Ready to review and export in ShinScan.".into(),
+                            ));
+                        }
                     }
                 }
                 Err(e) if e.kind == shinscan_devices::ErrorKind::NoDocument => {
@@ -1647,6 +1776,51 @@ fn handle(s: &mut State, e: Event) {
             s.next_stem_preview = Some(stem);
         }
         Event::NextStem { .. } => {}
+        Event::PrintersListed { seq, printers } => {
+            print_ui::printers_ready(s, seq, printers);
+        }
+        Event::PrintFinished { count, printer, result } => {
+            s.workers.export.take();
+            s.busy = Busy::Idle;
+            match result {
+                Ok(rune::PrintOutcome::Submitted) => {
+                    let summary = format!(
+                        "Sent {count} page{} to {printer}",
+                        if count == 1 { "" } else { "s" }
+                    );
+                    s.status = format!("{summary}.");
+                    s.push_toast(
+                        "print-toast",
+                        ToastItem {
+                            title: summary,
+                            detail: "Printed with your current crops, tone and redactions.".into(),
+                            error: false,
+                            path: None,
+                            duration_secs: TOAST_SECS,
+                        },
+                    );
+                }
+                Ok(rune::PrintOutcome::Cancelled) => {
+                    s.status = "Printing cancelled.".into();
+                }
+                Ok(rune::PrintOutcome::Unsupported) => {
+                    s.status = "Printing isn't available in this environment.".into();
+                }
+                Err(e) => {
+                    s.status = format!("Couldn't print: {e}");
+                    s.push_toast(
+                        "print-error",
+                        ToastItem {
+                            title: "Couldn't print".into(),
+                            detail: e,
+                            error: true,
+                            path: None,
+                            duration_secs: ERROR_TOAST_SECS,
+                        },
+                    );
+                }
+            }
+        }
         Event::PrintPrepared { title, result } => {
             s.workers.export.take();
             s.busy = Busy::Idle;
@@ -1657,6 +1831,7 @@ fn handle(s: &mut State, e: Event) {
                         .job_name(title)
                         .paper_size(prepared.paper)
                         .orientation(prepared.orientation)
+                        .copies(prepared.copies)
                         .margins(rune::PrintMargins::none());
                     let outcome = if window_frame::headless() {
                         Ok(rune::PrintOutcome::Unsupported)
@@ -1902,6 +2077,9 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     if let Some((id, title, body)) = s.pending_bg_notify.take() {
         desktop::notify_background(tx, id, &title, &body);
     }
+    if s.updater.poll() {
+        changed = true;
+    }
     desktop::sync(s, tx);
     desktop::deliver_copy(s, tx);
     s.history.sync_menu(tx);
@@ -2100,6 +2278,10 @@ pub mod bench_api {
     ) {
         s.busy = crate::Busy::Idle;
         s.active_scan_delivered = 0;
+        s.active_scan_ids.clear();
+        if matches!(s.duplex, Some(crate::DuplexState::ReadyForBacks { .. })) {
+            s.duplex = None;
+        }
         let policy = s.capture_policy();
         let (scan_h, orig_h) = crate::jobs::scan(
             device,
@@ -2424,6 +2606,7 @@ pub fn run() {
         .on_rest(desktop::on_rest)
         .on_memory_warning(desktop::memory_warning)
         .wide_color(true)
+        .dev_stats(memory::dev_stats_line)
         .release_gpu_when_minimized(std::time::Duration::from_secs(30))
         .on_open_args(|s, launch, tx| handle_launch_args(s, launch.args(), launch.cwd(), tx, true))
         .on_open_files(|s, paths, tx| {
@@ -2454,8 +2637,14 @@ pub fn run() {
     } else if !headless {
         app = app.centered();
     }
+    let saved_manual = STARTUP.get().map(|s| s.manual_scanners.clone()).unwrap_or_default();
+    let escl_net = Arc::new(EsclBackend::with_manual(saved_manual, true));
+    jobs::init_manual_escl(escl_net.shared_manual());
     #[allow(unused_mut)]
-    let mut backends: Vec<Arc<dyn shinscan_devices::Backend>> = vec![Arc::new(EsclBackend::default())];
+    let mut backends: Vec<Arc<dyn shinscan_devices::Backend>> = vec![
+        Arc::new(EsclUsbBackend::default()),
+        escl_net,
+    ];
     // The test scanner is for the demos and tests: nobody choosing a scanner should see it.
     if std::env::var_os("SHINSCAN_DEMO").is_some() {
         backends.push(Arc::new(SyntheticBackend::default()));
@@ -2464,6 +2653,14 @@ pub fn run() {
     {
         backends.push(Arc::new(shinscan_devices::twain::TwainBackend));
         backends.push(Arc::new(shinscan_devices::wia::WiaBackend));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        backends.push(Arc::new(shinscan_devices::ica::IcaBackend));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        backends.push(Arc::new(shinscan_devices::sane::SaneBackend));
     }
     if std::env::var_os("SHINSCAN_DEMO").is_some_and(|d| d == "none") {
         backends.clear();

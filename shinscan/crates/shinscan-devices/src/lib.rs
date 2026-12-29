@@ -7,7 +7,11 @@
 
 mod decode;
 pub mod escl;
+mod escl_tls;
+pub mod escl_usb;
+pub mod ica;
 mod registry;
+pub mod sane;
 pub mod synthetic;
 #[cfg(windows)]
 pub mod twain;
@@ -36,12 +40,25 @@ pub enum Transport {
     Twain,
     /// Windows Image Acquisition.
     Wia,
+    /// macOS ImageCaptureCore (ICA).
+    Ica,
+    /// Linux SANE (`libsane.so.1` via `dlopen`).
+    Sane,
     /// Built-in test scanner: no hardware.
     Synthetic,
 }
 
 impl Transport {
-    pub const ALL: [Transport; 6] = [Transport::Native, Transport::EsclUsb, Transport::EsclNetwork, Transport::Twain, Transport::Wia, Transport::Synthetic];
+    pub const ALL: [Transport; 8] = [
+        Transport::Native,
+        Transport::EsclUsb,
+        Transport::EsclNetwork,
+        Transport::Twain,
+        Transport::Wia,
+        Transport::Ica,
+        Transport::Sane,
+        Transport::Synthetic,
+    ];
 
     /// A stable name for saving (labels may change wording).
     pub fn key(self) -> &'static str {
@@ -51,6 +68,8 @@ impl Transport {
             Transport::EsclNetwork => "escl-network",
             Transport::Twain => "twain",
             Transport::Wia => "wia",
+            Transport::Ica => "ica",
+            Transport::Sane => "sane",
             Transport::Synthetic => "test",
         }
     }
@@ -66,6 +85,8 @@ impl Transport {
             Transport::EsclNetwork => "eSCL (network)",
             Transport::Twain => "TWAIN",
             Transport::Wia => "WIA",
+            Transport::Ica => "ImageCaptureCore",
+            Transport::Sane => "SANE",
             Transport::Synthetic => "Test scanner",
         }
     }

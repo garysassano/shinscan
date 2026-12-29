@@ -75,7 +75,7 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
         SettingsPage::Originals => originals(s, k, narrow, &mut own),
         SettingsPage::NewPages => new_pages(s, k),
         SettingsPage::Shortcuts => shortcuts(s, k),
-        SettingsPage::About => about_page(k),
+        SettingsPage::About => about_page(s, k),
     };
     let head = col().w_full().px(px(28.0)).pt(px(22.0)).pb(px(14.0)).gap(px(2.0))
         .child(text(name).font(font(20.0, 600.0)).color(k.c.text_base).role("heading"))
@@ -458,8 +458,8 @@ fn shortcuts(s: &State, k: &Kit) -> El {
     body.child(tools)
 }
 
-/// The version, the author and the project page.
-fn about_page(k: &Kit) -> El {
+/// The version, updates, the author and the project page.
+fn about_page(s: &State, k: &Kit) -> El {
     let l = look(k);
     let line = |name: &'static str, value: El| {
         row().w_full().min_h(px(52.0)).gap(px(12.0)).center_y().border_sides([0.0, 0.0, 1.0, 0.0], l.line)
@@ -474,6 +474,31 @@ fn about_page(k: &Kit) -> El {
                 s.status = format!("Couldn't open the project page: {e}");
             }
         });
+    let mut update_ctl = row().gap(px(10.0)).center_y()
+        .child(text(s.updater.status_label()).font(font(13.0, 400.0)).color(k.c.text_muted).key("about-update-status"));
+    if s.updater.can_install() {
+        update_ctl = update_ctl.child(
+            button(
+                k,
+                Button::new("Restart to update")
+                    .on_press(|s: &mut State| crate::install_update(s)),
+                Style::Primary,
+                Size::Small,
+            )
+            .key("about-update-install"),
+        );
+    } else if s.updater.can_check() {
+        update_ctl = update_ctl.child(
+            button(
+                k,
+                Button::new("Check for updates")
+                    .on_press(|s: &mut State| crate::check_for_updates(s)),
+                Style::Bordered,
+                Size::Small,
+            )
+            .key("about-update-check"),
+        );
+    }
     col().w_full().gap(px(18.0))
         .child(row().w_full().gap(px(16.0)).center_y()
             .child(crate::ui::logo(px(72.0)).a11y_hidden())
@@ -482,6 +507,7 @@ fn about_page(k: &Kit) -> El {
                 .child(text("Scan, clean up and export paper, cards and photos.").font(font(14.0, 400.0)).color(k.c.text_muted).wrap().w_full())))
         .child(col().w_full()
             .child(line("Version", value(env!("CARGO_PKG_VERSION")).key("about-version")))
+            .child(line("Updates", update_ctl))
             .child(line("Author", value(env!("CARGO_PKG_AUTHORS"))))
             .child(line("Project", button(k, project, Style::Bordered, Size::Normal).key("about-project"))))
 }

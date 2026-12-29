@@ -155,10 +155,12 @@ fn list(s: &State, k: &Kit) -> Option<El> {
         return None;
     }
     let (w, h) = p.rendered.as_ref().map(|r| (r.width, r.height)).or(p.rendered_size).unwrap_or((0, 0));
-    let mm = |f: f32, n: u32| f * n as f32 / p.dpi() * 25.4;
+    let (dx, dy) = p.rendered_dpi();
+    let mm_x = |f: f32| f * w as f32 / dx.max(1.0) * 25.4;
+    let mm_y = |f: f32| f * h as f32 / dy.max(1.0) * 25.4;
     let mut c = col().w_full().gap(2.0).role("list").label("Redactions");
     for (i, r) in p.redactions.iter().enumerate() {
-        let (bw, bh, x, y) = (mm(r[2] - r[0], w).round(), mm(r[3] - r[1], h).round(), mm(r[0], w).round(), mm(r[1], h).round());
+        let (bw, bh, x, y) = (mm_x(r[2] - r[0]).round(), mm_y(r[3] - r[1]).round(), mm_x(r[0]).round(), mm_y(r[1]).round());
         let words = format!("{bw} × {bh} mm · at {x}, {y} mm");
         let spoken = format!("Redaction {}: {bw} by {bh} millimetres, {x} from the left, {y} down", i + 1);
         let hot = s.redaction_hover == Some(i);

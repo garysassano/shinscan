@@ -1,8 +1,8 @@
 //! The next scan: the scanner button in the top bar with its settings, and the first-scan
 //! screen the canvas shows before there is a page. Both are made of the same controls.
 
-use rune::{El, Tx, col, row, text};
-use rune_kit::{Button, IconButton, IconButtonVariant, Kit, Popover, Select, glyphs};
+use rune::{El, Key, KeyEvent, Tx, col, row, text};
+use rune_kit::{Button, IconButton, IconButtonVariant, Kit, Popover, Select, TextInput, glyphs};
 use shinscan_devices::Source;
 use shinscan_settings as settings;
 
@@ -155,7 +155,11 @@ fn section(k: &Kit, name: &str, body: El) -> El {
 }
 
 fn menu_body(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    let mut body = col().w_full().padding(px(18.0)).gap(px(16.0)).child(section(k, "Scanner", scanner_picker(s, k, layer)));
+    let mut scanner_block = col().w_full().gap(px(8.0)).child(scanner_picker(s, k, layer));
+    if s.manual_scanner_open {
+        scanner_block = scanner_block.child(manual_scanner_panel(s, k));
+    }
+    let mut body = col().w_full().padding(px(18.0)).gap(px(16.0)).child(section(k, "Scanner", scanner_block));
     if s.caps.is_some() {
         body = body.child(section(k, "Source", source(s, k, layer, false))).child(section(k, "Detail", detail(s, k, layer, false)));
         if let Some(more) = more(s, k, layer) {
@@ -166,13 +170,101 @@ fn menu_body(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     } else {
         body = body.child(hint(k, "Check the cable or the network, then look for scanners again. You can still open images and PDFs."));
     }
-    let footer = row().w_full().h(px(60.0)).px(px(18.0)).center_y().justify_end().child(
-        button(k, Button::new("Done").on_press(|s: &mut State| s.menu = OpenMenu::None), Style::Bordered, Size::Normal).key("scan-menu-done"),
-    );
+    let footer = row().w_full().h(px(60.0)).px(px(18.0)).gap(px(8.0)).center_y()
+        .child(
+            button(
+                k,
+                Button::new("Copy diagnostics")
+                    .help("Copy sanitized scanner capabilities and route report to clipboard")
+                    .on_press(|s: &mut State, tx: &mut Tx| crate::copy_scanner_diagnostics(s, tx)),
+                Style::Text,
+                Size::Small,
+            )
+            .key("copy-scanner-diagnostics"),
+        )
+        .child(col().grow(1.0))
+        .child(
+            button(k, Button::new("Done").on_press(|s: &mut State| s.menu = OpenMenu::None), Style::Bordered, Size::Normal).key("scan-menu-done"),
+        );
     col().w_full().min_h(0.0).shrink()
         .child(rune_kit::popover::fit_scroll(body))
         .child(hline(k))
         .child(footer)
+}
+
+fn add_manual_scanner(s: &mut State) {
+    let entry = s.manual_scanner_input.text.trim().trim_end_matches('/').to_owned();
+    if entry.is_empty() {
+        return;
+    }
+    if !s.manual_scanners.iter().any(|existing| existing.eq_ignore_ascii_case(&entry)) {
+        s.manual_scanners.push(entry);
+        jobs::set_manual_scanners(&s.manual_scanners);
+    }
+    s.manual_scanner_input.text.clear();
+    find_scanners(s);
+}
+
+fn manual_scanner_panel(s: &State, k: &Kit) -> El {
+    let l = look(k);
+    let fk = settings::fields(k);
+    let input = TextInput::new(&s.manual_scanner_input)
+        .label("Network scanner IP address or eSCL URL")
+        .placeholder("192.168.1.50 or https://…/eSCL")
+        .width(None)
+        .on_edit(|s: &mut State| &mut s.manual_scanner_input)
+        .on_key(|s: &mut State, e: &KeyEvent, _: &mut Tx| {
+            if e.key == Key::Enter {
+                add_manual_scanner(s);
+                true
+            } else {
+                false
+            }
+        })
+        .build(&fk)
+        .key("manual-scanner-input");
+    let add_btn = button(
+        k,
+        Button::new("Add")
+            .disabled(s.manual_scanner_input.text.trim().is_empty())
+            .on_press(add_manual_scanner),
+        Style::Bordered,
+        Size::Normal,
+    )
+    .key("manual-scanner-add");
+    let mut box_col = col()
+        .key("manual-scanner-panel")
+        .w_full()
+        .padding(px(10.0))
+        .gap(px(8.0))
+        .radius(px(9.0))
+        .fill(k.c.bg_base)
+        .border(1.0, l.edge)
+        .child(text("Add network scanner by IP or eSCL URL").font(font(12.0, 500.0)).color(k.c.text_muted))
+        .child(row().w_full().gap(px(8.0)).center_y().child(col().w(0.0).grow(1.0).child(input)).child(add_btn));
+    for (idx, addr) in s.manual_scanners.iter().enumerate() {
+        let addr_remove = addr.clone();
+        let rm = IconButton::new(&glyphs::CLOSE)
+            .variant(IconButtonVariant::Ghost)
+            .label(format!("Remove {addr}"))
+            .size_px(px(24.0), px(24.0))
+            .on_press(move |s: &mut State| {
+                s.manual_scanners.retain(|e| e != &addr_remove);
+                jobs::set_manual_scanners(&s.manual_scanners);
+                find_scanners(s);
+            })
+            .build(k)
+            .key(format!("manual-scanner-rm-{idx}"));
+        box_col = box_col.child(
+            row()
+                .w_full()
+                .gap(px(6.0))
+                .center_y()
+                .child(text(addr.clone()).font(font(12.0, 400.0)).color(k.c.text_base).truncate().w(0.0).grow(1.0))
+                .child(rm),
+        );
+    }
+    box_col
 }
 
 /// Which scanner, and the search for scanners.
@@ -198,6 +290,20 @@ fn scanner_picker(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             });
         settings::dropdown(select, &settings::fields(k), layer)
     };
+    let add_manual = IconButton::new(&glyphs::PLUS)
+        .variant(IconButtonVariant::Ghost)
+        .label("Add network scanner by IP or URL")
+        .help("Add a network scanner by IP address or eSCL URL")
+        .size_px(px(settings::CONTROL_H), px(settings::CONTROL_H))
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            s.manual_scanner_open = !s.manual_scanner_open;
+            if s.manual_scanner_open {
+                tx.focus_when_shown_in("manual-scanner-input", "input", false);
+            }
+        })
+        .build(k)
+        .radius(px(settings::CONTROL_RADIUS))
+        .key("toggle-manual-scanner");
     let refresh = IconButton::new(&icons::REFRESH)
         .variant(IconButtonVariant::Ghost)
         .label("Refresh scanners")
@@ -206,7 +312,7 @@ fn scanner_picker(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .disabled(s.busy != Busy::Idle)
         .on_press(find_scanners)
         .build(k).radius(px(settings::CONTROL_RADIUS)).key("refresh-scanners");
-    row().w_full().gap(px(8.0)).center_y().child(col().w(0.0).grow(1.0).child(picker)).child(refresh)
+    row().w_full().gap(px(6.0)).center_y().child(col().w(0.0).grow(1.0).child(picker)).child(add_manual).child(refresh)
 }
 
 /// One of several rows to choose from. On the grey canvas it brings its own background.

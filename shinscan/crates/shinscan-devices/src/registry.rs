@@ -278,6 +278,49 @@ impl Registry {
         }
         Ok(ScanOutcome { pages, page_meta, route: comp.route, failovers: comp.failovers })
     }
+
+    /// Produces a sanitized, plain-text scanner capabilities & routing report (zero user images
+    /// or file paths) suitable for sharing when diagnosing tricky vendor drivers.
+    pub fn diagnostics_report(&self, app_version: &str, devices: &[Device]) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let _ = writeln!(out, "ShinScan {app_version} Scanner Diagnostics");
+        let _ = writeln!(out, "OS: {} ({})", std::env::consts::OS, std::env::consts::ARCH);
+        let transports: Vec<&str> = self.backends.iter().map(|b| b.transport().label()).collect();
+        let _ = writeln!(out, "Active backends: {}", transports.join(", "));
+        let _ = writeln!(out, "Discovered devices: {}", devices.len());
+        let caps_map = self.route_caps.lock().unwrap_or_else(|e| e.into_inner());
+        for (i, d) in devices.iter().enumerate() {
+            let _ = writeln!(out, "\n[{}] {} (id={})", i + 1, d.name(), d.identity);
+            for r in self.routes(d) {
+                let _ = writeln!(out, "  Route: {} -> {}", r.transport.label(), r.address);
+                if let Some(caps) = caps_map.get(&r) {
+                    for s in &caps.sources {
+                        let modes: Vec<&str> = s.color_modes.iter().map(|m| m.label()).collect();
+                        let _ = writeln!(
+                            out,
+                            "    Source: {} | area={:.1}x{:.1}mm | dpi={:?} | bits={:?} | modes=[{}] | ir={}",
+                            s.source.label(),
+                            s.max_area_mm.0,
+                            s.max_area_mm.1,
+                            s.resolutions,
+                            s.bit_depths,
+                            modes.join(", "),
+                            s.infrared
+                        );
+                    }
+                }
+            }
+        }
+        let failures = self.failures();
+        if !failures.is_empty() {
+            let _ = writeln!(out, "\nRemembered route failures ({}):", failures.len());
+            for f in failures {
+                let _ = writeln!(out, "  {} via {} ({})", f.identity, f.route.transport.label(), f.route.address);
+            }
+        }
+        out
+    }
 }
 
 /// Groups routes by identity; within a device, routes sort by transport rank.

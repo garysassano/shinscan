@@ -300,6 +300,40 @@ pub fn pages_panel(s: &State, k: &Kit, width: f32, height: f32) -> El {
             .build(k);
         content = content.child(sortable);
     }
+    if let Some(crate::DuplexState::ReadyForBacks { fronts, .. }) = &s.duplex {
+        let count = fronts.len();
+        let prompt = if count == 1 {
+            "Flip sheet to scan back".to_owned()
+        } else {
+            format!("Flip stack to scan backs ({count} fronts)")
+        };
+        let dismiss = icon_button(k, &glyphs::CLOSE, "Dismiss duplex back-side prompt", 24.0, 24.0)
+            .on_press(|s: &mut State| {
+                s.duplex = None;
+            })
+            .build(k)
+            .key("duplex-dismiss");
+        content = content.child(
+            col().key("duplex-prompt").w_full().padding(px(10.0)).gap(px(6.0)).radius(px(10.0)).fill(l.raised)
+                .child(
+                    row().w_full().gap(px(4.0)).center_y()
+                        .child(text(prompt).font(font(12.0, 400.0)).color(l.soft).wrap().w(0.0).grow(1.0))
+                        .child(dismiss),
+                )
+                .child(row().child(
+                    button(
+                        k,
+                        Button::new("Scan backs")
+                            .help("Scan the back sides in reverse order and automatically interleave into 1, 2, 3, 4…")
+                            .disabled(s.busy != crate::Busy::Idle)
+                            .on_press(|s: &mut State| crate::start_duplex_backs(s)),
+                        Style::Bordered,
+                        Size::Small,
+                    )
+                    .key("duplex-scan-backs"),
+                )),
+        );
+    }
     let left_out = s.skipped_blanks.len();
     if left_out > 0 {
         let what = if left_out == 1 { "1 blank page left out".to_owned() } else { format!("{left_out} blank pages left out") };

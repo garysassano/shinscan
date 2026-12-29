@@ -26,6 +26,9 @@ pub(crate) enum Action {
     ToggleBefore,
     ToggleSplit,
     OpenSettings,
+    InterleaveDuplex,
+    CopyDiagnostics,
+    CheckForUpdates,
     SetKind(Kind),
     SetPaper(Option<(f32, f32)>),
     SelectPage(usize),
@@ -98,6 +101,37 @@ pub(crate) fn entries(s: &State, query: &str) -> Vec<PaletteEntry> {
         keycaps: Vec::new(),
         action: Action::OpenSettings,
     });
+
+    if s.pages.len() >= 2 {
+        all.push(PaletteEntry {
+            key: "pal-interleave-duplex".into(),
+            category: "Pages",
+            title: "Interleave pages (duplex, backs reversed)".into(),
+            subtitle: "Combine fronts and flipped backs from a simplex feeder (undoable)".into(),
+            keycaps: Vec::new(),
+            action: Action::InterleaveDuplex,
+        });
+    }
+
+    all.push(PaletteEntry {
+        key: "pal-copy-diagnostics".into(),
+        category: "Scanner",
+        title: "Copy scanner diagnostics".into(),
+        subtitle: "Copy sanitized device capabilities and route info to clipboard".into(),
+        keycaps: Vec::new(),
+        action: Action::CopyDiagnostics,
+    });
+
+    if s.updater.can_check() {
+        all.push(PaletteEntry {
+            key: "pal-check-updates".into(),
+            category: "Application",
+            title: "Check for updates".into(),
+            subtitle: "Check GitHub Releases for a newer version of ShinScan".into(),
+            keycaps: Vec::new(),
+            action: Action::CheckForUpdates,
+        });
+    }
 
     if let Some(page) = doc::shown(s) {
         if !page.film() {
@@ -182,6 +216,15 @@ pub(crate) fn run_action(s: &mut State, action: Action, tx: &mut Tx) {
         Action::ToggleBefore => crate::before::flip(s),
         Action::ToggleSplit => crate::before::toggle_split(s),
         Action::OpenSettings => crate::settings_ui::open(s),
+        Action::InterleaveDuplex => {
+            doc::interleave_binder_halves(s, true);
+        }
+        Action::CopyDiagnostics => {
+            crate::copy_scanner_diagnostics(s, tx);
+        }
+        Action::CheckForUpdates => {
+            crate::check_for_updates(s);
+        }
         Action::SetKind(kind) => {
             edit_page(s, PageEdit::ApplyKind(kind));
         }

@@ -22,6 +22,7 @@ rune = { path = "../third_party/rune/crates/rune", default-features = false, fea
     "avif",
     "cpu-boot",
     "dbus",
+    "direct-vulkan",
     "dx12-backend",
     "embedded-fonts",
     "heif",
@@ -44,7 +45,10 @@ rune = { path = "../third_party/rune/crates/rune", default-features = false, fea
 ] }
 rune-kit = { path = "../third_party/rune/crates/rune-kit", default-features = false, features = ["sortable", "extra-widgets"] }
 rune-fs-watch = { path = "../third_party/rune/crates/rune-fs-watch" }
+rune-http = { path = "../third_party/rune/crates/rune-http" }
 rune-notify = { path = "../third_party/rune/crates/rune-notify" }
+rune-update = { path = "../third_party/rune/crates/rune-update", default-features = false, features = ["runtime", "in-app", "net", "tar-zst", "delta", "ed25519"] }
+procwatch = { path = "../third_party/rune/crates/procwatch" }
 bytemuck = { version = "1", features = ["derive"] }
 rayon = "1"
 tiff = "0.10"

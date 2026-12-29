@@ -63,6 +63,7 @@ struct PageSnapshot {
     placement: Option<((f32, f32), Placement)>,
     angle: Option<f32>,
     detected_rect: Option<[f32; 4]>,
+    render_frame: Option<crate::jobs::RenderFrame>,
     suggested_kind: Option<Kind>,
     offer: Option<crate::multi::Offer>,
     auto_detected: bool,
@@ -146,6 +147,7 @@ impl PageSnapshot {
             placement: p.placement,
             angle: p.angle,
             detected_rect: p.detected_rect,
+            render_frame: p.render_frame,
             suggested_kind: p.suggested_kind,
             offer: p.offer.clone(),
             auto_detected: p.auto_detected,
@@ -212,6 +214,7 @@ impl PageSnapshot {
             placement: self.placement,
             angle: self.angle,
             detected_rect: self.detected_rect,
+            render_frame: self.render_frame,
             suggested_kind: self.suggested_kind,
             auto_identify: false,
             known_kind: None,
@@ -460,7 +463,7 @@ fn apply_snapshot(s: &mut State, target: DocSnapshot) {
 
     for snap in target.pages {
         if let Some(mut page) = existing.remove(&snap.id) {
-            let same_render = snap.matches_render_inputs(&page) && page.rendered.is_some();
+            let same_render = snap.matches_render_inputs(&page) && page.rendered.is_some() && !page.pending;
             let marks_changed = page.marks != snap.marks
                 || page.marks_aside != snap.marks_aside
                 || page.redactions != snap.redactions
@@ -500,10 +503,14 @@ fn apply_snapshot(s: &mut State, target: DocSnapshot) {
             page.last_used_tick = tick;
 
             if same_render {
-                if marks_changed {
+                let remapped = snap
+                    .render_frame
+                    .zip(page.render_frame)
+                    .is_some_and(|(old, cur)| page.remap_annotations(old, cur));
+                if marks_changed || remapped {
                     doc::remark_in(&mut page, &cpu);
                 }
-                if visual_changed {
+                if visual_changed || remapped {
                     page.stale_thumb();
                 }
             } else {
@@ -512,6 +519,7 @@ fn apply_snapshot(s: &mut State, target: DocSnapshot) {
                 page.placement = snap.placement;
                 page.angle = snap.angle;
                 page.detected_rect = snap.detected_rect;
+                page.render_frame = snap.render_frame;
                 page.suggested_kind = snap.suggested_kind;
                 page.marked = None;
                 page.marked_lease = None;

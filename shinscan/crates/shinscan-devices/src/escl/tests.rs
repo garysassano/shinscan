@@ -132,7 +132,7 @@ fn parses_capabilities() {
 #[test]
 fn discovers_and_scans_a_16_bit_page() {
     let f = fake(2);
-    let b = EsclBackend { manual: vec![f.base.clone()], mdns: false };
+    let b = EsclBackend::with_manual(vec![f.base.clone()], false);
     let found = b.discover(Duration::from_millis(10));
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].identity, "uuid:4509a320-00a0-008f-00b6-002507510eeb");
@@ -160,7 +160,7 @@ fn refuses_modes_the_device_lacks() {
 
 #[test]
 fn unreachable_device_is_retryable() {
-    let b = EsclBackend { manual: vec![], mdns: false };
+    let b = EsclBackend::with_manual(vec![], false);
     let mut s = b.open(&Route { transport: Transport::EsclNetwork, address: "http://127.0.0.1:1/eSCL".into() }).unwrap();
     let e = s.capabilities().err().unwrap();
     assert!(e.retry_elsewhere(), "{e}");
@@ -206,4 +206,49 @@ fn rgb24_plus_grayscale16_does_not_imply_rgb48() {
     assert_eq!(scan_settings(&rgb48, platen).err().unwrap().kind, ErrorKind::Rejected);
     let gray16 = ScanRequest { source: Source::Flatbed, resolution: 600, color_mode: ColorMode::Gray, bit_depth: 16, area_mm: None };
     assert!(platen.caps.allows(&gray16));
+}
+
+#[test]
+fn normalizes_manual_scanner_addresses() {
+    assert_eq!(
+        normalize_manual_candidates("192.168.1.50"),
+        vec!["https://192.168.1.50/eSCL", "http://192.168.1.50:8080/eSCL", "http://192.168.1.50/eSCL"]
+    );
+    assert_eq!(
+        normalize_manual_candidates("192.168.1.50:8443"),
+        vec!["https://192.168.1.50:8443/eSCL", "http://192.168.1.50:8443/eSCL"]
+    );
+    assert_eq!(
+        normalize_manual_candidates("https://scanner.local/eSCL/"),
+        vec!["https://scanner.local/eSCL"]
+    );
+    assert_eq!(
+        normalize_manual_candidates("http://10.0.0.5:8080"),
+        vec!["http://10.0.0.5:8080/eSCL", "http://10.0.0.5:8080"]
+    );
+}
+
+#[test]
+fn dynamic_manual_urls_and_diagnostics_report() {
+    let f = fake(0);
+    let b = EsclBackend::with_manual(vec![], false);
+    b.add_manual(f.base.clone());
+    assert_eq!(b.manual_urls(), vec![f.base.clone()]);
+    let reg = crate::Registry::new(vec![Arc::new(b)]);
+    let devs = reg.discover(Duration::from_millis(10));
+    assert_eq!(devs.len(), 1);
+    let _ = reg.capabilities(&devs[0]).unwrap();
+    let report = reg.diagnostics_report("0.1.0", &devs);
+    assert!(report.contains("ShinScan 0.1.0 Scanner Diagnostics"), "{report}");
+    assert!(report.contains("Acme ScanJet 3000"), "{report}");
+    assert!(report.contains("eSCL (network)"), "{report}");
+}
+
+#[test]
+fn escl_usb_ranks_above_escl_network_for_same_device() {
+    let f = fake(0);
+    let usb_found = probe_escl_found(&f.base, None, String::new(), Transport::EsclUsb, true).unwrap();
+    let net_found = probe_escl_found(&f.base, None, String::new(), Transport::EsclNetwork, true).unwrap();
+    assert_eq!(usb_found.identity, net_found.identity);
+    assert!(Transport::EsclUsb < Transport::EsclNetwork);
 }

@@ -131,6 +131,9 @@ pub fn keys(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
         doc::open_dialog(s, tx);
         return true;
     }
+    if matches!(s.modal, ActiveModal::PrintDialog) {
+        return crate::print_ui::handle_key(s, e, tx);
+    }
     if matches!(s.modal, ActiveModal::Palette(_)) {
         return crate::palette::handle_key(s, e, tx);
     }
@@ -940,6 +943,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     crate::panels::size_gallery(s, &k, &mut layer, width, height);
     crate::identify::gallery(s, &k, &mut layer, width, height);
     crate::export_ui::dialog(s, &k, &mut layer, width, height);
+    crate::print_ui::dialog(s, &k, &mut layer, width, height);
     crate::hidden::dialog(s, &k, &mut layer);
 
     crate::settings_ui::dialog(s, &k, &mut layer, width, height);

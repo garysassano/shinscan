@@ -421,18 +421,18 @@ fn stack(s: &State, p: &doc::Page, count: usize) -> El {
     let aspect = sheet.map_or_else(|| crate::panels::aspect(p), |g| g.sheet_mm.0 / g.sheet_mm.1).max(0.02);
     let w = px(224.0).min(px(283.0) * aspect);
     let h = w / aspect;
-    let image = |w: f32, h: f32| match (&s.export_flow.picture, &p.thumb) {
-        (Some((id, _, px)), _) if *id == p.id => el().pixels(px).w(w).h(h),
-        (_, Some((_, px))) => el().pixels(px).w(w).h(h),
-        _ => el().w(w).h(h),
+    let page_pic = |w: f32, h: f32| match (&s.export_flow.picture, &p.thumb) {
+        (Some((id, _, px)), _) if *id == p.id => el().pixels(px).w(w).h(h).a11y_hidden(),
+        (_, Some((_, px))) => el().pixels(px).w(w).h(h).a11y_hidden(),
+        _ => el().w(w).h(h).a11y_hidden(),
     };
     let front = match sheet {
         Some(g) => {
             let f = w / g.sheet_px.0;
             el().w(w).h(h).fill(rune::Color::WHITE)
-                .child(image(g.item_px.0 * f, g.item_px.1 * f).absolute(g.offset_px.0 * f, g.offset_px.1 * f))
+                .child(page_pic(g.item_px.0 * f, g.item_px.1 * f).absolute(g.offset_px.0 * f, g.offset_px.1 * f))
         }
-        None => image(w, h),
+        None => page_pic(w, h),
     };
     let behind = count.saturating_sub(1).min(2);
     let step = px(7.0);

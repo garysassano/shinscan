@@ -19,8 +19,12 @@ env:
 
 jobs:
   test:
-    name: Test
-    runs-on: windows-2025
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -28,10 +32,26 @@ jobs:
           submodules: true
           persist-credentials: false
       - run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+        if: runner.os == 'Windows'
         shell: pwsh
-      - run: cargo test --release --workspace --locked --no-fail-fast
-        shell: pwsh
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+        if: runner.os != 'Windows'
+      - run: cargo check --release --no-default-features -p shinscan --locked
         working-directory: shinscan
+      - run: cargo test --release --workspace --locked --no-fail-fast -- --test-threads=3
+        working-directory: shinscan
+
+  a11y:
+    name: Accessibility Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - run: cargo run --manifest-path third_party/rune/Cargo.toml --release -p rune-cli -- check --a11y --manifest-path shinscan/app/Cargo.toml
 
   dependencies:
     name: Dependencies
@@ -43,7 +63,7 @@ jobs:
           submodules: true
           persist-credentials: false
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f59aa28 # v5.7.0
         with:
           mise_toml: |
             [tools]

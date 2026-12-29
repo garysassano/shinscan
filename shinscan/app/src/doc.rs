@@ -82,6 +82,8 @@ pub struct Page {
     pub(crate) angle: Option<f32>,
     /// Detected document boundary on the full flatbed glass (fractions `[l, t, r, b]`).
     pub(crate) detected_rect: Option<[f32; 4]>,
+    /// Pre-sheet → rendered pixel frame for keeping redactions/marks/crop anchored across sheet-mode toggles.
+    pub(crate) render_frame: Option<jobs::RenderFrame>,
     /// Fast heuristic suggestion for document type (shown in Identify / auto-applied on live scans).
     pub(crate) suggested_kind: Option<crate::identify::Kind>,
     /// New scans, and scans opened again, auto-apply their type once on first render.
@@ -127,8 +129,29 @@ impl Page {
     pub fn dpi(&self) -> f32 {
         self.source_meta.dpi()
     }
+    /// Remaps normalized page annotations (`redactions`, `marks`, `crop`) from `old` to `next`
+    /// so they stay locked to the exact same physical pixels across sheet-mode / layout changes.
+    pub(crate) fn remap_annotations(&mut self, old: jobs::RenderFrame, next: jobs::RenderFrame) -> bool {
+        if !old.can_remap_to(next) {
+            return false;
+        }
+        self.redactions = self.redactions.iter().filter_map(|&r| old.remap_rect(next, r)).collect();
+        self.marks = self.marks.iter().filter_map(|m| old.remap_mark(next, m)).collect();
+        self.marks_aside = self.marks_aside.iter().filter_map(|m| old.remap_mark(next, m)).collect();
+        self.crop = self.crop.and_then(|c| old.remap_rect(next, c));
+        self.crop_aside = self.crop_aside.and_then(|c| old.remap_rect(next, c));
+        self.marked_key = None;
+        true
+    }
+
     pub(crate) fn update_measurements(&mut self, result: &jobs::PageResult) {
         self.pending = false;
+        if let (Some(old), Some(next)) = (self.render_frame, result.render_frame) {
+            self.remap_annotations(old, next);
+        }
+        if result.render_frame.is_some() {
+            self.render_frame = result.render_frame;
+        }
         self.placement = self.opts.and_then(|o| o.paper).zip(result.placed);
         // Also measured with Straighten off, so turning it on again can say it at once.
         self.angle = result.fit.map(|fit| fit.measured_deg);
@@ -177,6 +200,7 @@ impl Page {
 /// The original buffer is shared across item pages and never edited.
 impl Page {
     /// The page as it shows and exports (before its crop): rendered, with removed marks healed.
+    // rune-a11y-allow(unnamed-image): non-UI method returning NativeImage pixels
     pub fn image(&self) -> Option<Arc<NativeImage>> {
         self.marked.clone().or_else(|| self.rendered.clone())
     }
@@ -426,6 +450,7 @@ pub fn new_page_for_capture(
         placement: None,
         angle: None,
         detected_rect: None,
+        render_frame: None,
         suggested_kind: None,
         auto_identify: false,
         known_kind: None,
@@ -1072,6 +1097,7 @@ fn clone_page_fields(p: &Page, new_id: u64, tick: u64) -> Page {
         placement: p.placement,
         angle: p.angle,
         detected_rect: p.detected_rect,
+        render_frame: p.render_frame,
         suggested_kind: p.suggested_kind,
         auto_identify: false,
         known_kind: None,
@@ -1148,6 +1174,89 @@ pub fn reorder_pages(s: &mut State, item_ids: &[String], to_index: usize) {
             format!("Moved {} pages to place {}.", moving_order.len(), at + 1)
         };
     });
+}
+
+/// Interleaves a front batch (`front_ids`) with a back batch (`back_ids`, reversed when
+/// `reverse_backs` is true — the standard simplex-ADF flip order `[F1, F2, F3] + [B3, B2, B1] ->
+/// [F1, B1, F2, B2, F3, B3]`). Undoable in a single `Ctrl+Z` step. Returns the number of
+/// interleaved pages placed.
+pub fn interleave_duplex_batches(s: &mut State, front_ids: &[u64], back_ids: &[u64], reverse_backs: bool) -> usize {
+    let front_set: std::collections::HashSet<u64> = front_ids.iter().copied().collect();
+    let back_set: std::collections::HashSet<u64> = back_ids.iter().copied().collect();
+    let mut front_in_binder: Vec<u64> = Vec::new();
+    let mut back_in_binder: Vec<u64> = Vec::new();
+    let mut first_front_pos = None;
+    for (idx, p) in s.pages.iter().enumerate() {
+        if front_set.contains(&p.id) {
+            if first_front_pos.is_none() {
+                first_front_pos = Some(idx);
+            }
+            front_in_binder.push(p.id);
+        } else if back_set.contains(&p.id) {
+            back_in_binder.push(p.id);
+        }
+    }
+    if front_in_binder.is_empty() || back_in_binder.is_empty() {
+        return 0;
+    }
+    if reverse_backs {
+        back_in_binder.reverse();
+    }
+    let mut interleaved_ids = Vec::with_capacity(front_in_binder.len() + back_in_binder.len());
+    let pairs = front_in_binder.len().max(back_in_binder.len());
+    for i in 0..pairs {
+        if let Some(&fid) = front_in_binder.get(i) {
+            interleaved_ids.push(fid);
+        }
+        if let Some(&bid) = back_in_binder.get(i) {
+            interleaved_ids.push(bid);
+        }
+    }
+    let involved: std::collections::HashSet<u64> = interleaved_ids.iter().copied().collect();
+    let placed = interleaved_ids.len();
+    let insert_at = first_front_pos.unwrap_or(0);
+    let first_id = interleaved_ids[0];
+    let nf = front_in_binder.len();
+    let nb = back_in_binder.len();
+    crate::history::transaction(s, "interleave duplex pages", |s| {
+        let mut by_id = std::collections::HashMap::with_capacity(involved.len());
+        let mut kept = Vec::with_capacity(s.pages.len().saturating_sub(involved.len()));
+        let mut adjusted_insert = 0usize;
+        for (idx, page) in std::mem::take(&mut s.pages).into_iter().enumerate() {
+            if involved.contains(&page.id) {
+                by_id.insert(page.id, page);
+            } else {
+                if idx < insert_at {
+                    adjusted_insert += 1;
+                }
+                kept.push(page);
+            }
+        }
+        let ordered: Vec<Page> = interleaved_ids.into_iter().filter_map(|id| by_id.remove(&id)).collect();
+        kept.splice(adjusted_insert..adjusted_insert, ordered);
+        s.pages = kept;
+        select_id(s, first_id);
+        s.reveal_page = true;
+        refresh_image(s, false);
+        s.status = if nf == nb {
+            format!("Interleaved {nf} fronts and {nb} backs into {placed} pages.")
+        } else {
+            format!("Interleaved {nf} fronts and {nb} backs ({placed} pages; counts differed, extra pages kept at end).")
+        };
+    });
+    placed
+}
+
+/// Interleaves the first half of the current binder (fronts) with the second half (backs,
+/// reversed when `reverse_backs` is true). Undoable via `Ctrl+Z`.
+pub fn interleave_binder_halves(s: &mut State, reverse_backs: bool) -> usize {
+    if s.pages.len() < 2 {
+        return 0;
+    }
+    let mid = s.pages.len().div_ceil(2);
+    let fronts: Vec<u64> = s.pages[..mid].iter().map(|p| p.id).collect();
+    let backs: Vec<u64> = s.pages[mid..].iter().map(|p| p.id).collect();
+    interleave_duplex_batches(s, &fronts, &backs, reverse_backs)
 }
 
 #[cfg(test)]
@@ -1485,6 +1594,7 @@ pub(crate) fn turn(p: &mut Page, quarters: i32) {
         *m = m.turned(quarters);
     }
     p.redactions = p.redactions.iter().map(|&b| shinscan_image::turn_crop(b, quarters)).collect();
+    p.render_frame = p.render_frame.map(|f| f.turned(quarters));
     p.marked = None;
     p.marked_lease = None;
     p.marked_key = None;
@@ -1618,21 +1728,8 @@ fn start_print(s: &mut State, only_ids: Option<Vec<u64>>) {
         s.status = format!("Page {num} is still being prepared; print in a moment.");
         return;
     }
-    let Some(pages): Option<Vec<jobs::ExportPage>> = targets.iter().map(|p| build_export_page(s, p)).collect() else {
-        s.status = "A page's source pixels are unavailable for printing.".into();
-        return;
-    };
-    let count = pages.len();
-    let title = if count == 1 {
-        let num = s.pages.iter().position(|p| p.id == targets[0].id).map_or(1, |i| i + 1);
-        format!("ShinScan - Page {num}")
-    } else {
-        format!("ShinScan - {count} pages")
-    };
-    s.busy = Busy::Printing;
-    s.status = format!("Preparing {count} page{} to print…", if count == 1 { "" } else { "s" });
-    s.cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    s.workers.export = Some(jobs::prepare_print(pages, title, s.cancel.clone()));
+    crate::print_ui::begin(s, only_ids);
+    crate::page_state::open_modal(s, crate::page_state::ActiveModal::PrintDialog);
 }
 
 /// Builds a lazy OS drag-out [`rune::DragItem`] for `only_ids` (`None` = all pages in the binder).
@@ -2073,4 +2170,278 @@ pub(crate) fn split_book_spread(s: &mut State) {
         s.status = "Split open book spread into left and right pages (spine shadow leveled). Ctrl+Z to undo.".into();
     });
     s.prune_unreferenced_captures();
+}
+
+#[cfg(test)]
+mod duplex_tests {
+    use super::*;
+    use shinscan_devices::ColorMode;
+
+    fn add_dummy(s: &mut State, name: &str) -> u64 {
+        let req = ScanRequest { source: Source::Adf, resolution: 300, color_mode: ColorMode::Color, bit_depth: 8, area_mm: None };
+        let img = Image16 { width: 4, height: 4, data: vec![65535; 64], srgb: true };
+        let meta = Arc::new(shinscan_image::SourceFacts::confirmed(300.0, 8, shinscan_image::SourceColorModel::Rgb, "test"));
+        let p = new_page_of(s, NativeImage::from_rgba16_with_facts(&img, &meta), req, meta, name.into());
+        let id = p.id;
+        s.pages.push(p);
+        id
+    }
+
+    #[test]
+    fn simplex_adf_duplex_interleave_reverses_backs_and_undoes_cleanly() {
+        let mut s = crate::initial_state();
+        let f1 = add_dummy(&mut s, "F1");
+        let f2 = add_dummy(&mut s, "F2");
+        let f3 = add_dummy(&mut s, "F3");
+        let b3 = add_dummy(&mut s, "B3");
+        let b2 = add_dummy(&mut s, "B2");
+        let b1 = add_dummy(&mut s, "B1");
+
+        let placed = interleave_duplex_batches(&mut s, &[f1, f2, f3], &[b3, b2, b1], true);
+        assert_eq!(placed, 6);
+        let names: Vec<&str> = s.pages.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["F1", "B1", "F2", "B2", "F3", "B3"]);
+
+        // Undo restores the exact pre-interleave page order; Redo re-interleaves.
+        assert!(crate::history::undo(&mut s));
+        let names_undo: Vec<&str> = s.pages.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names_undo, vec!["F1", "F2", "F3", "B3", "B2", "B1"]);
+        assert!(crate::history::redo(&mut s));
+        let names_redo: Vec<&str> = s.pages.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names_redo, vec!["F1", "B1", "F2", "B2", "F3", "B3"]);
+    }
+
+    #[test]
+    fn duplex_interleave_handles_uneven_counts_and_binder_halves() {
+        let mut s = crate::initial_state();
+        add_dummy(&mut s, "F1");
+        add_dummy(&mut s, "F2");
+        add_dummy(&mut s, "F3");
+        add_dummy(&mut s, "B2");
+        add_dummy(&mut s, "B1");
+
+        let placed = interleave_binder_halves(&mut s, true);
+        assert_eq!(placed, 5);
+        let names: Vec<&str> = s.pages.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["F1", "B1", "F2", "B2", "F3"]);
+    }
+
+    fn count_red_pixels(img: &NativeImage) -> usize {
+        let full = img.to_rgba16().unwrap();
+        full.data
+            .chunks_exact(4)
+            .filter(|px| px[0] > 50_000 && px[1] < 10_000 && px[2] < 10_000)
+            .count()
+    }
+
+    #[test]
+    fn redactions_and_marks_stay_pixel_locked_across_embed_blend_position_rotation_and_undo() {
+        // Scenario A: Fitted item (500 × 700 px at 75 dpi = 169.3 × 237.1 mm) centered on A4 (620 × 877 px).
+        // `region: Some(...)` ensures `fitted = true` so Blend centers the item via `place_on_sheet_axes`.
+        let (w, h) = (500u32, 700u32);
+        let mut data = vec![65_535u16; w as usize * h as usize * 4];
+        // Crisp dark border inside the item.
+        for y in 20..680usize {
+            for x in [20usize, 479usize] {
+                let o = (y * w as usize + x) * 4;
+                data[o] = 0; data[o + 1] = 0; data[o + 2] = 0;
+            }
+        }
+        // Bright red "SECRET" stripe strictly inside item rows 220..240, cols 50..420.
+        for y in 220..240usize {
+            for x in 50..420usize {
+                let o = (y * w as usize + x) * 4;
+                data[o] = 65_535;
+                data[o + 1] = 0;
+                data[o + 2] = 0;
+            }
+        }
+
+        let mut s = crate::initial_state();
+        let req = ScanRequest { source: Source::Flatbed, resolution: 75, color_mode: ColorMode::Color, bit_depth: 8, area_mm: None };
+        let meta = Arc::new(shinscan_image::SourceFacts::confirmed(75.0, 8, shinscan_image::SourceColorModel::Rgb, "test"));
+        let mut p = new_page_of(&mut s, NativeImage::from_rgba16_with_facts(&Image16 { width: w, height: h, data, srgb: true }, &meta), req.clone(), meta.clone(), "doc".into());
+        p.region = Some(shinscan_image::Item { center: [w as f32 / 2.0, h as f32 / 2.0], size: [w as f32, h as f32], angle_deg: 0.0 });
+        p.opts = Some(PageOptions {
+            paper: Some((210.0, 297.0)),
+            sheet_mode: shinscan_image::SheetMode::Blend,
+            sheet_align: shinscan_image::SheetAlign::Center,
+            ..crate::page_state::blank_options(Source::Flatbed, shinscan_image::ItemProfile::Automatic)
+        });
+        let id = p.id;
+        s.pages.push(p);
+        select_id(&mut s, id);
+
+        // 1. Render in Blend ("The whole sheet"): 210 × 297 mm at 75 dpi = 620 × 877 px.
+        render_now(&mut s, id);
+        let (bw, bh) = find(&s, id).unwrap().rendered.as_ref().unwrap().size();
+        assert_eq!((bw, bh), (620, 877));
+        let rf_blend = find(&s, id).unwrap().render_frame.expect("blend render frame");
+        let (ox, oy) = rf_blend.offset_px;
+        assert!(ox > 0.0 && oy > 0.0, "centered blend must have positive sheet margins: {:?}", rf_blend);
+
+        // Place a redaction box tightly around the red SECRET stripe in Blend coordinates (with 2 px margin).
+        let r_blend = [
+            (ox + 48.0) / bw as f32,
+            (oy + 218.0) / bh as f32,
+            (ox + 422.0) / bw as f32,
+            (oy + 242.0) / bh as f32,
+        ];
+        {
+            let cpu = s.budgets.cpu.clone();
+            let p = find_mut(&mut s, id).unwrap();
+            p.redactions.push(r_blend);
+            remark_in(p, &cpu);
+        }
+        assert_eq!(count_red_pixels(&find(&s, id).unwrap().image().unwrap()), 0, "baseline Blend redaction must cover 100% of red stripe");
+
+        // 2. Toggle to Embed ("Just the item"): redaction MUST remap cleanly and still cover 100% of red stripe!
+        crate::page_state::edit_page(&mut s, crate::page_state::PageEdit::SetSheetMode(shinscan_image::SheetMode::Embed));
+        render_now(&mut s, id);
+        let p_embed = find(&s, id).unwrap();
+        let (ew, eh) = p_embed.rendered.as_ref().unwrap().size();
+        assert_eq!((ew, eh), (500, 700));
+        assert_eq!(count_red_pixels(&p_embed.image().unwrap()), 0, "Embed redaction drifted off the SECRET stripe!");
+        // Physical box width/height in pixels must stay invariant (374 × 24 px, not shrunk!).
+        let r_em = p_embed.redactions[0];
+        let em_w_px = (r_em[2] - r_em[0]) * ew as f32;
+        let em_h_px = (r_em[3] - r_em[1]) * eh as f32;
+        assert!((em_w_px - 374.0).abs() < 0.5, "redaction width drifted: {em_w_px}");
+        assert!((em_h_px - 24.0).abs() < 0.5, "redaction height drifted: {em_h_px}");
+
+        // 3. Toggle back to Blend ("The whole sheet") + change Position to TopLeft: still 0 leaked red pixels!
+        crate::page_state::edit_page(&mut s, crate::page_state::PageEdit::SetSheetMode(shinscan_image::SheetMode::Blend));
+        render_now(&mut s, id);
+        assert_eq!(count_red_pixels(&find(&s, id).unwrap().image().unwrap()), 0, "Blend round-trip drifted!");
+
+        crate::page_state::edit_page(&mut s, crate::page_state::PageEdit::SetSheetAlign(shinscan_image::SheetAlign::TopLeft));
+        render_now(&mut s, id);
+        assert_eq!(count_red_pixels(&find(&s, id).unwrap().image().unwrap()), 0, "TopLeft align shift drifted!");
+
+        // 4. Turn 90° clockwise and toggle Blend -> Embed -> Blend: still 0 leaked red pixels!
+        turn(find_mut(&mut s, id).unwrap(), 1);
+        render_now(&mut s, id);
+        assert_eq!(count_red_pixels(&find(&s, id).unwrap().image().unwrap()), 0, "90° turn drifted!");
+        crate::page_state::edit_page(&mut s, crate::page_state::PageEdit::SetSheetMode(shinscan_image::SheetMode::Embed));
+        render_now(&mut s, id);
+        assert_eq!(count_red_pixels(&find(&s, id).unwrap().image().unwrap()), 0, "Embed after 90° turn drifted!");
+
+        // 5. Undo back to Blend and verify 0 leaked red pixels!
+        assert!(crate::history::undo(&mut s));
+        render_now(&mut s, id);
+        assert_eq!(count_red_pixels(&find(&s, id).unwrap().image().unwrap()), 0, "Undo back to Blend drifted!");
+
+        // Scenario B: Unfitted full flatbed page (620 × 877 px = A4 at 75 dpi) where Blend frames
+        // the full sheet (620 × 877) while Embed trims to `item_hint` (smaller bounds with non-zero
+        // origin) — the exact bug reported when toggling "The whole sheet" vs "Just the item"!
+        let (fw, fh) = (620u32, 877u32);
+        let mut fdata = vec![65_535u16; fw as usize * fh as usize * 4];
+        // Draw page content spanning x=45..575, y=60..815 (>70% of A4 so Blend returns Placement::Framed).
+        for y in 60..815usize {
+            for x in [45usize, 574usize] {
+                let o = (y * fw as usize + x) * 4;
+                fdata[o] = 0; fdata[o + 1] = 0; fdata[o + 2] = 0;
+            }
+        }
+        // Bright red SECRET stripe at x=80..520, y=270..295.
+        for y in 270..295usize {
+            for x in 80..520usize {
+                let o = (y * fw as usize + x) * 4;
+                fdata[o] = 65_535;
+                fdata[o + 1] = 0;
+                fdata[o + 2] = 0;
+            }
+        }
+        let p2 = new_page_of(&mut s, NativeImage::from_rgba16_with_facts(&Image16 { width: fw, height: fh, data: fdata, srgb: true }, &meta), req, meta, "unfitted".into());
+        let id2 = p2.id;
+        s.pages.push(p2);
+        select_id(&mut s, id2);
+        // Start raw (`opts: None`), render, draw redaction, then set A4 + toggle Embed <-> Blend!
+        render_now(&mut s, id2);
+        {
+            let cpu = s.budgets.cpu.clone();
+            let p = find_mut(&mut s, id2).unwrap();
+            p.redactions.push([78.0 / fw as f32, 268.0 / fh as f32, 522.0 / fw as f32, 297.0 / fh as f32]);
+            remark_in(p, &cpu);
+        }
+        assert_eq!(count_red_pixels(&find(&s, id2).unwrap().image().unwrap()), 0);
+        crate::page_state::edit_page(&mut s, crate::page_state::PageEdit::SetPaper(Some((210.0, 297.0))));
+        render_now(&mut s, id2);
+        let p2_em = find(&s, id2).unwrap();
+        let (em2_w, em2_h) = p2_em.rendered.as_ref().unwrap().size();
+        assert!(em2_w < fw && em2_h < fh, "unfitted Embed must trim to detected item: ({em2_w}, {em2_h})");
+        assert_eq!(count_red_pixels(&p2_em.image().unwrap()), 0, "unfitted raw->Embed redaction drifted!");
+        // Exact pixel width (444 px) must be preserved when switching Embed <-> Blend!
+        let r2_em = p2_em.redactions[0];
+        assert!(((r2_em[2] - r2_em[0]) * em2_w as f32 - 444.0).abs() < 1.0);
+        crate::page_state::edit_page(&mut s, crate::page_state::PageEdit::SetSheetMode(shinscan_image::SheetMode::Blend));
+        render_now(&mut s, id2);
+        assert_eq!(find(&s, id2).unwrap().rendered.as_ref().unwrap().size(), (620, 877));
+        assert_eq!(count_red_pixels(&find(&s, id2).unwrap().image().unwrap()), 0, "unfitted Embed->Blend redaction drifted!");
+        crate::page_state::edit_page(&mut s, crate::page_state::PageEdit::SetSheetMode(shinscan_image::SheetMode::Embed));
+        render_now(&mut s, id2);
+        assert_eq!(count_red_pixels(&find(&s, id2).unwrap().image().unwrap()), 0, "unfitted Blend->Embed redaction drifted!");
+    }
+
+    #[test]
+    fn whole_sheet_blend_exports_full_sheet_pdf_image_without_embedded_subimage() {
+        // 500 × 700 px fitted item at 75 dpi with content only in the inner ~30% (large white margins,
+        // far below the old 90% silent white-margin crop threshold).
+        let (w, h) = (500u32, 700u32);
+        let mut data = vec![65_535u16; w as usize * h as usize * 4];
+        for y in 200..480usize {
+            for x in 120..380usize {
+                let o = (y * w as usize + x) * 4;
+                data[o] = 5_000;
+                data[o + 1] = 10_000;
+                data[o + 2] = 40_000;
+            }
+        }
+        let mut s = crate::initial_state();
+        let req = ScanRequest { source: Source::Flatbed, resolution: 75, color_mode: ColorMode::Color, bit_depth: 8, area_mm: None };
+        let meta = Arc::new(shinscan_image::SourceFacts::confirmed(75.0, 8, shinscan_image::SourceColorModel::Rgb, "test"));
+        let mut p = new_page_of(&mut s, NativeImage::from_rgba16_with_facts(&Image16 { width: w, height: h, data, srgb: true }, &meta), req, meta, "doc".into());
+        p.region = Some(shinscan_image::Item { center: [w as f32 / 2.0, h as f32 / 2.0], size: [w as f32, h as f32], angle_deg: 0.0 });
+        p.opts = Some(PageOptions {
+            paper: Some((210.0, 297.0)),
+            sheet_mode: shinscan_image::SheetMode::Blend,
+            sheet_align: shinscan_image::SheetAlign::Center,
+            ..crate::page_state::blank_options(Source::Flatbed, shinscan_image::ItemProfile::Automatic)
+        });
+        let id = p.id;
+        s.pages.push(p);
+        select_id(&mut s, id);
+        render_now(&mut s, id);
+
+        let dir = std::env::temp_dir().join(format!("shinscan-blend-pdf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let policy = jobs::ExportPolicy::default();
+        let opts = shinscan_image::ExportOptions { format: shinscan_image::ExportFormat::Pdf, ..Default::default() };
+
+        // Export in Blend ("The whole sheet"): image XObject MUST cover the full 620 × 877 A4 sheet at 0 0 cm!
+        let blend_ep = build_export_page(&s, find(&s, id).unwrap()).unwrap();
+        assert!(blend_ep.sheet.is_none());
+        let blend_pdf = dir.join("whole_sheet.pdf");
+        jobs::write_export_protected(&[blend_ep], &blend_pdf, opts, &[], &cancel, &policy).unwrap();
+        let blend_bytes = std::fs::read(&blend_pdf).unwrap();
+        let blend_str = String::from_utf8_lossy(&blend_bytes);
+        assert!(blend_str.contains("/Width 620 /Height 877"), "Blend PDF must emit full-sheet 620×877 image, not cropped sub-image: {}", &blend_str[..blend_str.len().min(900)]);
+        assert!(blend_str.contains("0.000 0.000 cm /Im0 Do"), "Blend PDF must draw full-sheet image at origin (0, 0)");
+
+        // Switch to Embed ("Just the item"): image XObject MUST match exact 500 × 700 item placed inside A4 MediaBox!
+        crate::page_state::edit_page(&mut s, crate::page_state::PageEdit::SetSheetMode(shinscan_image::SheetMode::Embed));
+        render_now(&mut s, id);
+        let embed_ep = build_export_page(&s, find(&s, id).unwrap()).unwrap();
+        assert!(embed_ep.sheet.is_some());
+        let embed_pdf = dir.join("just_item.pdf");
+        jobs::write_export_protected(&[embed_ep], &embed_pdf, opts, &[], &cancel, &policy).unwrap();
+        let embed_bytes = std::fs::read(&embed_pdf).unwrap();
+        let embed_str = String::from_utf8_lossy(&embed_bytes);
+        assert!(embed_str.contains("/Width 500 /Height 700"), "Embed PDF must emit exact 500×700 item image (not shrunk to inner ink)");
+        assert!(!embed_str.contains("0.000 0.000 cm /Im0 Do"), "Embed PDF must offset item inside A4 sheet");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

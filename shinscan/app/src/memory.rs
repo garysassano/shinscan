@@ -9,6 +9,39 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+static GAUGE_CPU_CAPTURES: procwatch::Gauge = procwatch::Gauge::heap("shinscan.cpu.captures");
+static GAUGE_CPU_RENDERS: procwatch::Gauge = procwatch::Gauge::heap("shinscan.cpu.renders");
+static GAUGE_CPU_THUMBS: procwatch::Gauge = procwatch::Gauge::heap("shinscan.cpu.thumbnails");
+static GAUGE_CPU_OTHER: procwatch::Gauge = procwatch::Gauge::heap("shinscan.cpu.other");
+static GAUGE_GPU_TEXTURES: procwatch::Gauge = procwatch::Gauge::new("shinscan.gpu.textures");
+static GAUGE_DISK_SCRATCH: procwatch::Gauge = procwatch::Gauge::new("shinscan.disk.scratch");
+
+fn owner_gauge(owner: MemoryOwner) -> &'static procwatch::Gauge {
+    match owner {
+        MemoryOwner::DecodedCapture | MemoryOwner::Incoming => &GAUGE_CPU_CAPTURES,
+        MemoryOwner::Render | MemoryOwner::Marked => &GAUGE_CPU_RENDERS,
+        MemoryOwner::Thumbnail => &GAUGE_CPU_THUMBS,
+        MemoryOwner::WorkerScratch | MemoryOwner::QueuedWork => &GAUGE_CPU_OTHER,
+    }
+}
+
+/// Concise telemetry summary reported to `App::dev_stats` (zero overhead when unopened).
+pub fn dev_stats_line() -> String {
+    let mb = |b: i64| format!("{:.1}M", b.max(0) as f64 / (1024.0 * 1024.0));
+    let rss = procwatch::memory_usage()
+        .resident
+        .map(|b| format!("rss {}", procwatch::mb(b)))
+        .unwrap_or_else(|| "rss -".into());
+    format!(
+        "{rss} | cap {} ren {} thm {} gpu {} scr {}",
+        mb(GAUGE_CPU_CAPTURES.get()),
+        mb(GAUGE_CPU_RENDERS.get()),
+        mb(GAUGE_CPU_THUMBS.get()),
+        mb(GAUGE_GPU_TEXTURES.get()),
+        mb(GAUGE_DISK_SCRATCH.get()),
+    )
+}
+
 /// Owner category for CPU memory reservations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(usize)]
@@ -154,6 +187,7 @@ impl CpuBudget {
                 bump_max(&self.hwm_total, next);
                 let owner_next = self.by_owner[owner as usize].fetch_add(bytes, Ordering::AcqRel) + bytes;
                 bump_max(&self.hwm_by_owner[owner as usize], owner_next);
+                owner_gauge(owner).add(bytes as usize);
                 return Ok(ByteLease { budget: Arc::clone(self), owner, bytes });
             }
         }
@@ -167,6 +201,7 @@ impl CpuBudget {
             bump_max(&self.hwm_total, next);
             let owner_next = self.by_owner[owner as usize].fetch_add(bytes, Ordering::AcqRel) + bytes;
             bump_max(&self.hwm_by_owner[owner as usize], owner_next);
+            owner_gauge(owner).add(bytes as usize);
         }
         ByteLease { budget: Arc::clone(self), owner, bytes }
     }
@@ -229,6 +264,7 @@ impl ByteLease {
             self.bytes = new_bytes;
             self.budget.by_owner[self.owner as usize].fetch_sub(delta, Ordering::AcqRel);
             self.budget.used_total.fetch_sub(delta, Ordering::AcqRel);
+            owner_gauge(self.owner).sub(delta as usize);
         }
     }
 }
@@ -238,6 +274,7 @@ impl Drop for ByteLease {
         if self.bytes > 0 {
             self.budget.by_owner[self.owner as usize].fetch_sub(self.bytes, Ordering::AcqRel);
             self.budget.used_total.fetch_sub(self.bytes, Ordering::AcqRel);
+            owner_gauge(self.owner).sub(self.bytes as usize);
         }
     }
 }
@@ -261,6 +298,7 @@ impl GpuBudget {
     pub fn record_resident(&self, bytes: u64) {
         self.resident_bytes.store(bytes, Ordering::Relaxed);
         bump_max(&self.hwm_bytes, bytes);
+        GAUGE_GPU_TEXTURES.set(bytes as usize);
     }
 }
 
@@ -313,13 +351,15 @@ impl ScratchDiskBudget {
                 .is_ok()
             {
                 bump_max(&self.hwm_bytes, next);
+                GAUGE_DISK_SCRATCH.set(next as usize);
                 return Ok(());
             }
         }
     }
 
     pub fn release(&self, bytes: u64) {
-        self.used_bytes.fetch_sub(bytes.min(self.used_bytes.load(Ordering::Acquire)), Ordering::AcqRel);
+        let prev = self.used_bytes.fetch_sub(bytes.min(self.used_bytes.load(Ordering::Acquire)), Ordering::AcqRel);
+        GAUGE_DISK_SCRATCH.set(prev.saturating_sub(bytes) as usize);
     }
 }
 

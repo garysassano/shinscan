@@ -90,6 +90,10 @@ pub enum Event {
     NextStem { seq: u64, stem: String },
     /// Rasterized pages ready for the native OS print dialog on the UI thread.
     PrintPrepared { title: String, result: Result<PreparedPrint, String> },
+    /// Installed OS printers discovered asynchronously for the Print Preview dialog.
+    PrintersListed { seq: u64, printers: Vec<crate::print_win::PrinterInfo> },
+    /// Direct OS print job finished off the UI thread.
+    PrintFinished { count: usize, printer: String, result: Result<rune::PrintOutcome, String> },
     /// The watched Originals folder changed on disk while the Earlier scans dialog is open.
     EarlierChanged,
     /// Off-thread Export dialog trial byte-size estimate for the first page.
@@ -117,6 +121,7 @@ pub struct PreparedPrint {
     pub pages: Vec<rune::PrintPage>,
     pub paper: rune::PaperSize,
     pub orientation: rune::PageOrientation,
+    pub copies: u32,
 }
 
 /// Scans WebP RIFF `EXIF` chunk or ISO-BMFF/JXL `Exif` payloads for TIFF resolution tags.
@@ -309,6 +314,27 @@ pub fn registry() -> &'static Registry {
 /// The registry once [`init`] has run (prefs snapshots can come before).
 pub fn registry_if_ready() -> Option<&'static Registry> {
     REGISTRY.get()
+}
+
+static MANUAL_ESCL: OnceLock<Arc<std::sync::RwLock<Vec<String>>>> = OnceLock::new();
+
+pub fn init_manual_escl(shared: Arc<std::sync::RwLock<Vec<String>>>) {
+    let _ = MANUAL_ESCL.set(shared);
+}
+
+pub fn set_manual_scanners(urls: &[String]) {
+    if let Some(shared) = MANUAL_ESCL.get() {
+        if let Ok(mut guard) = shared.write() {
+            *guard = urls.to_vec();
+        }
+    }
+}
+
+pub fn diagnostics_report(app_version: &str, devices: &[Device]) -> String {
+    match registry_if_ready() {
+        Some(reg) => reg.diagnostics_report(app_version, devices),
+        None => format!("ShinScan {app_version} Scanner Diagnostics\nRegistry not initialized.\n"),
+    }
 }
 
 pub fn wake() {
@@ -948,9 +974,111 @@ pub(crate) fn render_job(j: &RenderJob) -> (Arc<NativeImage>, PageResult) {
             img = Arc::new(trimmed.rotate_quarters(upright));
             detected_rect = detected_rect.map(|r| rotate_frac_rect(r, upright));
         }
-        (img, PageResult { ink, detected_rect, suggested_kind, apart, upright, ..Default::default() })
+        let sz = img.size();
+        (img, PageResult {
+            ink,
+            detected_rect,
+            suggested_kind,
+            apart,
+            upright,
+            render_frame: Some(RenderFrame { pre_px: sz, offset_px: (0.0, 0.0), rendered_px: sz }),
+            ..Default::default()
+        })
     } else {
         render_page_axes_trimmed(scan, j.region, j.opts, j.turns, j.dpi, j.axes, j.fed_trim_mm)
+    }
+}
+
+/// Exact 1:1 pixel mapping between the pre-sheet oriented content image (`pre_px`) and the
+/// final rendered image (`rendered_px`): `rendered_px_coord = pre_px_coord + offset_px`.
+/// Keeps redactions, manual marks, and hand crops locked to the exact same physical pixels when
+/// toggling `Just the item` (`Embed`) vs `The whole sheet` (`Blend`) or changing sheet size,
+/// orientation, or item position.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RenderFrame {
+    pub pre_px: (u32, u32),
+    pub offset_px: (f32, f32),
+    pub rendered_px: (u32, u32),
+}
+
+impl RenderFrame {
+    /// Rotates the frame `quarters` × 90° clockwise to stay synchronized with `doc::turn`.
+    pub fn turned(self, quarters: i32) -> Self {
+        let mut f = self;
+        for _ in 0..quarters.rem_euclid(4) {
+            let (pw, ph) = f.pre_px;
+            let (rw, rh) = f.rendered_px;
+            let (ox, oy) = f.offset_px;
+            f = Self {
+                pre_px: (ph, pw),
+                rendered_px: (rh, rw),
+                offset_px: (rh as f32 - ph as f32 - oy, ox),
+            };
+        }
+        f
+    }
+
+    pub fn can_remap_to(self, next: Self) -> bool {
+        self != next
+            && self.pre_px == next.pre_px
+            && self.pre_px.0 > 0
+            && self.pre_px.1 > 0
+            && self.rendered_px.0 > 0
+            && self.rendered_px.1 > 0
+            && next.rendered_px.0 > 0
+            && next.rendered_px.1 > 0
+    }
+
+    pub fn remap_point(self, next: Self, [u, v]: [f32; 2]) -> Option<[f32; 2]> {
+        if !self.can_remap_to(next) {
+            return None;
+        }
+        let px = u * self.rendered_px.0 as f32 - self.offset_px.0;
+        let py = v * self.rendered_px.1 as f32 - self.offset_px.1;
+        Some([
+            (px + next.offset_px.0) / next.rendered_px.0 as f32,
+            (py + next.offset_px.1) / next.rendered_px.1 as f32,
+        ])
+    }
+
+    pub fn remap_rect(self, next: Self, r: shinscan_image::CropRect) -> Option<shinscan_image::CropRect> {
+        let a = self.remap_point(next, [r[0], r[1]])?;
+        let b = self.remap_point(next, [r[2], r[3]])?;
+        let out = [
+            a[0].min(b[0]).clamp(0.0, 1.0),
+            a[1].min(b[1]).clamp(0.0, 1.0),
+            a[0].max(b[0]).clamp(0.0, 1.0),
+            a[1].max(b[1]).clamp(0.0, 1.0),
+        ];
+        (out[2] > out[0] && out[3] > out[1]).then_some(out)
+    }
+
+    pub fn remap_mark(self, next: Self, mark: &shinscan_image::Mark) -> Option<shinscan_image::Mark> {
+        if !self.can_remap_to(next) {
+            return None;
+        }
+        let old_min = self.rendered_px.0.min(self.rendered_px.1) as f32;
+        let new_min = next.rendered_px.0.min(next.rendered_px.1) as f32;
+        let radius_scale = old_min / new_min.max(1.0);
+        match mark {
+            shinscan_image::Mark::Stroke { points, radius, erase } => {
+                let mapped = points.iter().filter_map(|&pt| self.remap_point(next, pt)).collect();
+                Some(shinscan_image::Mark::Stroke {
+                    points: mapped,
+                    radius: *radius * radius_scale,
+                    erase: *erase,
+                })
+            }
+            shinscan_image::Mark::WhiteArea(quad) => {
+                let mapped = [
+                    self.remap_point(next, quad[0])?,
+                    self.remap_point(next, quad[1])?,
+                    self.remap_point(next, quad[2])?,
+                    self.remap_point(next, quad[3])?,
+                ];
+                Some(shinscan_image::Mark::WhiteArea(mapped))
+            }
+        }
     }
 }
 
@@ -974,6 +1102,8 @@ pub struct PageResult {
     /// Detected document boundary as fractions `[l, t, r, b]` of the full flatbed glass
     /// (in the page's rotated frame), when smaller than the full glass.
     pub detected_rect: Option<[f32; 4]>,
+    /// Pre-sheet → final rendered pixel frame mapping for keeping redactions/marks/crop anchored.
+    pub render_frame: Option<RenderFrame>,
     /// Auto-detected document type from physical size, paper/color balance, and ink.
     pub(crate) suggested_kind: Option<crate::identify::Kind>,
     /// Two or more things on the glass, each of a known type, and nothing else.
@@ -1331,6 +1461,9 @@ fn render_with(
         // A part of the scan is judged by itself.
         crate::identify::classify(original, dpi, region.and_then(|it| item_rect(&it, original.size())).or(detected_rect), result.ink)
     };
+    let pre_px = (img.px().width, img.px().height);
+    let mut from_px = (0.0f32, 0.0f32);
+    let mut to_px = (0.0f32, 0.0f32);
     if let Some(o) = opts {
         let mut lay = None;
         if let Some(paper) = o.paper {
@@ -1340,6 +1473,8 @@ fn render_with(
                 if let Some([x0, y0, x1, y1]) = item_hint.filter(|r| r[2] > r[0] && r[3] > r[1]) {
                     let (w, h) = (img.px().width as f32, img.px().height as f32);
                     let part = [x0 as f32 / w, y0 as f32 / h, x1 as f32 / w, y1 as f32 / h];
+                    let cpx = shinscan_image::crop_pixels(part, img.px().width, img.px().height);
+                    from_px = (cpx[0] as f32, cpx[1] as f32);
                     img = img.cropped(part);
                     if let Some(b) = &mut before {
                         **b = b.cropped(part);
@@ -1371,12 +1506,20 @@ fn render_with(
             (result.moved, lay) = shinscan_image::centered(img.px(), dpi).unzip();
         }
         if let Some(lay) = lay {
+            from_px = (from_px.0 + lay.from().0 as f32, from_px.1 + lay.from().1 as f32);
+            to_px = (lay.to().0 as f32, lay.to().1 as f32);
             for img in [Some(&mut img), before].into_iter().flatten() {
                 *img = Working::Scan(Arc::new(lay.of(img.px())));
             }
         }
     }
-    (img.finish(), result)
+    let finished = img.finish();
+    result.render_frame = Some(RenderFrame {
+        pre_px,
+        offset_px: (to_px.0 - from_px.0, to_px.1 - from_px.1),
+        rendered_px: finished.size(),
+    });
+    (finished, result)
 }
 
 fn rotate_rect([l, t, r, b]: [usize; 4], w: usize, h: usize, quarters: u8) -> [usize; 4] {
@@ -1961,23 +2104,70 @@ pub fn export(
     })
 }
 
+/// Discovers installed OS printers off the UI thread for the Print Preview dialog.
+pub fn list_printers(seq: u64) {
+    std::thread::spawn(move || {
+        let printers = crate::print_win::enumerate_printers();
+        send(Event::PrintersListed { seq, printers });
+    });
+}
+
 /// Prepares print pages off the UI thread through ShinScan's export pipeline (crop, tone,
-/// cleanup, outward-rounded redactions, and Embed/Blend sheet composition) at up to 300 dpi,
-/// then sends `Event::PrintPrepared` so the native print dialog runs on the UI thread.
-pub fn prepare_print(
+/// cleanup, outward-rounded redactions, grayscale option, and Embed/Blend sheet composition) at
+/// up to 300 dpi, then sends `Event::PrintPrepared` so the OS system print dialog runs on the UI
+/// thread.
+pub fn prepare_print_configured(
     pages: Vec<ExportPage>,
     title: String,
+    paper: rune::PaperSize,
+    orientation: rune::PageOrientation,
+    color: crate::print_win::PrintColor,
+    copies: u32,
     cancel: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let result = std::panic::catch_unwind(|| prepare_print_pages(&pages, &cancel))
-            .unwrap_or_else(|_| Err("Print preparation stopped unexpectedly".into()));
+        let result = std::panic::catch_unwind(|| {
+            let (raw_pages, _) = rasterize_print_pages(&pages, color, &cancel)?;
+            let rune_pages = raw_pages
+                .into_iter()
+                .map(|p| {
+                    rune::PrintPage::from_rgba(p.width, p.height, p.rgba)
+                        .map_err(|e| format!("Print page invalid: {e}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(PreparedPrint {
+                pages: rune_pages,
+                paper,
+                orientation,
+                copies: copies.clamp(1, 99),
+            })
+        })
+        .unwrap_or_else(|_| Err("Print preparation stopped unexpectedly".into()));
         send(Event::PrintPrepared { title, result });
     })
 }
 
+/// Rasterizes and prints pages directly to the selected Windows printer off the UI thread
+/// (bypassing the legacy Win32 `PrintDlgW` popup), sending `Event::PrintFinished` when complete.
+pub fn run_direct_print(
+    pages: Vec<ExportPage>,
+    spec: crate::print_win::DirectPrintSpec,
+    cancel: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let count = pages.len();
+        let printer = spec.printer_name.clone();
+        let result = std::panic::catch_unwind(|| {
+            let (raw_pages, _) = rasterize_print_pages(&pages, spec.color, &cancel)?;
+            crate::print_win::print_direct(&raw_pages, &spec, &cancel)
+        })
+        .unwrap_or_else(|_| Err("Direct printing stopped unexpectedly".into()));
+        send(Event::PrintFinished { count, printer, result });
+    })
+}
+
 /// Infers Rune's [`rune::PaperSize`] and [`rune::PageOrientation`] from physical mm dimensions.
-fn infer_print_paper(w_mm: f32, h_mm: f32) -> (rune::PaperSize, rune::PageOrientation) {
+pub(crate) fn infer_print_paper(w_mm: f32, h_mm: f32) -> (rune::PaperSize, rune::PageOrientation) {
     let orientation = if w_mm > h_mm + 1.0 {
         rune::PageOrientation::Landscape
     } else {
@@ -2000,13 +2190,14 @@ fn infer_print_paper(w_mm: f32, h_mm: f32) -> (rune::PaperSize, rune::PageOrient
     (paper, orientation)
 }
 
-/// Renders every targeted page into a print-ready RGBA8 [`rune::PrintPage`] (compositing
+/// Renders every targeted page into print-ready RGBA8 pixels + physical mm (compositing
 /// `SheetMode::Embed` items onto their physical white sheet so cards and receipts print at real
 /// physical scale) capped at 300 dpi.
-pub(crate) fn prepare_print_pages(
+pub(crate) fn rasterize_print_pages(
     pages: &[ExportPage],
+    color: crate::print_win::PrintColor,
     cancel: &AtomicBool,
-) -> Result<PreparedPrint, String> {
+) -> Result<(Vec<crate::print_win::PreparedPrintPage>, (f32, f32)), String> {
     use shinscan_image::{ExportDpi, ExportEncoding, ExportFormat, ExportOptions};
     if pages.is_empty() {
         return Err("Nothing to print.".into());
@@ -2014,7 +2205,10 @@ pub(crate) fn prepare_print_pages(
     let print_opts = ExportOptions {
         format: ExportFormat::Png,
         dpi: ExportDpi::Max(300),
-        encoding: ExportEncoding::Rgb8,
+        encoding: match color {
+            crate::print_win::PrintColor::Color => ExportEncoding::Rgb8,
+            crate::print_win::PrintColor::Grayscale => ExportEncoding::Gray8,
+        },
         ..Default::default()
     };
     let mut out = Vec::with_capacity(pages.len());
@@ -2064,14 +2258,34 @@ pub(crate) fn prepare_print_pages(
         if first_mm.is_none() {
             first_mm = Some(mm);
         }
-        let page = rune::PrintPage::from_rgba(page_w, page_h, rgba)
-            .map_err(|e| format!("Print page invalid: {e}"))?;
-        out.push(page);
+        out.push(crate::print_win::PreparedPrintPage {
+            width: page_w,
+            height: page_h,
+            rgba,
+            phys_mm: mm,
+        });
     }
+    Ok((out, first_mm.unwrap_or((210.0, 297.0))))
+}
 
-    let (w_mm, h_mm) = first_mm.unwrap_or((210.0, 297.0));
+/// Renders every targeted page into a print-ready RGBA8 [`rune::PrintPage`] (compositing
+/// `SheetMode::Embed` items onto their physical white sheet so cards and receipts print at real
+/// physical scale) capped at 300 dpi.
+#[cfg(test)]
+pub(crate) fn prepare_print_pages(
+    pages: &[ExportPage],
+    cancel: &AtomicBool,
+) -> Result<PreparedPrint, String> {
+    let (raw, (w_mm, h_mm)) = rasterize_print_pages(pages, crate::print_win::PrintColor::Color, cancel)?;
+    let out = raw
+        .into_iter()
+        .map(|p| {
+            rune::PrintPage::from_rgba(p.width, p.height, p.rgba)
+                .map_err(|e| format!("Print page invalid: {e}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let (paper, orientation) = infer_print_paper(w_mm, h_mm);
-    Ok(PreparedPrint { pages: out, paper, orientation })
+    Ok(PreparedPrint { pages: out, paper, orientation, copies: 1 })
 }
 
 /// Builds a lazy OS [`rune::DragItem`] backed by [`rune::PromisedFile`] so dragging pages out
@@ -2566,51 +2780,11 @@ pub(crate) fn write_export_protected(
                             if analysis.non_white_bounds.is_none() {
                                 // Exact all-white page: omit image XObject while preserving exact MediaBox.
                                 writer.write_page_blank(phys_mm, p.sheet)?;
-                            } else if let Some([tx0, ty0, tx1, ty1]) = analysis.non_white_bounds.filter(|&[x0, y0, x1, y1]| {
-                                // Sparse Blend / white-margin omission at 1:1 (exact pixel identity,
-                                // preserves MediaBox and physical offsets via PDF `cm` matrix).
-                                dst_w == cw
-                                    && dst_h == ch
-                                    && (x1 - x0) as u64 * (y1 - y0) as u64 * 10 < cw as u64 * ch as u64 * 9
-                            }) {
-                                if opts.searchable_pdf {
-                                    writer.set_next_page_text(build_pdf_text_overlay(base, p, phys_mm, opts));
-                                }
-                                let sub_px = [crop_px[0] + tx0, crop_px[1] + ty0, crop_px[0] + tx1, crop_px[1] + ty1];
-                                let sub_w = tx1 - tx0;
-                                let sub_h = ty1 - ty0;
-                                let item_mm = (
-                                    phys_mm.0 * (sub_w as f32 / cw as f32),
-                                    phys_mm.1 * (sub_h as f32 / ch as f32),
-                                );
-                                let dx_mm = phys_mm.0 * (tx0 as f32 / cw as f32);
-                                let dy_mm = phys_mm.1 * (ty0 as f32 / ch as f32);
-                                let sheet = match p.sheet {
-                                    Some(sh) => shinscan_image::PdfSheet {
-                                        size_mm: sh.size_mm,
-                                        offset_mm: (sh.offset_mm.0 + dx_mm, sh.offset_mm.1 + dy_mm),
-                                    },
-                                    None => shinscan_image::PdfSheet { size_mm: phys_mm, offset_mm: (dx_mm, dy_mm) },
-                                };
-                                writer.write_page_rgb16_streamed(
-                                    sub_w,
-                                    sub_h,
-                                    item_mm,
-                                    Some(sheet),
-                                    gray,
-                                    |sink| {
-                                        shinscan_image::stream_export_rgb16_bands_exact_px(
-                                            base,
-                                            sub_px,
-                                            &p.tone,
-                                            &p.redactions,
-                                            force_gray,
-                                            cancel,
-                                            sink,
-                                        )
-                                    },
-                                )?;
                             } else {
+                                // Always respect the user's explicit Embed vs Blend ("The whole sheet") choice:
+                                // in Blend (`p.sheet == None`), write one full-sheet image covering the entire
+                                // MediaBox rather than silently cropping white margins into an embedded sub-image;
+                                // in Embed (`p.sheet == Some(...)`), embed the exact item bounds matching the UI.
                                 if opts.searchable_pdf {
                                     writer.set_next_page_text(build_pdf_text_overlay(base, p, phys_mm, opts));
                                 }

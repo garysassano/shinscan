@@ -1,0 +1,10 @@
+# Rune developer & bundling configuration for ShinScan.
+# Build packages with `rune bundle` (from third_party/rune/crates/rune-cli) or `tools/package.ps1`.
+
+[bundle]
+package = "shinscan"
+bin = "shinscan"
+name = "ShinScan"
+id = "io.github.garysassano.shinscan"
+no_default_features = true
+out_dir = "target/package"

@@ -303,6 +303,8 @@ pub struct Saved {
     pub export_pdf_mrc: bool,
     /// Customized keyboard shortcuts (`command_id -> canonical shortcut`, or `""` for unbound).
     pub shortcuts: BTreeMap<String, String>,
+    /// User-entered manual network scanner IPs/URLs (`192.168.1.50` or `https://.../eSCL`).
+    pub manual_scanners: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -447,6 +449,7 @@ pub fn snapshot(s: &State) -> Saved {
         export_pdf_a: s.export_opts.pdf_a,
         export_pdf_mrc: s.export_opts.pdf_mrc,
         shortcuts: s.shortcuts.overrides().clone(),
+        manual_scanners: s.manual_scanners.clone(),
         failed_routes: match crate::jobs::registry_if_ready() {
             Some(r) => r.failures().iter().map(FailedRoute::from).collect(),
             None => s.saved.as_ref().map_or(Vec::new(), |p| p.failed_routes.clone()),
@@ -504,6 +507,7 @@ pub fn apply_start(s: &mut State, saved: &Saved) {
     s.capture = saved.capture.clone();
     s.last_device = saved.device.clone();
     s.shortcuts.load_overrides(&saved.shortcuts);
+    s.manual_scanners = saved.manual_scanners.clone();
     apply_settings(&mut s.panel, saved);
     s.panel.take_changes();
 }
@@ -653,6 +657,10 @@ pub fn fingerprint(s: &State) -> u64 {
     for (k, v) in s.shortcuts.overrides() {
         k.hash(&mut h);
         v.hash(&mut h);
+    }
+    s.manual_scanners.len().hash(&mut h);
+    for m in &s.manual_scanners {
+        m.hash(&mut h);
     }
     if let Some(r) = crate::jobs::registry_if_ready() {
         let failures = r.failures();

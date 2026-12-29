@@ -5,7 +5,7 @@
 .DESCRIPTION
   Catches geometry/clipping regressions, image-pipeline regressions, startup-loading regressions,
   and UX bloat BEFORE handing a build to the user:
-    1. Static release sanity checks (GUI subsystem / no console popup, dxcompiler.dll).
+    1. Static release sanity checks (GUI subsystem / no console popup).
     2. Full Rust unit + pipeline tests (paired do-no-harm filter tests, tilted receipt detection
        & upright orientation, staple removal, prefs round-trip, state invariants).
     3. Page-state isolation suite (ui-page-state.ps1 across all 5 sections & 2 pages).
@@ -74,8 +74,7 @@ if (-not $SkipCargo) {
 }
 
 $Exe = (Resolve-Path $Exe).Path
-$exeDir = Split-Path -Parent $Exe
-Check (Test-Path (Join-Path $exeDir 'dxcompiler.dll')) 'dxcompiler.dll sits beside shinscan.exe'
+Check (Test-Path $Exe) 'shinscan.exe release binary exists'
 
 Write-Host '=== 3. Per-Page State Isolation Suite ==='
 & pwsh -File (Join-Path $PSScriptRoot 'ui-page-state.ps1')

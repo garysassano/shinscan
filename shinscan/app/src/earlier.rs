@@ -1279,6 +1279,7 @@ impl Keeper {
     }
 
     /// Copies an image as it is.
+    // rune-a11y-allow(unnamed-image): non-UI method archiving a source image file
     pub(crate) fn image(&mut self, path: &Path) -> Option<PathBuf> {
         if path.starts_with(&self.root) {
             return None;
