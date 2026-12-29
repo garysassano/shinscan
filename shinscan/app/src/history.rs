@@ -221,6 +221,7 @@ impl PageSnapshot {
             original_file: self.original_file,
             rev: 0,
             last_used_tick: tick,
+            ocr: Default::default(),
         }
     }
 }

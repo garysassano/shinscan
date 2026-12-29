@@ -60,3 +60,5 @@ icon!(UNDO, "ss-undo", r#"<path d="M6 3L3 6L6 9" stroke="currentColor" stroke-li
 icon!(REDO, "ss-redo", r#"<path d="M10 3L13 6L10 9" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M13 6H6.5A3.5 3.5 0 0 0 6.5 13H10.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#);
 // A desktop printer with a sheet emerging from the front tray.
 icon!(PRINT, "ss-print", r#"<path d="M4.5 5.5V2.2H11.5V5.5" stroke="currentColor" stroke-linejoin="round" fill="none"/><path d="M4.5 11.5H2.8C2.1 11.5 1.5 10.9 1.5 10.2V6.8C1.5 6.1 2.1 5.5 2.8 5.5H13.2C13.9 5.5 14.5 6.1 14.5 6.8V10.2C14.5 10.9 13.9 11.5 13.2 11.5H11.5" stroke="currentColor" stroke-linejoin="round" fill="none"/><rect x="4.5" y="9" width="7" height="4.8" rx="0.6" stroke="currentColor" fill="none"/>"#);
+// I-beam text cursor over lines: select & copy OCR text on the page.
+icon!(TEXT_SELECT, "ss-text-select", r#"<path d="M5 2.5H8M8 2.5H11M8 2.5V13.5M5 13.5H8M8 13.5H11M2 6H5.5M10.5 6H14M2 10H5.5M10.5 10H14" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#);

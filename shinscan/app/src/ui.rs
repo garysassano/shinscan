@@ -145,6 +145,7 @@ pub fn keys(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
         (Key::Enter, false) if matches!(s.tool, CanvasTool::Crop(_)) => crate::crop::finish(s, true),
         // Never the page behind it, also with nothing selected.
         (Key::Delete | Key::Backspace, false) if crate::brush::selecting(s) && !tx.text_focused() => crate::brush::erase_area(s),
+        (Key::Escape, _) if s.find.open => crate::find::close(s),
         (Key::Escape, _) if crate::brush::unselect(s) => {}
         (Key::Escape, _) if matches!(s.tool, CanvasTool::Crop(_)) => crate::crop::finish(s, false),
         (Key::Escape, _) if !matches!(s.tool, CanvasTool::Move) => set_tool(s, CanvasTool::Move),
@@ -253,7 +254,7 @@ pub(crate) fn reveal_form(form: El) -> El {
 // ---------------------------------------------------------------------------------------------
 
 /// Converts a rectangle in canvas-space pixels `[x0, y0, x1, y1]` to logical slot coordinates `[x, y, w, h]`.
-fn canvas_rect(s: &State, [x0, y0, x1, y1]: [f32; 4]) -> Option<[f32; 4]> {
+pub(crate) fn canvas_rect(s: &State, [x0, y0, x1, y1]: [f32; 4]) -> Option<[f32; 4]> {
     if s.rect_px.0 <= 0.0 || s.rect_px.1 <= 0.0 || s.scale <= 0.0 {
         return None;
     }
@@ -481,8 +482,8 @@ fn divider(s: &State, k: &Kit) -> Option<El> {
 
 fn attach_canvas_input(el: El, s: &State) -> El {
     let mut area = el
-        .role("img")
-        .label(s.status.clone())
+        .role("application")
+        .label(if s.status.is_empty() { "Page preview".to_owned() } else { s.status.clone() })
         .focusable(true)
         .on_key(|s: &mut State, e: &KeyEvent, tx: &mut Tx| {
             let step = 64.0 / s.view.zoom.max(1e-3);
@@ -507,6 +508,7 @@ fn attach_canvas_input(el: El, s: &State) -> El {
                         s.view.center = [s.drag_center[0] - d.dx * s.scale / s.view.zoom, s.drag_center[1] - d.dy * s.scale / s.view.zoom];
                         let has_pan_overlay = s.active_embed_sheet().is_some()
                             || (s.show_bounds && has_bounds(s))
+                            || s.find.open
                             || !matches!(s.tool, CanvasTool::Move)
                             || (s.compare == Look::Split && s.split.is_some());
                         if !has_pan_overlay {
@@ -530,7 +532,7 @@ fn attach_canvas_input(el: El, s: &State) -> El {
                         crate::sample_at(s, s.view.to_image(p, s.rect_px));
                     }
                 }
-                CanvasTool::Move => {}
+                CanvasTool::Move | CanvasTool::Text => {}
             }
         })
         .on_wheel(|s: &mut State, e: WheelEvent, tx: &mut Tx| {
@@ -590,6 +592,8 @@ fn attach_canvas_input(el: El, s: &State) -> El {
         rune::Cursor::Grabbing
     } else if s.hand || matches!(s.tool, CanvasTool::Move) {
         rune::Cursor::Grab
+    } else if matches!(s.tool, CanvasTool::Text) {
+        rune::Cursor::Text
     } else if let CanvasTool::Sample(which) = s.tool {
         rune::Cursor::Image(which.pointer())
     } else if matches!(s.tool, CanvasTool::Crop(_)) {
@@ -660,7 +664,29 @@ pub(crate) fn tool_bar(s: &State, k: &Kit, room: f32, reduced: bool) -> Option<E
             .help(if has_bounds(s) { "Outline exactly what is stored as an image in the PDF" } else { "The whole page is one image" })
             .disabled(!has_bounds(s))
             .pressed(s.show_bounds && has_bounds(s)).on_press(|s: &mut State| s.show_bounds = !s.show_bounds).build(k)
-            .fill(if s.show_bounds && has_bounds(s) { l.selected } else { rune::Color::TRANSPARENT }).radius(px(8.0)).key("tool-bounds"))
+            .fill(if s.show_bounds && has_bounds(s) { l.selected } else { rune::Color::TRANSPARENT }).radius(px(8.0)).key("tool-bounds"));
+    if room >= px(520.0) && crate::ocr::available() {
+        let on = matches!(s.tool, CanvasTool::Text);
+        let tip = if crate::find::current_page_has_text(s) {
+            "Select and copy recognized text directly from the page (hold Space to pan, Esc to exit)"
+        } else if crate::find::current_page_reading(s) {
+            "Reading text on this page…"
+        } else {
+            "Select and copy text from the page"
+        };
+        bar = bar.child(
+            chrome::icon_button(k, &icons::TEXT_SELECT, "Select text", side, side)
+                .shortcut(s.shortcuts.display_label(crate::keymap::CommandId::SelectText))
+                .help(tip)
+                .pressed(on)
+                .on_press(|s: &mut State| crate::find::toggle_select_text(s))
+                .build(k)
+                .fill(if on { l.selected } else { rune::Color::TRANSPARENT })
+                .radius(px(8.0))
+                .key("tool-text"),
+        );
+    }
+    bar = bar
         .child(rule())
         .child(zoom(&glyphs::MINUS, "Zoom out", s.shortcuts.display_label(crate::keymap::CommandId::ZoomOut), 0.8, "zoom-out"));
     if !tiny {
@@ -733,6 +759,7 @@ pub(crate) fn over_page(s: &State, k: &Kit, available: f32) -> Vec<El> {
         return Vec::new();
     }
     [
+        crate::find::canvas_overlay(s, k),
         bounds_overlay(s, k),
         crate::brush::overlay(s),
         crate::redact::overlay(s),
@@ -740,6 +767,7 @@ pub(crate) fn over_page(s: &State, k: &Kit, available: f32) -> Vec<El> {
         crate::multi::overlay(s, k),
         crate::crop::overlay(s, k),
         crate::crop::bar(s, k, available),
+        crate::find::bar(s, k),
     ].into_iter().flatten().collect()
 }
 

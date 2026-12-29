@@ -277,6 +277,10 @@ pub struct ExportOptions {
     pub separate: bool,
     /// Relative luminance threshold against local paper background for `Bw1` (default 0.64).
     pub bw_threshold: f32,
+    /// PDF only: run offline OCR on the final post-redacted raster and embed an invisible (`3 Tr`)
+    /// searchable text layer. Off by default.
+    #[serde(default)]
+    pub searchable_pdf: bool,
 }
 
 impl Default for ExportOptions {
@@ -289,6 +293,7 @@ impl Default for ExportOptions {
             pdf_jpeg: false,
             separate: false,
             bw_threshold: Self::BW_THRESHOLD,
+            searchable_pdf: false,
         }
     }
 }

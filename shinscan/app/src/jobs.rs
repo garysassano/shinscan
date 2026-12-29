@@ -100,6 +100,8 @@ pub enum Event {
     },
     /// Developed RGBA8 preview rendered off the UI thread for the detached live preview window.
     DetachedPreviewReady { seq: u64, w: u32, h: u32, rgba: Vec<u8> },
+    /// Post-redacted OCR text recognized off the UI thread for canvas selection and `Ctrl+F`.
+    OcrReady { page_id: u64, fingerprint: u64, page: shinscan_image::OcrPage },
 }
 
 /// Rasterized print payload ready to hand to `rune::PrintJob::raster_pages`.
@@ -1684,7 +1686,7 @@ pub(crate) fn compute_export_preview(
         std::process::id(),
         opts.format.ext()
     ));
-    let single_opts = shinscan_image::ExportOptions { separate: false, ..opts };
+    let single_opts = shinscan_image::ExportOptions { separate: false, searchable_pdf: false, ..opts };
     let policy = ExportPolicy { confirmed: Some(tmp.clone()), ..Default::default() };
     let written = write_export_protected(std::slice::from_ref(page), &tmp, single_opts, &[], &cancel, &policy);
     match written {
@@ -1715,6 +1717,25 @@ pub(crate) fn estimate_export_preview(
             .ok()
             .and_then(Result::ok);
         send(Event::ExportPreviewReady { seq, page_count, bytes_first_page });
+    });
+}
+
+/// Runs post-redacted OCR off the UI thread for canvas text selection and cross-page search.
+pub(crate) fn recognize_page_ocr(
+    page_id: u64,
+    fingerprint: u64,
+    base: Arc<NativeImage>,
+    crop: Option<shinscan_image::CropRect>,
+    tone: Tone,
+    redactions: Vec<shinscan_image::CropRect>,
+    dpi: (f32, f32),
+) {
+    std::thread::spawn(move || {
+        let page = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::find::run_page_ocr(&base, crop, &tone, &redactions, dpi)
+        }))
+        .unwrap_or_default();
+        send(Event::OcrReady { page_id, fingerprint, page });
     });
 }
 
@@ -2117,6 +2138,34 @@ fn separate_parts(base: &NativeImage, p: &ExportPage) -> Option<Vec<[u32; 4]>> {
     (!shown.is_empty()).then_some(shown)
 }
 
+/// Computes a post-redacted PDF invisible text overlay mapped to the page's exact sheet placement.
+fn build_pdf_text_overlay(
+    base: &NativeImage,
+    p: &ExportPage,
+    phys_mm: (f32, f32),
+    opts: shinscan_image::ExportOptions,
+) -> Option<shinscan_image::PdfTextOverlay> {
+    if !opts.searchable_pdf {
+        return None;
+    }
+    let page = crate::ocr::recognize_native_post_redacted(
+        base,
+        p.crop,
+        &p.tone,
+        &p.redactions,
+        (p.dpi_x, p.dpi_y),
+        None,
+    )?;
+    if page.is_empty() {
+        return None;
+    }
+    let (ox, oy) = p.sheet.map_or((0.0, 0.0), |s| s.offset_mm);
+    Some(shinscan_image::PdfTextOverlay {
+        page,
+        rect_mm: [ox, oy, phys_mm.0, phys_mm.1],
+    })
+}
+
 /// Writes a page whose items are images of their own, each where the whole picture has it.
 fn write_pdf_parts(
     writer: &mut shinscan_image::PdfStreamWriter,
@@ -2128,7 +2177,12 @@ fn write_pdf_parts(
 ) -> Result<(), String> {
     use shinscan_image::ExportEncoding;
     let mm = |x: u32, y: u32| (x as f32 * 25.4 / p.dpi_x.max(1.0), y as f32 * 25.4 / p.dpi_y.max(1.0));
-    let (page_mm, at) = p.sheet.map_or((mm(base.width, base.height), (0.0, 0.0)), |s| (s.size_mm, s.offset_mm));
+    let whole_mm = mm(base.width, base.height);
+    let (page_mm, at) = p.sheet.map_or((whole_mm, (0.0, 0.0)), |s| (s.size_mm, s.offset_mm));
+    if opts.searchable_pdf {
+        let overlay = build_pdf_text_overlay(base, p, whole_mm, opts);
+        writer.set_next_page_text(overlay);
+    }
     let (fw, fh) = (base.width as f32, base.height as f32);
     let crop = |r: [u32; 4]| Some([r[0] as f32 / fw, r[1] as f32 / fh, r[2] as f32 / fw, r[3] as f32 / fh]);
     let picture = |r: [u32; 4]| {
@@ -2322,6 +2376,9 @@ pub(crate) fn write_export_protected(
                                     && dst_h == ch
                                     && (x1 - x0) as u64 * (y1 - y0) as u64 * 10 < cw as u64 * ch as u64 * 9
                             }) {
+                                if opts.searchable_pdf {
+                                    writer.set_next_page_text(build_pdf_text_overlay(base, p, phys_mm, opts));
+                                }
                                 let sub_px = [crop_px[0] + tx0, crop_px[1] + ty0, crop_px[0] + tx1, crop_px[1] + ty1];
                                 let sub_w = tx1 - tx0;
                                 let sub_h = ty1 - ty0;
@@ -2357,6 +2414,9 @@ pub(crate) fn write_export_protected(
                                     },
                                 )?;
                             } else {
+                                if opts.searchable_pdf {
+                                    writer.set_next_page_text(build_pdf_text_overlay(base, p, phys_mm, opts));
+                                }
                                 writer.write_page_rgb16_streamed(
                                     dst_w,
                                     dst_h,
@@ -2382,6 +2442,33 @@ pub(crate) fn write_export_protected(
                         }
                         ExportEncoding::Bw1 => {
                             let (dw, dh, rgb16, phys, _) = prepare_export_page_materialized(base, p, opts, cancel)?;
+                            if opts.searchable_pdf {
+                                if let Some(mut ocr_page) = crate::ocr::recognize_rgb16(&rgb16, dw, dh, out_dpi, None) {
+                                    if !p.redactions.is_empty() {
+                                        let [cl, ct, cr, cb] = p.crop.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+                                        let (rcw, rch) = ((cr - cl).max(1e-6), (cb - ct).max(1e-6));
+                                        let mapped: Vec<shinscan_image::CropRect> = p
+                                            .redactions
+                                            .iter()
+                                            .filter_map(|&[l, t, r, b]| {
+                                                let nl = ((l - cl) / rcw).clamp(0.0, 1.0);
+                                                let nt = ((t - ct) / rch).clamp(0.0, 1.0);
+                                                let nr = ((r - cl) / rcw).clamp(0.0, 1.0);
+                                                let nb = ((b - ct) / rch).clamp(0.0, 1.0);
+                                                (nr > nl && nb > nt).then_some([nl, nt, nr, nb])
+                                            })
+                                            .collect();
+                                        ocr_page.strip_redacted(&mapped);
+                                    }
+                                    if !ocr_page.is_empty() {
+                                        let (ox, oy) = p.sheet.map_or((0.0, 0.0), |s| s.offset_mm);
+                                        writer.set_next_page_text(Some(shinscan_image::PdfTextOverlay {
+                                            page: ocr_page,
+                                            rect_mm: [ox, oy, phys.0, phys.1],
+                                        }));
+                                    }
+                                }
+                            }
                             let eff_dpi = out_dpi.0.min(out_dpi.1);
                             let packed = shinscan_image::threshold_to_bw1_packed(&rgb16, dw, dh, eff_dpi, opts.bw_threshold);
                             drop(rgb16);

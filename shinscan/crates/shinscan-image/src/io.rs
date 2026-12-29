@@ -1285,6 +1285,79 @@ impl<W: Write> Write for CountingWriter<W> {
     }
 }
 
+/// One recognized word in pixel coordinates of the source raster (`0..width`, `0..height`, top-left origin).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OcrWord {
+    pub text: String,
+    /// Bounding box `[x, y, w, h]` in source raster pixels.
+    pub rect: [f32; 4],
+}
+
+/// One recognized line of words in reading order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OcrLine {
+    pub words: Vec<OcrWord>,
+}
+
+/// Recognized text for one post-redacted raster image (`width × height` pixels).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OcrPage {
+    pub width: u32,
+    pub height: u32,
+    pub lines: Vec<OcrLine>,
+}
+
+impl OcrPage {
+    pub fn is_empty(&self) -> bool {
+        self.lines.iter().all(|l| l.words.is_empty())
+    }
+
+    /// Plain text joined with spaces within lines and `'\n'` between lines.
+    pub fn plain_text(&self) -> String {
+        let mut out = String::new();
+        for (li, line) in self.lines.iter().enumerate() {
+            if li > 0 {
+                out.push('\n');
+            }
+            for (wi, w) in line.words.iter().enumerate() {
+                if wi > 0 {
+                    out.push(' ');
+                }
+                out.push_str(&w.text);
+            }
+        }
+        out
+    }
+
+    /// Drops any word whose bounding box overlaps a normalized `[l, t, r, b]` redaction rect.
+    /// Defense-in-depth companion to running OCR strictly on the post-redacted raster.
+    pub fn strip_redacted(&mut self, redactions: &[crate::CropRect]) {
+        if redactions.is_empty() || self.width == 0 || self.height == 0 {
+            return;
+        }
+        let (fw, fh) = (self.width as f32, self.height as f32);
+        for line in &mut self.lines {
+            line.words.retain(|w| {
+                let [x, y, ww, hh] = w.rect;
+                let (wl, wt, wr, wb) = (x / fw, y / fh, (x + ww) / fw, (y + hh) / fh);
+                !redactions.iter().any(|&[rl, rt, rr, rb]| {
+                    wl < rr && wr > rl && wt < rb && wb > rt
+                })
+            });
+        }
+        self.lines.retain(|l| !l.words.is_empty());
+    }
+}
+
+/// Post-redacted OCR text placed in the exact coordinate frame of one PDF page image.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PdfTextOverlay {
+    pub page: OcrPage,
+    /// Target rectangle `[offset_x_mm, offset_y_mm, width_mm, height_mm]` on the PDF page
+    /// (top-left origin in mm) matching the image whose pixels were OCR'd.
+    pub rect_mm: [f32; 4],
+}
+
 /// Page-at-a-time streaming PDF 1.4 writer over a staged temp file.
 ///
 /// Writes each page's image XObject, content stream and Page dictionary immediately to disk and
@@ -1299,6 +1372,10 @@ pub struct PdfStreamWriter {
     /// Object byte offsets indexed by `(obj_id - 1)`. Object 1 = Catalog, Object 2 = Pages.
     offsets: Vec<u64>,
     page_ids: Vec<usize>,
+    /// Shared Standard-14 `/Helvetica` `/WinAnsiEncoding` font object for invisible OCR text.
+    text_font_id: Option<usize>,
+    /// Pending invisible text overlay consumed by the next written page.
+    next_page_text: Option<PdfTextOverlay>,
     /// Color and gray images are stored as JPEG of this quality where that is smaller.
     jpeg_quality: Option<u8>,
     finished: bool,
@@ -1320,6 +1397,8 @@ impl PdfStreamWriter {
             out: Some(out),
             offsets: vec![0, 0],
             page_ids: Vec::new(),
+            text_font_id: None,
+            next_page_text: None,
             jpeg_quality: None,
             finished: false,
         })
@@ -1329,6 +1408,21 @@ impl PdfStreamWriter {
     /// room than the lossless form. `None`, the default, keeps every image lossless.
     pub fn set_jpeg_quality(&mut self, quality: Option<u8>) {
         self.jpeg_quality = quality;
+    }
+
+    /// Attaches an invisible (`3 Tr`) OCR text overlay to be embedded on the very next written page.
+    pub fn set_next_page_text(&mut self, overlay: Option<PdfTextOverlay>) {
+        self.next_page_text = overlay.filter(|o| !o.page.is_empty() && o.page.width > 0 && o.page.height > 0);
+    }
+
+    fn ensure_text_font(&mut self) -> Result<usize, String> {
+        if let Some(id) = self.text_font_id {
+            return Ok(id);
+        }
+        let id = self.alloc_obj();
+        self.write_obj(id, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")?;
+        self.text_font_id = Some(id);
+        Ok(id)
     }
 
     fn alloc_obj(&mut self) -> usize {
@@ -1347,6 +1441,7 @@ impl PdfStreamWriter {
     /// Writes an exact-white blank PDF page with the exact physical `/MediaBox`, no image XObject,
     /// and an explicit white background fill so every PDF viewer renders pure white.
     pub fn write_page_blank(&mut self, phys_mm: (f32, f32), sheet: Option<PdfSheet>) -> Result<(), String> {
+        self.next_page_text = None;
         let page_id = self.alloc_obj();
         let content_id = self.alloc_obj();
         self.page_ids.push(page_id);
@@ -1561,6 +1656,7 @@ impl PdfStreamWriter {
         pictures: &[PdfPicture],
         mut image: impl FnMut(&mut Self, usize, usize) -> Result<(), String>,
     ) -> Result<(), String> {
+        let text_overlay = self.next_page_text.take();
         let page_id = self.alloc_obj();
         let img_ids: Vec<usize> = pictures.iter().map(|_| self.alloc_obj()).collect();
         let content_id = self.alloc_obj();
@@ -1575,11 +1671,29 @@ impl PdfStreamWriter {
             let (dx, dy) = (pt(p.offset_mm.0), mh - pt(p.offset_mm.1) - ih);
             content += &format!("q {iw:.3} 0 0 {ih:.3} {dx:.3} {dy:.3} cm /Im{n} Do Q\n");
         }
+        let mut font_entries = Vec::new();
+        if let Some(overlay) = text_overlay {
+            let (text_ops, unicode_chars) = build_pdf_text_ops(&overlay, mh);
+            if !text_ops.is_empty() {
+                let f0 = self.ensure_text_font()?;
+                font_entries.push(format!("/F0 {f0} 0 R"));
+                if !unicode_chars.is_empty() {
+                    let f1 = self.write_unicode_type3_font(&unicode_chars)?;
+                    font_entries.push(format!("/F1 {f1} 0 R"));
+                }
+                content.push_str(&text_ops);
+            }
+        }
         let names: Vec<String> = img_ids.iter().enumerate().map(|(n, id)| format!("/Im{n} {id} 0 R")).collect();
+        let font_res = if font_entries.is_empty() {
+            String::new()
+        } else {
+            format!(" /Font << {} >>", font_entries.join(" "))
+        };
         self.write_obj(
             page_id,
             format!(
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {mw:.3} {mh:.3}] /Resources << /XObject << {} >> >> /Contents {content_id} 0 R >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {mw:.3} {mh:.3}] /Resources << /XObject << {} >>{font_res} >> /Contents {content_id} 0 R >>",
                 names.join(" ")
             )
             .as_bytes(),
@@ -1591,6 +1705,53 @@ impl PdfStreamWriter {
             content_id,
             format!("<< /Length {} >>\nstream\n{content}endstream", content.len()).as_bytes(),
         )
+    }
+
+    /// Writes a minimal glyphless Type 3 font + `/ToUnicode` CMap so non-WinAnsi Unicode
+    /// characters (e.g. Greek, Cyrillic, CJK, Polish) remain selectable and copyable without
+    /// embedding an external font file.
+    fn write_unicode_type3_font(&mut self, chars: &[char]) -> Result<usize, String> {
+        let count = chars.len().min(255);
+        let empty_proc_id = self.alloc_obj();
+        let empty_proc = b"600 0 d0";
+        self.write_obj(
+            empty_proc_id,
+            format!("<< /Length {} >>\nstream\n{}\nendstream", empty_proc.len(), std::str::from_utf8(empty_proc).unwrap()).as_bytes(),
+        )?;
+
+        let mut char_procs = String::new();
+        let mut diffs = String::from("1");
+        let mut widths = Vec::with_capacity(count);
+        let mut cmap_entries = String::new();
+        for (i, &ch) in chars.iter().take(count).enumerate() {
+            let code = i + 1;
+            char_procs.push_str(&format!("/g{code} {empty_proc_id} 0 R "));
+            diffs.push_str(&format!(" /g{code}"));
+            widths.push("600");
+            let mut u16buf = [0u16; 2];
+            let hex: String = ch.encode_utf16(&mut u16buf).iter().map(|u| format!("{u:04X}")).collect();
+            cmap_entries.push_str(&format!("<{code:02X}> <{hex}>\n"));
+        }
+
+        let cmap = format!(
+            "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /ShinScanUnicode def\n/CMapType 2 def\n1 begincodespacerange\n<01> <{count:02X}>\nendcodespacerange\n{count} beginbfchar\n{cmap_entries}endbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n"
+        );
+        let cmap_id = self.alloc_obj();
+        self.write_obj(
+            cmap_id,
+            format!("<< /Length {} >>\nstream\n{cmap}endstream", cmap.len()).as_bytes(),
+        )?;
+
+        let font_id = self.alloc_obj();
+        self.write_obj(
+            font_id,
+            format!(
+                "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 600 1000] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << {char_procs}>> /Encoding << /Type /Encoding /Differences [{diffs}] >> /FirstChar 1 /LastChar {count} /Widths [{}] /ToUnicode {cmap_id} 0 R >>",
+                widths.join(" ")
+            )
+            .as_bytes(),
+        )?;
+        Ok(font_id)
     }
 
     /// Streams one pre-encoded (raw uncompressed rows) image into the PDF with Flate compression.
@@ -1733,6 +1894,128 @@ impl Drop for PdfStreamWriter {
 /// name.
 pub fn save_pdf_pages(path: &Path, pages: &[PdfPage<'_>]) -> Result<(), String> {
     save_pdf_pages_with_info(path, pages, &[])
+}
+
+/// Maps a Unicode scalar value to its WinAnsiEncoding (Windows-1252) byte when representable.
+fn winansi_byte(c: char) -> Option<u8> {
+    let u = c as u32;
+    if (0x20..=0x7E).contains(&u) || (0xA0..=0xFF).contains(&u) {
+        return Some(u as u8);
+    }
+    match c {
+        '€' => Some(0x80), '‚' => Some(0x82), 'ƒ' => Some(0x83), '„' => Some(0x84),
+        '…' => Some(0x85), '†' => Some(0x86), '‡' => Some(0x87), 'ˆ' => Some(0x88),
+        '‰' => Some(0x89), 'Š' => Some(0x8A), '‹' => Some(0x8B), 'Œ' => Some(0x8C),
+        'Ž' => Some(0x8E), '‘' => Some(0x91), '’' => Some(0x92), '“' => Some(0x93),
+        '”' => Some(0x94), '•' => Some(0x95), '–' => Some(0x96), '—' => Some(0x97),
+        '˜' => Some(0x98), '™' => Some(0x99), 'š' => Some(0x9A), '›' => Some(0x9B),
+        'œ' => Some(0x9C), 'ž' => Some(0x9E), 'Ÿ' => Some(0x9F),
+        _ => None,
+    }
+}
+
+/// Approximate Standard-14 Helvetica advance width in ems for tighter `Tz` word alignment.
+fn helvetica_advance_em(c: char) -> f32 {
+    match c {
+        'i' | 'l' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' | '`' => 0.28,
+        'f' | 'j' | 'r' | 't' | '(' | ')' | '[' | ']' | '-' | '/' | ' ' => 0.33,
+        'I' | 'J' | 's' | 'z' => 0.45,
+        'm' | 'w' | 'M' | 'W' | '@' | '%' => 0.84,
+        'A'..='Z' => 0.68,
+        _ => 0.56,
+    }
+}
+
+fn push_pdf_literal_byte(out: &mut String, b: u8) {
+    match b {
+        b'(' | b')' | b'\\' => {
+            out.push('\\');
+            out.push(b as char);
+        }
+        0x20..=0x7E => out.push(b as char),
+        _ => out.push_str(&format!("\\{b:03o}")),
+    }
+}
+
+/// Builds PDF `BT ... 3 Tr ... ET` invisible text operators mapped from pixel space into PDF
+/// bottom-left user-space points, returning `(content_ops, non_winansi_chars)`.
+fn build_pdf_text_ops(overlay: &PdfTextOverlay, page_h_pt: f32) -> (String, Vec<char>) {
+    let pt = |mm: f32| mm / 25.4 * 72.0;
+    let [ox_mm, oy_mm, rw_mm, rh_mm] = overlay.rect_mm;
+    let (dx, iw, ih) = (pt(ox_mm), pt(rw_mm), pt(rh_mm));
+    let dy = page_h_pt - pt(oy_mm) - ih;
+    let (img_w, img_h) = (overlay.page.width.max(1) as f32, overlay.page.height.max(1) as f32);
+
+    let mut unicode_chars: Vec<char> = Vec::new();
+    let mut ops = String::new();
+    let mut any = false;
+    for line in &overlay.page.lines {
+        let non_empty: Vec<&OcrWord> = line.words.iter().filter(|w| !w.text.trim().is_empty() && w.rect[2] > 0.0 && w.rect[3] > 0.0).collect();
+        if non_empty.is_empty() {
+            continue;
+        }
+        if !any {
+            ops.push_str("BT\n3 Tr\n");
+            any = true;
+        }
+        for (wi, word) in non_empty.iter().enumerate() {
+            let [rx, ry, rw, rh] = word.rect;
+            let wx = dx + (rx / img_w) * iw;
+            let ww = (rw / img_w) * iw;
+            let wh = (rh / img_h) * ih;
+            if !wx.is_finite() || !ww.is_finite() || !wh.is_finite() || ww <= 0.1 || wh <= 0.1 {
+                continue;
+            }
+            let baseline_y = dy + ih - ((ry + rh * 0.85) / img_h) * ih;
+            let fs = (wh * 0.90).clamp(1.0, 400.0);
+            let trail_space = wi + 1 < non_empty.len();
+
+            let all_winansi = word.text.chars().all(|c| winansi_byte(c).is_some());
+            if all_winansi {
+                let adv_em: f32 = word.text.chars().map(helvetica_advance_em).sum::<f32>().max(0.2);
+                let tz = ((ww / (fs * adv_em)) * 100.0).clamp(10.0, 1000.0);
+                let mut lit = String::with_capacity(word.text.len() + 4);
+                for c in word.text.chars() {
+                    if let Some(b) = winansi_byte(c) {
+                        push_pdf_literal_byte(&mut lit, b);
+                    }
+                }
+                if trail_space {
+                    lit.push(' ');
+                }
+                ops.push_str(&format!("/F0 {fs:.2} Tf {tz:.1} Tz 1 0 0 1 {wx:.2} {baseline_y:.2} Tm ({lit}) Tj\n"));
+            } else {
+                let mut hex = String::with_capacity(word.text.len() * 2 + 2);
+                let mut emitted = 0usize;
+                for c in word.text.chars() {
+                    let code = if let Some(pos) = unicode_chars.iter().position(|&u| u == c) {
+                        pos + 1
+                    } else if unicode_chars.len() < 255 {
+                        unicode_chars.push(c);
+                        unicode_chars.len()
+                    } else {
+                        continue;
+                    };
+                    hex.push_str(&format!("{code:02X}"));
+                    emitted += 1;
+                }
+                if emitted == 0 {
+                    continue;
+                }
+                let adv_em = (emitted as f32 * 0.6).max(0.2);
+                let tz = ((ww / (fs * adv_em)) * 100.0).clamp(10.0, 1000.0);
+                ops.push_str(&format!("/F1 {fs:.2} Tf {tz:.1} Tz 1 0 0 1 {wx:.2} {baseline_y:.2} Tm <{hex}> Tj\n"));
+                if trail_space {
+                    let space_x = wx + ww;
+                    ops.push_str(&format!("/F0 {fs:.2} Tf 100.0 Tz 1 0 0 1 {space_x:.2} {baseline_y:.2} Tm ( ) Tj\n"));
+                }
+            }
+        }
+    }
+    if any {
+        ops.push_str("ET\n");
+    }
+    (ops, unicode_chars)
 }
 
 /// [`save_pdf_pages`] with document info the user chose to keep (`("Title", "…")`, `("Author",
@@ -2063,5 +2346,54 @@ mod master_tests {
         // Each image decides for itself, and the ones around a JPEG are not touched.
         let (mixed, plain) = (images_of(&pdf_of(&[flat(), scan(), flat()], Some(PDF_JPEG_QUALITY))), images_of(&pdf_of(&[flat()], None)));
         assert!(mixed[1].0.contains("/DCTDecode") && mixed[0].1 == plain[0].1 && mixed[2].1 == plain[0].1);
+    }
+
+    #[test]
+    fn searchable_pdf_embeds_invisible_winansi_and_unicode_text_with_embed_sheet_coords() {
+        let dir = std::env::temp_dir().join(format!("shinscan-searchable-pdf-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("searchable.pdf");
+        let _ = std::fs::remove_file(&path);
+
+        let (w, h) = (300u32, 200u32);
+        let rgb16 = vec![60_000u16; w as usize * h as usize * 3];
+        let phys_mm = (85.6f32, 54.0f32);
+        let sheet = PdfSheet { size_mm: (210.0, 297.0), offset_mm: (62.2, 121.5) };
+        let overlay = PdfTextOverlay {
+            page: OcrPage {
+                width: w,
+                height: h,
+                lines: vec![
+                    OcrLine {
+                        words: vec![
+                            OcrWord { text: "INVOICE".into(), rect: [30.0, 20.0, 120.0, 24.0] },
+                            OcrWord { text: "€120.50".into(), rect: [165.0, 20.0, 100.0, 24.0] },
+                        ],
+                    },
+                    OcrLine {
+                        words: vec![OcrWord { text: "Σύνολο".into(), rect: [30.0, 80.0, 110.0, 24.0] }],
+                    },
+                ],
+            },
+            rect_mm: [sheet.offset_mm.0, sheet.offset_mm.1, phys_mm.0, phys_mm.1],
+        };
+
+        let mut writer = PdfStreamWriter::new(&path).unwrap();
+        writer.set_next_page_text(Some(overlay));
+        writer.write_page_rgb16(w, h, &rgb16, phys_mm, Some(sheet), Some(false)).unwrap();
+        writer.finish(&[]).unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("3 Tr"), "invisible text rendering mode 3 Tr missing");
+        assert!(text.contains("/BaseFont /Helvetica /Encoding /WinAnsiEncoding"));
+        assert!(text.contains("(INVOICE ) Tj"));
+        assert!(text.contains("(\\200120.50) Tj"), "WinAnsi Euro sign (0x80 = \\200) missing");
+        assert!(text.contains("/Subtype /Type3") && text.contains("/ToUnicode"), "Unicode Type3 fallback missing");
+        assert!(text.contains("<03A3>"), "Greek capital Sigma U+03A3 missing in ToUnicode CMap");
+        // Verify Embed offset shifted X beyond 176 pt (62.2 mm = 176.3 pt).
+        assert!(text.contains("1 0 0 1 200."), "expected Embed-shifted x coordinate (~200.6 pt), got:\n{text}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

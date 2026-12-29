@@ -731,7 +731,7 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
                 .radius(px(10.))
                 .border(1., l.edge)
                 .role("button")
-                .label(format!("Document type, {title}"))
+                .label(format!("Document type: {title} {detail}"))
                 .help("Paper, receipts, cards and photos, with what each one sets")
                 .hover_fill(l.raised)
                 .hover_border(l.edge_strong)
@@ -744,9 +744,9 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
                         .w(0.)
                         .grow(1.)
                         .gap(2.)
-                        .child(text(title).font(font(14., 500.)).color(k.c.text_base))
+                        .child(text(title).font(font(14., 500.)).color(k.c.text_base).a11y_hidden())
                         .child(text(detail)
-                            .font(font(13., 400.)).color(k.c.text_muted).wrap().w_full()),
+                            .font(font(13., 400.)).color(k.c.text_muted).wrap().w_full().a11y_hidden()),
                 )
                 .child(rune::icon(&rune_kit::glyphs::CHEVRON_RIGHT, px(14.)).color(k.c.text_muted)),
         );

@@ -101,6 +101,8 @@ pub struct Page {
     pub(crate) rev: u64,
     /// Monotonic LRU tick updated when this page is selected, edited, or rendered.
     pub(crate) last_used_tick: u64,
+    /// Cached post-redacted OCR text and prebuilt `PositionedText` for canvas selection & search.
+    pub(crate) ocr: crate::find::PageOcr,
 }
 
 impl Page {
@@ -433,6 +435,7 @@ pub fn new_page_for_capture(
         original_file: None,
         rev: 0,
         last_used_tick: tick,
+        ocr: Default::default(),
     }
 }
 
@@ -1078,6 +1081,7 @@ fn clone_page_fields(p: &Page, new_id: u64, tick: u64) -> Page {
         original_file: p.original_file.clone(),
         rev: 0,
         last_used_tick: tick,
+        ocr: Default::default(),
     }
 }
 

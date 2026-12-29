@@ -262,6 +262,9 @@ fn in_short(o: ExportOptions) -> String {
     } else if o.bw_threshold != ExportOptions::BW_THRESHOLD {
         parts.push(format!("Darkness {:.0}%", o.bw_threshold * 100.0));
     }
+    if o.format == ExportFormat::Pdf && o.searchable_pdf {
+        parts.push("Searchable".into());
+    }
     parts.join(" · ")
 }
 
@@ -333,6 +336,9 @@ pub(crate) fn export_summary(targets: &[&doc::Page], opts: ExportOptions) -> Str
     match color_name(opts.encoding) {
         ("As edited", _) => {}
         (_, long) => parts.push(long.to_lowercase()),
+    }
+    if opts.format == ExportFormat::Pdf && opts.searchable_pdf {
+        parts.push("searchable".into());
     }
     parts.join(", ")
 }
@@ -520,6 +526,35 @@ fn exact(k: &Kit, opts: ExportOptions) -> El {
         });
         rows = rows.child(exact_row(k, "Darkness", dark.help("Higher keeps faint print, lower drops smudges and shadows")));
     }
+    if opts.format == ExportFormat::Pdf && crate::ocr::available() {
+        let content = row()
+            .w_full()
+            .h(px(35.0))
+            .gap(px(10.0))
+            .center_y()
+            .child(crate::chrome::switch(k, opts.searchable_pdf))
+            .child(
+                text("Add invisible text layer (offline OCR, post-redaction)")
+                    .font(font(13.0, 400.0))
+                    .color(k.c.text_muted)
+                    .truncate()
+                    .w(0.0)
+                    .grow(1.0),
+            );
+        let sw = k.focus_ring(
+            rune_kit::headless::Switch::new(opts.searchable_pdf, content)
+                .label("Make text searchable")
+                .on_toggle(|s: &mut State| {
+                    s.export_opts.searchable_pdf = !s.export_opts.searchable_pdf;
+                })
+                .build()
+                .key("export-searchable-pdf")
+                .help("Embeds an invisible text layer so PDF viewers can select and search words. Runs offline strictly on the final redacted page."),
+            2.0,
+            2.0,
+        );
+        rows = rows.child(exact_row(k, "Text", sw));
+    }
     rows
 }
 
@@ -627,6 +662,15 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
     }
     body = body.child(group(k, "Quality", choices));
 
+    let suggested = if s.export_flow.picked.is_none() {
+        targets
+            .first()
+            .filter(|p| p.ocr.fingerprint == Some(crate::find::page_fingerprint(p)))
+            .and_then(|p| crate::ocr::suggest_stem(p.kind, &p.ocr.page))
+            .filter(|stem| *stem != s.export_flow.stem)
+    } else {
+        None
+    };
     let place = row().w_full().gap(px(8.0)).center_y()
         .child(
             row().key("export-folder").w(0.0).grow(1.0).h(px(settings::CONTROL_H)).px(px(settings::FIELD_PAD)).center_y().radius(px(settings::CONTROL_RADIUS)).fill(k.c.layer_01).border(1.0, l.edge)
@@ -634,7 +678,33 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
                 .help(folder),
         )
         .child(button(k, Button::new("Change…").help("Choose another folder or name for this export").on_press(|s: &mut State, tx: &mut Tx| doc::pick_export_dest(s, tx)), Style::Bordered, Size::Normal).key("export-change"));
-    let place = group(k, "Save to", place);
+    let place = if let Some(stem) = suggested {
+        let ext = opts.format.ext();
+        let label = format!("Use \"{stem}.{ext}\"");
+        let apply_stem = stem.clone();
+        let header = row()
+            .w_full()
+            .center_y()
+            .gap(px(8.0))
+            .child(text("Save to").font(font(14.0, 500.0)).color(k.c.text_base))
+            .child(col().w(0.0).grow(1.0))
+            .child(
+                button(
+                    k,
+                    Button::new(label)
+                        .help("Use an offline filename suggested from the page's recognized text")
+                        .on_press(move |s: &mut State| {
+                            s.export_flow.stem = apply_stem.clone();
+                        }),
+                    Style::Quiet,
+                    Size::Small,
+                )
+                .key("export-suggest-name"),
+            );
+        col().w_full().gap(px(8.0)).child(header).child(place)
+    } else {
+        group(k, "Save to", place)
+    };
     let mut pin = None;
     if pinned {
         pin = Some(col().w_full().px(px(28.0)).pt(px(4.0)).pb(px(20.0)).child(place));

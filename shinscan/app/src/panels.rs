@@ -351,7 +351,7 @@ pub fn pages_panel(s: &State, k: &Kit, width: f32, height: f32) -> El {
     col().w(width).h_full().min_h(0.0)
         .child(title)
         .child(scroll_el)
-        .key("pages-panel").fill(k.c.bg_base).role("region").label("Pages")
+        .key("pages-panel").fill(k.c.bg_base).role("grid").label("Pages")
         .focusable(true)
         .on_key(|s: &mut State, e: &KeyEvent, _: &mut Tx| {
             match e.key {

@@ -64,6 +64,7 @@ pub(crate) enum Selection {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum CanvasTool {
     Move,
+    Text,
     Crop(crop::CropEdit),
     Brush(brush::Brush),
     Redact(redact::Redact),
@@ -429,7 +430,7 @@ pub(crate) fn set_tool(s: &mut State, next: CanvasTool) {
         CanvasTool::Brush(b) => {
             s.brush_size = b.size;
         }
-        CanvasTool::Move | CanvasTool::Redact(_) | CanvasTool::Sample(_) => {}
+        CanvasTool::Move | CanvasTool::Text | CanvasTool::Redact(_) | CanvasTool::Sample(_) => {}
     }
     if !matches!(next, CanvasTool::Move) {
         crate::before::off(s);

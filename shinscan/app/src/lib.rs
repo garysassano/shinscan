@@ -22,6 +22,7 @@ mod document_tests;
 mod earlier;
 mod earlier_ui;
 mod export_ui;
+mod find;
 mod gpu;
 mod history;
 mod icons;
@@ -278,6 +279,8 @@ pub struct State {
     pub(crate) export_page_ids: Option<Vec<u64>>,
     /// What the Export dialog shows besides the options.
     pub(crate) export_flow: export_ui::Flow,
+    /// Cross-page `Ctrl+F` OCR text search state.
+    pub(crate) find: find::FindState,
     /// The edits kept beside the originals, and the dialog that opens them again.
     pub(crate) earlier: earlier::Earlier,
     auto_started: bool,
@@ -433,6 +436,7 @@ fn initial_state() -> State {
         export_opts: shinscan_image::ExportOptions::default(),
         export_page_ids: None,
         export_flow: export_ui::Flow::default(),
+        find: find::FindState::default(),
         earlier: earlier::Earlier::default(),
         auto_started: false,
         panel_tab: 0,
@@ -1612,6 +1616,9 @@ fn handle(s: &mut State, e: Event) {
         Event::DetachedPreviewReady { seq, w, h, rgba } => {
             preview_win::ready(s, seq, w, h, rgba);
         }
+        Event::OcrReady { page_id, fingerprint, page } => {
+            find::ocr_ready(s, page_id, fingerprint, page);
+        }
         Event::CopyNotKept(e) => s.status = format!("Opened, but no copy could be kept with your earlier scans: {e}"),
         Event::EditsNotKept(e) => s.status = format!("Couldn't keep your edits beside the original: {e}"),
         Event::PageCopied { number, seq, result } if seq == s.copy_seq => match result {
@@ -1946,6 +1953,7 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     }
     export_ui::sync_preview(s, t, tx);
     preview_win::sync(s);
+    find::sync_ocr(s);
     if std::mem::take(&mut s.reveal_page) {
         match s.selection {
             Selection::Page(id) => tx.scroll_into_view(format!("page-{id}")),
@@ -3413,6 +3421,95 @@ mod tests {
         assert_eq!(std::fs::read(&idx).unwrap(), b"{broken json!!!", "damaged captures.json must be preserved untouched");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn headless_runtime_a11y_audit_passes_across_core_views_and_ocr_find() {
+        use shinscan_devices::{ColorMode, ScanRequest, Source};
+        use shinscan_image::{OcrLine, OcrPage, OcrWord, SourceColorModel, SourceFacts};
+
+        let mut s = initial_state();
+        let req = ScanRequest { source: Source::Flatbed, resolution: 300, color_mode: ColorMode::Color, bit_depth: 8, area_mm: None };
+        let img = Image16 { width: 400, height: 560, data: vec![60_000; 400 * 560 * 4], srgb: true };
+        let mut p = doc::new_page_with_meta(
+            &mut s,
+            img.clone(),
+            req,
+            SourceFacts::confirmed(300.0, 8, SourceColorModel::Rgb, "test"),
+            "invoice.png".into(),
+        );
+        let rendered = packed(&img);
+        p.rendered = Some(rendered.clone());
+        p.rendered_size = Some((400, 560));
+        let fp = find::page_fingerprint(&p);
+        let ocr_page = OcrPage {
+            width: 400,
+            height: 560,
+            lines: vec![OcrLine {
+                words: vec![
+                    OcrWord { text: "Invoice".into(), rect: [40.0, 40.0, 120.0, 28.0] },
+                    OcrWord { text: "ACME".into(), rect: [170.0, 40.0, 90.0, 28.0] },
+                ],
+            }],
+        };
+        p.ocr = find::PageOcr {
+            fingerprint: Some(fp),
+            positioned: ocr::to_positioned_text(&ocr_page),
+            page: ocr_page,
+            in_flight: None,
+        };
+        let pid = p.id;
+        s.pages.push(p);
+        s.selection = page_state::Selection::Page(pid);
+        s.image = Some(rendered);
+        s.rect_px = (720.0, 620.0);
+        s.scale = 1.0;
+
+        let mut rt = rune::App::new(rune::AppSpec::new("ShinScan", (1366.0, 768.0), initial_state, ui::view))
+            .headless_runtime((1366.0, 768.0), rune::Env::new(true, 1.0));
+        rt.state = s;
+        let check = |rt: &mut rune::Runtime<State>, label: &str| {
+            rt.frame(0.0);
+            let issues = rt.a11y_audit();
+            assert!(
+                issues.is_empty(),
+                "[{label}] a11y_audit found {} issue(s): {issues:#?}",
+                issues.len()
+            );
+        };
+
+        // 1. Main view across all 3 inspector styles with OCR PositionedText overlay active.
+        for style in [layouts::InspectorStyle::Tabs, layouts::InspectorStyle::Accordion, layouts::InspectorStyle::Rail] {
+            rt.state.inspector_style = style;
+            check(&mut rt, style.key());
+        }
+
+        // 2. Select text mode + Ctrl+F FindBar open with live matches.
+        rt.state.inspector_style = layouts::InspectorStyle::Tabs;
+        rt.state.tool = page_state::CanvasTool::Text;
+        rt.state.find.open = true;
+        rt.state.find.query = rune::TextEdit::new("ACME");
+        find::recompute_matches(&mut rt.state, false);
+        assert_eq!(rt.state.find.matches.len(), 1);
+        check(&mut rt, "select-text-and-find-bar");
+        find::close(&mut rt.state);
+        rt.state.tool = page_state::CanvasTool::Move;
+
+        // 3. Export dialog (PDF Advanced with Searchable PDF switch & PNG Advanced with Grayscale).
+        export_ui::begin(&mut rt.state);
+        rt.state.modal = page_state::ActiveModal::ExportDialog;
+        rt.state.export_opts.format = shinscan_image::ExportFormat::Pdf;
+        rt.state.export_opts.searchable_pdf = true;
+        check(&mut rt, "export-pdf-searchable");
+        rt.state.export_opts.format = shinscan_image::ExportFormat::Png;
+        rt.state.export_opts.encoding = shinscan_image::ExportEncoding::Gray8;
+        check(&mut rt, "export-png-grayscale");
+
+        // 4. Command Palette & Settings.
+        rt.state.modal = page_state::ActiveModal::Palette(palette::Palette::default());
+        check(&mut rt, "command-palette");
+        rt.state.modal = page_state::ActiveModal::Settings(page_state::SettingsPage::Shortcuts);
+        check(&mut rt, "settings-shortcuts");
     }
 }
 

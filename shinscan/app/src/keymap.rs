@@ -26,6 +26,8 @@ pub(crate) enum CommandId {
     RotateLeft,
     Duplicate,
     SelectAll,
+    Find,
+    SelectText,
     CommandPalette,
     PopOutPreview,
     ZoomIn,
@@ -35,7 +37,7 @@ pub(crate) enum CommandId {
 }
 
 impl CommandId {
-    pub(crate) const ALL: [CommandId; 18] = [
+    pub(crate) const ALL: [CommandId; 20] = [
         Self::Scan,
         Self::Open,
         Self::Export,
@@ -48,6 +50,8 @@ impl CommandId {
         Self::RotateLeft,
         Self::Duplicate,
         Self::SelectAll,
+        Self::Find,
+        Self::SelectText,
         Self::CommandPalette,
         Self::PopOutPreview,
         Self::ZoomIn,
@@ -71,6 +75,8 @@ impl CommandId {
             Self::RotateLeft => "rotate_left",
             Self::Duplicate => "duplicate",
             Self::SelectAll => "select_all",
+            Self::Find => "find",
+            Self::SelectText => "select_text",
             Self::CommandPalette => "command_palette",
             Self::PopOutPreview => "pop_out_preview",
             Self::ZoomIn => "zoom_in",
@@ -88,7 +94,7 @@ impl CommandId {
             Self::Undo | Self::Redo | Self::RotateRight | Self::RotateLeft | Self::Duplicate | Self::SelectAll => {
                 "Pages and editing"
             }
-            Self::CommandPalette | Self::PopOutPreview | Self::ZoomIn | Self::ZoomOut | Self::ZoomFit | Self::ZoomActual => {
+            Self::Find | Self::SelectText | Self::CommandPalette | Self::PopOutPreview | Self::ZoomIn | Self::ZoomOut | Self::ZoomFit | Self::ZoomActual => {
                 "View"
             }
         }
@@ -108,6 +114,8 @@ impl CommandId {
             Self::RotateLeft => "Turn left",
             Self::Duplicate => "Duplicate",
             Self::SelectAll => "Select all pages",
+            Self::Find => "Find text in pages",
+            Self::SelectText => "Select text on page",
             Self::CommandPalette => "Command palette",
             Self::PopOutPreview => "Pop out live preview",
             Self::ZoomIn => "Zoom in",
@@ -132,6 +140,8 @@ impl CommandId {
             Self::RotateLeft => "mod+shift+r",
             Self::Duplicate => "mod+d",
             Self::SelectAll => "mod+a",
+            Self::Find => "mod+f",
+            Self::SelectText => "mod+shift+t",
             Self::CommandPalette => "mod+k",
             Self::PopOutPreview => "mod+shift+v",
             Self::ZoomIn => "mod+equal",
@@ -366,6 +376,8 @@ pub(crate) fn is_enabled(s: &State, cmd: CommandId) -> bool {
         CommandId::Redo => s.history.can_redo() && idle,
         CommandId::RotateRight | CommandId::RotateLeft | CommandId::Duplicate => has_pages && idle,
         CommandId::SelectAll => has_pages,
+        CommandId::Find => has_pages && crate::ocr::available(),
+        CommandId::SelectText => has_image && crate::ocr::available(),
         CommandId::CommandPalette => true,
         CommandId::PopOutPreview => has_image,
         CommandId::ZoomIn | CommandId::ZoomOut | CommandId::ZoomFit | CommandId::ZoomActual => has_image,
@@ -399,6 +411,8 @@ pub(crate) fn execute(s: &mut State, cmd: CommandId, tx: &mut Tx) -> bool {
         CommandId::RotateLeft => doc::rotate(s, -1),
         CommandId::Duplicate => doc::duplicate_selected(s),
         CommandId::SelectAll => doc::select_all(s),
+        CommandId::Find => crate::find::open(s, tx),
+        CommandId::SelectText => crate::find::toggle_select_text(s),
         CommandId::CommandPalette => crate::palette::open(s, tx),
         CommandId::PopOutPreview => crate::preview_win::open_or_focus(s),
         CommandId::ZoomIn => {

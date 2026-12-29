@@ -295,6 +295,8 @@ pub struct Saved {
     pub export_jpeg_quality: Option<u8>,
     /// Darkness of black and white of one's own.
     pub export_bw_threshold: Option<f32>,
+    /// PDF only: embed an invisible offline OCR text layer (off by default).
+    pub export_searchable_pdf: bool,
     /// Customized keyboard shortcuts (`command_id -> canonical shortcut`, or `""` for unbound).
     pub shortcuts: BTreeMap<String, String>,
 }
@@ -437,6 +439,7 @@ pub fn snapshot(s: &State) -> Saved {
         export_separate: s.export_opts.separate,
         export_jpeg_quality: Some(s.export_opts.jpeg_quality).filter(|q| *q != s.export_opts.format.jpeg_quality()),
         export_bw_threshold: Some(s.export_opts.bw_threshold).filter(|t| *t != shinscan_image::ExportOptions::BW_THRESHOLD),
+        export_searchable_pdf: s.export_opts.searchable_pdf,
         shortcuts: s.shortcuts.overrides().clone(),
         failed_routes: match crate::jobs::registry_if_ready() {
             Some(r) => r.failures().iter().map(FailedRoute::from).collect(),
@@ -485,6 +488,7 @@ pub fn apply_start(s: &mut State, saved: &Saved) {
         separate: saved.export_separate,
         jpeg_quality: saved.export_jpeg_quality.filter(|q| ExportOptions::JPEG_QUALITIES.contains(q)).unwrap_or(export_format.jpeg_quality()),
         bw_threshold: saved.export_bw_threshold.filter(|t| ExportOptions::BW_THRESHOLDS.contains(t)).unwrap_or(ExportOptions::BW_THRESHOLD),
+        searchable_pdf: saved.export_searchable_pdf,
     };
     // An old speed was mostly measured on whole pages at 300 dpi.
     let old = saved.scan_rate.iter().map(|(k, v)| (k.clone(), vec![[8.9, 1.5 + 8.9 * v]]));
