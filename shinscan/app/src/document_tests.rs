@@ -169,7 +169,7 @@ fn finished(img: Image16) -> State {
     let p = &s.pages[0];
     let (cap, rev, dpi) = (p.capture_id, p.rev, p.dpi());
     let capture = s.captures.get(cap).unwrap().resident.clone().unwrap();
-    let (image, result) = jobs::render_job(&jobs::RenderJob { id, rev, capture, region: None, opts: None, turns: jobs::Turns::default(), dpi, axes: (dpi, dpi) });
+    let (image, result) = jobs::render_job(&jobs::RenderJob { id, rev, capture, region: None, opts: None, turns: jobs::Turns::default(), dpi, axes: (dpi, dpi), fed_trim_mm: None });
     let small = Arc::new(image.reduce(jobs::THUMB_MAX));
     crate::handle(&mut s, jobs::Event::Processed { id, rev, image, small, result });
     if s.pages[0].offer.is_some() {

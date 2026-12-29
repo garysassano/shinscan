@@ -1,10 +1,10 @@
 //! What ShinScan asks of the desktop around it: keeping the display on while the scanner or an
-//! export runs, the taskbar button, giving memory back when Windows runs low, the right-click
-//! menu of a page, and copying a page to the clipboard.
+//! export runs, the taskbar button and Jump List, giving memory back when resting or when the
+//! system runs low, the right-click menu of a page, and copying a page to the clipboard.
 
 use std::cell::RefCell;
 
-use rune::{PointerPress, PopupItem, PopupMenu, Taskbar, TaskbarProgress, Tx, WindowHandle};
+use rune::{Attention, JumpItem, JumpList, PointerPress, PopupItem, PopupMenu, Taskbar, TaskbarProgress, Tx, WindowHandle};
 
 use crate::page_state::{CanvasTool, Selection};
 use crate::{Busy, State, doc, jobs};
@@ -16,44 +16,86 @@ thread_local! {
 
 pub(crate) fn window_ready(window: &WindowHandle) {
     WINDOW.with(|w| *w.borrow_mut() = Some(window.clone()));
+    if !crate::window_frame::headless() && std::env::var_os("SHINSCAN_DEMO").is_none() {
+        install_jump_list();
+    }
 }
 
-/// Moving the scan head or writing files: work that must not be cut short and that people walk
-/// away from.
-fn working(busy: &Busy) -> bool {
-    matches!(busy, Busy::Scanning { .. } | Busy::Saving)
+/// Key of the live main window (for `Tx::focus_window`), defaulting to `"main"`.
+pub(crate) fn window_key() -> String {
+    WINDOW.with(|w| {
+        w.borrow()
+            .as_ref()
+            .map_or_else(|| "main".to_owned(), |h| h.key().to_owned())
+    })
 }
 
-/// The bar under the taskbar button. Waiting for paper needs the person, so it shows as paused.
+/// Registers taskbar Jump List / Dock quick tasks off the UI thread.
+fn install_jump_list() {
+    let list = JumpList::new()
+        .task(JumpItem::new("Scan now", "--scan").description("Start scanning from the current scanner"))
+        .task(JumpItem::new("Open earlier scans", "--open-earlier").description("Browse and reopen kept scan originals"));
+    rune::set_jump_list(list);
+}
+
+/// Whether a taskbar progress state represents active work (scanning or exporting).
+fn is_working_progress(progress: TaskbarProgress) -> bool {
+    matches!(progress, TaskbarProgress::Busy | TaskbarProgress::Value(_))
+}
+
+/// The bar under the taskbar button. Determinate when the scanner reports a fraction,
+/// indeterminate while working without one, and amber when waiting for paper.
 fn progress(busy: &Busy) -> TaskbarProgress {
     match busy {
-        _ if working(busy) => TaskbarProgress::Busy,
+        Busy::Scanning { fraction: Some(f) } if f.is_finite() => {
+            // Quantize to 1% steps so progress updates don't flood taskbar COM calls.
+            let step = (f.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+            TaskbarProgress::Value(step)
+        }
+        Busy::Scanning { .. } | Busy::Saving => TaskbarProgress::Busy,
         Busy::WaitingForPaper => TaskbarProgress::Paused,
         _ => TaskbarProgress::None,
     }
 }
 
-/// Follows `State.busy` once per poll. Windows itself skips the flash while ShinScan is in front.
+/// Follows `State.busy` once per poll. Windows skips attention while ShinScan is in front.
 pub(crate) fn sync(s: &mut State, tx: &mut Tx) {
     let now = progress(&s.busy);
     if now == s.desktop_shown {
         return;
     }
-    let was_working = s.desktop_shown == TaskbarProgress::Busy;
-    let is_working = now == TaskbarProgress::Busy;
+    let was_working = is_working_progress(s.desktop_shown);
+    let is_working = is_working_progress(now);
     if was_working != is_working {
         tx.set_keep_awake(is_working);
     }
     WINDOW.with(|w| {
         if let Some(w) = &*w.borrow() {
             w.set_taskbar(Taskbar::new().progress(now));
-            w.flash(was_working);
+            if was_working && !is_working {
+                w.request_attention(Some(Attention::Informational));
+            } else if !was_working && is_working {
+                w.request_attention(None);
+            }
         }
     });
     s.desktop_shown = now;
 }
 
-/// Windows is low on memory: give back the pages that can be read again from disk, down to half
+/// Window has been idle, hidden, minimized, or occluded: gently trim reloadable inactive page
+/// buffers if above half budget so ShinScan leaves RAM for other apps. Active page and unsaved
+/// captures are never evicted.
+pub(crate) fn on_rest(s: &mut State, _: &mut Tx) -> bool {
+    if s.busy == Busy::Idle {
+        let half = s.budgets.cpu.limit_bytes() / 2;
+        if s.budgets.cpu.used_bytes() > half {
+            s.evict_to_budget(half);
+        }
+    }
+    false
+}
+
+/// The OS is low on memory: give back the pages that can be read again from disk, down to half
 /// the budget. The page on screen and scans with no saved copy stay.
 pub(crate) fn memory_warning(s: &mut State, _: &mut Tx) -> bool {
     s.evict_to_budget(s.budgets.cpu.limit_bytes() / 2);
@@ -162,13 +204,20 @@ mod tests {
 
     #[test]
     fn only_scanning_and_exporting_keep_the_display_on() {
+        assert_eq!(progress(&Busy::Scanning { fraction: None }), TaskbarProgress::Busy);
+        assert_eq!(progress(&Busy::Scanning { fraction: Some(0.5) }), TaskbarProgress::Value(0.5));
+        assert_eq!(progress(&Busy::Scanning { fraction: Some(0.456) }), TaskbarProgress::Value(0.46));
+        assert_eq!(progress(&Busy::Scanning { fraction: Some(f32::NAN) }), TaskbarProgress::Busy);
+        assert_eq!(progress(&Busy::Saving), TaskbarProgress::Busy);
         for busy in [Busy::Scanning { fraction: None }, Busy::Scanning { fraction: Some(0.5) }, Busy::Saving] {
-            assert_eq!(progress(&busy), TaskbarProgress::Busy);
+            assert!(is_working_progress(progress(&busy)), "{busy:?} should keep the display awake");
         }
         // Waiting for paper can last all day, so it must not hold the display on.
         assert_eq!(progress(&Busy::WaitingForPaper), TaskbarProgress::Paused);
+        assert!(!is_working_progress(progress(&Busy::WaitingForPaper)));
         for busy in [Busy::Idle, Busy::Discovering, Busy::Opening] {
             assert_eq!(progress(&busy), TaskbarProgress::None);
+            assert!(!is_working_progress(progress(&busy)));
         }
     }
 

@@ -17,7 +17,7 @@ use shinscan_image::View;
 use crate::before::Look;
 use crate::chrome::{self, px};
 use crate::page_state::{ActiveModal, CanvasTool, set_tool};
-use crate::{Busy, State, doc, gpu, icons, options, sides, start_scan, workspace};
+use crate::{Busy, State, doc, gpu, icons, sides, start_scan, workspace};
 
 /// The kit's controls are drawn for 13-point text and ShinScan's for 14, before the system's own
 /// text size (Windows Settings > Accessibility > Text size) multiplies it.
@@ -878,4 +878,84 @@ fn drop_hint(k: &Kit) -> El {
         )
         .role("status")
         .label("Drop files to add them as pages")
+}
+
+/// Calm recovery screen shown if a window turn panics while opt-in panic recovery is enabled.
+/// Keeps `State` (including in-memory scanned pages) intact so the user can reload without data loss.
+pub(crate) fn panic_recovery_view(s: &State, report: &rune::PanicReport, cx: &mut Cx<State>) -> El {
+    let dark = match s.appearance {
+        rune::ColorScheme::Dark => true,
+        rune::ColorScheme::Light => false,
+        rune::ColorScheme::System => cx.system_dark(),
+    };
+    let scale = (cx.system_text_scale() * BASE_TEXT_SCALE * s.text_size).clamp(0.75, 2.0);
+    SCALE.with(|c| c.set(scale));
+    let k = kit(dark, cx.system_increased_contrast(), scale);
+    let l = chrome::look(&k);
+    let heading = if report.is_repeat() {
+        "Something keeps going wrong in this window"
+    } else {
+        "Something went wrong in this window"
+    };
+    let pages_note = match s.pages.len() {
+        0 => "Reload the window to continue scanning.".to_owned(),
+        1 => "Your scanned page is still in memory. Reload the window to continue.".to_owned(),
+        n => format!("Your {n} scanned pages are still in memory. Reload the window to continue."),
+    };
+    let details = report.details();
+    let copy_details = details.clone();
+    col()
+        .key("shinscan-panic-recovery")
+        .w_full()
+        .h_full()
+        .center()
+        .padding(px(24.0))
+        .fill(k.c.bg_base)
+        .child(
+            col()
+                .max_w(px(520.0))
+                .w_full()
+                .padding(px(24.0))
+                .gap(px(14.0))
+                .radius(px(14.0))
+                .fill(l.popover)
+                .border(1.0, l.edge_strong)
+                .child(text(heading).font(chrome::font(17.0, 600.0)).color(k.c.text_base).wrap().w_full())
+                .child(text(pages_note).font(chrome::font(14.0, 400.0)).color(k.c.text_muted).wrap().w_full())
+                .child(
+                    col()
+                        .w_full()
+                        .padding(px(12.0))
+                        .radius(px(8.0))
+                        .fill(k.c.layer_01)
+                        .border(1.0, l.edge)
+                        .child(text(details).font(k.ty.small.mono()).color(k.c.text_muted).wrap().w_full()),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(px(8.0))
+                        .justify_end()
+                        .child(chrome::button(
+                            &k,
+                            Button::new("Copy details").on_press(move |_: &mut State, tx: &mut Tx| {
+                                tx.copy(copy_details.clone());
+                            }),
+                            chrome::Style::Bordered,
+                            chrome::Size::Normal,
+                        ))
+                        .child(chrome::button(
+                            &k,
+                            Button::new("Reload window").on_press(|s: &mut State, tx: &mut Tx| {
+                                s.modal = ActiveModal::None;
+                                s.menu = crate::page_state::OpenMenu::None;
+                                set_tool(s, CanvasTool::Move);
+                                tx.instant();
+                                tx.recover_panic();
+                            }),
+                            chrome::Style::Primary,
+                            chrome::Size::Normal,
+                        )),
+                ),
+        )
 }

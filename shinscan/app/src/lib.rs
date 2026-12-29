@@ -66,9 +66,14 @@ use shinscan_settings::{Lens, SettingsPanel};
 use jobs::Event;
 use page_state::{ActiveModal, CanvasTool, EmbedSheetPx, OpenMenu, Selection};
 
+/// Reverse-DNS application identifier used for single-instance handoff, Jump Lists, and crash reports.
+pub(crate) const APP_ID: &str = "io.github.garysassano.shinscan";
+
 static READY: OnceLock<Ready> = OnceLock::new();
 /// What was saved last run, read in `main` before the window opens.
 static STARTUP: OnceLock<prefs::Saved> = OnceLock::new();
+/// Initial command-line arguments from a cold launch (files or Jump List tasks).
+static COLD_ARGS: OnceLock<(Vec<std::ffi::OsString>, Option<PathBuf>)> = OnceLock::new();
 
 pub(crate) const LENS: Lens<State> = Lens { get: |s| &s.panel, get_mut: |s| &mut s.panel };
 
@@ -348,9 +353,18 @@ pub struct State {
     gpu_ready: bool,
     /// Remembered between runs (`prefs`).
     last_device: Option<String>,
+    /// Deferred `--scan` request from a cold Jump List launch, fired once the scanner opens.
+    pending_scan: bool,
+    /// Cold-launch CLI args waiting to be processed on the first poll.
+    cold_args_pending: bool,
+    /// Cached next-file stem preview for Settings → Saving (computed off the UI thread).
+    next_stem_key: Option<(String, String)>,
+    pub(crate) next_stem_preview: Option<String>,
+    next_stem_seq: u64,
     capture: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     restore: Option<prefs::Saved>,
     saved: Option<prefs::Saved>,
+    prefs_fp: u64,
 }
 
 /// Construct the model without starting device discovery.
@@ -445,9 +459,15 @@ fn initial_state() -> State {
         panning: false,
         gpu_ready: gw::starts_ready(),
         last_device: None,
+        pending_scan: false,
+        cold_args_pending: COLD_ARGS.get().is_some_and(|(args, _)| !args.is_empty()),
+        next_stem_key: None,
+        next_stem_preview: None,
+        next_stem_seq: 0,
         capture: Default::default(),
         restore: None,
         saved: None,
+        prefs_fp: 0,
     }
 }
 
@@ -493,6 +513,7 @@ fn init() -> State {
         s.auto_export = std::env::var_os("SHINSCAN_AUTO_EXPORT").map(PathBuf::from);
     }
     s.saved = Some(prefs::snapshot(&s));
+    s.prefs_fp = prefs::fingerprint(&s);
     s
 }
 
@@ -783,28 +804,40 @@ pub(crate) fn sample_at(s: &mut State, p: [f32; 2]) {
         return;
     }
     let (x, y) = (p[0] as u32, p[1] as u32);
-    let Some(page) = doc::shown_mut(s) else { return };
-    let c = shinscan_image::sampler::pick(&img, &page.tone, x, y, 2);
+    let Some(tone) = doc::shown(s).map(|page| page.tone) else { return };
+    let c = shinscan_image::sampler::pick(&img, &tone, x, y, 2);
     let rgb = |c: [f32; 3]| format!("{:.0}, {:.0}, {:.0}", c[0] * 255.0, c[1] * 255.0, c[2] * 255.0);
-    let msg = match which {
+    let (edit, msg) = match which {
         Sampler::White => {
-            shinscan_image::sampler::set_white(&mut page.tone.levels, c);
-            format!("White set from {} — click another spot to refine, or press Esc when done.", rgb(c))
+            let mut levels = tone.levels;
+            shinscan_image::sampler::set_white(&mut levels, c);
+            (
+                page_state::ToneEdit::SetLevels(levels),
+                format!("White set from {} — click another spot to refine, or press Esc when done.", rgb(c)),
+            )
         }
         Sampler::Grey => {
-            shinscan_image::sampler::set_grey(&mut page.tone.levels, c);
-            format!("Gray set from {} — click another spot to refine, or press Esc when done.", rgb(c))
+            let mut levels = tone.levels;
+            shinscan_image::sampler::set_grey(&mut levels, c);
+            (
+                page_state::ToneEdit::SetLevels(levels),
+                format!("Gray set from {} — click another spot to refine, or press Esc when done.", rgb(c)),
+            )
         }
         Sampler::Black => {
-            shinscan_image::sampler::set_black(&mut page.tone.levels, c);
-            format!("Black set from {} — click another spot to refine, or press Esc when done.", rgb(c))
+            let mut levels = tone.levels;
+            shinscan_image::sampler::set_black(&mut levels, c);
+            (
+                page_state::ToneEdit::SetLevels(levels),
+                format!("Black set from {} — click another spot to refine, or press Esc when done.", rgb(c)),
+            )
         }
-        Sampler::FilmBase => {
-            page.tone.base = Pixels::from(&img).sample(x as i64, y as i64, 4);
-            "Film base set — click another spot to refine, or press Esc when done.".into()
-        }
+        Sampler::FilmBase => (
+            page_state::ToneEdit::SetFilmBase(Pixels::from(&img).sample(x as i64, y as i64, 4)),
+            "Film base set — click another spot to refine, or press Esc when done.".into(),
+        ),
     };
-    page.stale_thumb();
+    page_state::edit_tone(s, edit);
     s.status = msg;
     // Stay in Sampler tool across multiple clicks (like Photoshop Levels/Curves eyedroppers)
     // until the user presses Esc, clicks Done, or toggles the sampler button off.
@@ -814,10 +847,10 @@ pub(crate) fn sample_at(s: &mut State, p: [f32; 2]) {
 pub(crate) fn auto_levels(s: &mut State) {
     before::edited(s);
     let Some(img) = s.image.clone() else { return };
-    let Some(page) = doc::shown_mut(s) else { return };
-    let msg = match shinscan_image::auto_levels(&img, &page.tone) {
+    let Some(tone) = doc::shown(s).map(|page| page.tone) else { return };
+    let msg = match shinscan_image::auto_levels(&img, &tone) {
         Some(l) => {
-            page.tone.levels = l;
+            page_state::edit_tone(s, page_state::ToneEdit::SetLevels(l));
             "Paper set to white, darkest text to black.".into()
         }
         None => "No clear paper and text found here. Pick them on the page instead.".into(),
@@ -1084,6 +1117,8 @@ fn handle(s: &mut State, e: Event) {
                         options::apply_source(&mut s.panel, s.caps.as_ref().unwrap());
                         s.panel.take_changes();
                         s.auto_export = Some(std::env::var_os("SHINSCAN_AUTO_EXPORT").map(PathBuf::from).unwrap_or_else(|| save_plan(s).folder.join(name)));
+                        start_scan(s);
+                    } else if std::mem::take(&mut s.pending_scan) {
                         start_scan(s);
                     }
                     watch_feeder(s);
@@ -1520,8 +1555,15 @@ fn handle(s: &mut State, e: Event) {
             Err(e) => s.status = format!("Couldn't copy page {number}: {e}"),
         },
         Event::PageCopied { .. } => {}
+        Event::NextStem { seq, stem } if seq == s.next_stem_seq => {
+            s.next_stem_preview = Some(stem);
+        }
+        Event::NextStem { .. } => {}
         Event::Saved(result) => {
             s.workers.export.take();
+            if result.is_ok() {
+                s.next_stem_key = None;
+            }
             if let Err(e) = &result {
                 s.workers.failure = Some(e.clone());
             }
@@ -1602,9 +1644,79 @@ fn finish_saves(s: &mut State) {
     s.captures.cleanup_session_cache(&s.budgets.scratch_disk);
 }
 
+/// Handles command-line arguments from either a cold launch or a secondary single-instance
+/// handoff (`--scan`, `--open-earlier`, or image/PDF file paths).
+pub(crate) fn handle_launch_args(
+    s: &mut State,
+    args: &[std::ffi::OsString],
+    cwd: Option<&std::path::Path>,
+    tx: &mut Tx,
+    focus: bool,
+) {
+    if focus {
+        tx.focus_window(desktop::window_key());
+    }
+    let mut files = Vec::new();
+    let mut want_scan = false;
+    let mut want_earlier = false;
+    for arg in args {
+        if let Some(flag) = arg.to_str() {
+            if flag == "--scan" {
+                want_scan = true;
+                continue;
+            }
+            if flag == "--open-earlier" {
+                want_earlier = true;
+                continue;
+            }
+            if flag.starts_with("--") {
+                continue;
+            }
+        }
+        let raw = PathBuf::from(arg);
+        let path = if raw.is_absolute() {
+            raw
+        } else if let Some(dir) = cwd {
+            dir.join(raw)
+        } else {
+            raw
+        };
+        if path.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| doc::OPENABLE.iter().any(|ok| ext.eq_ignore_ascii_case(ok)))
+        {
+            files.push(path);
+        }
+    }
+    if !files.is_empty() {
+        earlier::close(s);
+        doc::open_files(s, &files);
+    }
+    if want_earlier {
+        earlier::show(s);
+    }
+    if want_scan {
+        if s.caps.is_some() && s.busy == Busy::Idle {
+            start_scan(s);
+        } else if matches!(s.busy, Busy::Discovering | Busy::Opening) {
+            s.pending_scan = true;
+            s.status = "Scanner opening — scanning will start automatically.".into();
+        } else {
+            start_scan(s);
+        }
+    }
+}
+
 fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
-    window_frame::track();
     let mut changed = READY.get().is_some_and(|r| r.sync(&mut s.gpu_ready, tx));
+    if std::mem::take(&mut s.cold_args_pending) {
+        if let Some((args, cwd)) = COLD_ARGS.get() {
+            handle_launch_args(s, args, cwd.as_deref(), tx, false);
+            changed = true;
+        }
+    }
     changed |= std::mem::take(&mut s.fit_changed);
     for e in jobs::drain() {
         handle(s, e);
@@ -1669,6 +1781,18 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         s.applied_appearance = s.appearance;
         tx.set_color_scheme(s.appearance);
         changed = true;
+    }
+    if matches!(s.modal, ActiveModal::Settings(page_state::SettingsPage::Saving)) {
+        let folder = s.panel.get::<String>(options::FOLDER).unwrap_or_default();
+        let pattern = s.panel.get::<String>(options::NAME).unwrap_or_default();
+        let key = (folder, pattern);
+        if s.next_stem_key.as_ref() != Some(&key) {
+            s.next_stem_key = Some(key.clone());
+            s.next_stem_seq = s.next_stem_seq.wrapping_add(1);
+            jobs::compute_next_stem(PathBuf::from(key.0), key.1, s.next_stem_seq);
+        }
+    } else if s.next_stem_key.is_some() {
+        s.next_stem_key = None;
     }
     prefs::track(s);
     #[cfg(feature = "dev-tools")]
@@ -2010,6 +2134,7 @@ pub mod bench_api {
                     turns: crate::jobs::Turns { found: Some(0), own: 0 },
                     dpi,
                     axes: (dpi, dpi),
+                    fed_trim_mm: None,
                     marks: Vec::new(),
                     invert: false,
                 },
@@ -2069,29 +2194,64 @@ pub mod bench_api {
 }
 
 pub fn run() {
+    let headless = window_frame::headless();
+    let demo = std::env::var_os("SHINSCAN_DEMO").is_some();
+    if !headless && !demo {
+        rune::set_app_id(APP_ID);
+        if !rune::single_instance_with(APP_ID, rune::SingleInstanceOptions::new()) {
+            return;
+        }
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        if !args.is_empty() {
+            COLD_ARGS.set((args, std::env::current_dir().ok())).ok();
+        }
+    }
     let saved = prefs::load();
     let scheme = prefs::scheme(&saved);
-    let frame = saved.window.filter(|_| !window_frame::headless());
+    let frame = saved.window.filter(|_| !headless);
     let failures = saved.clone();
     STARTUP.set(saved).ok();
     ui::set_icon();
     let mut app = App::new(AppSpec { poll: Some(poll), ..AppSpec::new("ShinScan", (1500.0, 950.0), init, ui::view) })
         .on_key_capture(ui::keys)
         .on_ready(desktop::window_ready)
+        .on_placement(|s, placement, _| {
+            if let Some(f) = window_frame::from_placement(placement, s.window_frame) {
+                s.window_frame = Some(f);
+            }
+            false
+        })
+        .on_rest(desktop::on_rest)
         .on_memory_warning(desktop::memory_warning)
+        .release_gpu_when_minimized(std::time::Duration::from_secs(30))
+        .on_open_args(|s, launch, tx| handle_launch_args(s, launch.args(), launch.cwd(), tx, true))
+        .on_open_files(|s, paths, tx| {
+            tx.focus_window(desktop::window_key());
+            earlier::close(s);
+            doc::open_files(s, paths);
+        })
         .color_scheme(scheme)
         .on_quit_request(|s, _| request_close(s))
         .on_quit(|s: &mut State, _: &mut Tx| {
             finish_saves(s);
-            if let Some(f) = window_frame::read() {
-                s.window_frame = Some(f);
-            }
             prefs::flush(s)
         });
-    let window = frame.as_ref().map(window_frame::options).unwrap_or_default();
-    app = app.window_options(window.min_size(ui::MIN_WINDOW));
-    if let Some(f) = frame {
-        app = app.maximized(f.maximized);
+    if !headless {
+        app = app
+            .recover_panics_with(ui::panic_recovery_view)
+            .capture_panic_location(true);
+        if !demo {
+            app = app.on_crash(|s, report, _| {
+                eprintln!("ShinScan recovered from a previous crash:\n{}", report.details());
+                s.status = "ShinScan closed unexpectedly last time.".into();
+            });
+        }
+    }
+    app = app.window_options(rune::WindowOptions::default().min_size(ui::MIN_WINDOW));
+    if let Some(placement) = frame.and_then(window_frame::Frame::to_placement) {
+        app = app.window_placement(placement);
+    } else if !headless {
+        app = app.centered();
     }
     #[allow(unused_mut)]
     let mut backends: Vec<Arc<dyn shinscan_devices::Backend>> = vec![Arc::new(EsclBackend::default())];

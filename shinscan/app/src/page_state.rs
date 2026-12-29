@@ -249,6 +249,8 @@ pub(crate) enum ToneEdit {
     ToggleInvert,
     /// Switches the light and color settings off, or back on as they were.
     Toggle,
+    SetLevels(Levels),
+    SetFilmBase([f32; 3]),
     ResetLevels,
     ResetAll,
     CopyToAll,
@@ -612,6 +614,8 @@ pub(crate) fn edit_tone(s: &mut State, edit: ToneEdit) -> bool {
         ToneEdit::Gamma(v) => t.gamma = v.clamp(0.3, 3.0),
         ToneEdit::Dmax(v) => t.dmax = v.clamp(1.0, 8.0),
         ToneEdit::ToggleInvert => t.invert = !t.invert,
+        ToneEdit::SetLevels(l) => t.levels = l,
+        ToneEdit::SetFilmBase(base) => t.base = base,
         ToneEdit::ResetLevels => t.levels = Levels::default(),
         ToneEdit::ResetAll => *t = tone_for(Some(source)),
         ToneEdit::SetCurve { channel, curve } => {
@@ -632,6 +636,7 @@ pub(crate) fn edit_tone(s: &mut State, edit: ToneEdit) -> bool {
     }
     let changed = (page.tone, page.tone_aside) != prev;
     if changed {
+        page.stale_thumb();
         crate::before::edited(s);
     }
     changed

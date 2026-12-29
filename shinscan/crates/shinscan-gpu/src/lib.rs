@@ -5,7 +5,7 @@
 //!   (on a worker thread in a window, so frame 1 never waits for the GPU; inline when headless),
 //!   then runs every registered widget's [`GpuWidget::prepare`] (uniforms, compute passes) before
 //!   rune's UI pass and its [`GpuWidget::draw`] at its `El::effect` slot inside that pass.
-//! - [`RenderProgram`] / [`ComputeProgram`] reflect bind-group layouts from the WGSL and cache
+//! - [`RenderProgram`] / [`ComputeProgram`] take static bind-group layouts and cache
 //!   render pipelines per target format (a layer's format can differ from the window's).
 //! - [`Ready`] and [`slot`] cover G3's rule: a widget shows a placeholder until its resources
 //!   exist, then fades in.
@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
-pub use program::{ComputeProgram, RenderProgram, Uniform};
+pub use program::{ComputeProgram, RenderProgram, Uniform, binding};
 use rune::compose::{Compositor, DeviceKey, Frame};
 use rune::render::EffectSite;
 use rune::wgpu;

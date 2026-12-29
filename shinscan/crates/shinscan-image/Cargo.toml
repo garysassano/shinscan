@@ -16,6 +16,6 @@ zlib-rs = "0.6"
 fax = "0.2"
 
 [dev-dependencies]
-naga = { workspace = true }
+naga = { version = "30.0.1", features = ["wgsl-in"] }
 jpeg-encoder = "0.6"
 jpeg-decoder = { version = "0.3", default-features = false }

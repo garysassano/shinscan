@@ -549,8 +549,105 @@ fn set_one(p: &mut SettingsPanel, id: &str, v: &Saved1) {
     }
 }
 
-/// Called every poll: hands a changed snapshot to the writer.
+/// Zero-allocation fingerprint of every persisted preference in `State`, so idle and animating
+/// `poll()` ticks skip cloning a full [`Saved`] snapshot unless something actually changed.
+pub fn fingerprint(s: &State) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    scheme_name(s.appearance).hash(&mut h);
+    s.recipe_w.to_bits().hash(&mut h);
+    s.pages_w.map(f32::to_bits).hash(&mut h);
+    s.last_device.as_deref().hash(&mut h);
+    let p = &s.panel;
+    let skip_folder = std::env::var_os("SHINSCAN_FOLDER").is_some();
+    for st in &p.schema().settings {
+        if st.id.starts_with("page.") || CAPTURE.contains(&st.id.as_str()) || (st.id == options::FOLDER && skip_folder) {
+            continue;
+        }
+        st.id.hash(&mut h);
+        match (p.value(&st.id), &st.kind) {
+            (Some(Value::Bool(b)), _) => { 1u8.hash(&mut h); b.hash(&mut h); }
+            (Some(Value::Int(i)), _) => { 2u8.hash(&mut h); i.hash(&mut h); }
+            (Some(Value::Float(f)), _) => { 3u8.hash(&mut h); f.0.to_bits().hash(&mut h); }
+            (Some(Value::Text(t)), _) => { 4u8.hash(&mut h); t.hash(&mut h); }
+            (Some(Value::Choice(_)), Kind::Choice(_)) => { 5u8.hash(&mut h); p.choice_label(&st.id).hash(&mut h); }
+            _ => { 0u8.hash(&mut h); }
+        }
+    }
+    s.capture.len().hash(&mut h);
+    for (id, labels) in &s.capture {
+        id.hash(&mut h);
+        labels.len().hash(&mut h);
+        for (k, v) in labels {
+            k.hash(&mut h);
+            v.hash(&mut h);
+        }
+    }
+    if let (Some(d), Some(_)) = (crate::device(s), s.caps.as_ref()) {
+        d.identity.hash(&mut h);
+        for id in CAPTURE {
+            id.hash(&mut h);
+            p.choice_label(id).hash(&mut h);
+        }
+    }
+    s.scan_times.len().hash(&mut h);
+    let mut scan_xor = 0u64;
+    for (k, v) in &s.scan_times {
+        let mut kh = std::collections::hash_map::DefaultHasher::new();
+        k.hash(&mut kh);
+        for [a, b] in v {
+            a.to_bits().hash(&mut kh);
+            b.to_bits().hash(&mut kh);
+        }
+        scan_xor ^= kh.finish();
+    }
+    scan_xor.hash(&mut h);
+    if let Some(w) = s.window_frame {
+        (1u8, w.x, w.y, w.w, w.h, w.maximized, w.scale.to_bits(), w.full_screen).hash(&mut h);
+    } else {
+        0u8.hash(&mut h);
+    }
+    s.text_size.to_bits().hash(&mut h);
+    s.inspector_style.key().hash(&mut h);
+    (s.show_bounds, s.capture_open, s.clean_advanced, s.light_advanced).hash(&mut h);
+    if let Some(d) = &s.default_recipe {
+        (1u8, d.upright, d.crop, d.straighten, d.center, d.clean, d.darken, d.despeckle, d.stains).hash(&mut h);
+        (d.color_mode.as_str(), d.grayscale, d.strength.as_str(), d.descreen, d.grain, d.sharpen).hash(&mut h);
+        (
+            d.exposure.to_bits(), d.black.to_bits(), d.white.to_bits(), d.gamma.to_bits(),
+            d.paper.map(|[a, b]| (a.to_bits(), b.to_bits())),
+            d.sheet_mode.as_str(), d.sheet_orientation.as_str(), d.sheet_align.as_str(),
+        ).hash(&mut h);
+    } else {
+        0u8.hash(&mut h);
+    }
+    (
+        s.export_opts.format.key(),
+        s.export_opts.dpi,
+        s.export_opts.encoding.key(),
+        s.export_opts.pdf_jpeg,
+        s.export_opts.separate,
+        s.export_opts.jpeg_quality,
+        s.export_opts.bw_threshold.to_bits(),
+    ).hash(&mut h);
+    if let Some(r) = crate::jobs::registry_if_ready() {
+        let failures = r.failures();
+        failures.len().hash(&mut h);
+        for f in failures {
+            (f.identity.as_str(), f.route.transport.key(), f.route.address.as_str(), f.at).hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+/// Called every poll: skips allocation when nothing persisted changed; otherwise hands a changed
+/// snapshot to the writer.
 pub fn track(s: &mut State) {
+    let fp = fingerprint(s);
+    if s.saved.is_some() && fp == s.prefs_fp {
+        return;
+    }
+    s.prefs_fp = fp;
     let now = snapshot(s);
     if s.saved.as_ref() != Some(&now) {
         if let Some(w) = WRITER.get() {
@@ -746,5 +843,32 @@ mod tests {
         rec.apply_tone(&mut t2);
         assert!((t2.exposure - 0.25).abs() < 1e-5);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn fingerprint_detects_preference_changes_without_false_skips() {
+        let mut s = crate::initial_state();
+        let base = fingerprint(&s);
+        assert_eq!(base, fingerprint(&s));
+
+        s.appearance = rune::ColorScheme::Dark;
+        let f1 = fingerprint(&s);
+        assert_ne!(f1, base);
+
+        s.recipe_w += 10.0;
+        let f2 = fingerprint(&s);
+        assert_ne!(f2, f1);
+
+        s.window_frame = Some(crate::window_frame::Frame { x: 10, y: 20, w: 1200, h: 800, maximized: false, scale: 1.0, full_screen: false });
+        let f3 = fingerprint(&s);
+        assert_ne!(f3, f2);
+
+        s.export_opts.pdf_jpeg = !s.export_opts.pdf_jpeg;
+        let f4 = fingerprint(&s);
+        assert_ne!(f4, f3);
+
+        s.panel.set(options::NAME, Value::Text("invoice####".into()));
+        let f5 = fingerprint(&s);
+        assert_ne!(f5, f4);
     }
 }

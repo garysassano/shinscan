@@ -86,6 +86,8 @@ pub enum Event {
     CopyNotKept(String),
     /// A queued background reload was superseded by a newer interactive page switch before decoding.
     CaptureReloadSuperseded { capture_id: u64, reload_gen: u64 },
+    /// Next unused filename stem computed off the UI thread for Settings → Saving.
+    NextStem { seq: u64, stem: String },
 }
 
 /// Decodes one image file.
@@ -526,7 +528,6 @@ pub struct Turns {
 
 impl Turns {
     /// Looks for the way up when the recipe says so, as a page's first render does.
-    #[cfg(any(test, feature = "dev-tools"))]
     pub fn first(opts: Option<PageOptions>, own: u8) -> Self {
         Self { found: (!opts.is_some_and(|o| o.upright)).then_some(0), own }
     }
@@ -548,6 +549,8 @@ pub struct RenderJob {
     pub turns: Turns,
     pub dpi: f32,
     pub axes: (f32, f32),
+    /// Target paper length (mm) for trimming blank trailing ADF padding even when `opts` is `None`.
+    pub fed_trim_mm: Option<f32>,
 }
 
 /// One item of a "before" picture: a page's own, or one of the two on a joined page, which is
@@ -559,13 +562,14 @@ pub struct BeforePart {
     pub turns: Turns,
     pub dpi: f32,
     pub axes: (f32, f32),
+    pub fed_trim_mm: Option<f32>,
     pub crop: Option<shinscan_image::CropRect>,
     pub size: (u32, u32),
 }
 
 impl BeforePart {
     fn picture(&self) -> Arc<NativeImage> {
-        render_before(&self.capture.native, self.region, self.opts, self.turns, self.dpi, self.axes)
+        render_before_trimmed(&self.capture.native, self.region, self.opts, self.turns, self.dpi, self.axes, self.fed_trim_mm)
     }
 }
 
@@ -576,7 +580,7 @@ pub fn before_picture(part: &BeforePart, sides: Option<&([BeforePart; 2], u16, u
     let [a, b] = [a, b].map(|p| crate::sides::sized(&*p.picture(), p.crop, p.size));
     let gap = height.checked_sub(a.height + b.height)?;
     let joined = Arc::new(NativeImage::compact(&crate::sides::stack(&a, &b, gap, *paper)));
-    Some(render_before(&joined, part.region, part.opts, part.turns, part.dpi, part.axes))
+    Some(render_before_trimmed(&joined, part.region, part.opts, part.turns, part.dpi, part.axes, part.fed_trim_mm))
 }
 
 /// Makes a page's "before" picture beside the page renders, and posts [`Event::Before`].
@@ -731,25 +735,52 @@ pub fn process(job: RenderJob) {
     let _ = wake.send(());
 }
 
+/// Expected physical length (mm) for trimming blank trailing ADF padding when no explicit
+/// output paper was chosen. Uses `explicit_paper` if set, else `binder_paper`, else infers
+/// A4 (297 mm) or US Letter (279.4 mm) from the scan's physical width.
+pub(crate) fn feeder_trim_height_mm(
+    width_px: u32,
+    dpi_x: f32,
+    explicit_paper: Option<(f32, f32)>,
+    binder_paper: Option<(f32, f32)>,
+) -> Option<f32> {
+    if let Some((w, h)) = explicit_paper.or(binder_paper) {
+        return Some(w.max(h));
+    }
+    let width_mm = width_px as f32 * 25.4 / dpi_x.max(1.0);
+    if (205.0..=214.0).contains(&width_mm) {
+        Some(297.0)
+    } else if (214.0..=222.0).contains(&width_mm) {
+        Some(279.4)
+    } else {
+        None
+    }
+}
+
 /// One render, as the worker does it.
 pub(crate) fn render_job(j: &RenderJob) -> (Arc<NativeImage>, PageResult) {
     let scan = &j.capture.native;
     // A newly acquired page is its scan while no fixes apply.
     if j.opts.is_none() && j.region.is_none() && j.turns.own == 0 && j.turns.found.unwrap_or(0) == 0 {
-        let ink = shinscan_image::ink(scan);
-        let (mut detected_rect, suggested_kind, apart) = recognize(scan.into(), j.dpi, ink);
-        let mut img = scan.clone();
+        let mut base = Working::Scan(scan.clone());
+        if let Some(h_mm) = j.fed_trim_mm {
+            trim_padding(&mut base, (h_mm / 25.4 * j.axes.1).round() as u32);
+        }
+        let trimmed = base.finish();
+        let ink = shinscan_image::ink(&trimmed);
+        let (mut detected_rect, suggested_kind, apart) = recognize((&*trimmed).into(), j.dpi, ink);
+        let mut img = trimmed.clone();
         let mut upright = 0;
         if j.turns.found.is_none() && as_it_is(suggested_kind, &apart) {
-            upright = surely_upright(&Working::Scan(scan.clone()), j.dpi);
+            upright = surely_upright(&Working::Scan(trimmed.clone()), j.dpi);
         }
         if upright != 0 {
-            img = Arc::new(scan.rotate_quarters(upright));
+            img = Arc::new(trimmed.rotate_quarters(upright));
             detected_rect = detected_rect.map(|r| rotate_frac_rect(r, upright));
         }
         (img, PageResult { ink, detected_rect, suggested_kind, apart, upright, ..Default::default() })
     } else {
-        render_page_axes(scan, j.region, j.opts, j.turns, j.dpi, j.axes)
+        render_page_axes_trimmed(scan, j.region, j.opts, j.turns, j.dpi, j.axes, j.fed_trim_mm)
     }
 }
 
@@ -935,7 +966,16 @@ pub fn render_page_axes(
     original: &Arc<NativeImage>, region: Option<shinscan_image::Item>, opts: Option<PageOptions>,
     turns: Turns, dpi: f32, axes: (f32, f32),
 ) -> (Arc<NativeImage>, PageResult) {
-    render_with(original, region, opts, turns, dpi, axes, &mut None)
+    render_with(original, region, opts, turns, dpi, axes, None, &mut None)
+}
+
+/// Like [`render_page_axes`], also trimming blank trailing ADF padding past `fed_trim_mm`
+/// even when `opts` is `None` or has no explicit output paper.
+pub fn render_page_axes_trimmed(
+    original: &Arc<NativeImage>, region: Option<shinscan_image::Item>, opts: Option<PageOptions>,
+    turns: Turns, dpi: f32, axes: (f32, f32), fed_trim_mm: Option<f32>,
+) -> (Arc<NativeImage>, PageResult) {
+    render_with(original, region, opts, turns, dpi, axes, fed_trim_mm, &mut None)
 }
 
 /// [`render_page_axes`] on a picture at full depth.
@@ -947,12 +987,12 @@ pub fn render_page(original: &Image16, region: Option<shinscan_image::Item>, opt
 
 /// The page before cleaning, filters and color changes: cut, straightened, turned and placed
 /// exactly as [`render_page_axes`] does it, so the two lie on each other pixel for pixel.
-pub fn render_before(
+pub fn render_before_trimmed(
     original: &Arc<NativeImage>, region: Option<shinscan_image::Item>, opts: Option<PageOptions>,
-    turns: Turns, dpi: f32, axes: (f32, f32),
+    turns: Turns, dpi: f32, axes: (f32, f32), fed_trim_mm: Option<f32>,
 ) -> Arc<NativeImage> {
     let mut before = Some(None);
-    let (img, _) = render_with(original, region, opts, turns, dpi, axes, &mut before);
+    let (img, _) = render_with(original, region, opts, turns, dpi, axes, fed_trim_mm, &mut before);
     before.flatten().map_or(img, Working::finish)
 }
 
@@ -1019,9 +1059,10 @@ impl Working {
 }
 
 /// `before` is `Some` when the page without its changes is wanted as well.
+#[allow(clippy::too_many_arguments)]
 fn render_with(
     original: &Arc<NativeImage>, region: Option<shinscan_image::Item>, opts: Option<PageOptions>,
-    turns: Turns, dpi: f32, axes: (f32, f32), before: &mut Option<Option<Working>>,
+    turns: Turns, dpi: f32, axes: (f32, f32), fed_trim_mm: Option<f32>, before: &mut Option<Option<Working>>,
 ) -> (Arc<NativeImage>, PageResult) {
     let is_card = opts.is_some_and(|o| o.profile == shinscan_image::ItemProfile::Card);
     let mut img = match region {
@@ -1031,6 +1072,15 @@ fn render_with(
         }),
         None => Working::Scan(original.clone()),
     };
+    if region.is_none() {
+        let trim_mm = opts
+            .filter(|o| o.fed)
+            .and_then(|o| o.paper.map(|(w, h)| w.max(h)))
+            .or(fed_trim_mm);
+        if let Some(h_mm) = trim_mm {
+            trim_padding(&mut img, (h_mm / 25.4 * axes.1).round() as u32);
+        }
+    }
     let mut fitted = region.is_some();
     let mut item_hint: Option<[usize; 4]> = None;
     let mut result = match opts.filter(|o| o.fixes()) {
@@ -1555,6 +1605,7 @@ pub enum ExportSource {
         turns: Turns,
         dpi: f32,
         axes: (f32, f32),
+        fed_trim_mm: Option<f32>,
         marks: Vec<shinscan_image::Mark>,
         invert: bool,
     },
@@ -1693,6 +1744,7 @@ fn resolve_export_base(p: &ExportPage) -> Result<Arc<NativeImage>, String> {
             turns,
             dpi,
             axes,
+            fed_trim_mm,
             marks,
             invert,
         } => {
@@ -1701,9 +1753,15 @@ fn resolve_export_base(p: &ExportPage) -> Result<Arc<NativeImage>, String> {
                 None => Arc::new(reload_backing_sync(backing, *size, *srgb)?),
             };
             let mut rendered = if page_opts.is_none() && region.is_none() && turns.none() {
-                raw
+                if let Some(h_mm) = *fed_trim_mm {
+                    let mut w = Working::Scan(raw);
+                    trim_padding(&mut w, (h_mm / 25.4 * axes.1).round() as u32);
+                    w.finish()
+                } else {
+                    raw
+                }
             } else {
-                render_page_axes(&raw, *region, *page_opts, *turns, *dpi, *axes).0
+                render_page_axes_trimmed(&raw, *region, *page_opts, *turns, *dpi, *axes, *fed_trim_mm).0
             };
             if !marks.is_empty() || !p.redactions.is_empty() {
                 let rendered = Arc::make_mut(&mut rendered);
@@ -2202,6 +2260,28 @@ pub(crate) fn write_export_protected(
         stage.publish(dest, replace).map_err(|e| format!("Published {n} of {} files. {e}", planned_files.len()))?;
     }
     Ok(planned_files)
+}
+
+/// Pure in-memory preview of `pattern` (first sequence number, zero filesystem I/O) used
+/// while [`compute_next_stem`] scans the folder off the UI thread.
+pub fn preview_stem_pattern(pattern: &str) -> String {
+    let pattern = if pattern.trim().is_empty() { "scan####" } else { pattern.trim() };
+    match (pattern.find('#'), pattern.rfind('#')) {
+        (Some(a), Some(b)) => {
+            let width = b - a + 1;
+            format!("{}{:0width$}{}", &pattern[..a], 1u64, &pattern[b + 1..])
+        }
+        _ => pattern.to_owned(),
+    }
+}
+
+/// Computes [`next_stem`] on a worker thread and posts [`Event::NextStem`], keeping `view()` free
+/// of synchronous `read_dir` calls.
+pub fn compute_next_stem(folder: PathBuf, pattern: String, seq: u64) {
+    std::thread::spawn(move || {
+        let stem = next_stem(&folder, &pattern);
+        send(Event::NextStem { seq, stem });
+    });
 }
 
 /// The next unused stem: a run of `#` becomes a zero-padded counter (`scan####` → `scan0001`)
@@ -2806,6 +2886,7 @@ mod tests {
                         turns: super::Turns { found: Some(0), own: (n % 4) as u8 },
                         dpi: 100.0,
                         axes: (100.0, 100.0),
+                        fed_trim_mm: None,
                         marks: Vec::new(),
                         invert: false,
                     },
@@ -3480,5 +3561,76 @@ mod tests {
             assert!(at(150, 110) < 8 && at(120, 90) < 8);
         }
         assert!(pdf(ExportEncoding::Bw1, true) == pdf(ExportEncoding::Bw1, false));
+    }
+
+    #[test]
+    fn raw_feeder_sheets_trim_blank_trailing_padding_without_cutting_legal_content() {
+        // 150 dpi A4 is 1240 x 1754 px; a 14-inch feeder pads to 1240 x 2100 px.
+        let dpi = 150.0f32;
+        let w = 1240u32;
+        let h_padded = 2100u32;
+        let expected_a4_h = (297.0 / 25.4 * dpi).round() as u32;
+        assert_eq!(super::feeder_trim_height_mm(w, dpi, None, None), Some(297.0));
+
+        // Positive case: A4 feeder page with blank white trailing rows and opts=None (Kind::Raw).
+        let mut blank_padded = shinscan_image::Image16 { width: w, height: h_padded, data: vec![65_535; (w * h_padded * 4) as usize], srgb: true };
+        // Put a small faint mark near the top so it's a sparse raw page.
+        for x in 100..200 {
+            let at = (100 * w as usize + x) * 4;
+            blank_padded.data[at..at + 3].fill(20_000);
+        }
+        let cap_blank = crate::capture::ResidentCapture::new(
+            shinscan_image::NativeImage::compact(&blank_padded),
+            crate::memory::CpuBudget::new(64 << 20).account_existing(crate::memory::MemoryOwner::DecodedCapture, 0),
+        );
+        let (trimmed, _) = super::render_job(&super::RenderJob {
+            id: 1,
+            rev: 1,
+            capture: cap_blank.clone(),
+            region: None,
+            opts: None,
+            turns: super::Turns { found: Some(0), own: 0 },
+            dpi,
+            axes: (dpi, dpi),
+            fed_trim_mm: super::feeder_trim_height_mm(w, dpi, None, None),
+        });
+        assert_eq!(trimmed.size(), (w, expected_a4_h), "blank 14-inch feeder padding should trim to A4 length even when opts is None");
+
+        // Do-no-harm 1: flatbed scan (fed_trim_mm = None) is untouched.
+        let (untrimmed_flatbed, _) = super::render_job(&super::RenderJob {
+            id: 2,
+            rev: 1,
+            capture: cap_blank,
+            region: None,
+            opts: None,
+            turns: super::Turns { found: Some(0), own: 0 },
+            dpi,
+            axes: (dpi, dpi),
+            fed_trim_mm: None,
+        });
+        assert_eq!(untrimmed_flatbed.size(), (w, h_padded), "flatbed scan without fed_trim_mm must not be trimmed");
+
+        // Do-no-harm 2: genuine 14-inch legal feeder page with ink at row 2050 keeps every row of content.
+        let mut legal = blank_padded;
+        for x in 100..200 {
+            let at = (2050 * w as usize + x) * 4;
+            legal.data[at..at + 3].fill(10_000);
+        }
+        let cap_legal = crate::capture::ResidentCapture::new(
+            shinscan_image::NativeImage::compact(&legal),
+            crate::memory::CpuBudget::new(64 << 20).account_existing(crate::memory::MemoryOwner::DecodedCapture, 0),
+        );
+        let (kept_legal, _) = super::render_job(&super::RenderJob {
+            id: 3,
+            rev: 1,
+            capture: cap_legal,
+            region: None,
+            opts: None,
+            turns: super::Turns { found: Some(0), own: 0 },
+            dpi,
+            axes: (dpi, dpi),
+            fed_trim_mm: super::feeder_trim_height_mm(w, dpi, None, None),
+        });
+        assert_eq!(kept_legal.height, 2051, "content past A4 length must never be cut");
     }
 }

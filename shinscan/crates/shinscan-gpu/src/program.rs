@@ -1,102 +1,68 @@
-//! Shader programs whose bind-group layouts come from the WGSL (naga reflection), with render
-//! pipelines cached per target format.
+//! Shader programs with explicit static bind-group layouts and render pipelines cached per
+//! target format (zero runtime WGSL reflection / `naga` dependency).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use rune::wgpu;
 
-/// Explicit bind-group layouts reflected from `wgsl`, one per group. Visibility is the stages
-/// whose entry points use the binding, so one layout serves every format's pipeline.
-fn reflect(device: &wgpu::Device, label: &str, wgsl: &str) -> Vec<wgpu::BindGroupLayout> {
-    use naga::{AddressSpace as A, ImageClass as C, ScalarKind as K, ShaderStage as St, TypeInner as T};
-    let module = naga::front::wgsl::parse_str(wgsl).unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(wgsl)));
-    let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
-        .validate(&module)
-        .unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(wgsl)));
-    let mut groups: Vec<Vec<wgpu::BindGroupLayoutEntry>> = Vec::new();
-    for (handle, var) in module.global_variables.iter() {
-        let Some(rb) = &var.binding else { continue };
-        let mut visibility = wgpu::ShaderStages::NONE;
-        for (i, ep) in module.entry_points.iter().enumerate() {
-            if !info.get_entry_point(i)[handle].is_empty() {
-                visibility |= match ep.stage {
-                    St::Vertex => wgpu::ShaderStages::VERTEX,
-                    St::Fragment => wgpu::ShaderStages::FRAGMENT,
-                    St::Compute => wgpu::ShaderStages::COMPUTE,
-                    _ => wgpu::ShaderStages::NONE,
-                };
-            }
-        }
-        let ty = match (var.space, &module.types[var.ty].inner) {
-            (A::Uniform, _) => wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-            (A::Storage { access }, _) => wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only: !access.contains(naga::StorageAccess::STORE) },
+/// Helper constructors for static [`wgpu::BindGroupLayoutEntry`] declarations.
+pub mod binding {
+    use rune::wgpu;
+
+    /// A uniform buffer binding (`var<uniform>`).
+    pub const fn uniform(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+        wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
                 has_dynamic_offset: false,
                 min_binding_size: None,
             },
-            (A::Handle, T::Sampler { comparison }) => {
-                wgpu::BindingType::Sampler(if *comparison { wgpu::SamplerBindingType::Comparison } else { wgpu::SamplerBindingType::Filtering })
-            }
-            (A::Handle, T::Image { dim, arrayed, class }) => {
-                let view_dimension = match (dim, arrayed) {
-                    (naga::ImageDimension::D1, _) => wgpu::TextureViewDimension::D1,
-                    (naga::ImageDimension::D2, false) => wgpu::TextureViewDimension::D2,
-                    (naga::ImageDimension::D2, true) => wgpu::TextureViewDimension::D2Array,
-                    (naga::ImageDimension::D3, _) => wgpu::TextureViewDimension::D3,
-                    (naga::ImageDimension::Cube, false) => wgpu::TextureViewDimension::Cube,
-                    (naga::ImageDimension::Cube, true) => wgpu::TextureViewDimension::CubeArray,
-                };
-                match class {
-                    C::Sampled { kind, multi } => wgpu::BindingType::Texture {
-                        sample_type: match kind {
-                            K::Uint => wgpu::TextureSampleType::Uint,
-                            K::Sint => wgpu::TextureSampleType::Sint,
-                            _ => wgpu::TextureSampleType::Float { filterable: true },
-                        },
-                        view_dimension,
-                        multisampled: *multi,
-                    },
-                    C::Depth { multi } => wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension, multisampled: *multi },
-                    C::Storage { format, access } => wgpu::BindingType::StorageTexture {
-                        access: match (access.contains(naga::StorageAccess::LOAD), access.contains(naga::StorageAccess::STORE)) {
-                            (true, true) => wgpu::StorageTextureAccess::ReadWrite,
-                            (true, false) => wgpu::StorageTextureAccess::ReadOnly,
-                            _ => wgpu::StorageTextureAccess::WriteOnly,
-                        },
-                        format: storage_format(*format),
-                        view_dimension,
-                    },
-                    C::External => panic!("{label}: external textures are not supported"),
-                }
-            }
-            (space, _) => panic!("{label}: binding in unsupported space {space:?}"),
-        };
-        let g = rb.group as usize;
-        if groups.len() <= g {
-            groups.resize_with(g + 1, Vec::new);
+            count: None,
         }
-        groups[g].push(wgpu::BindGroupLayoutEntry { binding: rb.binding, visibility, ty, count: None });
     }
+
+    /// A non-multisampled 2D unsigned-integer texture binding (`texture_2d<u32>`).
+    pub const fn texture_uint_2d(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+        wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Uint,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        }
+    }
+
+    /// A storage buffer binding (`var<storage, read>` or `var<storage, read_write>`).
+    pub const fn storage(binding: u32, visibility: wgpu::ShaderStages, read_only: bool) -> wgpu::BindGroupLayoutEntry {
+        wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }
+    }
+}
+
+fn layouts(device: &wgpu::Device, label: &str, groups: &[&[wgpu::BindGroupLayoutEntry]]) -> Vec<wgpu::BindGroupLayout> {
     groups
         .iter()
         .enumerate()
-        .map(|(g, entries)| device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(&format!("{label}/{g}")), entries }))
+        .map(|(g, entries)| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(&format!("{label}/{g}")),
+                entries,
+            })
+        })
         .collect()
-}
-
-fn storage_format(f: naga::StorageFormat) -> wgpu::TextureFormat {
-    use naga::StorageFormat as N;
-    use wgpu::TextureFormat as W;
-    match f {
-        N::R32Uint => W::R32Uint,
-        N::R32Float => W::R32Float,
-        N::Rgba8Unorm => W::Rgba8Unorm,
-        N::Rgba8Uint => W::Rgba8Uint,
-        N::Rgba16Uint => W::Rgba16Uint,
-        N::Rgba16Float => W::Rgba16Float,
-        N::Rgba32Float => W::Rgba32Float,
-        other => panic!("storage format {other:?} not mapped yet"),
-    }
 }
 
 /// Bind groups by group index, from resources in binding order.
@@ -121,8 +87,8 @@ pub struct RenderProgram {
 }
 
 impl RenderProgram {
-    pub fn new(device: &wgpu::Device, label: &str, wgsl: &str) -> RenderProgram {
-        let groups = reflect(device, label, wgsl);
+    pub fn new(device: &wgpu::Device, label: &str, wgsl: &str, group_entries: &[&[wgpu::BindGroupLayoutEntry]]) -> RenderProgram {
+        let groups = layouts(device, label, group_entries);
         let refs: Vec<Option<&wgpu::BindGroupLayout>> = groups.iter().map(Some).collect();
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: &refs, immediate_size: 0 });
         RenderProgram { label: label.into(), module: module(device, label, wgsl), groups, layout, blend: None, pipelines: RefCell::default() }
@@ -172,15 +138,21 @@ impl RenderProgram {
     }
 }
 
-/// A compute program: one entry point, layouts reflected like [`RenderProgram`]'s.
+/// A compute program: one entry point with explicit static bind-group layouts.
 pub struct ComputeProgram {
     pub pipeline: wgpu::ComputePipeline,
     groups: Vec<wgpu::BindGroupLayout>,
 }
 
 impl ComputeProgram {
-    pub fn new(device: &wgpu::Device, label: &str, wgsl: &str, entry: &str) -> ComputeProgram {
-        let groups = reflect(device, label, wgsl);
+    pub fn new(
+        device: &wgpu::Device,
+        label: &str,
+        wgsl: &str,
+        entry: &str,
+        group_entries: &[&[wgpu::BindGroupLayoutEntry]],
+    ) -> ComputeProgram {
+        let groups = layouts(device, label, group_entries);
         let refs: Vec<Option<&wgpu::BindGroupLayout>> = groups.iter().map(Some).collect();
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: &refs, immediate_size: 0 });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {

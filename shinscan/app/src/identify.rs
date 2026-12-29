@@ -963,7 +963,12 @@ fn tile(k: &Kit, kind: Kind, current: Kind) -> El {
         .role("button")
         .label(format!("{title}, {detail}, {settings}"))
         .checked(active)
-        .on_press(move |s: &mut State| pick(s, kind))
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+            pick(s, kind);
+            if matches!(kind, Invoice(..)) {
+                tx.focus_when_shown_in("invoice-field-0", "input", false);
+            }
+        })
         .child(symbol(k, kind, active))
         .child(text(title).font(k.ty.ui_medium).color(k.c.text_base).a11y_hidden())
         .child(text(detail).font(k.caption()).color(k.c.text_muted).a11y_hidden())

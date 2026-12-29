@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use rune::wgpu;
 
-use shinscan_gpu::{Build, ComputeProgram, Draw, GpuWidget, Prepare, RenderProgram, Uniform};
+use shinscan_gpu::{Build, ComputeProgram, Draw, GpuWidget, Prepare, RenderProgram, Uniform, binding};
 use shinscan_image::{HIST_BYTES, NativeImage, Params, Texel, Tone, View, hist_draw_wgsl, hist_wgsl, upload_rows, view_wgsl};
 
 use crate::tile_cache::{
@@ -154,9 +154,28 @@ struct BeforeTex {
 
 pub fn build(b: &Build<'_>) -> Res {
     let device = b.device;
-    let view = RenderProgram::new(device, "view", &view_wgsl());
-    let hist_draw = RenderProgram::new(device, "hist_draw", &hist_draw_wgsl());
-    let hist = ComputeProgram::new(device, "hist", &hist_wgsl(), "accumulate");
+    let vf = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
+    let f = wgpu::ShaderStages::FRAGMENT;
+    let c = wgpu::ShaderStages::COMPUTE;
+    let view = RenderProgram::new(
+        device,
+        "view",
+        &view_wgsl(),
+        &[&[binding::uniform(0, vf), binding::texture_uint_2d(1, f)]],
+    );
+    let hist_draw = RenderProgram::new(
+        device,
+        "hist_draw",
+        &hist_draw_wgsl(),
+        &[&[binding::uniform(0, vf), binding::storage(1, f, true)]],
+    );
+    let hist = ComputeProgram::new(
+        device,
+        "hist",
+        &hist_wgsl(),
+        "accumulate",
+        &[&[binding::uniform(0, c), binding::texture_uint_2d(1, c), binding::storage(2, c, false)]],
+    );
     view.warm(device, b.format);
     hist_draw.warm(device, b.format);
     let hist_draw_params = [Uniform::new(device, "hist draw"), Uniform::new(device, "curve backdrop")];

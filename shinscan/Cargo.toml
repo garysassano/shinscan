@@ -21,9 +21,11 @@ rune = { path = "../third_party/rune/crates/rune", default-features = false, fea
     "accessibility",
     "cpu-boot",
     "dbus",
+    "dx12-backend",
     "embedded-fonts",
     "json",
     "metal-backend",
+    "metal-wgsl-compiler",
     "native-file-dialog",
     "png",
     "retained-paint",
@@ -36,7 +38,6 @@ rune = { path = "../third_party/rune/crates/rune", default-features = false, fea
     "x11",
 ] }
 rune-kit = { path = "../third_party/rune/crates/rune-kit", default-features = false }
-naga = { version = "30.0.1", features = ["wgsl-in"] }
 bytemuck = { version = "1", features = ["derive"] }
 rayon = "1"
 tiff = "0.10"

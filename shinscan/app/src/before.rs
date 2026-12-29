@@ -132,6 +132,7 @@ fn parts(s: &State, p: &doc::Page) -> Option<(BeforePart, Option<([BeforePart; 2
             turns: p.turning(),
             dpi: p.dpi(),
             axes: (p.source_meta.dpi_x, p.source_meta.dpi_y),
+            fed_trim_mm: doc::fed_trim_mm_for(s, p),
             crop: p.crop,
             size,
         })

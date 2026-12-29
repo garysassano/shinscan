@@ -524,12 +524,27 @@ pub(crate) fn ensure_resident_sync(s: &mut State, capture_id: u64) -> Result<Arc
     Ok(cap)
 }
 
+/// Target paper length (mm) for trimming blank trailing ADF padding on `page`, or `None` for
+/// non-feeder scans.
+pub(crate) fn fed_trim_mm_for(s: &State, page: &Page) -> Option<f32> {
+    if !matches!(page.req.source, Source::Adf | Source::AdfDuplex) {
+        return None;
+    }
+    jobs::feeder_trim_height_mm(
+        page.original_size.0,
+        page.source_meta.dpi_x,
+        page.opts.and_then(|o| o.paper),
+        binder_paper(s, page.id),
+    )
+}
+
 /// Queues a render of page `id` from its capture with its recipe.
 /// If the underlying capture was evicted, starts a verified background reload first.
 pub fn render(s: &mut State, id: u64) {
     s.render_rev += 1;
     let rev = s.render_rev;
     let tick = s.captures.next_tick();
+    let fed_trim_mm = find(s, id).and_then(|p| fed_trim_mm_for(s, p));
     let Some((capture_id, region, opts, turns, dpi, axes)) = find_mut(s, id).map(|p| {
         p.rev = rev;
         p.pending = true;
@@ -540,7 +555,7 @@ pub fn render(s: &mut State, id: u64) {
     };
     s.captures.touch(capture_id);
     if let Some(cap) = s.captures.get(capture_id).and_then(|r| r.resident.clone()) {
-        jobs::process(jobs::RenderJob { id, rev, capture: cap, region, opts, turns, dpi, axes });
+        jobs::process(jobs::RenderJob { id, rev, capture: cap, region, opts, turns, dpi, axes, fed_trim_mm });
     } else if !request_reload(s, capture_id) {
         if let Some(p) = find_mut(s, id) {
             p.pending = false;
@@ -559,6 +574,7 @@ pub(crate) fn own_bytes(s: &State, capture_id: u64, img: &Arc<NativeImage>) -> u
 
 /// Renders on this thread (headless demos, so a `--snap` shows the finished page).
 pub fn render_now(s: &mut State, id: u64) {
+    let fed_trim_mm = find(s, id).and_then(|p| fed_trim_mm_for(s, p));
     let Some((capture_id, region, opts, turns, dpi, axes)) = find_mut(s, id).map(|p| {
         (p.capture_id, p.region, p.opts, p.turning(), p.dpi(), (p.source_meta.dpi_x, p.source_meta.dpi_y))
     }) else {
@@ -567,7 +583,7 @@ pub fn render_now(s: &mut State, id: u64) {
     let Ok(cap) = ensure_resident_sync(s, capture_id) else {
         return;
     };
-    let (img, result) = jobs::render_page_axes(&cap.native, region, opts, turns, dpi, axes);
+    let (img, result) = jobs::render_page_axes_trimmed(&cap.native, region, opts, turns, dpi, axes, fed_trim_mm);
     let small = Arc::new(img.reduce(jobs::THUMB_MAX));
     let render_bytes = own_bytes(s, capture_id, &img);
     let rendered_arc = img;
@@ -1312,6 +1328,7 @@ pub(crate) fn build_export_page(s: &State, p: &Page) -> Option<jobs::ExportPage>
             turns: p.turning(),
             dpi: p.dpi(),
             axes: (p.source_meta.dpi_x, p.source_meta.dpi_y),
+            fed_trim_mm: fed_trim_mm_for(s, p),
             marks: p.marks.clone(),
             invert: p.tone.invert,
         }

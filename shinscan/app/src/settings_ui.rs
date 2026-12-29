@@ -260,7 +260,9 @@ fn folder_row(s: &State, k: &Kit, id: &'static str, title: &'static str, layer: 
 
 fn saving(s: &State, k: &Kit, narrow: bool, layer: &mut Vec<El>) -> El {
     let p = &s.panel;
-    let next = jobs::next_stem(std::path::Path::new(&p.get::<String>(options::FOLDER).unwrap_or_default()), &p.get::<String>(options::NAME).unwrap_or_default());
+    let pattern = p.get::<String>(options::NAME).unwrap_or_default();
+    let fallback = jobs::preview_stem_pattern(&pattern);
+    let next = s.next_stem_preview.as_deref().unwrap_or(&fallback);
     col().w_full().gap(px(22.0))
         .child(block(k, "Folder", "", folder_row(s, k, options::FOLDER, "Folder for scans", layer)))
         .child(setting(k, narrow, "File name", &format!("Next file: {next}"), settings::control(p, LENS, options::NAME, false, k, layer)))

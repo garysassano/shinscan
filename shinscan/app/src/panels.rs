@@ -853,7 +853,10 @@ pub(crate) fn layout_tab(s: &State, k: &Kit) -> El {
         .child(row().w_full().center_y().gap(px(20.0))
             .child(caption(k, "Output size"))
             .child(col().grow(1.0))
-            .child(Button::new("Custom").on_press(open_custom).dress(k, Style::Text).key("custom-size"))
+            .child(Button::new("Custom").on_press(|s: &mut State, tx: &mut Tx| {
+                open_custom(s);
+                tx.focus_when_shown_in("output-field-0", "input", false);
+            }).dress(k, Style::Text).key("custom-size"))
             .child(all_sizes(k)))
         .child(sheet_body);
     col().w_full().gap(18.0)

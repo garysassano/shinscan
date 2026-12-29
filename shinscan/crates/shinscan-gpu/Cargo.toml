@@ -7,5 +7,4 @@ publish = false
 
 [dependencies]
 rune = { workspace = true }
-naga = { workspace = true }
 bytemuck = { workspace = true }
