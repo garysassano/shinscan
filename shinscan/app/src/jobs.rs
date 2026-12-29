@@ -102,6 +102,14 @@ pub enum Event {
     DetachedPreviewReady { seq: u64, w: u32, h: u32, rgba: Vec<u8> },
     /// Post-redacted OCR text recognized off the UI thread for canvas selection and `Ctrl+F`.
     OcrReady { page_id: u64, fingerprint: u64, page: shinscan_image::OcrPage },
+    /// One page (IFD) of a multi-page TIFF decoded off the UI thread.
+    TiffPage {
+        path: PathBuf,
+        kept: Option<PathBuf>,
+        index: usize,
+        count: usize,
+        result: Result<(NativeImage, shinscan_image::SourceFacts), String>,
+    },
 }
 
 /// Rasterized print payload ready to hand to `rune::PrintJob::raster_pages`.
@@ -111,7 +119,115 @@ pub struct PreparedPrint {
     pub orientation: rune::PageOrientation,
 }
 
-/// Decodes one image file.
+/// Scans WebP RIFF `EXIF` chunk or ISO-BMFF/JXL `Exif` payloads for TIFF resolution tags.
+fn extract_modern_exif_dpi(bytes: &[u8]) -> Option<(f32, f32)> {
+    // WebP RIFF container: walk chunks looking for `EXIF`.
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        let mut pos = 12usize;
+        while pos + 8 <= bytes.len() {
+            let tag = &bytes[pos..pos + 4];
+            let len = u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]]) as usize;
+            let data_end = pos + 8 + len;
+            if data_end > bytes.len() {
+                break;
+            }
+            if tag == b"EXIF" {
+                let payload = &bytes[pos + 8..data_end];
+                let tiff = payload.strip_prefix(b"Exif\0\0").unwrap_or(payload);
+                if let Some(dpi) = shinscan_image::meta::parse_exif_tiff_dpi(tiff) {
+                    return Some(dpi);
+                }
+            }
+            pos = data_end + (len & 1);
+        }
+    }
+    // Generic Exif\0\0 scan for AVIF / HEIC / JXL containers (bounded to first 512 KiB).
+    let scan = &bytes[..bytes.len().min(512 * 1024)];
+    if let Some(idx) = scan.windows(6).position(|w| w == b"Exif\0\0") {
+        if let Some(dpi) = shinscan_image::meta::parse_exif_tiff_dpi(&scan[idx + 6..]) {
+            return Some(dpi);
+        }
+    }
+    None
+}
+
+/// Identifies a modern image format by magic bytes or extension for `rune::image` decoding.
+fn modern_format_label(path: &Path, bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("WebP");
+    }
+    if bytes.starts_with(&[0xFF, 0x0A]) || bytes.starts_with(b"\x00\x00\x00\x0CJXL \x0D\x0A\x87\x0A") {
+        return Some("JPEG XL");
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let brand = &bytes[8..12];
+        if matches!(brand, b"avif" | b"avis") {
+            return Some("AVIF");
+        }
+        if matches!(brand, b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1") {
+            return Some("HEIC");
+        }
+    }
+    match path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("webp") => Some("WebP"),
+        Some("avif") => Some("AVIF"),
+        Some("heic" | "heif") => Some("HEIC"),
+        Some("jxl") => Some("JPEG XL"),
+        _ => None,
+    }
+}
+
+/// Decodes WebP, AVIF, HEIC/HEIF, or JPEG XL via `rune-image` (EXIF orientation + ICC→sRGB included).
+fn load_modern_image(path: &Path, bytes: Vec<u8>, route: &'static str) -> Result<(NativeImage, shinscan_image::SourceFacts), String> {
+    let exif_dpi = extract_modern_exif_dpi(&bytes);
+    let cache = rune::image::ImageCache::new(Arc::new(|| {}));
+    let handle = cache.load(bytes);
+    handle.wait().map_err(|e| format!("{}: {e}", path.display()))?;
+    let (w, h, rgba) = handle
+        .to_rgba()
+        .ok_or_else(|| format!("{}: failed to read decoded {route} pixels", path.display()))?;
+    if w == 0 || h == 0 || rgba.len() < w as usize * h as usize * 4 {
+        return Err(format!("{}: invalid decoded {route} dimensions", path.display()));
+    }
+    let is_gray = rgba.chunks_exact(4).all(|px| px[0] == px[1] && px[1] == px[2]);
+    let (layout, color_model, raw) = if is_gray {
+        let g: Vec<u8> = rgba.chunks_exact(4).map(|px| px[0]).collect();
+        (shinscan_image::NativePixelLayout::Gray8, shinscan_image::SourceColorModel::Gray, g)
+    } else {
+        let mut rgb = Vec::with_capacity(w as usize * h as usize * 3);
+        for px in rgba.chunks_exact(4) {
+            rgb.extend_from_slice(&px[..3]);
+        }
+        (shinscan_image::NativePixelLayout::Rgb8, shinscan_image::SourceColorModel::Rgb, rgb)
+    };
+    let (dpi_x, dpi_y, dpi_provenance) = match exif_dpi {
+        Some((dx, dy)) => (dx, dy, shinscan_image::DpiProvenance::Header),
+        None => (
+            shinscan_image::DEFAULT_ASSUMED_DPI,
+            shinscan_image::DEFAULT_ASSUMED_DPI,
+            shinscan_image::DpiProvenance::Assumed,
+        ),
+    };
+    let meta = shinscan_image::SourceFacts {
+        dpi_x,
+        dpi_y,
+        dpi_provenance,
+        requested_dpi: None,
+        bits_per_sample: 8,
+        depth_provenance: shinscan_image::DepthProvenance::Header,
+        requested_bits: None,
+        color_model,
+        route: Some(route.into()),
+        lossy_transport: matches!(route, "AVIF" | "HEIC"),
+        source_note: None,
+        pdf_page_mm: None,
+        icc_profile: None,
+    };
+    let native = NativeImage::from_raw(w, h, layout, true, raw)?;
+    Ok((native, meta))
+}
+
+/// Decodes one image file (PNG, JPEG, BMP, TIFF, WebP, AVIF, HEIC/HEIF, or JPEG XL).
 pub(crate) fn load_image(path: &Path) -> Result<(NativeImage, shinscan_image::SourceFacts), String> {
     if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff")) {
         return shinscan_image::load_tiff_native(path);
@@ -120,6 +236,9 @@ pub(crate) fn load_image(path: &Path) -> Result<(NativeImage, shinscan_image::So
         return Ok(ours);
     }
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Some(route) = modern_format_label(path, &bytes) {
+        return load_modern_image(path, bytes, route);
+    }
     shinscan_devices::decode_native(&bytes).map_err(|e| format!("{}: {}", path.display(), e.message))
 }
 
@@ -142,6 +261,19 @@ pub fn open_files_ordered(paths: Vec<PathBuf>, originals: Option<PathBuf>) {
                 });
                 if let Err(error) = outcome {
                     send(Event::PdfFailed { path, error });
+                }
+            } else if crate::doc::is_tiff(&path) && shinscan_image::tiff_page_count(&path).unwrap_or(1) > 1 {
+                let count = shinscan_image::tiff_page_count(&path).unwrap_or(1);
+                let kept_once = keeper.as_mut().and_then(|k| k.image(&path));
+                for index in 0..count {
+                    let result = shinscan_image::load_tiff_native_page(&path, index);
+                    send(Event::TiffPage {
+                        path: path.clone(),
+                        kept: if index == 0 { kept_once.clone() } else { None },
+                        index,
+                        count,
+                        result,
+                    });
                 }
             } else {
                 let result = load_image(&path);
@@ -631,7 +763,7 @@ pub fn reload_backing_sync(
             let (native, _) = shinscan_image::load_master_native(path, expected_size, Some(*crc32), srgb)?;
             Ok(native)
         }
-        BackingState::OpenedFile { path, .. } => {
+        BackingState::OpenedFile { path, page_index, .. } => {
             if !path.is_file() {
                 return Err(format!("Opened file is missing or moved: {}", path.display()));
             }
@@ -640,13 +772,26 @@ pub fn reload_backing_sync(
                 .and_then(|e| e.to_str())
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_default();
-            if matches!(ext.as_str(), "png" | "tif" | "tiff") {
+            if let Some(idx) = page_index.filter(|_| matches!(ext.as_str(), "tif" | "tiff")) {
+                let (mut native, _) = shinscan_image::load_tiff_native_page(path, idx)?;
+                if native.size() != expected_size {
+                    return Err(format!(
+                        "Opened TIFF {} page {} dimensions {}×{} differ from expected {}×{}",
+                        path.display(),
+                        idx + 1,
+                        native.width,
+                        native.height,
+                        expected_size.0,
+                        expected_size.1
+                    ));
+                }
+                native.srgb = srgb;
+                Ok(native)
+            } else if matches!(ext.as_str(), "png" | "tif" | "tiff") {
                 let (native, _) = shinscan_image::load_master_native(path, expected_size, None, srgb)?;
                 Ok(native)
             } else {
-                let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-                let (mut native, _) = shinscan_devices::decode_native(&bytes)
-                    .map_err(|e| format!("{}: {}", path.display(), e.message))?;
+                let (mut native, _) = load_image(path)?;
                 if native.size() != expected_size {
                     return Err(format!(
                         "Opened file {} dimensions {}×{} differ from expected {}×{}",
@@ -1135,6 +1280,12 @@ fn render_with(
     } else {
         None
     };
+    if let Some(o) = opts.filter(|o| o.despeckle && o.filters.negative) {
+        let _ = o;
+        if shinscan_image::has_ir_channel(&img.full()) {
+            shinscan_image::heal_ir_dust(img.to_mut(), 2);
+        }
+    }
     if let Some(o) = opts.filter(|o| o.filters.any()) {
         shinscan_image::apply_filters(img.to_mut(), o.filters, dpi);
     }
@@ -1671,6 +1822,8 @@ pub struct ExportPolicy {
     /// Grants the memory for making the next page while one is written; without it pages are
     /// made one after the other.
     pub memory: Option<Arc<crate::memory::CpuBudget>>,
+    /// Per-page embedded source ICC color profiles (indexed matching `pages`) preserved on export.
+    pub icc_profiles: Vec<Option<Arc<[u8]>>>,
 }
 
 /// Computes exact encoded bytes for the first export page through the real export encoder.
@@ -1962,6 +2115,7 @@ pub(crate) fn drag_out_promised_file(
             protected: pages.iter().filter_map(|p| p.source_path.clone()).collect(),
             confirmed: Some(dest.to_path_buf()),
             memory: None,
+            icc_profiles: Vec::new(),
         };
         write_export_protected(&pages, dest, opts, &[], &AtomicBool::new(false), &policy)
             .map(|_| ())
@@ -2335,10 +2489,14 @@ pub(crate) fn write_export_protected(
     std::thread::scope(|scope| {
         let mut ahead = Ahead { scope, pages: pages.iter(), memory: policy.memory.as_ref(), coming: None };
         if opts.format == ExportFormat::Pdf {
-            for (pages, stage) in pages.chunks(pages.len().div_ceil(staged.len())).zip(&staged) {
-                let mut writer = shinscan_image::PdfStreamWriter::new(&stage.0)?;
+            let chunk_len = pages.len().div_ceil(staged.len());
+            for (chunk_idx, (pages, stage)) in pages.chunks(chunk_len).zip(&staged).enumerate() {
+                let mut writer = shinscan_image::PdfStreamWriter::new_with_pdf_a(&stage.0, opts.pdf_a)?;
                 writer.set_jpeg_quality(opts.pdf_jpeg.then_some(opts.jpeg_quality));
-                for p in pages {
+                for (in_chunk, p) in pages.iter().enumerate() {
+                    let page_idx = chunk_idx * chunk_len + in_chunk;
+                    let src_icc = policy.icc_profiles.get(page_idx).and_then(|x| x.as_deref());
+                    writer.set_icc_profile(src_icc);
                     writer.check_cancel(cancel)?;
                     let (resolved, _memory) = ahead.next()?;
                     let base = resolved.as_ref();
@@ -2353,6 +2511,45 @@ pub(crate) fn write_export_protected(
                     match opts.encoding {
                         ExportEncoding::MatchPage | ExportEncoding::Rgb8 | ExportEncoding::Gray8 => {
                             let force_gray = opts.encoding == ExportEncoding::Gray8;
+                            if opts.pdf_mrc {
+                                let (dw, dh, rgb16, phys, od) = prepare_export_page_materialized(base, p, opts, cancel)?;
+                                if opts.searchable_pdf {
+                                    if let Some(mut ocr_page) = crate::ocr::recognize_rgb16(&rgb16, dw, dh, od, None) {
+                                        if !p.redactions.is_empty() {
+                                            let [cl, ct, cr, cb] = p.crop.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+                                            let (rcw, rch) = ((cr - cl).max(1e-6), (cb - ct).max(1e-6));
+                                            let mapped: Vec<shinscan_image::CropRect> = p
+                                                .redactions
+                                                .iter()
+                                                .filter_map(|&[l, t, r, b]| {
+                                                    let nl = ((l - cl) / rcw).clamp(0.0, 1.0);
+                                                    let nt = ((t - ct) / rch).clamp(0.0, 1.0);
+                                                    let nr = ((r - cl) / rcw).clamp(0.0, 1.0);
+                                                    let nb = ((b - ct) / rch).clamp(0.0, 1.0);
+                                                    (nr > nl && nb > nt).then_some([nl, nt, nr, nb])
+                                                })
+                                                .collect();
+                                            ocr_page.strip_redacted(&mapped);
+                                        }
+                                        if !ocr_page.is_empty() {
+                                            let (ox, oy) = p.sheet.map_or((0.0, 0.0), |s| s.offset_mm);
+                                            writer.set_next_page_text(Some(shinscan_image::PdfTextOverlay {
+                                                page: ocr_page,
+                                                rect_mm: [ox, oy, phys.0, phys.1],
+                                            }));
+                                        }
+                                    }
+                                }
+                                let eff_dpi = od.0.min(od.1);
+                                if let Some(mrc) = shinscan_image::decompose_mrc(&rgb16, dw, dh, eff_dpi, opts.bw_threshold) {
+                                    drop(rgb16);
+                                    writer.write_page_mrc(&mrc, phys, p.sheet, opts.jpeg_quality)?;
+                                    continue;
+                                }
+                                // Fallback when MRC finds no clear foreground/background split (e.g. solid photo/blank):
+                                writer.write_page_rgb16(dw, dh, &rgb16, phys, p.sheet, force_gray.then_some(true))?;
+                                continue;
+                            }
                             let analysis = shinscan_image::analyze_developed_crop_8bit(
                                 base,
                                 crop_px,
@@ -2483,12 +2680,53 @@ pub(crate) fn write_export_protected(
                 let info_refs: Vec<(&str, &str)> = info.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
                 writer.finish(&info_refs)?;
             }
+        } else if opts.format == ExportFormat::Tiff && staged.len() == 1 && pages.len() > 1 {
+            // Multi-page TIFF: stream every page as its own IFD into a single Deflate TIFF file.
+            let mut writer = shinscan_image::TiffStreamWriter::new(&staged[0].0)?;
+            for (page_idx, p) in pages.iter().enumerate() {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err("Export cancelled.".into());
+                }
+                let src_icc = policy.icc_profiles.get(page_idx).and_then(|x| x.as_deref());
+                let (resolved, _memory) = ahead.next()?;
+                let base = resolved.as_ref();
+                let crop_px = p.crop.map_or([0, 0, base.width, base.height], |c| shinscan_image::crop_pixels(c, base.width, base.height));
+                let (cw, ch) = (crop_px[2] - crop_px[0], crop_px[3] - crop_px[1]);
+                let ((dst_w, dst_h), _phys_mm, out_dpi) =
+                    opts.dpi.target_geometry(cw, ch, p.dpi_x, p.dpi_y, p.blended_sheet_mm);
+                let dpi = Some(out_dpi);
+                let (sixteen_bit, gray, force_gray) = match opts.encoding {
+                    ExportEncoding::MatchPage => (true, shinscan_image::is_developed_crop_gray16(base, crop_px, &p.tone), false),
+                    ExportEncoding::Rgb16 => (true, false, false),
+                    ExportEncoding::Gray16 => (true, true, true),
+                    ExportEncoding::Rgb8 => (false, false, false),
+                    ExportEncoding::Gray8 => (false, true, true),
+                    ExportEncoding::Bw1 => return Err("1-bit packed TIFF is not enabled in this release".into()),
+                };
+                let icc = Some(shinscan_image::icc::output_icc_for(src_icc, gray));
+                writer.write_page_streamed(dst_w, dst_h, dpi, sixteen_bit, gray, icc, |sink| {
+                    shinscan_image::stream_export_rgb16_bands(
+                        base,
+                        p.crop,
+                        &p.tone,
+                        dst_w,
+                        dst_h,
+                        shinscan_image::ResampleMethod::Lanczos3AntiRing,
+                        &p.redactions,
+                        force_gray,
+                        cancel,
+                        sink,
+                    )
+                })?;
+            }
+            writer.finish()?;
         } else {
-            for (p, stage) in pages.iter().zip(&staged) {
+            for (page_idx, (p, stage)) in pages.iter().zip(&staged).enumerate() {
                 let file = &stage.0;
                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     return Err("Export cancelled.".into());
                 }
+                let src_icc = policy.icc_profiles.get(page_idx).and_then(|x| x.as_deref());
                 let (resolved, _memory) = ahead.next()?;
                 let base = resolved.as_ref();
                 let crop_px = p.crop.map_or([0, 0, base.width, base.height], |c| shinscan_image::crop_pixels(c, base.width, base.height));
@@ -2506,12 +2744,14 @@ pub(crate) fn write_export_protected(
                                 _ => unreachable!(),
                             };
                             let force_gray = opts.encoding == ExportEncoding::Gray8;
-                            shinscan_image::save_png8_streamed(
+                            let icc = Some(shinscan_image::icc::output_icc_for(src_icc, gray));
+                            shinscan_image::save_png8_streamed_icc(
                                 file,
                                 dst_w,
                                 dst_h,
                                 dpi,
                                 gray,
+                                icc,
                                 |sink| {
                                     shinscan_image::stream_export_rgb16_bands(
                                         base,
@@ -2530,7 +2770,8 @@ pub(crate) fn write_export_protected(
                         }
                         ExportEncoding::Rgb16 | ExportEncoding::Gray16 => {
                             let gray = opts.encoding == ExportEncoding::Gray16;
-                            shinscan_image::save_png16_streamed(file, dst_w, dst_h, dpi, gray, |sink| {
+                            let icc = Some(shinscan_image::icc::output_icc_for(src_icc, gray));
+                            shinscan_image::save_png16_streamed_icc(file, dst_w, dst_h, dpi, gray, icc, |sink| {
                                 shinscan_image::stream_export_rgb16_bands(
                                     base,
                                     p.crop,
@@ -2562,7 +2803,8 @@ pub(crate) fn write_export_protected(
                                 _ => unreachable!(),
                             };
                             let force_gray = opts.encoding == ExportEncoding::Gray16;
-                            shinscan_image::save_tiff_streamed(file, dst_w, dst_h, dpi, true, gray, |sink| {
+                            let icc = Some(shinscan_image::icc::output_icc_for(src_icc, gray));
+                            shinscan_image::save_tiff_streamed_icc(file, dst_w, dst_h, dpi, true, gray, icc, |sink| {
                                 shinscan_image::stream_export_rgb16_bands(
                                     base,
                                     p.crop,
@@ -2579,7 +2821,8 @@ pub(crate) fn write_export_protected(
                         }
                         ExportEncoding::Rgb8 | ExportEncoding::Gray8 => {
                             let gray = opts.encoding == ExportEncoding::Gray8;
-                            shinscan_image::save_tiff_streamed(file, dst_w, dst_h, dpi, false, gray, |sink| {
+                            let icc = Some(shinscan_image::icc::output_icc_for(src_icc, gray));
+                            shinscan_image::save_tiff_streamed_icc(file, dst_w, dst_h, dpi, false, gray, icc, |sink| {
                                 shinscan_image::stream_export_rgb16_bands(
                                     base,
                                     p.crop,
@@ -2601,7 +2844,8 @@ pub(crate) fn write_export_protected(
                     ExportFormat::Jpeg => match opts.encoding {
                         ExportEncoding::MatchPage | ExportEncoding::Rgb8 | ExportEncoding::Gray8 => {
                             let gray = opts.encoding == ExportEncoding::Gray8;
-                            shinscan_image::save_jpeg_streamed(file, dst_w, dst_h, dpi, opts.jpeg_quality, gray, |sink| {
+                            let icc = Some(shinscan_image::icc::output_icc_for(src_icc, gray));
+                            shinscan_image::save_jpeg_streamed_icc(file, dst_w, dst_h, dpi, opts.jpeg_quality, gray, icc, |sink| {
                                 shinscan_image::stream_export_rgb16_bands(
                                     base,
                                     p.crop,
@@ -3251,7 +3495,7 @@ mod tests {
                 ExportPage {
                     source: ExportSource::Deferred {
                         resident: None,
-                        backing: crate::capture::BackingState::OpenedFile { path: path.clone(), bytes: 0 },
+                        backing: crate::capture::BackingState::OpenedFile { path: path.clone(), bytes: 0, page_index: None },
                         size: (w, h),
                         srgb: true,
                         region: None,

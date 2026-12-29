@@ -254,6 +254,7 @@ pub(crate) enum ToneEdit {
     Gamma(f32),
     Dmax(f32),
     ToggleInvert,
+    FilmProfile(shinscan_image::FilmProfile),
     /// Switches the light and color settings off, or back on as they were.
     Toggle,
     SetLevels(Levels),
@@ -645,6 +646,7 @@ fn tone_edit_label(edit: ToneEdit) -> &'static str {
         ToneEdit::Gamma(_) => "midtones",
         ToneEdit::Dmax(_) => "density range",
         ToneEdit::ToggleInvert => "negative inversion",
+        ToneEdit::FilmProfile(_) => "film profile",
         ToneEdit::Toggle => "brightness and tint",
         ToneEdit::SetLevels(_) => "color levels",
         ToneEdit::SetFilmBase(_) => "film base",
@@ -729,6 +731,7 @@ fn edit_tone_inner(s: &mut State, edit: ToneEdit) -> bool {
         ToneEdit::Gamma(v) => t.gamma = v.clamp(0.3, 3.0),
         ToneEdit::Dmax(v) => t.dmax = v.clamp(1.0, 8.0),
         ToneEdit::ToggleInvert => t.invert = !t.invert,
+        ToneEdit::FilmProfile(profile) => profile.apply(t),
         ToneEdit::SetLevels(l) => t.levels = l,
         ToneEdit::SetFilmBase(base) => t.base = base,
         ToneEdit::ResetLevels => t.levels = Levels::default(),

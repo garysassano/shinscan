@@ -1592,6 +1592,23 @@ fn handle(s: &mut State, e: Event) {
         Event::PdfFailed { path, error } => {
             s.status = format!("Couldn't open {}: {error}.", path.file_name().unwrap_or_default().to_string_lossy());
         }
+        Event::TiffPage { path, kept, index, count, result } => {
+            let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            match result {
+                Ok((img, meta)) => {
+                    let name = if count == 1 { file.clone() } else { format!("{file} · page {} of {count}", index + 1) };
+                    let path = if index == 0 { earlier::note_kept(s, path, kept) } else { path };
+                    doc::add_opened_page_with_meta(s, img, meta, &path, name, false, false, Some(index));
+                    s.evict_to_budget(0);
+                    s.status = if index + 1 == count {
+                        format!("Opened {file}: {count} pages.")
+                    } else {
+                        format!("Opening {file}: page {} of {count}…", index + 1)
+                    };
+                }
+                Err(e) => s.status = format!("{file}: {e}"),
+            }
+        }
         Event::FileOpened { path, kept, name, result } => match result {
             Ok((img, meta)) => {
                 let path = earlier::note_kept(s, path, kept);
@@ -2220,7 +2237,7 @@ pub mod bench_api {
             }))
             .chain(s.opened_from.values().cloned())
             .collect();
-        let policy = crate::jobs::ExportPolicy { protected, confirmed: None, memory: Some(s.budgets.cpu.clone()) };
+        let policy = crate::jobs::ExportPolicy { protected, confirmed: None, memory: Some(s.budgets.cpu.clone()), icc_profiles: Vec::new() };
         crate::jobs::write_export_protected(&pages, dest, opts, &[], &AtomicBool::new(false), &policy)
     }
 
@@ -2406,6 +2423,7 @@ pub fn run() {
         })
         .on_rest(desktop::on_rest)
         .on_memory_warning(desktop::memory_warning)
+        .wide_color(true)
         .release_gpu_when_minimized(std::time::Duration::from_secs(30))
         .on_open_args(|s, launch, tx| handle_launch_args(s, launch.args(), launch.cwd(), tx, true))
         .on_open_files(|s, paths, tx| {
@@ -2819,7 +2837,7 @@ mod tests {
         assert!(restore_last_blank(&mut s));
         doc::remove_page(&mut s, bid);
 
-        // Export at 300 dpi (downsampled) while page 1 is STILL EVICTED — must reload losslessly from backing.
+        // Export at 300 dpi as a single multi-page TIFF (3 IFDs) while page 1 is STILL EVICTED — must reload losslessly.
         let out300 = dir.join("out-300.tif");
         let opts300 = shinscan_image::ExportOptions {
             format: shinscan_image::ExportFormat::Tiff,
@@ -2828,14 +2846,16 @@ mod tests {
             ..Default::default()
         };
         let written300 = bench_api::export_all(&s, &out300, opts300).unwrap();
-        assert_eq!(written300.len(), 3);
+        assert_eq!(written300.len(), 1);
+        assert_eq!(shinscan_image::tiff_page_count(&written300[0]).unwrap(), 3);
 
-        // Now re-export at full 600 dpi and verify EVERY sample of evicted page 1 matches img1 bit-for-bit!
+        // Now re-export at full 600 dpi as 3 separate TIFFs and verify EVERY sample of evicted page 1 matches img1 bit-for-bit!
         let out600 = dir.join("out-600.tif");
         let opts600 = shinscan_image::ExportOptions {
             format: shinscan_image::ExportFormat::Tiff,
             dpi: shinscan_image::ExportDpi::Original,
             encoding: shinscan_image::ExportEncoding::Rgb16,
+            separate: true,
             ..Default::default()
         };
         let written600 = bench_api::export_all(&s, &out600, opts600).unwrap();

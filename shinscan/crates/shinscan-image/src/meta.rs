@@ -6,6 +6,8 @@
 //! readouts never mistake a 16-bit working buffer or an assumed 300 dpi fallback for verified
 //! source precision.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 /// Fallback resolution when a file carries no usable density tag (or conflicting tags).
@@ -94,6 +96,10 @@ pub struct SourceFacts {
     pub source_note: Option<String>,
     /// For imported PDF pages, the original PDF page box in millimetres (separate from render DPI).
     pub pdf_page_mm: Option<(f32, f32)>,
+    /// Embedded ICC color profile bytes read from the source file (PNG `iCCP`, JPEG `APP2`, TIFF tag 34675).
+    /// Skipped in JSON persistence so prefs/sidecars remain tiny.
+    #[serde(skip)]
+    pub icc_profile: Option<Arc<[u8]>>,
 }
 
 impl Default for SourceFacts {
@@ -123,6 +129,7 @@ impl SourceFacts {
             lossy_transport: false,
             source_note: None,
             pdf_page_mm: None,
+            icc_profile: None,
         }
     }
 
@@ -145,6 +152,7 @@ impl SourceFacts {
             lossy_transport: false,
             source_note: None,
             pdf_page_mm: None,
+            icc_profile: None,
         }
     }
 
@@ -167,6 +175,7 @@ impl SourceFacts {
             lossy_transport: false,
             source_note: None,
             pdf_page_mm: None,
+            icc_profile: None,
         }
     }
 
@@ -271,6 +280,13 @@ impl SourceFacts {
     /// Multi-field technical summary for tooltips and input readouts.
     pub fn detail_label(&self) -> String {
         let mut parts = vec![self.dpi_label(), format!("{}-bit {}", self.bits_per_sample, self.color_model.label())];
+        if let Some(icc) = self.icc_profile.as_deref() {
+            if !crate::icc::is_srgb_named(icc) {
+                if let Some(desc) = crate::icc::parse_icc_description(icc) {
+                    parts.push(desc);
+                }
+            }
+        }
         if let Some(route) = &self.route {
             if !route.is_empty() {
                 parts.push(route.clone());
@@ -373,7 +389,15 @@ fn parse_exif_app1(payload: &[u8]) -> Option<(f32, f32)> {
     if payload.len() < 14 || &payload[..6] != b"Exif\0\0" {
         return None;
     }
-    let tiff = &payload[6..];
+    parse_exif_tiff_dpi(&payload[6..])
+}
+
+/// Parses XResolution / YResolution / ResolutionUnit from a raw TIFF/EXIF header block
+/// (starting at `"II"` or `"MM"`). Used by JPEG APP1, WebP `EXIF`, and ISO-BMFF/JXL EXIF boxes.
+pub fn parse_exif_tiff_dpi(tiff: &[u8]) -> Option<(f32, f32)> {
+    if tiff.len() < 8 {
+        return None;
+    }
     let le = match &tiff[..2] {
         b"II" => true,
         b"MM" => false,

@@ -19,11 +19,15 @@ shinscan-devices = { path = "crates/shinscan-devices" }
 # - `partial-damage` stays off: no difference, because ShinScan rarely redraws.
 rune = { path = "../third_party/rune/crates/rune", default-features = false, features = [
     "accessibility",
+    "avif",
     "cpu-boot",
     "dbus",
     "dx12-backend",
     "embedded-fonts",
+    "heif",
+    "icc",
     "json",
+    "jxl",
     "metal-backend",
     "metal-wgsl-compiler",
     "native-file-dialog",
@@ -32,6 +36,7 @@ rune = { path = "../third_party/rune/crates/rune", default-features = false, fea
     "svg",
     "svg-raster",
     "text-edit",
+    "webp",
     "wgsl-compiler",
     "wayland-csd-frame",
     "wayland-csd-title",

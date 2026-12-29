@@ -86,6 +86,8 @@ fn preview_fingerprint(s: &State) -> Option<u64> {
     s.export_opts.dpi.hash(&mut h);
     s.export_opts.encoding.key().hash(&mut h);
     s.export_opts.pdf_jpeg.hash(&mut h);
+    s.export_opts.pdf_mrc.hash(&mut h);
+    s.export_opts.pdf_a.hash(&mut h);
     s.export_opts.jpeg_quality.hash(&mut h);
     s.export_opts.bw_threshold.to_bits().hash(&mut h);
     Some(h.finish())
@@ -205,7 +207,7 @@ impl Quality {
             Self::Smallest if o.format.check_encoding(ExportEncoding::Bw1).is_ok() => (ExportDpi::Max(200), ExportEncoding::Bw1, true),
             Self::Smallest => (ExportDpi::Max(200), ExportEncoding::Gray8, true),
         };
-        ExportOptions { dpi, encoding, pdf_jpeg, jpeg_quality: o.format.jpeg_quality(), bw_threshold: ExportOptions::BW_THRESHOLD, ..o }
+        ExportOptions { dpi, encoding, pdf_jpeg, pdf_mrc: false, jpeg_quality: o.format.jpeg_quality(), bw_threshold: ExportOptions::BW_THRESHOLD, ..o }
     }
 
     /// The choice these options amount to. A setting matters only where it is used.
@@ -213,7 +215,7 @@ impl Quality {
         Self::ALL.into_iter().find(|q| {
             let want = q.apply(o);
             want.dpi == o.dpi && want.encoding == o.encoding
-                && (!has_pdf_images(o) || want.pdf_jpeg == o.pdf_jpeg)
+                && (!has_pdf_images(o) || (want.pdf_jpeg == o.pdf_jpeg && !o.pdf_mrc))
                 && (!makes_jpeg(o) || want.jpeg_quality == o.jpeg_quality)
                 && (o.encoding != ExportEncoding::Bw1 || want.bw_threshold == o.bw_threshold)
         })
@@ -245,7 +247,7 @@ fn has_pdf_images(o: ExportOptions) -> bool {
 
 /// Whether the JPEG quality matters.
 fn makes_jpeg(o: ExportOptions) -> bool {
-    o.format == ExportFormat::Jpeg || has_pdf_images(o) && o.pdf_jpeg
+    o.format == ExportFormat::Jpeg || has_pdf_images(o) && (o.pdf_jpeg || o.pdf_mrc)
 }
 
 /// The settings in a few words, beside Advanced.
@@ -255,7 +257,9 @@ fn in_short(o: ExportOptions) -> String {
         ExportDpi::Max(d) => format!("Up to {d} dpi"),
     };
     let mut parts = vec![dpi, color_name(o.encoding).0.to_owned()];
-    if makes_jpeg(o) {
+    if has_pdf_images(o) && o.pdf_mrc {
+        parts.push(format!("MRC {}", o.jpeg_quality));
+    } else if makes_jpeg(o) {
         parts.push(format!("JPEG {}", o.jpeg_quality));
     } else if o.encoding != ExportEncoding::Bw1 {
         parts.push("Lossless".into());
@@ -264,6 +268,9 @@ fn in_short(o: ExportOptions) -> String {
     }
     if o.format == ExportFormat::Pdf && o.searchable_pdf {
         parts.push("Searchable".into());
+    }
+    if o.format == ExportFormat::Pdf && o.pdf_a {
+        parts.push("PDF/A-2b".into());
     }
     parts.join(" · ")
 }
@@ -339,6 +346,9 @@ pub(crate) fn export_summary(targets: &[&doc::Page], opts: ExportOptions) -> Str
     }
     if opts.format == ExportFormat::Pdf && opts.searchable_pdf {
         parts.push("searchable".into());
+    }
+    if opts.format == ExportFormat::Pdf && opts.pdf_a {
+        parts.push("PDF/A-2b".into());
     }
     parts.join(", ")
 }
@@ -503,15 +513,33 @@ fn exact(k: &Kit, opts: ExportOptions) -> El {
         .child(exact_row(k, "Up to dpi", dpi))
         .child(exact_row(k, "Color", color));
     if has_pdf_images(opts) {
-        let ids = ["export-pdf-lossless".to_owned(), "export-pdf-jpeg".to_owned()];
-        let tips = [Some("Every pixel exactly as you see it"), Some("Often about a quarter of the size")];
-        let kind = settings::segments_with_ids(k, "Images in the PDF", &ids, &["Lossless", "JPEG"], Some(usize::from(opts.pdf_jpeg)), &tips, |s: &mut State, i| {
-            s.export_opts.pdf_jpeg = i == 1;
-        });
-        let mut images = row().w_full().gap(px(16.0)).center_y().child(col().w(0.0).grow(1.0).child(kind));
-        // The place stays taken, so the two buttons keep their size.
-        let mut quality = col().w(0.0).grow(1.0);
-        if opts.pdf_jpeg {
+        let ids = [
+            "export-pdf-lossless".to_owned(),
+            "export-pdf-jpeg".to_owned(),
+            "export-pdf-mrc".to_owned(),
+        ];
+        let tips = [
+            Some("Every pixel exactly as you see it"),
+            Some("Often about a quarter of the size"),
+            Some("Crisp 1-bit text mask over smooth background for small color PDFs (post-redaction)"),
+        ];
+        let active = if opts.pdf_mrc { 2 } else { usize::from(opts.pdf_jpeg) };
+        let kind = settings::segments_proportional_with_ids(
+            k,
+            "Images in the PDF",
+            &ids,
+            &["Lossless", "JPEG", "MRC"],
+            Some(active),
+            &tips,
+            |s: &mut State, i| {
+                s.export_opts.pdf_jpeg = i == 1;
+                s.export_opts.pdf_mrc = i == 2;
+            },
+        );
+        let mut images = row().w_full().gap(px(12.0)).center_y().child(col().w(0.0).grow(1.15).child(kind));
+        // The place stays taken, so the buttons keep their size.
+        let mut quality = col().w(0.0).grow(0.85);
+        if opts.pdf_jpeg || opts.pdf_mrc {
             quality = quality.child(jpeg_level(k, opts, format!("Quality {}", opts.jpeg_quality)));
         }
         images = images.child(quality);
@@ -526,34 +554,57 @@ fn exact(k: &Kit, opts: ExportOptions) -> El {
         });
         rows = rows.child(exact_row(k, "Darkness", dark.help("Higher keeps faint print, lower drops smudges and shadows")));
     }
-    if opts.format == ExportFormat::Pdf && crate::ocr::available() {
-        let content = row()
-            .w_full()
-            .h(px(35.0))
-            .gap(px(10.0))
-            .center_y()
-            .child(crate::chrome::switch(k, opts.searchable_pdf))
-            .child(
-                text("Add invisible text layer (offline OCR, post-redaction)")
-                    .font(font(13.0, 400.0))
-                    .color(k.c.text_muted)
-                    .truncate()
-                    .w(0.0)
-                    .grow(1.0),
+    if opts.format == ExportFormat::Pdf {
+        let mut toggles = row().w_full().h(px(35.0)).gap(px(16.0)).center_y();
+        if crate::ocr::available() {
+            let content = row()
+                .h(px(35.0))
+                .gap(px(8.0))
+                .center_y()
+                .child(crate::chrome::switch(k, opts.searchable_pdf))
+                .child(
+                    text("Searchable (OCR)")
+                        .font(font(13.0, 400.0))
+                        .color(k.c.text_muted),
+                );
+            let sw = k.focus_ring(
+                rune_kit::headless::Switch::new(opts.searchable_pdf, content)
+                    .label("Make text searchable")
+                    .on_toggle(|s: &mut State| {
+                        s.export_opts.searchable_pdf = !s.export_opts.searchable_pdf;
+                    })
+                    .build()
+                    .key("export-searchable-pdf")
+                    .help("Embeds an invisible text layer so PDF viewers can select and search words. Runs offline strictly on the final redacted page."),
+                2.0,
+                2.0,
             );
-        let sw = k.focus_ring(
-            rune_kit::headless::Switch::new(opts.searchable_pdf, content)
-                .label("Make text searchable")
+            toggles = toggles.child(sw);
+        }
+        let pdfa_content = row()
+            .h(px(35.0))
+            .gap(px(8.0))
+            .center_y()
+            .child(crate::chrome::switch(k, opts.pdf_a))
+            .child(
+                text("PDF/A-2b archival")
+                    .font(font(13.0, 400.0))
+                    .color(k.c.text_muted),
+            );
+        let pdfa_sw = k.focus_ring(
+            rune_kit::headless::Switch::new(opts.pdf_a, pdfa_content)
+                .label("Archival PDF/A-2b")
                 .on_toggle(|s: &mut State| {
-                    s.export_opts.searchable_pdf = !s.export_opts.searchable_pdf;
+                    s.export_opts.pdf_a = !s.export_opts.pdf_a;
                 })
                 .build()
-                .key("export-searchable-pdf")
-                .help("Embeds an invisible text layer so PDF viewers can select and search words. Runs offline strictly on the final redacted page."),
+                .key("export-pdf-a")
+                .help("Embeds sRGB OutputIntent, XMP archival metadata (ISO 19005-2), and self-contained fonts for long-term archiving."),
             2.0,
             2.0,
         );
-        rows = rows.child(exact_row(k, "Text", sw));
+        toggles = toggles.child(pdfa_sw);
+        rows = rows.child(exact_row(k, "PDF", toggles));
     }
     rows
 }
@@ -613,15 +664,18 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
             format!("Page {number} only")
         };
         let n = s.pages.len();
-        // Only a PDF can hold several pages; the other types make a file for each anyway.
+        // Both PDF and TIFF can hold several pages in one file or one file per page.
+        let multi_fmt = matches!(opts.format, ExportFormat::Pdf | ExportFormat::Tiff);
         let scopes = if opts.format == ExportFormat::Pdf {
             vec![(Scope::Together, "All in one PDF".to_owned()), (Scope::Separate, format!("{n} separate PDFs")), (Scope::Page, subset_label)]
+        } else if opts.format == ExportFormat::Tiff {
+            vec![(Scope::Together, "All in one TIFF".to_owned()), (Scope::Separate, format!("{n} separate TIFFs")), (Scope::Page, subset_label)]
         } else {
             vec![(Scope::Together, format!("All {n} pages")), (Scope::Page, subset_label)]
         };
         let now = match s.export_page_ids {
             Some(_) => Scope::Page,
-            None if opts.format == ExportFormat::Pdf && opts.separate => Scope::Separate,
+            None if multi_fmt && opts.separate => Scope::Separate,
             None => Scope::Together,
         };
         let ids: Vec<String> = scopes.iter().map(|(c, _)| c.key().to_owned()).collect();
@@ -630,7 +684,7 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
         body = body.child(group(k, "Pages", settings::segments_with_ids(k, "Pages", &ids, &names, at, &[], move |s: &mut State, i| {
             let scope = scopes[i].0;
             s.export_page_ids = if scope == Scope::Page { Some(subset_ids.clone()) } else { None };
-            if s.export_opts.format == ExportFormat::Pdf && scope != Scope::Page {
+            if matches!(s.export_opts.format, ExportFormat::Pdf | ExportFormat::Tiff) && scope != Scope::Page {
                 s.export_opts.separate = scope == Scope::Separate;
             }
             refresh_picture(s);
@@ -715,7 +769,16 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
         body = body.child(summary(false));
     }
 
-    let go = if files > 1 { format!("Export {files} {}", if opts.format == ExportFormat::Pdf { "PDFs" } else { "files" }) } else { format!("Export {}", opts.format.label()) };
+    let go = if files > 1 {
+        let noun = match opts.format {
+            ExportFormat::Pdf => "PDFs",
+            ExportFormat::Tiff => "TIFFs",
+            _ => "files",
+        };
+        format!("Export {files} {noun}")
+    } else {
+        format!("Export {}", opts.format.label())
+    };
     let footer = row().w_full().h(px(64.0)).px(px(28.0)).gap(px(8.0)).center_y().justify_end()
         .child(button(k, Button::new("Cancel").on_press(cancel), Style::Quiet, Size::Normal).key("export-cancel"))
         .child(button(k, Button::new(go).disabled(targets.is_empty() || opts.validate().is_err()).on_press(proceed), Style::Primary, Size::Normal).key("export-continue"));

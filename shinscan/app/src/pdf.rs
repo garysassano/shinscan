@@ -260,6 +260,7 @@ pub fn render_pages(bytes: Vec<u8>, hidden: impl FnOnce(Hidden), mut each: impl 
                 lossy_transport: false,
                 source_note: (!from_picture).then(|| "rendered born-digital PDF page".into()),
                 pdf_page_mm: Some(page_mm),
+                icc_profile: None,
             };
             NativeImage::from_raw(w, h, shinscan_image::NativePixelLayout::Rgb8, true, bytes).map(|img| (img, meta))
         };
@@ -394,5 +395,190 @@ mod tests {
     fn something_else_is_refused_with_a_reason() {
         let e = render_pages(b"not a pdf at all".to_vec(), |_| {}, |_, _, _| {}).unwrap_err();
         assert!(e.contains("isn't a PDF"), "{e}");
+    }
+
+    #[test]
+    fn lossless_generic_jbig2_bw1_pdf_round_trips_bit_exact_through_hayro() {
+        let make_varied_text = |w: u32, h: u32| {
+            let stride = (w as usize).div_ceil(8);
+            let mut packed = vec![0xFFu8; h as usize * stride];
+            let mut seed = 0x1234_5678u32;
+            let mut next = || {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                seed
+            };
+            // Non-periodic varied glyph-like stems, loops, and strokes across lines (like real scanned text).
+            let mut line_y = 6usize;
+            while line_y + 12 < h as usize {
+                let mut cx = 4usize;
+                while cx + 8 < w as usize {
+                    let g = (next() >> 20) % 7;
+                    for dy in 0..10usize {
+                        for dx in 0..6usize {
+                            let ink = match g {
+                                0 => dx == 0 || dx == 5 || dy == 0 || dy == 9, // O
+                                1 => dx == 2 || dy == 0 || dy == 9,            // I
+                                2 => dx == 0 || dy == 4 || dx == 5,            // H
+                                3 => dx == 0 || dy == 0 || dy == 4 || dy == 9, // E
+                                4 => dx == 0 || dy == 9,                       // L
+                                5 => dy == 0 || dx == 2 || (dy == 9 && dx < 3),// J
+                                _ => dx == dy / 2 || dx == 5 - dy / 2,         // X/V
+                            };
+                            if ink {
+                                let x = cx + dx;
+                                let y = line_y + dy;
+                                packed[y * stride + (x >> 3)] &= !(1 << (7 - (x & 7)));
+                            }
+                        }
+                    }
+                    cx += 8 + ((next() >> 24) as usize % 3);
+                }
+                line_y += 16;
+            }
+            packed
+        };
+
+        // 1. Direct `/JBIG2Decode` PDF verification via Hayro (`hayro-jbig2`) on standard AND odd widths.
+        for (w, h) in [(301u32, 240u32), (127, 96), (13, 19)] {
+            let stride = (w as usize).div_ceil(8);
+            let packed = make_varied_text(w, h);
+            let jbig2 = shinscan_image::jbig2::encode_lossless_pdf_stream(w, h, &packed).unwrap();
+            let content = format!("q {w} 0 0 {h} 0 0 cm /Im0 Do Q\n");
+            let mut img_obj = format!(
+                "<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode /Length {} >>\nstream\n",
+                jbig2.len()
+            )
+            .into_bytes();
+            img_obj.extend_from_slice(&jbig2);
+            img_obj.extend_from_slice(b"\nendstream");
+            let page_obj = format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>"
+            );
+            let cont_obj = format!("<< /Length {} >>\nstream\n{content}endstream", content.len());
+            let bodies: Vec<&[u8]> = vec![
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                page_obj.as_bytes(),
+                &img_obj,
+                cont_obj.as_bytes(),
+            ];
+            let mut pdf_bytes = b"%PDF-1.4\n".to_vec();
+            let mut offs = Vec::with_capacity(bodies.len());
+            for (i, body) in bodies.iter().enumerate() {
+                offs.push(pdf_bytes.len());
+                pdf_bytes.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+                pdf_bytes.extend_from_slice(body);
+                pdf_bytes.extend_from_slice(b"\nendobj\n");
+            }
+            let xref = pdf_bytes.len();
+            pdf_bytes.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offs.len() + 1).as_bytes());
+            for o in &offs {
+                pdf_bytes.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+            }
+            pdf_bytes.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", offs.len() + 1).as_bytes());
+            let mut decoded = None;
+            render_pages(pdf_bytes, |_| {}, |_, _, r| decoded = Some(r.unwrap().0)).unwrap();
+            let img = decoded.expect("hayro must decode JBIG2 PDF cleanly").to_rgba16().unwrap();
+            assert_eq!(img.size(), (w, h));
+            let mut mismatches = 0usize;
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let expected_white = ((packed[y * stride + (x >> 3)] >> (7 - (x & 7))) & 1) == 1;
+                    let got_white = img.data[(y * w as usize + x) * 4] > 32_768;
+                    if got_white != expected_white {
+                        mismatches += 1;
+                    }
+                }
+            }
+            assert_eq!(mismatches, 0, "direct JBIG2 lossless round-trip had {mismatches} mismatched pixels for {w}×{h}");
+        }
+
+        // 2. Full PdfStreamWriter tournament on a 480×360 varied text page: JBIG2 must beat G4 & Flate
+        //    and round-trip bit-exact through Hayro!
+        let (w, h) = (480u32, 360u32);
+        let stride = (w as usize).div_ceil(8);
+        let packed = make_varied_text(w, h);
+        let path = std::env::temp_dir().join(format!("shinscan-jbig2-tourney-{}.pdf", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut writer = shinscan_image::PdfStreamWriter::new(&path).unwrap();
+        let phys_mm = (w as f32 * 25.4 / 72.0, h as f32 * 25.4 / 72.0);
+        writer.write_page_bw1(w, h, &packed, phys_mm, None).unwrap();
+        writer.finish(&[]).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            String::from_utf8_lossy(&bytes).contains("/JBIG2Decode"),
+            "expected lossless generic JBIG2 to beat CCITT G4 and Flate on 480×360 varied text page"
+        );
+        let mut decoded = None;
+        render_pages(bytes, |_| {}, |_, _, r| decoded = Some(r.unwrap().0)).unwrap();
+        let img = decoded.expect("hayro must decode tournament JBIG2 PDF").to_rgba16().unwrap();
+        assert_eq!(img.size(), (w, h));
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let expected_white = ((packed[y * stride + (x >> 3)] >> (7 - (x & 7))) & 1) == 1;
+                let got_white = img.data[(y * w as usize + x) * 4] > 32_768;
+                assert_eq!(got_white, expected_white, "tournament pixel mismatch at ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn mrc_and_pdfa2b_round_trip_cleanly_through_hayro() {
+        let (w, h) = (360u32, 240u32);
+        let mut rgb16 = vec![60_000u16; (w * h * 3) as usize];
+        // Colored gradient background + crisp dark blue text strokes.
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let bg = [58_000 - (y as u16 * 15), 59_000, 61_000 - (x as u16 * 10)];
+                let is_text = (y >= 40 && y < 200) && (y % 20 < 8) && (x >= 30 && x < 330) && (x % 12 < 3);
+                let px = if is_text { [4_000, 6_000, 28_000] } else { bg };
+                rgb16[(y * w as usize + x) * 3..][..3].copy_from_slice(&px);
+            }
+        }
+        let mrc = shinscan_image::decompose_mrc(&rgb16, w, h, 200.0, 0.64).expect("MRC should decompose");
+        let phys_mm = (w as f32 * 25.4 / 72.0, h as f32 * 25.4 / 72.0);
+        let mrc_path = std::env::temp_dir().join(format!("shinscan-mrc-rt-{}.pdf", std::process::id()));
+        let mut pw = shinscan_image::PdfStreamWriter::new_with_pdf_a(&mrc_path, true).unwrap();
+        pw.write_page_mrc(&mrc, phys_mm, None, 85).unwrap();
+        pw.finish(&[("Title", "MRC Archive")]).unwrap();
+        let bytes = std::fs::read(&mrc_path).unwrap();
+        let _ = std::fs::remove_file(&mrc_path);
+
+        let mut decoded = None;
+        render_pages(bytes, |_| {}, |_, _, r| decoded = Some(r.unwrap().0)).unwrap();
+        let rendered = decoded.expect("hayro must decode MRC PDF/A-2b cleanly").to_rgba16().unwrap();
+        assert_eq!(rendered.size(), (w, h));
+        // Text stroke pixel (37, 42) (`37 % 12 == 1 < 3`) must stay dark blue;
+        // adjacent background gap (31, 42) (`31 % 12 == 7`) and corner (10, 10) must stay light paper.
+        let text_px = &rendered.data[(42 * w as usize + 37) * 4..][..3];
+        let gap_px = &rendered.data[(42 * w as usize + 31) * 4..][..3];
+        let bg_px = &rendered.data[(10 * w as usize + 10) * 4..][..3];
+        assert!(text_px[0] < 20_000 && text_px[2] > text_px[0], "MRC text color lost: {text_px:?}");
+        assert!(gap_px[0] > 48_000 && gap_px[1] > 48_000, "MRC gap paper lost: {gap_px:?}");
+        assert!(bg_px[0] > 48_000 && bg_px[1] > 48_000, "MRC background paper lost: {bg_px:?}");
+    }
+
+    #[test]
+    fn webp_lossless_import_round_trips_exact_pixels() {
+        let (w, h) = (32u32, 24u32);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                rgba.extend_from_slice(&[((x * 7) % 256) as u8, ((y * 11) % 256) as u8, ((x + y) * 5) as u8, 255]);
+            }
+        }
+        let webp = rune::image::encode_webp_lossless(w, h, &rgba).expect("encode lossless WebP");
+        let path = std::env::temp_dir().join(format!("shinscan-webp-rt-{}.webp", std::process::id()));
+        std::fs::write(&path, &webp).unwrap();
+        let (native, meta) = crate::jobs::load_image(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(native.size(), (w, h));
+        assert_eq!(meta.route.as_deref(), Some("WebP"));
+        let back = native.to_rgba16().unwrap();
+        for (i, orig) in rgba.chunks_exact(4).enumerate() {
+            let p = &back.data[i * 4..i * 4 + 3];
+            assert_eq!([(p[0] / 257) as u8, (p[1] / 257) as u8, (p[2] / 257) as u8], [orig[0], orig[1], orig[2]]);
+        }
     }
 }

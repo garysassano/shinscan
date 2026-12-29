@@ -431,7 +431,8 @@ fn sampler_button(s: &State, k: &Kit, which: Sampler, name: &str, help: &str) ->
         b = b.icon(icon);
     }
     let on = matches!(s.tool, CanvasTool::Sample(w) if w == which);
-    let el = button(k, b, Style::Bordered, Size::Normal).px(px(10.0)).w(0.0).grow(1.0);
+    let el = button(k, b, Style::Bordered, Size::Normal).px(px(10.0));
+    let el = if which == Sampler::FilmBase { el.w_full() } else { el.w(0.0).grow(1.0) };
     if on { el.fill(look(k).selected).border(1.0, k.c.text_base) } else { el }
 }
 
@@ -1464,9 +1465,35 @@ pub(crate) fn adjust_tab(s: &State, k: &Kit, width: f32) -> El {
     }
     let film = page.map_or(current_source(s) == Some(Source::Film), |p| p.film());
     if film || t.invert {
+        let profiles = shinscan_image::FilmProfile::ALL;
+        let active_prof = shinscan_image::FilmProfile::match_tone(&t).and_then(|p| profiles.iter().position(|&q| q == p));
+        let prof_ids = [
+            "film-profile-c41".to_owned(),
+            "film-profile-e6".to_owned(),
+            "film-profile-bw".to_owned(),
+        ];
+        let prof_names = ["C-41", "E-6 Slide", "B&W Neg"];
+        let prof_tips = [
+            Some("Color negative film (removes orange base mask)"),
+            Some("Positive color slide / transparency film"),
+            Some("Silver-halide black-and-white negative film"),
+        ];
+        let prof_ctl = settings::segments_proportional_with_ids(
+            k,
+            "Film profile",
+            &prof_ids,
+            &prof_names,
+            active_prof,
+            &prof_tips,
+            move |s: &mut State, i| {
+                edit_tone(s, ToneEdit::FilmProfile(profiles[i]));
+            },
+        )
+        .key("film-profile");
         let f = col()
             .w_full()
             .gap(8.0)
+            .child(prof_ctl)
             .child(switch_row(k, "Negative", "Turns film negatives into positives", t.invert, |s: &mut State| { edit_tone(s, ToneEdit::ToggleInvert); }))
             .child(sampler_button(s, k, Sampler::FilmBase, "Pick film base", "Click unexposed film so its orange mask is removed"))
             .child(slider(k, "dmax", "Density range", "How many stops the negative spans", t.dmax, 1.0..=8.0, format!("{:.1}", t.dmax), |s, v, done| {

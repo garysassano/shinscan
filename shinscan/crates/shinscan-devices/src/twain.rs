@@ -288,6 +288,7 @@ fn read_scan(out: impl Read, tx: mpsc::SyncSender<Msg>) {
                 lossy_transport: false,
                 source_note: None,
                 pdf_page_mm: None,
+                icc_profile: None,
             };
             if tx.send(Msg::Page(img.map(|im| (NativeImage::from_rgba16_with_facts(&im, &meta), meta)))).is_err() {
                 return;

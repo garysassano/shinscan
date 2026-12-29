@@ -1061,7 +1061,7 @@ fn add(s: &mut State, mut img: NativeImage, mut meta: SourceFacts, path: &Path, 
         ids.push(id);
     }
     if let Some(rec) = capture.and_then(|id| s.captures.get_mut(id)) {
-        rec.backing = crate::capture::BackingState::OpenedFile { path: path.to_path_buf(), bytes };
+        rec.backing = crate::capture::BackingState::OpenedFile { path: path.to_path_buf(), bytes, page_index: None };
     }
     for &id in &ids {
         doc::render(s, id);

@@ -119,7 +119,8 @@ fn png_native(bytes: &[u8]) -> Result<(NativeImage, SourceFacts), Error> {
         (png::ColorType::Grayscale | png::ColorType::GrayscaleAlpha, _) => SourceColorModel::Gray,
         _ => SourceColorModel::Rgb,
     };
-    let meta = shinscan_image::png_facts(ihdr.pixel_dims, src_bits, color_model);
+    let mut meta = shinscan_image::png_facts(ihdr.pixel_dims, src_bits, color_model);
+    meta.icc_profile = shinscan_image::icc::extract_png_icc(bytes).map(std::sync::Arc::<[u8]>::from);
     check_decode_dims(w, h, "PNG")?;
     let (out_color, out_depth) = reader.output_color_type();
     let (channels, is_16) = (out_color.samples(), out_depth == png::BitDepth::Sixteen);
@@ -191,6 +192,7 @@ fn jpeg_native(bytes: &[u8]) -> Result<(NativeImage, SourceFacts), Error> {
         lossy_transport: true,
         source_note,
         pdf_page_mm: None,
+        icc_profile: shinscan_image::icc::extract_jpeg_icc(bytes).map(std::sync::Arc::<[u8]>::from),
     };
     let img = match format {
         // These come as they are kept.
@@ -315,6 +317,7 @@ impl BmpLayout {
             lossy_transport: false,
             source_note,
             pdf_page_mm: None,
+            icc_profile: None,
         }
     }
 

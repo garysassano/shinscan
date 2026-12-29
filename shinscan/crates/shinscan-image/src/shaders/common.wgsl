@@ -120,5 +120,5 @@ fn quad(i: u32) -> VOut {
 
 // Display-encoded colour to what the target wants (it encodes on write when not `encoded`).
 fn encode_out(c: vec3<f32>) -> vec4<f32> {
-    return vec4<f32>(select(pow(c, vec3<f32>(2.2)), c, P.view.w > 0.5), 1.0);
+    return vec4<f32>(select(srgb_to_linear(c), c, P.view.w > 0.5), 1.0);
 }

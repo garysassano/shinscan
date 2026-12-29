@@ -272,7 +272,7 @@ pub struct ExportOptions {
     /// PDF only: store color and gray images as JPEG where that is smaller. Off by default, so a PDF holds every pixel as it was.
     #[serde(default)]
     pub pdf_jpeg: bool,
-    /// PDF only: a file for each page instead of one for all. The other formats always do that.
+    /// PDF and TIFF only: a file for each page instead of one multi-page file for all.
     #[serde(default)]
     pub separate: bool,
     /// Relative luminance threshold against local paper background for `Bw1` (default 0.64).
@@ -281,6 +281,14 @@ pub struct ExportOptions {
     /// searchable text layer. Off by default.
     #[serde(default)]
     pub searchable_pdf: bool,
+    /// PDF only: emit archival PDF/A-2b (PDF 1.7, sRGB `/OutputIntents`, XMP `pdfaid:part=2`,
+    /// trailer `/ID`, and embedded Type 3 text fonts). Off by default.
+    #[serde(default)]
+    pub pdf_a: bool,
+    /// PDF only: Mixed Raster Content (1-bit lossless text mask + smooth downsampled background
+    /// and foreground layers) applied strictly post-redaction. Off by default.
+    #[serde(default)]
+    pub pdf_mrc: bool,
 }
 
 impl Default for ExportOptions {
@@ -294,6 +302,8 @@ impl Default for ExportOptions {
             separate: false,
             bw_threshold: Self::BW_THRESHOLD,
             searchable_pdf: false,
+            pdf_a: false,
+            pdf_mrc: false,
         }
     }
 }
@@ -312,9 +322,14 @@ impl ExportOptions {
     pub const BW_THRESHOLDS: std::ops::RangeInclusive<f32> = 0.4..=0.85;
     pub const BW_THRESHOLD: f32 = 0.64;
 
-    /// How many files `pages` pages become.
+    /// How many files `pages` pages become. Both PDF and TIFF support multi-page single files
+    /// when `separate` is `false`.
     pub fn files(&self, pages: usize) -> usize {
-        if self.format == ExportFormat::Pdf && !self.separate { pages.min(1) } else { pages }
+        if matches!(self.format, ExportFormat::Pdf | ExportFormat::Tiff) && !self.separate {
+            pages.min(1)
+        } else {
+            pages
+        }
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -874,14 +889,61 @@ wide! {
 /// Converts developed RGB16 at `out_dpi` into 1-bit packed black-and-white rows (MSB first,
 /// 0 = black ink, 1 = white paper, padded to byte boundary per row).
 ///
-/// Uses a smooth ~10 mm local paper estimator at output DPI and a crisp hard threshold
-/// (`rel < threshold => black`) with no dithering on text.
+/// Uses Sauvola adaptive local thresholding (rolling O(W) sliding window) when a page exhibits
+/// uneven illumination/shadowing, and seamlessly matches smooth local-paper thresholding on
+/// uniform documents while preserving faint thin lines.
 pub fn threshold_to_bw1_packed(rgb16: &[u16], width: u32, height: u32, out_dpi: f32, threshold: f32) -> Vec<u8> {
     let (w, h) = (width as usize, height as usize);
-    let row_bytes = w.div_ceil(8);
     if w == 0 || h == 0 {
         return Vec::new();
     }
+    // Tiny synthetic/icon strips (< 24 px) use LocalPaper directly for crisp edge behavior.
+    if w < 24 || h < 24 {
+        return threshold_to_bw1_local_paper(rgb16, width, height, out_dpi, threshold);
+    }
+    // Check whether paper illumination varies noticeably across the page (shaded receipt, book
+    // gutter, camera shadow). On strongly uneven pages Sauvola excels; on clean uniform sheets
+    // LocalPaper preserves ultra-faint strokes without any local variance noise.
+    let paper = LocalPaper::new(w, h, out_dpi, |y, out| weigh::<3>(&rgb16[y * w * 3..][..w * 3], out));
+    let mut row_p = vec![0.0f32; w];
+    let (mut p_min, mut p_max) = (1.0f32, 0.0f32);
+    let step_y = (h / 16).max(1);
+    let step_x = (w / 16).max(1);
+    let mut y = 0;
+    while y < h {
+        paper.row(y, &mut row_p);
+        let mut x = 0;
+        while x < w {
+            let v = row_p[x];
+            if v > 0.05 {
+                p_min = p_min.min(v);
+                p_max = p_max.max(v);
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+    if p_max - p_min > 0.14 {
+        threshold_to_bw1_sauvola(rgb16, width, height, out_dpi, threshold)
+    } else {
+        let row_bytes = w.div_ceil(8);
+        let thresh = threshold.clamp(0.25, 0.90);
+        let mut packed = vec![0u8; h * row_bytes];
+        packed.par_chunks_mut(row_bytes).enumerate().for_each_init(
+            || (vec![0f32; w], vec![0f32; w]),
+            |(light, level), (y, out)| {
+                weigh::<3>(&rgb16[y * w * 3..][..w * 3], light);
+                paper.row(y, level);
+                pack_white(light, level, thresh, out);
+            },
+        );
+        packed
+    }
+}
+
+fn threshold_to_bw1_local_paper(rgb16: &[u16], width: u32, height: u32, out_dpi: f32, threshold: f32) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let row_bytes = w.div_ceil(8);
     let thresh = threshold.clamp(0.25, 0.90);
     let paper = LocalPaper::new(w, h, out_dpi, |y, out| weigh::<3>(&rgb16[y * w * 3..][..w * 3], out));
     let mut packed = vec![0u8; h * row_bytes];
@@ -893,6 +955,136 @@ pub fn threshold_to_bw1_packed(rgb16: &[u16], width: u32, height: u32, out_dpi: 
             pack_white(light, level, thresh, out);
         },
     );
+    packed
+}
+
+/// Rolling sliding-window Sauvola adaptive binarization (`O(W)` working memory — never allocates
+/// full-page integral arrays, safe on 1200 dpi A4 scans).
+///
+/// For each pixel in a ~4 mm local window (`mean m`, `std s`):
+/// `T(x, y) = m * (1 + k * (s / R - 1))` with `R = 0.5`, guarded against amplifying noise on
+/// uniform white paper (`s < 0.015 && m > 0.50 => white`).
+pub fn threshold_to_bw1_sauvola(rgb16: &[u16], width: u32, height: u32, out_dpi: f32, threshold: f32) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let row_bytes = w.div_ceil(8);
+    let thresh = threshold.clamp(0.25, 0.90);
+    // Map ShinScan's darkness slider [0.40..0.85] (default 0.64) to Sauvola sensitivity k:
+    // higher `threshold` (keep faint print) => smaller k (higher threshold, more dark pixels kept);
+    // lower `threshold` (drop smudges) => larger k (lower threshold, cleaner background).
+    let k = (0.42 - (thresh - 0.40) * 0.65).clamp(0.08, 0.45);
+    let r_scale = 0.5f32;
+    // Window half-radius ~2 mm at `out_dpi`, clamped to [7, 32] px.
+    let rad = ((out_dpi.max(72.0) * 2.0 / 25.4).round() as usize).clamp(7, 32).min(w.max(h) / 2).max(1);
+
+    let mut packed = vec![0u8; h * row_bytes];
+    // Horizontal sliding sums for each row computed in a rolling vertical ring of `2*rad + 1` rows.
+    let band_rows = 2 * rad + 1;
+    let mut ring_s1 = vec![0.0f64; band_rows * w];
+    let mut ring_s2 = vec![0.0f64; band_rows * w];
+    let mut ring_cnt = vec![0u32; band_rows * w];
+    let mut col_s1 = vec![0.0f64; w];
+    let mut col_s2 = vec![0.0f64; w];
+    let mut col_cnt = vec![0u32; w];
+    let mut row_lum = vec![0.0f32; w];
+    let mut pref1 = vec![0.0f64; w + 1];
+    let mut pref2 = vec![0.0f64; w + 1];
+
+    let fill_horiz_row = |y: usize,
+                          slot: usize,
+                          rgb16: &[u16],
+                          row_lum: &mut [f32],
+                          pref1: &mut [f64],
+                          pref2: &mut [f64],
+                          ring_s1: &mut [f64],
+                          ring_s2: &mut [f64],
+                          ring_cnt: &mut [u32]| {
+        weigh::<3>(&rgb16[y * w * 3..][..w * 3], row_lum);
+        pref1[0] = 0.0;
+        pref2[0] = 0.0;
+        for x in 0..w {
+            let v = row_lum[x] as f64;
+            pref1[x + 1] = pref1[x] + v;
+            pref2[x + 1] = pref2[x] + v * v;
+        }
+        let base = slot * w;
+        for x in 0..w {
+            let x0 = x.saturating_sub(rad);
+            let x1 = (x + rad + 1).min(w);
+            ring_s1[base + x] = pref1[x1] - pref1[x0];
+            ring_s2[base + x] = pref2[x1] - pref2[x0];
+            ring_cnt[base + x] = (x1 - x0) as u32;
+        }
+    };
+
+    // Prime initial rows [0 ..= rad.min(h - 1)].
+    let init_end = (rad + 1).min(h);
+    for y in 0..init_end {
+        let slot = y % band_rows;
+        fill_horiz_row(y, slot, rgb16, &mut row_lum, &mut pref1, &mut pref2, &mut ring_s1, &mut ring_s2, &mut ring_cnt);
+        let base = slot * w;
+        for x in 0..w {
+            col_s1[x] += ring_s1[base + x];
+            col_s2[x] += ring_s2[base + x];
+            col_cnt[x] += ring_cnt[base + x];
+        }
+    }
+
+    for y in 0..h {
+        weigh::<3>(&rgb16[y * w * 3..][..w * 3], &mut row_lum);
+        let out = &mut packed[y * row_bytes..(y + 1) * row_bytes];
+        for (byte_idx, byte_out) in out.iter_mut().enumerate() {
+            let x_start = byte_idx * 8;
+            let x_end = (x_start + 8).min(w);
+            let mut bits = 0u8;
+            for x in x_start..x_end {
+                let n = col_cnt[x].max(1) as f64;
+                let mean = (col_s1[x] / n) as f32;
+                let var = ((col_s2[x] / n) - (mean as f64) * (mean as f64)).max(0.0);
+                let std = var.sqrt() as f32;
+                let l = row_lum[x];
+                let is_white = if std < 0.015 && mean > 0.45 {
+                    // Uniform bright paper: keep pure white without amplifying sensor noise.
+                    true
+                } else if std < 0.015 && mean <= 0.25 {
+                    // Solid dark fill (e.g. redaction box or thick black bar): keep pure black!
+                    false
+                } else {
+                    let t = mean * (1.0 + k * (std / r_scale - 1.0));
+                    l >= t
+                };
+                if is_white {
+                    bits |= 1 << (7 - (x - x_start));
+                }
+            }
+            *byte_out = bits;
+        }
+
+        // Slide vertical window forward by 1 row.
+        if y >= rad {
+            let old_slot = (y - rad) % band_rows;
+            let base = old_slot * w;
+            for x in 0..w {
+                col_s1[x] -= ring_s1[base + x];
+                col_s2[x] -= ring_s2[base + x];
+                col_cnt[x] -= ring_cnt[base + x];
+            }
+        }
+        let add_y = y + rad + 1;
+        if add_y < h {
+            let new_slot = add_y % band_rows;
+            fill_horiz_row(add_y, new_slot, rgb16, &mut row_lum, &mut pref1, &mut pref2, &mut ring_s1, &mut ring_s2, &mut ring_cnt);
+            let base = new_slot * w;
+            for x in 0..w {
+                col_s1[x] += ring_s1[base + x];
+                col_s2[x] += ring_s2[base + x];
+                col_cnt[x] += ring_cnt[base + x];
+            }
+        }
+    }
+
     packed
 }
 
@@ -1073,5 +1265,40 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("cancelled"));
+    }
+
+    #[test]
+    fn sauvola_recovers_dark_shadow_text_and_preserves_faint_lines_without_speckle() {
+        // Positive test: receipt/page with deep shadow gradient on right half (paper drops from 0.92 to 0.34).
+        let (w, h) = (200u32, 120u32);
+        let mut shaded = vec![0u16; (w * h * 3) as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let paper = 0.92 - 0.58 * (x as f32 / w as f32);
+                let is_text = (y >= 40 && y < 72) && (y % 8 < 3) && (x >= 14 && x < 186) && (x % 10 < 3);
+                let lum = if is_text { paper * 0.25 } else { paper };
+                let u = (lum.clamp(0.0, 1.0) * 65535.0) as u16;
+                shaded[(y * w as usize + x) * 3..][..3].fill(u);
+            }
+        }
+        let packed = threshold_to_bw1_packed(&shaded, w, h, 200.0, 0.64);
+        let stride = (w as usize).div_ceil(8);
+        let bit_at = |x: usize, y: usize| (packed[y * stride + (x >> 3)] >> (7 - (x & 7))) & 1;
+        // Paper in deep shadow corner (x=185, y=10) must stay WHITE (1).
+        assert_eq!(bit_at(185, 10), 1, "deep-shadow background paper must stay white");
+        // Ink strokes inside deep shadow (x=171, y=41) must turn BLACK (0).
+        assert_eq!(bit_at(171, 41), 0, "text inside deep shadow must remain black ink");
+        // Ink strokes on bright side (x=21, y=41) must also be BLACK (0).
+        assert_eq!(bit_at(21, 41), 0, "text on bright side must remain black ink");
+
+        // Do-no-harm test: clean bright page with faint 1-px line stays speckle-free and preserves line.
+        let mut clean = vec![64_000u16; (w * h * 3) as usize];
+        for x in 20..180 {
+            clean[(60 * w as usize + x) * 3..][..3].fill(32_000);
+        }
+        let packed_clean = threshold_to_bw1_sauvola(&clean, w, h, 200.0, 0.64);
+        let clean_bit = |x: usize, y: usize| (packed_clean[y * stride + (x >> 3)] >> (7 - (x & 7))) & 1;
+        assert_eq!(clean_bit(10, 10), 1, "clean bright paper must remain white");
+        assert_eq!(clean_bit(100, 60), 0, "faint thin horizontal line must remain black");
     }
 }

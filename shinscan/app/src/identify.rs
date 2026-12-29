@@ -781,6 +781,15 @@ pub(crate) fn panel(s: &State, k: &Kit) -> El {
     }
     if multi::available(p) {
         kind = kind.child(quiet(Button::new("Split into several pages").help("Finds each card, receipt or photo on the glass, to give each its own page").on_press(multi::find), "find-items"));
+        let ov_dpi = p.dpi() * (p.overview.width as f32 / p.original_size.0.max(1) as f32);
+        if shinscan_image::detect_book_spread(&p.overview, ov_dpi).is_some() {
+            kind = kind.child(quiet(
+                Button::new("Split book spread")
+                    .help("Splits a two-page open book along its center spine, lifting spine shadow and gently flattening curve")
+                    .on_press(doc::split_book_spread),
+                "split-book-spread",
+            ));
+        }
     }
     if multi::can_join(s) {
         kind = kind.child(quiet(Button::new("Undo split").help("Put the items of this scan back on one page").on_press(multi::join), "join-items"));

@@ -339,13 +339,35 @@ impl<W: Write + Send> Packer<W> {
 
     /// Writes everything of a PNG up to its rows. With `index` the file says how it was packed,
     /// so that [`PngBlocks`] can read it.
-    pub fn png(mut out: W, (w, h): (u32, u32), bits: u8, gray: bool, dpi: Option<(f32, f32)>, index: bool) -> io::Result<Self> {
+    pub fn png(out: W, size: (u32, u32), bits: u8, gray: bool, dpi: Option<(f32, f32)>, index: bool) -> io::Result<Self> {
+        Self::png_with_icc(out, size, bits, gray, dpi, index, None)
+    }
+
+    /// [`Self::png`] with an optional embedded ICC color profile written as an `iCCP` chunk.
+    pub fn png_with_icc(
+        mut out: W,
+        (w, h): (u32, u32),
+        bits: u8,
+        gray: bool,
+        dpi: Option<(f32, f32)>,
+        index: bool,
+        icc: Option<&[u8]>,
+    ) -> io::Result<Self> {
         let (samples, color) = if gray { (1, 0) } else { (3, 2) };
         let shape = Shape::new(w, samples, bits);
         out.write_all(b"\x89PNG\r\n\x1a\n")?;
         let mut head = [w.to_be_bytes(), h.to_be_bytes()].concat();
         head.extend_from_slice(&[bits, color, 0, 0, 0]);
         out.write_all(&chunk(b"IHDR", &head))?;
+        if let Some(profile) = icc.filter(|p| crate::icc::is_valid_icc(p)) {
+            if let Ok(compressed) = crate::zlib_compress_fast(profile) {
+                let mut iccp = Vec::with_capacity(14 + compressed.len());
+                iccp.extend_from_slice(b"ICC Profile\0");
+                iccp.push(0); // compression method 0 (zlib)
+                iccp.extend_from_slice(&compressed);
+                out.write_all(&chunk(b"iCCP", &iccp))?;
+            }
+        }
         if let Some((dx, dy)) = dpi.filter(|(x, y)| x.is_finite() && *x > 0.0 && y.is_finite() && *y > 0.0) {
             let per_metre = |d: f32| ((d / 0.0254).round() as u32).to_be_bytes();
             out.write_all(&chunk(b"pHYs", &[&per_metre(dx)[..], &per_metre(dy), &[1]].concat()))?;

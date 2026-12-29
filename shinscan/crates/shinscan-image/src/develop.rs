@@ -5,7 +5,64 @@ use std::sync::{Arc, Mutex};
 
 use rayon::prelude::*;
 
-use crate::{HIST_BINS, HIST_STRIDE, Pixels, Tone};
+use crate::{HIST_BINS, HIST_STRIDE, Pixels, SYNTH_BASE, SYNTH_DMAX, Tone};
+
+/// Built-in film inversion and color-base starting profiles for flatbed & film scanners.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilmProfile {
+    /// C-41 color negative film (calibrated orange mask removal + 5.0-stop density span).
+    ColorNegativeC41,
+    /// E-6 positive color slide / transparency film (non-inverted positive).
+    SlideE6,
+    /// Silver-halide black-and-white negative film (neutral base, no orange mask).
+    BwNegative,
+}
+
+impl FilmProfile {
+    pub const ALL: [Self; 3] = [Self::ColorNegativeC41, Self::SlideE6, Self::BwNegative];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ColorNegativeC41 => "C-41 Negative",
+            Self::SlideE6 => "E-6 Slide",
+            Self::BwNegative => "B&W Negative",
+        }
+    }
+
+    pub fn apply(self, tone: &mut Tone) {
+        match self {
+            Self::ColorNegativeC41 => {
+                tone.invert = true;
+                tone.base = SYNTH_BASE;
+                tone.dmax = SYNTH_DMAX;
+            }
+            Self::SlideE6 => {
+                tone.invert = false;
+                tone.base = [1.0, 1.0, 1.0];
+                tone.dmax = 3.6;
+            }
+            Self::BwNegative => {
+                tone.invert = true;
+                tone.base = [0.88, 0.88, 0.88];
+                tone.dmax = 4.2;
+            }
+        }
+    }
+
+    /// Returns the matching preset when `tone` matches one of the built-in film profiles.
+    pub fn match_tone(tone: &Tone) -> Option<Self> {
+        let close = |a: [f32; 3], b: [f32; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 0.02);
+        if !tone.invert {
+            Some(Self::SlideE6)
+        } else if close(tone.base, [0.88, 0.88, 0.88]) && (tone.dmax - 4.2).abs() < 0.15 {
+            Some(Self::BwNegative)
+        } else if close(tone.base, SYNTH_BASE) && (tone.dmax - SYNTH_DMAX).abs() < 0.15 {
+            Some(Self::ColorNegativeC41)
+        } else {
+            None
+        }
+    }
+}
 
 /// What [`develop_px`] makes of every possible sample. It treats each channel by itself, so
 /// looking a sample up gives exactly the same value as working it out, only much sooner.

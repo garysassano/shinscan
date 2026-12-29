@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
+use std::sync::Arc;
 
 use rayon::prelude::*;
 use tiff::decoder::{Decoder, DecodingResult};
@@ -26,8 +27,18 @@ struct TiffRows {
 
 impl TiffRows {
     fn open(path: &Path) -> Result<Self, String> {
+        Self::open_ifd(path, 0)
+    }
+
+    fn open_ifd(path: &Path, ifd_index: usize) -> Result<Self, String> {
         let file = File::open(path).map_err(|e| e.to_string())?;
         let mut dec = Decoder::new(BufReader::new(file)).map_err(|e| e.to_string())?;
+        for step in 0..ifd_index {
+            if !dec.more_images() {
+                return Err(format!("TIFF has only {} page(s); requested page {}", step + 1, ifd_index + 1));
+            }
+            dec.next_image().map_err(|e| e.to_string())?;
+        }
         let (w, h) = dec.dimensions().map_err(|e| e.to_string())?;
         if w == 0 || h == 0 {
             return Err("TIFF has zero dimensions".into());
@@ -107,6 +118,7 @@ impl TiffRows {
         if count != across * h.div_ceil(ch) {
             return Err("inconsistent TIFF chunk count".into());
         }
+        let icc_profile = crate::icc::extract_tiff_icc(&mut dec).map(Arc::<[u8]>::from);
         let facts = SourceFacts {
             dpi_x,
             dpi_y,
@@ -120,6 +132,7 @@ impl TiffRows {
             lossy_transport: false,
             source_note,
             pdf_page_mm: None,
+            icc_profile,
         };
         Ok(Self { dec, size: (w, h), channels, bits, chunk: (cw, ch), across, count, facts })
     }
@@ -157,15 +170,30 @@ impl TiffRows {
     }
 }
 
+/// Counts the number of image directories (pages / IFDs) stored in a TIFF file.
+pub(crate) fn page_count(path: &Path) -> Result<usize, String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let mut dec = Decoder::new(BufReader::new(file)).map_err(|e| e.to_string())?;
+    let mut count = 1usize;
+    while dec.more_images() {
+        dec.next_image().map_err(|e| e.to_string())?;
+        count += 1;
+        if count > 4096 {
+            return Err("TIFF exceeds 4096 pages".into());
+        }
+    }
+    Ok(count)
+}
+
 /// Runs `each` for every chunk with its item of `sinks`, on all cores. Every thread reads
 /// through a decoder of its own.
-fn chunks<S: Send>(path: &Path, first: TiffRows, sinks: Vec<S>, each: impl Fn(&mut TiffRows, u32, S) -> Result<(), String> + Sync) -> Result<(), String> {
+fn chunks<S: Send>(path: &Path, ifd_index: usize, first: TiffRows, sinks: Vec<S>, each: impl Fn(&mut TiffRows, u32, S) -> Result<(), String> + Sync) -> Result<(), String> {
     let least = sinks.len().div_ceil(rayon::current_num_threads() * 4).max(1);
     let first = std::sync::Mutex::new(Some(first));
     sinks.into_par_iter().enumerate().with_min_len(least).try_for_each_init(
         || match first.lock().ok().and_then(|mut f| f.take()) {
             Some(open) => Ok(open),
-            None => TiffRows::open(path),
+            None => TiffRows::open_ifd(path, ifd_index),
         },
         |tiff, (i, sink)| each(tiff.as_mut().map_err(|e| e.clone())?, i as u32, sink),
     )
@@ -181,13 +209,11 @@ pub(crate) fn visit(
     let tiff = TiffRows::open(path)?;
     accept(tiff.size, tiff.channels)?;
     let (facts, count) = (tiff.facts.clone(), tiff.count as usize);
-    chunks(path, tiff, vec![(); count], |tiff, i, ()| tiff.chunk(i, &row))?;
+    chunks(path, 0, tiff, vec![(); count], |tiff, i, ()| tiff.chunk(i, &row))?;
     Ok(facts)
 }
 
-/// Reads a whole TIFF into a new buffer of `T`. `accept` gets the size and the number of
-/// channels, and returns how many `T` a pixel takes; `convert(channels, samples, pixels)`
-/// writes a run of pixels.
+/// Reads the first IFD of a TIFF into a new buffer of `T`.
 #[allow(clippy::type_complexity)]
 pub(crate) fn read<T: Copy + Send + Sync>(
     path: &Path,
@@ -195,7 +221,19 @@ pub(crate) fn read<T: Copy + Send + Sync>(
     fill: T,
     convert: impl Fn(usize, &[u16], &mut [T]) + Sync,
 ) -> Result<((u32, u32), Vec<T>, SourceFacts), String> {
-    let mut tiff = TiffRows::open(path)?;
+    read_ifd(path, 0, accept, fill, convert)
+}
+
+/// Reads IFD `ifd_index` (0-based) of a single- or multi-page TIFF into a new buffer of `T`.
+#[allow(clippy::type_complexity)]
+pub(crate) fn read_ifd<T: Copy + Send + Sync>(
+    path: &Path,
+    ifd_index: usize,
+    accept: impl FnOnce((u32, u32), usize) -> Result<usize, String>,
+    fill: T,
+    convert: impl Fn(usize, &[u16], &mut [T]) + Sync,
+) -> Result<((u32, u32), Vec<T>, SourceFacts), String> {
+    let mut tiff = TiffRows::open_ifd(path, ifd_index)?;
     let per_pixel = accept(tiff.size, tiff.channels)?;
     let (size, channels, facts, rows) = (tiff.size, tiff.channels, tiff.facts.clone(), tiff.chunk.1 as usize);
     let stride = size.0 as usize * per_pixel;
@@ -204,7 +242,7 @@ pub(crate) fn read<T: Copy + Send + Sync>(
     data.resize(stride * size.1 as usize, fill);
     if tiff.across == 1 {
         let strips = data.chunks_mut(stride.saturating_mul(rows)).collect();
-        chunks(path, tiff, strips, |tiff, i, strip| {
+        chunks(path, ifd_index, tiff, strips, |tiff, i, strip| {
             tiff.chunk(i, |_, y, samples| {
                 convert(channels, samples, &mut strip[y as usize % rows * stride..][..stride]);
                 Ok(())

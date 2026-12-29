@@ -1830,6 +1830,7 @@ fn export_with_consent(
         s.status = "A page is still updating. Export when the preview is ready.".into();
         return;
     }
+    let icc_profiles: Vec<Option<Arc<[u8]>>> = targets.iter().map(|p| p.source_meta.icc_profile.clone()).collect();
     let Some(pages): Option<Vec<jobs::ExportPage>> = targets.into_iter().map(|p| build_export_page(s, p)).collect() else {
         s.export_page_ids = None;
         s.status = "A page's source pixels are unavailable for export.".into();
@@ -1851,7 +1852,7 @@ fn export_with_consent(
         }))
         .chain(s.opened_from.values().cloned())
         .collect();
-    let policy = jobs::ExportPolicy { protected, confirmed, memory: Some(s.budgets.cpu.clone()) };
+    let policy = jobs::ExportPolicy { protected, confirmed, memory: Some(s.budgets.cpu.clone()), icc_profiles };
     s.cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     s.workers.export = Some(jobs::export(pages, path, opts, std::mem::take(&mut s.export_keep), policy, s.cancel.clone()));
 }
@@ -1871,15 +1872,30 @@ pub fn open_dialog(s: &mut State, tx: &mut Tx) {
     });
 }
 
-/// Adds an image file (PNG, JPEG, BMP or TIFF) as a page, reading its header DPI, bit depth,
-/// and color model. When `override_dpi` is `Some(d)`, it overrides the file header (used for
-/// `SHINSCAN_DPI` test runs); otherwise missing/conflicting metadata falls back to 300 dpi
-/// labeled as assumed. `now` renders on this thread (headless demos).
+/// Adds an image file (PNG, JPEG, BMP, TIFF — single or multi-page — WebP, AVIF, HEIC, or JXL)
+/// as page(s), reading header DPI, bit depth, color model, and embedded ICC profile.
 pub fn open_file(s: &mut State, path: &Path, override_dpi: Option<u32>, now: bool) -> Result<(), String> {
     if is_pdf(path) {
         s.status = format!("Opening {}…", path.file_name().unwrap_or_default().to_string_lossy());
         jobs::open_files_ordered(vec![path.to_path_buf()], None);
         return Ok(());
+    }
+    if is_tiff(path) {
+        let count = shinscan_image::tiff_page_count(path)?;
+        if count > 1 {
+            let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            for idx in 0..count {
+                let (original, mut meta) = shinscan_image::load_tiff_native_page(path, idx)?;
+                if let Some(d) = override_dpi.filter(|&d| d > 0) {
+                    meta.dpi_x = d as f32;
+                    meta.dpi_y = d as f32;
+                    meta.dpi_provenance = shinscan_image::DpiProvenance::Confirmed;
+                }
+                let name = format!("{file} · page {} of {count}", idx + 1);
+                add_opened_page_with_meta(s, original, meta, path, name, false, now, Some(idx));
+            }
+            return Ok(());
+        }
     }
     let (original, mut meta) = jobs::load_image(path)?;
     if let Some(d) = override_dpi.filter(|&d| d > 0) {
@@ -1893,10 +1909,16 @@ pub fn open_file(s: &mut State, path: &Path, override_dpi: Option<u32>, now: boo
 }
 
 /// Files Open and dropping accept.
-pub const OPENABLE: [&str; 7] = ["pdf", "png", "jpg", "jpeg", "tif", "tiff", "bmp"];
+pub const OPENABLE: [&str; 12] = [
+    "pdf", "png", "jpg", "jpeg", "tif", "tiff", "bmp", "webp", "avif", "heic", "heif", "jxl",
+];
 
 pub fn is_pdf(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+}
+
+pub fn is_tiff(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff"))
 }
 
 /// Opens several files in exact drop order off the UI thread (images and PDFs mixed). A copy
@@ -1940,6 +1962,21 @@ pub(crate) fn like_a_new_scan(page: &mut Page, known: Option<crate::identify::Ki
 /// Adds an opened image (a file, or a rendered PDF page) with its trustworthy [`SourceFacts`].
 /// `scan` sets it up like a new scan.
 pub fn add_opened_with_meta(s: &mut State, original: NativeImage, meta: shinscan_image::SourceFacts, path: &Path, name: String, scan: bool, now: bool) {
+    add_opened_page_with_meta(s, original, meta, path, name, scan, now, None);
+}
+
+/// Like [`add_opened_with_meta`], recording an optional multi-page TIFF IFD index for reload.
+#[allow(clippy::too_many_arguments)]
+pub fn add_opened_page_with_meta(
+    s: &mut State,
+    original: NativeImage,
+    meta: shinscan_image::SourceFacts,
+    path: &Path,
+    name: String,
+    scan: bool,
+    now: bool,
+    page_index: Option<usize>,
+) {
     let color_mode = match meta.color_model {
         shinscan_image::SourceColorModel::Rgb => shinscan_devices::ColorMode::Color,
         shinscan_image::SourceColorModel::Gray => shinscan_devices::ColorMode::Gray,
@@ -1964,6 +2001,7 @@ pub fn add_opened_with_meta(s: &mut State, original: NativeImage, meta: shinscan
             rec.backing = crate::capture::BackingState::OpenedFile {
                 path: path.to_path_buf(),
                 bytes,
+                page_index,
             };
         }
     }
@@ -1979,4 +2017,60 @@ pub fn add_opened_with_meta(s: &mut State, original: NativeImage, meta: shinscan
         select(s, s.pages.len() - 1);
         s.panel_tab = crate::workspace::IDENTIFY;
     }
+}
+
+/// Detects an open two-page book spread on the shown page, splits it along its center gutter,
+/// levels the binding spine shadow, gently flattens baseline curl, and replaces the spread with
+/// Left and Right pages inside a single undoable transaction (`Ctrl+Z` restores the spread).
+pub(crate) fn split_book_spread(s: &mut State) {
+    let Some(i) = selected_index(s) else { return };
+    let (cap_id, dpi, req, meta, name, orig_file, tone, opts) = {
+        let p = &s.pages[i];
+        (
+            p.capture_id,
+            p.dpi(),
+            p.req.clone(),
+            p.source_meta.clone(),
+            p.name.clone(),
+            p.original_file.clone(),
+            p.tone,
+            p.opts,
+        )
+    };
+    let Ok(res) = ensure_resident_sync(s, cap_id) else {
+        s.status = "Reloading page pixels before splitting…".into();
+        return;
+    };
+    let Ok(full) = res.native.to_rgba16() else {
+        s.status = "Not enough memory to split this spread.".into();
+        return;
+    };
+    let Some(spread) = shinscan_image::detect_book_spread(&full, dpi) else {
+        s.status = "No open book spine detected on this page.".into();
+        return;
+    };
+    let (left, right) = shinscan_image::split_book_spread(&full, &spread, dpi);
+    let left_native = NativeImage::from_rgba16_with_facts(&left, &meta);
+    let right_native = NativeImage::from_rgba16_with_facts(&right, &meta);
+    let left_name = if name.is_empty() { "Left page".to_owned() } else { format!("{name} (L)") };
+    let right_name = if name.is_empty() { "Right page".to_owned() } else { format!("{name} (R)") };
+
+    crate::history::transaction(s, "split book spread", |s| {
+        let mut p_left = new_page_of(s, left_native, req.clone(), meta.clone(), left_name);
+        let mut p_right = new_page_of(s, right_native, req.clone(), meta.clone(), right_name);
+        for p in [&mut p_left, &mut p_right] {
+            p.tone = tone;
+            p.opts = opts;
+            p.original_file = orig_file.clone();
+            p.kind = crate::identify::Kind::Document;
+        }
+        let ids = [p_left.id, p_right.id];
+        s.pages.splice(i..=i, [p_left, p_right]);
+        for id in ids {
+            render(s, id);
+        }
+        select(s, i);
+        s.status = "Split open book spread into left and right pages (spine shadow leveled). Ctrl+Z to undo.".into();
+    });
+    s.prune_unreferenced_captures();
 }

@@ -491,6 +491,7 @@ fn generate_page(page_1based: usize, spec: &PageSpec) -> (Image16, SourceFacts, 
         lossy_transport: false,
         source_note: None,
         pdf_page_mm: None,
+        icc_profile: None,
     };
     if (spec.dpi_x - spec.dpi_y).abs() > 0.5 {
         meta.source_note = Some(format!("unequal axes ({:.0}×{:.0} dpi)", spec.dpi_x, spec.dpi_y));

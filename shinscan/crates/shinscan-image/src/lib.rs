@@ -3,6 +3,7 @@
 //! maths for saving full-resolution output. No UI or wgpu dependency.
 
 mod apart;
+pub mod book;
 mod cards;
 mod curve;
 mod develop;
@@ -10,7 +11,11 @@ mod dust;
 pub mod document;
 mod filters;
 mod huffman;
+pub mod icc;
+pub mod isrd;
 mod items;
+pub mod jbig2;
+pub mod mrc;
 mod profile;
 pub use profile::{ItemProfile, deepen_receipt, fit_profile, fit_scan};
 mod pack;
@@ -31,19 +36,26 @@ pub mod sampler;
 
 pub use sampler::auto as auto_levels;
 pub use develop::{
-    DevelopedCropAnalysis, analyze_developed_crop_8bit, develop_crop_rows_rgb16, develop_pre_levels,
+    DevelopedCropAnalysis, FilmProfile, analyze_developed_crop_8bit, develop_crop_rows_rgb16, develop_pre_levels,
     develop_px, develop_rgb16, histogram, is_developed_crop_gray8, is_developed_crop_gray16,
 };
 pub use io::{
-    load_packed, load_tiff_native, png_facts, JPEG_QUALITY, MasterFormat, OcrLine, OcrPage, OcrWord, PDF_JPEG_QUALITY, PdfColorSpace, PdfPage, PdfPicture, PdfSheet, PdfStreamWriter, PdfTextOverlay, crc32_bytes,
-    crc32_file, inspect_master_native, inspect_master_rgba16, load_master_native, save_jpeg,
-    save_jpeg_mode, save_jpeg_streamed, save_original_native, save_original_rgba16, save_original_verified, save_pdf, save_pdf_pages,
+    load_packed, load_tiff_native, load_tiff_native_page, load_tiff_native_pages, png_facts,
+    tiff_page_count, JPEG_QUALITY, MasterFormat, OcrLine, OcrPage, OcrWord, PDF_JPEG_QUALITY,
+    PdfColorSpace, PdfPage, PdfPicture, PdfSheet, PdfStreamWriter, PdfTextOverlay, TiffStreamWriter,
+    crc32_bytes, crc32_file, inspect_master_native, inspect_master_rgba16, load_master_native,
+    save_jpeg, save_jpeg_mode, save_jpeg_streamed, save_jpeg_streamed_icc, save_original_native,
+    save_original_rgba16, save_original_verified, save_pdf, save_pdf_pages,
     save_pdf_pages_with_info, save_png1_bw_dpi, save_png8, save_png8_axes_dpi, save_png8_dpi,
-    save_png8_streamed, save_png16_axes_dpi, save_png16_dpi,
-    save_png16_streamed, save_tiff16, save_tiff16_axes_dpi, save_tiff16_dpi,
+    save_png8_streamed, save_png8_streamed_icc, save_png16_axes_dpi, save_png16_dpi,
+    save_png16_streamed, save_png16_streamed_icc, save_tiff16, save_tiff16_axes_dpi, save_tiff16_dpi,
     save_tiff8_from_rgb16, save_tiff8_gray_dpi, save_tiff8_rgb_dpi, save_tiff_streamed,
-    verify_master, verify_master_native, write_atomic, zlib_compress_fast, zlib_decompress,
+    save_tiff_streamed_icc, verify_master, verify_master_native, write_atomic, zlib_compress_fast,
+    zlib_decompress,
 };
+pub use book::{BookSpread, detect_book_spread, split_book_spread};
+pub use isrd::{IsrdReport, has_ir_channel, heal_ir_dust};
+pub use mrc::{MrcLayers, decompose_mrc};
 pub use meta::{DEFAULT_ASSUMED_DPI, DepthProvenance, DpiProvenance, SourceColorModel, SourceFacts};
 pub use pack::in_background;
 pub use pixels::Pixels;
@@ -53,7 +65,7 @@ pub use native::{
 pub use resample::{
     ExportDpi, ExportEncoding, ExportFormat, ExportOptions, ResampleMethod,
     reapply_redactions_rgb16, resample_rgb16, rgb16_to_gray_in_place, stream_export_rgb16_bands,
-    stream_export_rgb16_bands_exact_px, threshold_to_bw1_packed,
+    stream_export_rgb16_bands_exact_px, threshold_to_bw1_packed, threshold_to_bw1_sauvola,
 };
 pub use dust::remove_dust;
 pub use document::{Cleanup, Ink, PaperInk, fix_paper_and_ink, ItemEdges, Placement, Strength, center_content, centered, Lay, clean_borders, clean_document, clean_document_at, clean_document_with, place_on_paper_fed, place_on_paper_axes, place_on_sheet_axes, place_on_sheet_aligned, content_bounds, find_item, place_on_paper, ink, keep_printing, remove_stains};

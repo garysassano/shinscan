@@ -74,9 +74,11 @@ pub enum BackingState {
         crc32: u32,
     },
     /// User-opened image file on disk (read-only reference; never deleted).
+    /// `page_index` selects the 0-based IFD for multi-page TIFFs (`None` for single-image files).
     OpenedFile {
         path: PathBuf,
         bytes: u64,
+        page_index: Option<usize>,
     },
     /// Explicitly permitted, bounded private session cache file (deleted on exit).
     SessionCache {

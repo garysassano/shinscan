@@ -352,6 +352,7 @@ pub struct Jpeg {
     rows: usize,
     gray: bool,
     dpi: Option<(u16, u16)>,
+    icc: Option<Vec<u8>>,
     steps: [Steps; 2],
     /// Rows that do not fill a strip yet, as 16-bit RGB.
     rest: Vec<u16>,
@@ -366,10 +367,17 @@ impl Jpeg {
             rows: 0,
             gray,
             dpi,
+            icc: None,
             steps: [Steps::new(&LUMA, quality), Steps::new(&CHROMA, quality)],
             rest: Vec::new(),
             planes: Default::default(),
         }
+    }
+
+    /// Attaches an ICC color profile to be written as JPEG `APP2` (`ICC_PROFILE\0`) segment(s).
+    pub fn with_icc(mut self, icc: Option<&[u8]>) -> Self {
+        self.icc = icc.filter(|p| crate::icc::is_valid_icc(p)).map(|p| p.to_vec());
+        self
     }
 
     pub fn rows(&mut self, mut rgb16: &[u16]) -> Result<(), String> {
@@ -465,6 +473,21 @@ impl Jpeg {
         let (x, y) = self.dpi.unwrap_or((1, 1));
         let density = [&b"JFIF\0\x01\x02"[..], &[self.dpi.is_some() as u8], &x.to_be_bytes(), &y.to_be_bytes(), &[0, 0]];
         segment(&mut head, 0xE0, &density.concat());
+        if let Some(icc) = &self.icc {
+            // Each JPEG APP2 payload holds up to 65,533 bytes; reserve 14 bytes for "ICC_PROFILE\0" + seq + total.
+            const CHUNK: usize = 65_519;
+            let total = icc.len().div_ceil(CHUNK);
+            if total <= 255 {
+                for (idx, part) in icc.chunks(CHUNK).enumerate() {
+                    let mut payload = Vec::with_capacity(14 + part.len());
+                    payload.extend_from_slice(b"ICC_PROFILE\0");
+                    payload.push((idx + 1) as u8);
+                    payload.push(total as u8);
+                    payload.extend_from_slice(part);
+                    segment(&mut head, 0xE2, &payload);
+                }
+            }
+        }
         let mut frame = vec![8];
         frame.extend((self.height as u16).to_be_bytes());
         frame.extend((self.width as u16).to_be_bytes());

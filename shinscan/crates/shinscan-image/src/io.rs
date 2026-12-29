@@ -837,14 +837,38 @@ pub fn load_packed(path: &Path) -> Option<(NativeImage, crate::SourceFacts)> {
     load_blocks(path, None, None, true)
 }
 
-/// Opens a TIFF without ever holding it as RGBA16.
+/// Returns the number of pages (IFDs) inside a single- or multi-page TIFF file.
+pub fn tiff_page_count(path: &Path) -> Result<usize, String> {
+    crate::tiff_rows::page_count(path)
+}
+
+/// Opens the first IFD of a TIFF without ever holding it as RGBA16.
 pub fn load_tiff_native(path: &Path) -> Result<(NativeImage, crate::SourceFacts), String> {
-    let (native, facts) = tiff_native(path, true, |_| Ok(()))?;
+    load_tiff_native_page(path, 0)
+}
+
+/// Opens IFD `ifd_index` (0-based) of a single- or multi-page TIFF without holding it as RGBA16.
+pub fn load_tiff_native_page(path: &Path, ifd_index: usize) -> Result<(NativeImage, crate::SourceFacts), String> {
+    let (native, facts) = tiff_native_ifd(path, ifd_index, true, |_| Ok(()))?;
     Ok((native.fitting(&facts), facts))
+}
+
+/// Opens every page (IFD) of a single- or multi-page TIFF in order.
+pub fn load_tiff_native_pages(path: &Path) -> Result<Vec<(NativeImage, crate::SourceFacts)>, String> {
+    let n = tiff_page_count(path)?;
+    let mut pages = Vec::with_capacity(n);
+    for i in 0..n {
+        pages.push(load_tiff_native_page(path, i)?);
+    }
+    Ok(pages)
 }
 
 /// A TIFF's samples as 16-bit gray or RGB. `accept` may turn its size down.
 fn tiff_native(path: &Path, srgb: bool, accept: impl FnOnce((u32, u32)) -> Result<(), String>) -> Result<(NativeImage, crate::SourceFacts), String> {
+    tiff_native_ifd(path, 0, srgb, accept)
+}
+
+fn tiff_native_ifd(path: &Path, ifd_index: usize, srgb: bool, accept: impl FnOnce((u32, u32)) -> Result<(), String>) -> Result<(NativeImage, crate::SourceFacts), String> {
     let mut layout = NativePixelLayout::Rgb16;
     let accept = |(w, h), channels| {
         accept((w, h))?;
@@ -854,7 +878,7 @@ fn tiff_native(path: &Path, srgb: bool, accept: impl FnOnce((u32, u32)) -> Resul
         crate::checked_byte_len(w, h, layout)?;
         Ok(layout.bytes_per_pixel())
     };
-    let (size, bytes, facts) = crate::tiff_rows::read(path, accept, 0u8, |channels, samples, dst| {
+    let (size, bytes, facts) = crate::tiff_rows::read_ifd(path, ifd_index, accept, 0u8, |channels, samples, dst| {
         if channels == 4 {
             for (d, px) in dst.chunks_exact_mut(6).zip(samples.chunks_exact(4)) {
                 d.copy_from_slice(bytemuck::cast_slice(&px[..3]));
@@ -889,6 +913,7 @@ pub fn png_facts(dims: Option<png::PixelDimensions>, bits: u8, color_model: crat
         lossy_transport: false,
         source_note,
         pdf_page_mm: None,
+        icc_profile: None,
     }
 }
 
@@ -987,7 +1012,20 @@ pub fn save_png8_streamed(
     gray: bool,
     produce: impl FnMut(&mut dyn FnMut(usize, usize, &[u16]) -> Result<(), String>) -> Result<(), String>,
 ) -> Result<(), String> {
-    save_png_streamed(path, (width, height), dpi, false, gray, produce)
+    save_png_streamed(path, (width, height), dpi, false, gray, None, produce)
+}
+
+/// Streams bands from `produce` into an 8-bit PNG with an embedded `iCCP` profile.
+pub fn save_png8_streamed_icc(
+    path: &Path,
+    width: u32,
+    height: u32,
+    dpi: Option<(f32, f32)>,
+    gray: bool,
+    icc: Option<&[u8]>,
+    produce: impl FnMut(&mut dyn FnMut(usize, usize, &[u16]) -> Result<(), String>) -> Result<(), String>,
+) -> Result<(), String> {
+    save_png_streamed(path, (width, height), dpi, false, gray, icc, produce)
 }
 
 /// Streams bands from `produce` into a 16-bit PNG.
@@ -999,7 +1037,20 @@ pub fn save_png16_streamed(
     gray: bool,
     produce: impl FnMut(&mut dyn FnMut(usize, usize, &[u16]) -> Result<(), String>) -> Result<(), String>,
 ) -> Result<(), String> {
-    save_png_streamed(path, (width, height), dpi, true, gray, produce)
+    save_png_streamed(path, (width, height), dpi, true, gray, None, produce)
+}
+
+/// Streams bands from `produce` into a 16-bit PNG with an embedded `iCCP` profile.
+pub fn save_png16_streamed_icc(
+    path: &Path,
+    width: u32,
+    height: u32,
+    dpi: Option<(f32, f32)>,
+    gray: bool,
+    icc: Option<&[u8]>,
+    produce: impl FnMut(&mut dyn FnMut(usize, usize, &[u16]) -> Result<(), String>) -> Result<(), String>,
+) -> Result<(), String> {
+    save_png_streamed(path, (width, height), dpi, true, gray, icc, produce)
 }
 
 fn save_png_streamed(
@@ -1008,6 +1059,7 @@ fn save_png_streamed(
     dpi: Option<(f32, f32)>,
     sixteen_bit: bool,
     gray: bool,
+    icc: Option<&[u8]>,
     mut produce: impl FnMut(&mut dyn FnMut(usize, usize, &[u16]) -> Result<(), String>) -> Result<(), String>,
 ) -> Result<(), String> {
     if size.0 == 0 || size.1 == 0 {
@@ -1016,7 +1068,7 @@ fn save_png_streamed(
     write_atomic(path, |tmp| {
         let file = File::create(tmp).map_err(|e| format!("{}: {e}", path.display()))?;
         let bits = if sixteen_bit { 16 } else { 8 };
-        let mut png = Packer::png(file, size, bits, gray, dpi, false).map_err(|e| e.to_string())?;
+        let mut png = Packer::png_with_icc(file, size, bits, gray, dpi, false, icc).map_err(|e| e.to_string())?;
         let row = size.0 as usize * 3;
         let mut left = size.1 as usize;
         produce(&mut |_y0, _y1, band| {
@@ -1031,33 +1083,57 @@ fn save_png_streamed(
     })
 }
 
-/// Streams bands from `produce` into a lossless Deflate TIFF strip-by-strip (8-bit or 16-bit,
-/// RGB or Grayscale) with zero full-page buffer allocation.
-pub fn save_tiff_streamed(
-    path: &Path,
-    width: u32,
-    height: u32,
-    dpi: Option<(f32, f32)>,
-    sixteen_bit: bool,
-    gray: bool,
-    mut produce: impl FnMut(&mut dyn FnMut(usize, usize, &[u16]) -> Result<(), String>) -> Result<(), String>,
-) -> Result<(), String> {
-    use tiff::encoder::{Rational, TiffEncoder};
-    use tiff::tags::Tag;
-    if width == 0 || height == 0 {
-        return Err("invalid TIFF dimensions".into());
-    }
-    let channels = if gray { 1usize } else { 3usize };
-    let depth = if sixteen_bit { 16u16 } else { 8u16 };
-    let bps = if sixteen_bit { 2usize } else { 1usize };
-    let rows_per_strip = (4 * 1024 * 1024 / (width as usize * channels * bps))
-        .clamp(1, 64)
-        .min(height as usize);
-    let row_px = width as usize;
+/// Streaming single- or multi-page Deflate TIFF writer over a staged temp file.
+///
+/// Writes one TIFF IFD per page (`write_page_streamed`), supports mixed dimensions, bit depths,
+/// color modes, per-axis DPI, adaptive horizontal differencing (`Predictor = 2`), and optional
+/// embedded ICC profiles (TIFF tag `34675`), then syncs and atomically renames on [`finish`].
+/// Dropping without `finish` removes the staging file and leaves `dest` untouched.
+pub struct TiffStreamWriter {
+    dest: PathBuf,
+    tmp: PathBuf,
+    enc: Option<tiff::encoder::TiffEncoder<BufWriter<File>>>,
+    pages: usize,
+    finished: bool,
+}
 
-    write_atomic(path, |tmp| {
-        let mut file = BufWriter::new(File::create(tmp).map_err(|e| format!("{}: {e}", path.display()))?);
-        let mut enc = TiffEncoder::new(&mut file).map_err(|e| e.to_string())?;
+impl TiffStreamWriter {
+    pub fn new(dest: &Path) -> Result<Self, String> {
+        if let Some(dir) = dest.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        let tmp = staging_path(dest);
+        let file = BufWriter::new(File::create_new(&tmp).map_err(|e| format!("{}: {e}", dest.display()))?);
+        let enc = tiff::encoder::TiffEncoder::new(file).map_err(|e| e.to_string())?;
+        Ok(Self { dest: dest.to_path_buf(), tmp, enc: Some(enc), pages: 0, finished: false })
+    }
+
+    /// Streams one page (IFD) from `produce` into this TIFF file.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_page_streamed(
+        &mut self,
+        width: u32,
+        height: u32,
+        dpi: Option<(f32, f32)>,
+        sixteen_bit: bool,
+        gray: bool,
+        icc: Option<&[u8]>,
+        mut produce: impl FnMut(&mut dyn FnMut(usize, usize, &[u16]) -> Result<(), String>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        use tiff::encoder::Rational;
+        use tiff::tags::Tag;
+        if width == 0 || height == 0 {
+            return Err("invalid TIFF dimensions".into());
+        }
+        let channels = if gray { 1usize } else { 3usize };
+        let depth = if sixteen_bit { 16u16 } else { 8u16 };
+        let bps = if sixteen_bit { 2usize } else { 1usize };
+        let rows_per_strip = (4 * 1024 * 1024 / (width as usize * channels * bps))
+            .clamp(1, 64)
+            .min(height as usize);
+        let row_px = width as usize;
+
+        let enc = self.enc.as_mut().ok_or("TIFF writer already closed")?;
         let mut dir = enc.image_directory().map_err(|e| e.to_string())?;
         dir.write_tag(Tag::ImageWidth, width).map_err(|e| e.to_string())?;
         dir.write_tag(Tag::ImageLength, height).map_err(|e| e.to_string())?;
@@ -1071,6 +1147,10 @@ pub fn save_tiff_streamed(
             dir.write_tag(Tag::XResolution, Rational { n: (dx * 100.0).round() as u32, d: 100 }).map_err(|e| e.to_string())?;
             dir.write_tag(Tag::YResolution, Rational { n: (dy * 100.0).round() as u32, d: 100 }).map_err(|e| e.to_string())?;
         }
+        if let Some(profile) = icc.filter(|p| crate::icc::is_valid_icc(p)) {
+            dir.write_tag(Tag::Unknown(34675), profile).map_err(|e| e.to_string())?;
+        }
+
         let mut offsets: Vec<u32> = Vec::new();
         let mut sizes: Vec<u32> = Vec::new();
         let stride = row_px * channels * bps;
@@ -1123,8 +1203,67 @@ pub fn save_tiff_streamed(
         dir.write_tag(Tag::StripOffsets, offsets.as_slice()).map_err(|e| e.to_string())?;
         dir.write_tag(Tag::StripByteCounts, sizes.as_slice()).map_err(|e| e.to_string())?;
         dir.finish().map_err(|e| e.to_string())?;
-        file.flush().map_err(|e| e.to_string())
-    })
+        self.pages += 1;
+        Ok(())
+    }
+
+    /// Syncs the staged multi-page TIFF to disk and atomically publishes it at `dest`.
+    pub fn finish(mut self) -> Result<(), String> {
+        if self.pages == 0 {
+            return Err("no pages".into());
+        }
+        // Dropping `TiffEncoder` flushes its buffered file writer cleanly.
+        drop(self.enc.take());
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&self.tmp)
+            .map_err(|e| format!("{}: sync open failed: {e}", self.dest.display()))?;
+        file.sync_all().map_err(|e| format!("{}: sync failed: {e}", self.dest.display()))?;
+        drop(file);
+        std::fs::rename(&self.tmp, &self.dest).map_err(|e| format!("{}: {e}", self.dest.display()))?;
+        self.finished = true;
+        Ok(())
+    }
+}
+
+impl Drop for TiffStreamWriter {
+    fn drop(&mut self) {
+        if !self.finished {
+            drop(self.enc.take());
+            let _ = std::fs::remove_file(&self.tmp);
+        }
+    }
+}
+
+/// Streams bands from `produce` into a lossless Deflate TIFF strip-by-strip (8-bit or 16-bit,
+/// RGB or Grayscale) with zero full-page buffer allocation.
+pub fn save_tiff_streamed(
+    path: &Path,
+    width: u32,
+    height: u32,
+    dpi: Option<(f32, f32)>,
+    sixteen_bit: bool,
+    gray: bool,
+    produce: impl FnMut(&mut dyn FnMut(usize, usize, &[u16]) -> Result<(), String>) -> Result<(), String>,
+) -> Result<(), String> {
+    save_tiff_streamed_icc(path, width, height, dpi, sixteen_bit, gray, None, produce)
+}
+
+/// [`save_tiff_streamed`] with an optional embedded ICC color profile (TIFF tag `34675`).
+#[allow(clippy::too_many_arguments)]
+pub fn save_tiff_streamed_icc(
+    path: &Path,
+    width: u32,
+    height: u32,
+    dpi: Option<(f32, f32)>,
+    sixteen_bit: bool,
+    gray: bool,
+    icc: Option<&[u8]>,
+    produce: impl FnMut(&mut dyn FnMut(usize, usize, &[u16]) -> Result<(), String>) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut writer = TiffStreamWriter::new(path)?;
+    writer.write_page_streamed(width, height, dpi, sixteen_bit, gray, icc, produce)?;
+    writer.finish()
 }
 
 /// 1-bit packed black-and-white PNG (color type 0 Grayscale, bit depth 1, MSB first, 0 = black, 1 = white).
@@ -1174,6 +1313,21 @@ pub fn save_jpeg_streamed(
     dpi: Option<(f32, f32)>,
     quality: u8,
     gray: bool,
+    produce: impl FnMut(&mut dyn FnMut(usize, usize, &[u16]) -> Result<(), String>) -> Result<(), String>,
+) -> Result<(), String> {
+    save_jpeg_streamed_icc(path, width, height, dpi, quality, gray, None, produce)
+}
+
+/// [`save_jpeg_streamed`] with an optional embedded ICC color profile (`APP2 ICC_PROFILE`).
+#[allow(clippy::too_many_arguments)]
+pub fn save_jpeg_streamed_icc(
+    path: &Path,
+    width: u32,
+    height: u32,
+    dpi: Option<(f32, f32)>,
+    quality: u8,
+    gray: bool,
+    icc: Option<&[u8]>,
     mut produce: impl FnMut(&mut dyn FnMut(usize, usize, &[u16]) -> Result<(), String>) -> Result<(), String>,
 ) -> Result<(), String> {
     let (Ok(w), Ok(h)) = (u16::try_from(width), u16::try_from(height)) else {
@@ -1187,7 +1341,7 @@ pub fn save_jpeg_streamed(
         .map(|(x, y)| (x.round().clamp(1.0, 65535.0) as u16, y.round().clamp(1.0, 65535.0) as u16));
     write_atomic(path, |tmp| {
         let fail = |e: std::io::Error| format!("{}: {e}", path.display());
-        let mut jpeg = Jpeg::new(w, h, gray, dpi, quality);
+        let mut jpeg = Jpeg::new(w, h, gray, dpi, quality).with_icc(icc);
         produce(&mut |_y0, _y1, band| jpeg.rows(band))?;
         let mut file = File::create(tmp).map_err(fail)?;
         jpeg.finish(&mut file).map_err(fail)
@@ -1252,9 +1406,17 @@ impl PdfPicture {
     }
 }
 
+/// Lossless 1-bit PDF stream encoding chosen by [`PdfStreamWriter::pack_bw1`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bw1Codec {
+    Flate,
+    CcittG4,
+    Jbig2,
+}
+
 /// Packed 1-bit rows as they go into the file.
 struct Bw1Stream {
-    group4: bool,
+    codec: Bw1Codec,
     data: Vec<u8>,
 }
 
@@ -1372,24 +1534,41 @@ pub struct PdfStreamWriter {
     /// Object byte offsets indexed by `(obj_id - 1)`. Object 1 = Catalog, Object 2 = Pages.
     offsets: Vec<u64>,
     page_ids: Vec<usize>,
-    /// Shared Standard-14 `/Helvetica` `/WinAnsiEncoding` font object for invisible OCR text.
+    /// Shared Standard-14 `/Helvetica` `/WinAnsiEncoding` font object for invisible OCR text (non-PDF/A).
     text_font_id: Option<usize>,
     /// Pending invisible text overlay consumed by the next written page.
     next_page_text: Option<PdfTextOverlay>,
     /// Color and gray images are stored as JPEG of this quality where that is smaller.
     jpeg_quality: Option<u8>,
+    /// Archival PDF/A-2b mode (PDF 1.7, sRGB `/OutputIntents`, XMP `pdfaid:part=2`, `/ID`, embedded fonts).
+    pdf_a: bool,
+    /// Embedded ICC profile stream object IDs `(rgb_cs_id, gray_cs_id)` when custom/archival ICC is active.
+    icc_profile: Option<Vec<u8>>,
+    icc_rgb_cs_id: Option<usize>,
+    icc_gray_cs_id: Option<usize>,
     finished: bool,
 }
 
 impl PdfStreamWriter {
     pub fn new(dest: &Path) -> Result<Self, String> {
+        Self::new_with_pdf_a(dest, false)
+    }
+
+    /// Creates a streaming PDF writer, optionally configured for archival **PDF/A-2b** (`%PDF-1.7`,
+    /// sRGB `/OutputIntents`, XMP metadata packet, trailer `/ID`, and self-contained embedded fonts).
+    pub fn new_with_pdf_a(dest: &Path, pdf_a: bool) -> Result<Self, String> {
         if let Some(dir) = dest.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
         let tmp = staging_path(dest);
         let file = File::create_new(&tmp).map_err(|e| format!("{}: {e}", dest.display()))?;
         let mut out = CountingWriter::new(BufWriter::new(file));
-        out.write_bytes(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")?;
+        let header: &[u8] = if pdf_a {
+            b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n"
+        } else {
+            b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n"
+        };
+        out.write_bytes(header)?;
         // Reserve object IDs 1 (Catalog) and 2 (Pages); their bodies are written at finish().
         Ok(Self {
             dest: dest.to_path_buf(),
@@ -1400,8 +1579,65 @@ impl PdfStreamWriter {
             text_font_id: None,
             next_page_text: None,
             jpeg_quality: None,
+            pdf_a,
+            icc_profile: None,
+            icc_rgb_cs_id: None,
+            icc_gray_cs_id: None,
             finished: false,
         })
+    }
+
+    /// Sets an embedded ICC profile to attach as `/ICCBased` for matching RGB/Gray image XObjects.
+    pub fn set_icc_profile(&mut self, icc: Option<&[u8]>) {
+        let next = icc.filter(|p| crate::icc::is_valid_icc(p)).map(|p| p.to_vec());
+        if self.icc_profile != next {
+            self.icc_profile = next;
+            self.icc_rgb_cs_id = None;
+            self.icc_gray_cs_id = None;
+        }
+    }
+
+    /// Embeds a compressed ICC profile stream and returns its indirect object ID.
+    fn write_icc_stream(&mut self, n_components: u8, profile: &[u8]) -> Result<usize, String> {
+        let compressed = crate::zlib_compress_fast(profile)?;
+        let id = self.alloc_obj();
+        let out = self.out.as_mut().ok_or("PDF writer already closed")?;
+        self.offsets[id - 1] = out.pos;
+        out.write_bytes(
+            format!(
+                "{id} 0 obj\n<< /N {n_components} /Filter /FlateDecode /Length {} >>\nstream\n",
+                compressed.len()
+            )
+            .as_bytes(),
+        )?;
+        out.write_bytes(&compressed)?;
+        out.write_bytes(b"\nendstream\nendobj\n")?;
+        Ok(id)
+    }
+
+    /// Returns the PDF `/ColorSpace` expression for an 8-bit image (`DeviceRGB`/`DeviceGray` or
+    /// `/ICCBased` array reference when a custom non-sRGB ICC profile is attached).
+    fn color_space_expr(&mut self, gray: bool) -> Result<String, String> {
+        let want_custom = self.icc_profile.as_deref().filter(|p| {
+            !crate::icc::is_srgb_named(p)
+                && ((gray && crate::icc::icc_is_gray(p)) || (!gray && crate::icc::icc_is_rgb(p)))
+        });
+        if let Some(profile) = want_custom.map(|p| p.to_vec()) {
+            let slot = if gray { &mut self.icc_gray_cs_id } else { &mut self.icc_rgb_cs_id };
+            if let Some(cs_id) = *slot {
+                return Ok(format!("{cs_id} 0 R"));
+            }
+            let stream_id = self.write_icc_stream(if gray { 1 } else { 3 }, &profile)?;
+            let cs_id = self.alloc_obj();
+            self.write_obj(cs_id, format!("[/ICCBased {stream_id} 0 R]").as_bytes())?;
+            if gray {
+                self.icc_gray_cs_id = Some(cs_id);
+            } else {
+                self.icc_rgb_cs_id = Some(cs_id);
+            }
+            return Ok(format!("{cs_id} 0 R"));
+        }
+        Ok(if gray { "/DeviceGray".to_owned() } else { "/DeviceRGB".to_owned() })
     }
 
     /// From here on, stores each color or gray image as JPEG of this quality if that takes less
@@ -1589,8 +1825,11 @@ impl PdfStreamWriter {
             .and_then(|mut z| z.rows(packed_rows).and_then(|()| z.finish()))
             .map_err(|e| e.to_string())?;
 
-        // Trial CCITT Group 4 via `fax` when width fits u16; adopt only if strictly smaller.
-        let g4_candidate: Option<Vec<u8>> = if let Ok(w16) = u16::try_from(width) {
+        // Trial CCITT Group 4 via `fax` when width fits u16.
+        let mut best_codec = Bw1Codec::Flate;
+        let mut best_data = flate_buf;
+
+        if let Ok(w16) = u16::try_from(width) {
             use fax::encoder::Encoder as FaxEncoder;
             use fax::{Color, VecWriter};
             let mut enc = FaxEncoder::new(VecWriter::new());
@@ -1615,25 +1854,30 @@ impl PdfStreamWriter {
                 }
             }
             if ok {
-                enc.finish().ok().map(|w| w.finish()).filter(|b| b.len() < flate_buf.len())
-            } else {
-                None
+                if let Some(g4) = enc.finish().ok().map(|w| w.finish()).filter(|b| b.len() < best_data.len()) {
+                    best_codec = Bw1Codec::CcittG4;
+                    best_data = g4;
+                }
             }
-        } else {
-            None
-        };
+        }
 
-        Ok(Some(match g4_candidate {
-            Some(data) => Bw1Stream { group4: true, data },
-            None => Bw1Stream { group4: false, data: flate_buf },
-        }))
+        // Trial strictly lossless generic-region JBIG2 (Template 0 MQ arithmetic + TPGDON, zero
+        // symbol dictionaries). Adopt only when strictly smaller than both Flate and CCITT G4.
+        if let Ok(jbig2) = crate::jbig2::encode_lossless_pdf_stream(width, height, packed_rows) {
+            if jbig2.len() < best_data.len() {
+                best_codec = Bw1Codec::Jbig2;
+                best_data = jbig2;
+            }
+        }
+
+        Ok(Some(Bw1Stream { codec: best_codec, data: best_data }))
     }
 
     fn write_bw1_image(&mut self, img_id: usize, width: u32, height: u32, stream: &Bw1Stream) -> Result<(), String> {
-        let filter = if stream.group4 {
-            format!("/CCITTFaxDecode /DecodeParms << /K -1 /Columns {width} /Rows {height} /BlackIs1 false >>")
-        } else {
-            "/FlateDecode".to_owned()
+        let filter = match stream.codec {
+            Bw1Codec::Jbig2 => "/JBIG2Decode".to_owned(),
+            Bw1Codec::CcittG4 => format!("/CCITTFaxDecode /DecodeParms << /K -1 /Columns {width} /Rows {height} /BlackIs1 false >>"),
+            Bw1Codec::Flate => "/FlateDecode".to_owned(),
         };
         let out = self.out.as_mut().ok_or("PDF writer already closed")?;
         self.offsets[img_id - 1] = out.pos;
@@ -1645,6 +1889,149 @@ impl PdfStreamWriter {
             .as_bytes(),
         )?;
         out.write_bytes(&stream.data)?;
+        out.write_bytes(b"\nendstream\nendobj\n")
+    }
+
+    /// Writes a post-redacted 3-layer Mixed Raster Content (MRC) PDF page:
+    /// downsampled smooth background `/Im0` + downsampled foreground `/Im1` explicitly masked by a
+    /// full-resolution 1-bit lossless `/ImageMask true` stream (JBIG2 / CCITT G4 / Flate).
+    pub fn write_page_mrc(
+        &mut self,
+        mrc: &crate::mrc::MrcLayers,
+        phys_mm: (f32, f32),
+        sheet: Option<PdfSheet>,
+        quality: u8,
+    ) -> Result<(), String> {
+        let Some(mask_stream) = Self::pack_bw1(mrc.width, mrc.height, &mrc.mask_bw1)? else {
+            return self.write_page_blank(phys_mm, sheet);
+        };
+        let (picture, page_mm) = PdfPicture::alone(mrc.width, mrc.height, phys_mm, sheet);
+        let text_overlay = self.next_page_text.take();
+        let page_id = self.alloc_obj();
+        let bg_id = self.alloc_obj();
+        let fg_id = self.alloc_obj();
+        let mask_id = self.alloc_obj();
+        let content_id = self.alloc_obj();
+        self.page_ids.push(page_id);
+
+        let pt = |mm: f32| mm / 25.4 * 72.0;
+        let (mw, mh) = (pt(page_mm.0), pt(page_mm.1));
+        let (iw, ih) = (pt(picture.size_mm.0), pt(picture.size_mm.1));
+        let (dx, dy) = (pt(picture.offset_mm.0), mh - pt(picture.offset_mm.1) - ih);
+        let mut content = format!(
+            "q {iw:.3} 0 0 {ih:.3} {dx:.3} {dy:.3} cm /Im0 Do /Im1 Do Q\n"
+        );
+
+        let mut font_entries = Vec::new();
+        if let Some(overlay) = text_overlay {
+            let (text_ops, unicode_chars, used_winansi) = build_pdf_text_ops(&overlay, mh, self.pdf_a);
+            if !text_ops.is_empty() {
+                if used_winansi {
+                    let f0 = self.ensure_text_font()?;
+                    font_entries.push(format!("/F0 {f0} 0 R"));
+                }
+                for (chunk_idx, chunk) in unicode_chars.chunks(255).enumerate() {
+                    let f_id = self.write_unicode_type3_font(chunk)?;
+                    font_entries.push(format!("/F{} {f_id} 0 R", chunk_idx + 1));
+                }
+                content.push_str(&text_ops);
+            }
+        }
+        let font_res = if font_entries.is_empty() {
+            String::new()
+        } else {
+            format!(" /Font << {} >>", font_entries.join(" "))
+        };
+        self.write_obj(
+            page_id,
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {mw:.3} {mh:.3}] /Resources << /XObject << /Im0 {bg_id} 0 R /Im1 {fg_id} 0 R >>{font_res} >> /Contents {content_id} 0 R >>"
+            )
+            .as_bytes(),
+        )?;
+
+        // Write 1-bit explicit mask XObject (`/ImageMask true`, default `/Decode [0 1]`):
+        // in `mask_bw1`, 0 = foreground ink (painted) and 1 = background (transparent).
+        let mask_filter = match mask_stream.codec {
+            Bw1Codec::Jbig2 => "/JBIG2Decode".to_owned(),
+            Bw1Codec::CcittG4 => format!(
+                "/CCITTFaxDecode /DecodeParms << /K -1 /Columns {} /Rows {} /BlackIs1 false >>",
+                mrc.width, mrc.height
+            ),
+            Bw1Codec::Flate => "/FlateDecode".to_owned(),
+        };
+        {
+            let out = self.out.as_mut().ok_or("PDF writer already closed")?;
+            self.offsets[mask_id - 1] = out.pos;
+            out.write_bytes(
+                format!(
+                    "{mask_id} 0 obj\n<< /Type /XObject /Subtype /Image /Width {} /Height {} /ImageMask true /BitsPerComponent 1 /Filter {mask_filter} /Length {} >>\nstream\n",
+                    mrc.width,
+                    mrc.height,
+                    mask_stream.data.len()
+                )
+                .as_bytes(),
+            )?;
+            out.write_bytes(&mask_stream.data)?;
+            out.write_bytes(b"\nendstream\nendobj\n")?;
+        }
+
+        // Write smooth background & foreground layers as compact JPEG (or Flate if dimensions > 65535).
+        self.write_mrc_layer(bg_id, mrc.layer_w, mrc.layer_h, &mrc.bg_rgb16, mrc.bg_gray, quality, None)?;
+        self.write_mrc_layer(fg_id, mrc.layer_w, mrc.layer_h, &mrc.fg_rgb16, mrc.fg_gray, quality, Some(mask_id))?;
+
+        self.write_obj(
+            content_id,
+            format!("<< /Length {} >>\nstream\n{content}endstream", content.len()).as_bytes(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_mrc_layer(
+        &mut self,
+        img_id: usize,
+        width: u32,
+        height: u32,
+        rgb16: &[u16],
+        gray: bool,
+        quality: u8,
+        mask_id: Option<usize>,
+    ) -> Result<(), String> {
+        let space = self.color_space_expr(gray)?;
+        let mask_entry = mask_id.map_or_else(String::new, |id| format!(" /Mask {id} 0 R"));
+        if let (Ok(w16), Ok(h16)) = (u16::try_from(width), u16::try_from(height)) {
+            let mut jpeg = Jpeg::new(w16, h16, gray, None, quality);
+            jpeg.rows(rgb16)?;
+            let mut encoded = Vec::new();
+            jpeg.finish(&mut encoded).map_err(|e| e.to_string())?;
+            let out = self.out.as_mut().ok_or("PDF writer already closed")?;
+            self.offsets[img_id - 1] = out.pos;
+            out.write_bytes(
+                format!(
+                    "{img_id} 0 obj\n<< /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace {space} /BitsPerComponent 8 /Filter /DCTDecode{mask_entry} /Length {} >>\nstream\n",
+                    encoded.len()
+                )
+                .as_bytes(),
+            )?;
+            out.write_bytes(&encoded)?;
+            out.write_bytes(b"\nendstream\nendobj\n")?;
+            return Ok(());
+        }
+        // Fallback for extreme >65535-px layers: Flate.
+        let ch = if gray { 1 } else { 3 };
+        let mut raw = vec![0u8; width as usize * height as usize * ch];
+        export_row(rgb16, gray, false, u16::to_ne_bytes, &mut raw);
+        let compressed = crate::zlib_compress_fast(&raw)?;
+        let out = self.out.as_mut().ok_or("PDF writer already closed")?;
+        self.offsets[img_id - 1] = out.pos;
+        out.write_bytes(
+            format!(
+                "{img_id} 0 obj\n<< /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace {space} /BitsPerComponent 8 /Filter /FlateDecode{mask_entry} /Length {} >>\nstream\n",
+                compressed.len()
+            )
+            .as_bytes(),
+        )?;
+        out.write_bytes(&compressed)?;
         out.write_bytes(b"\nendstream\nendobj\n")
     }
 
@@ -1673,13 +2060,15 @@ impl PdfStreamWriter {
         }
         let mut font_entries = Vec::new();
         if let Some(overlay) = text_overlay {
-            let (text_ops, unicode_chars) = build_pdf_text_ops(&overlay, mh);
+            let (text_ops, unicode_chars, used_winansi) = build_pdf_text_ops(&overlay, mh, self.pdf_a);
             if !text_ops.is_empty() {
-                let f0 = self.ensure_text_font()?;
-                font_entries.push(format!("/F0 {f0} 0 R"));
-                if !unicode_chars.is_empty() {
-                    let f1 = self.write_unicode_type3_font(&unicode_chars)?;
-                    font_entries.push(format!("/F1 {f1} 0 R"));
+                if used_winansi {
+                    let f0 = self.ensure_text_font()?;
+                    font_entries.push(format!("/F0 {f0} 0 R"));
+                }
+                for (chunk_idx, chunk) in unicode_chars.chunks(255).enumerate() {
+                    let f_id = self.write_unicode_type3_font(chunk)?;
+                    font_entries.push(format!("/F{} {f_id} 0 R", chunk_idx + 1));
                 }
                 content.push_str(&text_ops);
             }
@@ -1781,9 +2170,9 @@ impl PdfStreamWriter {
         samples: impl FnOnce(&mut Packer<&mut CountingWriter<BufWriter<File>>>) -> Result<(), String>,
     ) -> Result<(usize, u64), String> {
         let (space, bpc, colors) = match cs {
-            PdfColorSpace::DeviceRgb8 => ("DeviceRGB", 8, 3usize),
-            PdfColorSpace::DeviceGray8 => ("DeviceGray", 8, 1usize),
-            PdfColorSpace::DeviceGray1 => ("DeviceGray", 1, 1usize),
+            PdfColorSpace::DeviceRgb8 => (self.color_space_expr(false)?, 8, 3usize),
+            PdfColorSpace::DeviceGray8 => (self.color_space_expr(true)?, 8, 1usize),
+            PdfColorSpace::DeviceGray1 => ("/DeviceGray".to_owned(), 1, 1usize),
         };
         let shape = Shape { filter: bpc == 8, ..Shape::new(width, colors, bpc) };
         let length_id = self.alloc_obj();
@@ -1797,7 +2186,7 @@ impl PdfStreamWriter {
         };
         out.write_bytes(
             format!(
-                "{img_id} 0 obj\n<< /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /{space} /BitsPerComponent {bpc} /Filter /FlateDecode{decode_parms} /Length {length_id} 0 R >>\nstream\n"
+                "{img_id} 0 obj\n<< /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace {space} /BitsPerComponent {bpc} /Filter /FlateDecode{decode_parms} /Length {length_id} 0 R >>\nstream\n"
             ).as_bytes(),
         )?;
         let start = out.pos;
@@ -1812,14 +2201,15 @@ impl PdfStreamWriter {
 
     /// Takes the image just written, the last thing in the file, out again and writes it as JPEG.
     fn replace_with_jpeg(&mut self, img_id: usize, length_id: usize, picture: PdfPicture, gray: bool, jpeg: &[u8]) -> Result<(), String> {
+        let space = self.color_space_expr(gray)?;
         let out = self.out.as_mut().ok_or("PDF writer already closed")?;
         let start = self.offsets[img_id - 1];
         out.inner.seek(SeekFrom::Start(start)).and_then(|_| out.inner.get_ref().set_len(start)).map_err(|e| e.to_string())?;
         out.pos = start;
-        let (space, PdfPicture { width, height, .. }) = (if gray { "DeviceGray" } else { "DeviceRGB" }, picture);
+        let PdfPicture { width, height, .. } = picture;
         out.write_bytes(
             format!(
-                "{img_id} 0 obj\n<< /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /{space} /BitsPerComponent 8 /Filter /DCTDecode /Length {length_id} 0 R >>\nstream\n"
+                "{img_id} 0 obj\n<< /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace {space} /BitsPerComponent 8 /Filter /DCTDecode /Length {length_id} 0 R >>\nstream\n"
             )
             .as_bytes(),
         )?;
@@ -1835,7 +2225,31 @@ impl PdfStreamWriter {
             return Err("no pages".into());
         }
         let kids: Vec<String> = self.page_ids.iter().map(|id| format!("{id} 0 R")).collect();
-        self.write_obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+
+        let catalog_body = if self.pdf_a {
+            let srgb_id = self.write_icc_stream(3, crate::icc::srgb_icc_profile())?;
+            let xmp = build_pdf_a_xmp(info);
+            let meta_id = self.alloc_obj();
+            {
+                let out = self.out.as_mut().ok_or("PDF writer already closed")?;
+                self.offsets[meta_id - 1] = out.pos;
+                out.write_bytes(
+                    format!(
+                        "{meta_id} 0 obj\n<< /Type /Metadata /Subtype /XML /Length {} >>\nstream\n",
+                        xmp.len()
+                    )
+                    .as_bytes(),
+                )?;
+                out.write_bytes(xmp.as_bytes())?;
+                out.write_bytes(b"\nendstream\nendobj\n")?;
+            }
+            format!(
+                "<< /Type /Catalog /Pages 2 0 R /Metadata {meta_id} 0 R /OutputIntents [ << /Type /OutputIntent /S /GTS_PDFA1 /OutputConditionIdentifier (sRGB IEC61966-2.1) /RegistryName (http://www.color.org) /Info (sRGB IEC61966-2.1) /DestOutputProfile {srgb_id} 0 R >> ] >>"
+            )
+        } else {
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned()
+        };
+        self.write_obj(1, catalog_body.as_bytes())?;
         self.write_obj(2, format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids.join(" "), self.page_ids.len()).as_bytes())?;
 
         let fields: Vec<String> = info
@@ -1856,11 +2270,21 @@ impl PdfStreamWriter {
 
         let out = self.out.as_mut().ok_or("PDF writer already closed")?;
         let xref = out.pos;
+        let id_entry = if self.pdf_a {
+            let h1 = crc32_bytes(&xref.to_le_bytes());
+            let h2 = crc32_bytes(&(self.page_ids.len() as u64).to_le_bytes());
+            let h3 = crc32_bytes(&(self.offsets.len() as u64).to_le_bytes());
+            let h4 = crc32_bytes(self.dest.to_string_lossy().as_bytes());
+            let id_hex = format!("{h1:08X}{h2:08X}{h3:08X}{h4:08X}");
+            format!(" /ID [<{id_hex}> <{id_hex}>]")
+        } else {
+            String::new()
+        };
         out.write_bytes(format!("xref\n0 {}\n0000000000 65535 f \n", self.offsets.len() + 1).as_bytes())?;
         for o in &self.offsets {
             out.write_bytes(format!("{o:010} 00000 n \n").as_bytes())?;
         }
-        out.write_bytes(format!("trailer\n<< /Size {} /Root 1 0 R{info_ref} >>\nstartxref\n{xref}\n%%EOF\n", self.offsets.len() + 1).as_bytes())?;
+        out.write_bytes(format!("trailer\n<< /Size {} /Root 1 0 R{info_ref}{id_entry} >>\nstartxref\n{xref}\n%%EOF\n", self.offsets.len() + 1).as_bytes())?;
         let writer = self.out.take().unwrap().inner;
         let file = writer.into_inner().map_err(|e| format!("{}: {}", self.dest.display(), e.error()))?;
         file.sync_all().map_err(|e| format!("{}: sync failed: {e}", self.dest.display()))?;
@@ -1937,9 +2361,72 @@ fn push_pdf_literal_byte(out: &mut String, b: u8) {
     }
 }
 
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Builds a PDF/A-2b compliant uncompressed UTF-8 XMP metadata packet (`pdfaid:part=2`,
+/// `pdfaid:conformance=B`) synchronized with any kept PDF Info dictionary entries.
+fn build_pdf_a_xmp(info: &[(&str, &str)]) -> String {
+    let find = |key: &str| {
+        info.iter()
+            .find(|(k, v)| *k == key && !v.trim().is_empty())
+            .map(|(_, v)| xml_escape(v.trim()))
+    };
+    let mut dc = String::new();
+    if let Some(title) = find("Title") {
+        dc.push_str(&format!(
+            "      <dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">{title}</rdf:li></rdf:Alt></dc:title>\n"
+        ));
+    }
+    if let Some(author) = find("Author") {
+        dc.push_str(&format!(
+            "      <dc:creator><rdf:Seq><rdf:li>{author}</rdf:li></rdf:Seq></dc:creator>\n"
+        ));
+    }
+    if let Some(subject) = find("Subject") {
+        dc.push_str(&format!(
+            "      <dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">{subject}</rdf:li></rdf:Alt></dc:description>\n"
+        ));
+    }
+    let pdf_kw = find("Keywords").map_or_else(String::new, |kw| {
+        format!("      <pdf:Keywords>{kw}</pdf:Keywords>\n")
+    });
+    format!(
+        "<?xpacket begin=\"\u{FEFF}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
+<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n\
+  <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n\
+    <rdf:Description rdf:about=\"\"\n\
+        xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\"\n\
+        xmlns:dc=\"http://purl.org/dc/elements/1.1/\"\n\
+        xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\"\n\
+        xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\">\n\
+      <pdfaid:part>2</pdfaid:part>\n\
+      <pdfaid:conformance>B</pdfaid:conformance>\n\
+      <xmp:CreatorTool>ShinScan</xmp:CreatorTool>\n\
+{dc}{pdf_kw}    </rdf:Description>\n\
+  </rdf:RDF>\n\
+</x:xmpmeta>\n\
+<?xpacket end=\"w\"?>\n"
+    )
+}
+
 /// Builds PDF `BT ... 3 Tr ... ET` invisible text operators mapped from pixel space into PDF
-/// bottom-left user-space points, returning `(content_ops, non_winansi_chars)`.
-fn build_pdf_text_ops(overlay: &PdfTextOverlay, page_h_pt: f32) -> (String, Vec<char>) {
+/// bottom-left user-space points, returning `(content_ops, type3_unicode_chars, used_winansi)`.
+/// When `embed_all_fonts` is `true` (PDF/A-2b), every character is routed through self-contained
+/// embedded glyphless Type 3 fonts (`/F1`, `/F2`, …) so zero unembedded Standard-14 fonts are referenced.
+fn build_pdf_text_ops(overlay: &PdfTextOverlay, page_h_pt: f32, embed_all_fonts: bool) -> (String, Vec<char>, bool) {
     let pt = |mm: f32| mm / 25.4 * 72.0;
     let [ox_mm, oy_mm, rw_mm, rh_mm] = overlay.rect_mm;
     let (dx, iw, ih) = (pt(ox_mm), pt(rw_mm), pt(rh_mm));
@@ -1947,8 +2434,20 @@ fn build_pdf_text_ops(overlay: &PdfTextOverlay, page_h_pt: f32) -> (String, Vec<
     let (img_w, img_h) = (overlay.page.width.max(1) as f32, overlay.page.height.max(1) as f32);
 
     let mut unicode_chars: Vec<char> = Vec::new();
+    let mut used_winansi = false;
     let mut ops = String::new();
     let mut any = false;
+    let intern_t3 = |chars: &mut Vec<char>, c: char| -> (usize, usize) {
+        let idx = if let Some(pos) = chars.iter().position(|&u| u == c) {
+            pos
+        } else {
+            chars.push(c);
+            chars.len() - 1
+        };
+        let font_idx = idx / 255 + 1;
+        let code = idx % 255 + 1;
+        (font_idx, code)
+    };
     for line in &overlay.page.lines {
         let non_empty: Vec<&OcrWord> = line.words.iter().filter(|w| !w.text.trim().is_empty() && w.rect[2] > 0.0 && w.rect[3] > 0.0).collect();
         if non_empty.is_empty() {
@@ -1970,8 +2469,9 @@ fn build_pdf_text_ops(overlay: &PdfTextOverlay, page_h_pt: f32) -> (String, Vec<
             let fs = (wh * 0.90).clamp(1.0, 400.0);
             let trail_space = wi + 1 < non_empty.len();
 
-            let all_winansi = word.text.chars().all(|c| winansi_byte(c).is_some());
-            if all_winansi {
+            let use_winansi = !embed_all_fonts && word.text.chars().all(|c| winansi_byte(c).is_some());
+            if use_winansi {
+                used_winansi = true;
                 let adv_em: f32 = word.text.chars().map(helvetica_advance_em).sum::<f32>().max(0.2);
                 let tz = ((ww / (fs * adv_em)) * 100.0).clamp(10.0, 1000.0);
                 let mut lit = String::with_capacity(word.text.len() + 4);
@@ -1985,27 +2485,41 @@ fn build_pdf_text_ops(overlay: &PdfTextOverlay, page_h_pt: f32) -> (String, Vec<
                 }
                 ops.push_str(&format!("/F0 {fs:.2} Tf {tz:.1} Tz 1 0 0 1 {wx:.2} {baseline_y:.2} Tm ({lit}) Tj\n"));
             } else {
-                let mut hex = String::with_capacity(word.text.len() * 2 + 2);
-                let mut emitted = 0usize;
-                for c in word.text.chars() {
-                    let code = if let Some(pos) = unicode_chars.iter().position(|&u| u == c) {
-                        pos + 1
-                    } else if unicode_chars.len() < 255 {
-                        unicode_chars.push(c);
-                        unicode_chars.len()
-                    } else {
-                        continue;
-                    };
-                    hex.push_str(&format!("{code:02X}"));
-                    emitted += 1;
-                }
-                if emitted == 0 {
+                let total_chars = word.text.chars().count();
+                if total_chars == 0 {
                     continue;
                 }
-                let adv_em = (emitted as f32 * 0.6).max(0.2);
+                let adv_em = (total_chars as f32 * 0.6).max(0.2);
                 let tz = ((ww / (fs * adv_em)) * 100.0).clamp(10.0, 1000.0);
-                ops.push_str(&format!("/F1 {fs:.2} Tf {tz:.1} Tz 1 0 0 1 {wx:.2} {baseline_y:.2} Tm <{hex}> Tj\n"));
-                if trail_space {
+                ops.push_str(&format!("1 0 0 1 {wx:.2} {baseline_y:.2} Tm {tz:.1} Tz "));
+                let mut cur_font = 0usize;
+                let mut hex = String::new();
+                let flush_run = |ops: &mut String, font: usize, hex: &mut String| {
+                    if !hex.is_empty() {
+                        ops.push_str(&format!("/F{font} {fs:.2} Tf <{hex}> Tj "));
+                        hex.clear();
+                    }
+                };
+                for c in word.text.chars() {
+                    let (fi, code) = intern_t3(&mut unicode_chars, c);
+                    if cur_font != 0 && fi != cur_font {
+                        flush_run(&mut ops, cur_font, &mut hex);
+                    }
+                    cur_font = fi;
+                    hex.push_str(&format!("{code:02X}"));
+                }
+                if trail_space && embed_all_fonts {
+                    let (fi, code) = intern_t3(&mut unicode_chars, ' ');
+                    if cur_font != 0 && fi != cur_font {
+                        flush_run(&mut ops, cur_font, &mut hex);
+                    }
+                    cur_font = fi;
+                    hex.push_str(&format!("{code:02X}"));
+                }
+                flush_run(&mut ops, cur_font, &mut hex);
+                ops.push('\n');
+                if trail_space && !embed_all_fonts {
+                    used_winansi = true;
                     let space_x = wx + ww;
                     ops.push_str(&format!("/F0 {fs:.2} Tf 100.0 Tz 1 0 0 1 {space_x:.2} {baseline_y:.2} Tm ( ) Tj\n"));
                 }
@@ -2015,7 +2529,7 @@ fn build_pdf_text_ops(overlay: &PdfTextOverlay, page_h_pt: f32) -> (String, Vec<
     if any {
         ops.push_str("ET\n");
     }
-    (ops, unicode_chars)
+    (ops, unicode_chars, used_winansi)
 }
 
 /// [`save_pdf_pages`] with document info the user chose to keep (`("Title", "…")`, `("Author",
@@ -2393,6 +2907,74 @@ mod master_tests {
         assert!(text.contains("<03A3>"), "Greek capital Sigma U+03A3 missing in ToUnicode CMap");
         // Verify Embed offset shifted X beyond 176 pt (62.2 mm = 176.3 pt).
         assert!(text.contains("1 0 0 1 200."), "expected Embed-shifted x coordinate (~200.6 pt), got:\n{text}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multipage_tiff_and_icc_profiles_round_trip_across_png_jpeg_tiff_and_pdfa2b() {
+        let dir = std::env::temp_dir().join(format!("shinscan-p4-io-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let icc = crate::icc::srgb_icc_profile();
+
+        // 1. Multi-page TIFF (3 pages: RGB16, Gray8, RGB8) with ICC tag 34675 on page 1.
+        let mtif = dir.join("multi.tif");
+        let p1: Vec<u16> = (0..24 * 16 * 3).map(|i| ((i * 257) % 65535) as u16).collect();
+        let p2: Vec<u16> = vec![32_896u16; 20 * 12 * 3];
+        let p3: Vec<u16> = vec![10_000, 40_000, 60_000].into_iter().cycle().take(16 * 10 * 3).collect();
+        {
+            let mut w = TiffStreamWriter::new(&mtif).unwrap();
+            w.write_page_streamed(24, 16, Some((300.0, 300.0)), true, false, Some(icc), |s| s(0, 16, &p1)).unwrap();
+            w.write_page_streamed(20, 12, Some((600.0, 600.0)), false, true, Some(crate::icc::gray_srgb_icc_profile()), |s| s(0, 12, &p2)).unwrap();
+            w.write_page_streamed(16, 10, Some((200.0, 200.0)), false, false, Some(icc), |s| s(0, 10, &p3)).unwrap();
+            w.finish().unwrap();
+        }
+        assert_eq!(tiff_page_count(&mtif).unwrap(), 3);
+        let loaded = load_tiff_native_pages(&mtif).unwrap();
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(loaded[0].0.size(), (24, 16));
+        assert_eq!(loaded[0].1.bits_per_sample, 16);
+        assert_eq!(loaded[0].1.icc_profile.as_deref(), Some(icc));
+        assert_eq!(loaded[1].0.size(), (20, 12));
+        assert_eq!(loaded[1].1.color_model, SourceColorModel::Gray);
+        assert_eq!(loaded[1].1.icc_profile.as_deref(), Some(crate::icc::gray_srgb_icc_profile()));
+        assert_eq!(loaded[2].0.size(), (16, 10));
+        assert!((loaded[2].1.dpi() - 200.0).abs() < 0.5);
+
+        // 2. PNG iCCP and JPEG APP2 ICC embedding round-trip.
+        let png_path = dir.join("icc.png");
+        save_png8_streamed_icc(&png_path, 24, 16, Some((300.0, 300.0)), false, Some(icc), |s| s(0, 16, &p1)).unwrap();
+        assert_eq!(crate::icc::extract_png_icc(&std::fs::read(&png_path).unwrap()).as_deref(), Some(icc));
+
+        let jpg_path = dir.join("icc.jpg");
+        save_jpeg_streamed_icc(&jpg_path, 24, 16, Some((300.0, 300.0)), 92, false, Some(icc), |s| s(0, 16, &p1)).unwrap();
+        assert_eq!(crate::icc::extract_jpeg_icc(&std::fs::read(&jpg_path).unwrap()).as_deref(), Some(icc));
+
+        // 3. Archival PDF/A-2b + Searchable PDF: PDF 1.7, OutputIntents, XMP pdfaid:part=2, /ID, zero unembedded Helvetica!
+        let pdfa_path = dir.join("archive.pdf");
+        let mut pw = PdfStreamWriter::new_with_pdf_a(&pdfa_path, true).unwrap();
+        pw.set_next_page_text(Some(PdfTextOverlay {
+            page: OcrPage {
+                width: 24,
+                height: 16,
+                lines: vec![OcrLine {
+                    words: vec![OcrWord { text: "Archive2026".into(), rect: [2.0, 2.0, 18.0, 8.0] }],
+                }],
+            },
+            rect_mm: [0.0, 0.0, 50.0, 40.0],
+        }));
+        pw.write_page_rgb16(24, 16, &p1, (50.0, 40.0), None, Some(false)).unwrap();
+        pw.finish(&[("Title", "Archival Scan"), ("Author", "Gary")]).unwrap();
+        let pdf_bytes = std::fs::read(&pdfa_path).unwrap();
+        let pdf_text = String::from_utf8_lossy(&pdf_bytes);
+        assert!(pdf_text.starts_with("%PDF-1.7\n"), "PDF/A-2b must use PDF 1.7 header");
+        assert!(pdf_text.contains("/S /GTS_PDFA1") && pdf_text.contains("/DestOutputProfile"));
+        assert!(pdf_text.contains("<pdfaid:part>2</pdfaid:part>") && pdf_text.contains("<pdfaid:conformance>B</pdfaid:conformance>"));
+        assert!(pdf_text.contains("Archival Scan") && pdf_text.contains("Gary"));
+        assert!(pdf_text.contains("/ID [<"), "PDF/A-2b requires trailer /ID");
+        assert!(!pdf_text.contains("/BaseFont /Helvetica"), "PDF/A-2b searchable text must embed Type3 fonts, not unembedded Helvetica");
+        assert!(pdf_text.contains("/Subtype /Type3") && pdf_text.contains("/ToUnicode"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

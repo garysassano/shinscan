@@ -95,6 +95,7 @@ fn facts(dpi: f32) -> SourceFacts {
         lossy_transport: false,
         source_note: None,
         pdf_page_mm: None,
+        icc_profile: None,
     }
 }
 
