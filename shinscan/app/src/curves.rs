@@ -286,6 +286,7 @@ pub fn group(s: &State, k: &Kit, side: f32) -> El {
         .key("curve-plot")
         .w(side)
         .h(side)
+        .hit_slop(6.0)
         .radius(6.0)
         .fill(k.c.bg_deep)
         .role("slider")

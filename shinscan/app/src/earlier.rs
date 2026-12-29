@@ -277,8 +277,6 @@ pub(crate) struct Earlier {
     checked: f64,
     waiting: bool,
     pub list: Option<Vec<Folder>>,
-    /// Live search query filtering earlier scan folders (Unicode case + accent folding).
-    pub query: rune::TextEdit,
     /// Active filesystem watcher while the Earlier dialog is open.
     watcher: Option<EarlierWatcher>,
     /// The folder shown, and its picked pages (none: all).
@@ -670,67 +668,9 @@ pub(crate) fn close(s: &mut State) {
     }
     let e = &mut s.earlier;
     e.watcher = None;
-    e.query = rune::TextEdit::default();
     (e.list, e.at) = (None, 0);
     e.picked.clear();
     e.pictures.clear();
-}
-
-/// Indices into `s.earlier.list` matching `s.earlier.query` via Unicode case/accent folding
-/// (`rune_kit::search::Fold`). Matches folder title, date, filenames, and recognized page types.
-pub(crate) fn filtered_folders(s: &State) -> Vec<usize> {
-    let Some(folders) = s.earlier.list.as_ref() else {
-        return Vec::new();
-    };
-    let q = s.earlier.query.text.trim();
-    if q.is_empty() {
-        return (0..folders.len()).collect();
-    }
-    let searcher = rune_kit::search::FoldSearcher::new(rune_kit::search::Fold::default(), q);
-    let mut scratch = rune_kit::search::FoldScratch::default();
-    folders
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| folder_matches(f, &searcher, &mut scratch))
-        .map(|(i, _)| i)
-        .collect()
-}
-
-fn folder_matches(
-    f: &Folder,
-    searcher: &rune_kit::search::FoldSearcher,
-    scratch: &mut rune_kit::search::FoldScratch,
-) -> bool {
-    if searcher.contains(&f.title, scratch) {
-        return true;
-    }
-    if f.day.as_deref().is_some_and(|d| searcher.contains(d, scratch)) {
-        return true;
-    }
-    for e in &f.entries {
-        if let Some(kind) = e.kind.or_else(|| e.saved.as_ref().map(|p| p.kind))
-            && kind != Kind::Raw
-            && searcher.contains(kind.title(), scratch)
-        {
-            return true;
-        }
-        for file in &e.files {
-            if let Some(name) = file.file_name().and_then(|n| n.to_str())
-                && searcher.contains(name, scratch)
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Keeps the active folder synchronized with the live search filter.
-pub(crate) fn sync_filtered_selection(s: &mut State) {
-    let matches = filtered_folders(s);
-    if !matches.is_empty() && !matches.contains(&s.earlier.at) {
-        show_folder(s, matches[0]);
-    }
 }
 
 pub(crate) fn found(s: &mut State, turn: u64, folders: Vec<Folder>) {
@@ -740,15 +680,7 @@ pub(crate) fn found(s: &mut State, turn: u64, folders: Vec<Folder>) {
             .and_then(|p| folders.iter().position(|f| f.path == p))
             .unwrap_or(0);
         s.earlier.list = Some(folders);
-        let matches = filtered_folders(s);
-        let pick = if matches.is_empty() {
-            next_at
-        } else if matches.contains(&next_at) {
-            next_at
-        } else {
-            matches[0]
-        };
-        show_folder(s, pick);
+        show_folder(s, next_at);
     }
 }
 

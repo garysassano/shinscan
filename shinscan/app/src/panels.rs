@@ -4,8 +4,8 @@
 use crate::chrome::Dress as _;
 use rune::{El, Key, KeyEvent, LiveRegion, Mods, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{
-    Button, Callout, Dialog, Kit, Slider, SortableDragPresentation, SortableItem, SortableKeyboardMode, SortableList,
-    glyphs, watch_scroll_viewport,
+    Button, Callout, Dialog, Kit, NumberField, NumberFieldState, RangeHandle, RangeSlider, Slider,
+    SortableDragPresentation, SortableItem, SortableKeyboardMode, SortableList, glyphs, watch_scroll_viewport,
 };
 use shinscan_devices::Source;
 use shinscan_image::{SheetAlign, SheetMode, SheetOrientation, Strength, resolve_sheet_mm};
@@ -579,14 +579,19 @@ fn size_card(k: &Kit, index: usize, selected: bool) -> El {
 
 fn open_custom(s: &mut State) {
     let (w, h) = doc::shown(s).and_then(|p| p.effective_opts().paper).unwrap_or((210., 297.));
-    open_modal(s, ActiveModal::CustomSize([w, h].map(|v| rune::TextEdit::new(&v.to_string()))));
+    open_modal(s, ActiveModal::CustomSize([w, h].map(|v| NumberFieldState::new(Some(f64::from(v))))));
 }
 
 fn custom_dimensions(s: &State) -> Option<(f32, f32)> {
     let ActiveModal::CustomSize(fields) = &s.modal else { return None };
     let mm = |i: usize| {
-        let n = fields[i].text.trim().replace(',', ".").parse::<f32>().ok()?;
-        (10.0..=600.0).contains(&n).then(|| (n * 100.).round() / 100.)
+        let raw = fields[i].text().trim();
+        let n = if raw.is_empty() {
+            return None;
+        } else {
+            raw.replace(',', ".").parse::<f32>().ok()?
+        };
+        (n.is_finite() && (10.0..=600.0).contains(&n)).then(|| (n * 100.).round() / 100.)
     };
     let (w, h) = (mm(0)?, mm(1)?);
     let px = |n: f32| (n * page_dpi(s) / 25.4).round();
@@ -609,14 +614,32 @@ pub fn size_gallery(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height:
     if let ActiveModal::CustomSize(fields) = &s.modal {
         let valid = custom_dimensions(s);
         let mut line = row().w_full().gap(12.);
-        for (i, title) in ["Width (mm)", "Height (mm)"].into_iter().enumerate() {
-            let field = rune_kit::TextInput::new(&fields[i]).label(title).width(None)
+        for (i, title) in ["Width", "Height"].into_iter().enumerate() {
+            let field = NumberField::new(&fields[i])
+                .label(format!("{title} (mm)"))
+                .range(10.0..=600.0)
+                .step(1.0)
+                .decimals(2)
+                .suffix("mm")
+                .alternate_decimal_separator(',')
+                .scrub(true)
+                .stepper(true)
+                .select_all_on_focus(true)
+                .allow_empty(false)
+                .width(None)
                 .on_edit_opt(move |s: &mut State| match &mut s.modal {
                     ActiveModal::CustomSize(f) => f.get_mut(i),
                     _ => None,
                 })
-                .on_submit(|s: &mut State, _: &mut Tx| apply_custom(s))
-                .build(&settings::fields(k)).key(format!("output-field-{i}"));
+                .on_key(|s: &mut State, ev: &KeyEvent, _: &mut Tx| {
+                    if matches!(ev.key, Key::Enter) && !(ev.mods.ctrl || ev.mods.alt) {
+                        apply_custom(s);
+                        return true;
+                    }
+                    false
+                })
+                .build(&settings::fields(k))
+                .key(format!("output-field-{i}"));
             line = line.child(col().w(0.).grow(1.).gap(5.).child(label(k, title)).child(field));
         }
         let info = match valid {
@@ -690,7 +713,7 @@ mod gallery_tests {
         let page = doc::new_page(&mut s, shinscan_image::Image16 { width: 1, height: 1, data: vec![65535; 4], srgb: true }, req, String::new());
         s.pages.push(page);
         doc::select(&mut s, 0);
-        let fields = |a, b| [a, b].map(rune::TextEdit::new);
+        let fields = |a, b| [a, b].map(NumberFieldState::from_text);
         open_custom(&mut s);
         for n in ["NaN", "0", "2450", ""] {
             s.modal = ActiveModal::CustomSize(fields(n, "200"));
@@ -745,6 +768,40 @@ mod gallery_tests {
         assert_eq!(indices, (1..options::PAPER_SIZES.len()).collect::<Vec<_>>());
         assert_eq!(QUICK.map(|i| options::PAPERS[i]), ["A4", "A5", "Item size"]);
     }
+
+    #[test]
+    fn precision_edge_trims_and_manual_angle_support_undo_redo() {
+        let mut s = crate::initial_state();
+        let req = shinscan_devices::ScanRequest {
+            source: Source::Flatbed,
+            resolution: 300,
+            color_mode: shinscan_devices::ColorMode::Color,
+            bit_depth: 8,
+            area_mm: None,
+        };
+        // 1181 × 1181 px at 300 dpi ≈ 100.0 × 100.0 mm
+        let img = shinscan_image::Image16 { width: 1181, height: 1181, data: vec![65535; 1181 * 1181 * 4], srgb: true };
+        let mut page = doc::new_page(&mut s, img.clone(), req, String::new());
+        page.rendered = Some(crate::packed(&img));
+        page.rendered_size = Some((1181, 1181));
+        s.pages.push(page);
+        doc::select(&mut s, 0);
+
+        apply_trim_mm(&mut s, 0, 10.0);
+        let c = doc::shown(&s).unwrap().crop.expect("left trim sets non-destructive crop");
+        assert!((c[0] - 0.10).abs() < 0.005, "expected ~10% left trim, got {:?}", c);
+        assert_eq!(c[1], 0.0);
+
+        assert!(crate::history::undo(&mut s));
+        assert_eq!(doc::shown(&s).unwrap().crop, None);
+        assert!(crate::history::redo(&mut s));
+        assert_eq!(doc::shown(&s).unwrap().crop, Some(c));
+
+        assert!(edit_page(&mut s, PageEdit::SetManualAngle(Some(1.75))));
+        assert_eq!(doc::shown(&s).unwrap().effective_opts().manual_angle_deg, Some(1.75));
+        assert!(crate::history::undo(&mut s));
+        assert_eq!(doc::shown(&s).unwrap().effective_opts().manual_angle_deg, None);
+    }
 }
 
 /// Placement can report the bounds of content with a margin. It cannot certify
@@ -761,13 +818,189 @@ fn content_estimate(placement: Option<shinscan_image::Placement>) -> Option<Stri
 /// What Straighten did. While the page is drawn again for any other setting the last tilt stays,
 /// so the words don't change back and forth.
 fn tilt_note(page: &doc::Page) -> String {
+    let o = page.effective_opts();
+    if let Some(deg) = o.manual_angle_deg {
+        return format!("Manual tilt {}{:.2}°", if deg > 0.0 { "+" } else { "" }, deg);
+    }
     match page.angle {
-        _ if !page.effective_opts().straighten => "Levels lines of text and page edges".to_owned(),
+        _ if !o.straighten => "Levels lines of text and page edges".to_owned(),
         Some(d) if d.abs() < 0.05 => "Already straight".to_owned(),
         Some(d) => format!("Corrected {:.1}° of tilt", d.abs()),
         None if page.pending || page.rendered_size.is_none() => "Measuring the tilt…".to_owned(),
         None => "No tilt found".to_owned(),
     }
+}
+
+/// Current non-destructive manual crop trims `[left, top, right, bottom]` in millimetres,
+/// alongside the rendered page's full width and height in millimetres.
+fn page_trims_mm(page: &doc::Page) -> ([f64; 4], (f64, f64)) {
+    let (rw, rh) = page.rendered.as_ref().map(|r| r.size()).or(page.rendered_size).unwrap_or(page.original_size);
+    let (dx, dy) = page.rendered_dpi();
+    let w_mm = rw as f64 * 25.4 / dx.max(1.0) as f64;
+    let h_mm = rh as f64 * 25.4 / dy.max(1.0) as f64;
+    let c = page.crop.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+    let trims = [
+        (c[0] as f64 * w_mm).max(0.0),
+        (c[1] as f64 * h_mm).max(0.0),
+        ((1.0 - c[2] as f64) * w_mm).max(0.0),
+        ((1.0 - c[3] as f64) * h_mm).max(0.0),
+    ];
+    (trims, (w_mm, h_mm))
+}
+
+/// Applies an exact millimetre trim on edge `side` (`0=left, 1=top, 2=right, 3=bottom`)
+/// to `Page.crop` as an undoable transaction without touching rendered pixels.
+pub(crate) fn apply_trim_mm(s: &mut State, side: usize, mm: f64) {
+    let Some((cur_crop, (w_mm, h_mm))) = doc::shown(s).map(|p| (p.crop.unwrap_or([0.0, 0.0, 1.0, 1.0]), page_trims_mm(p).1)) else {
+        return;
+    };
+    if w_mm <= 1.0 || h_mm <= 1.0 || !mm.is_finite() {
+        return;
+    }
+    let min_frac = 0.02_f32;
+    let mut next = cur_crop;
+    match side {
+        0 => next[0] = ((mm.max(0.0) / w_mm) as f32).clamp(0.0, (next[2] - min_frac).max(0.0)),
+        1 => next[1] = ((mm.max(0.0) / h_mm) as f32).clamp(0.0, (next[3] - min_frac).max(0.0)),
+        2 => next[2] = (1.0 - (mm.max(0.0) / w_mm) as f32).clamp((next[0] + min_frac).min(1.0), 1.0),
+        3 => next[3] = (1.0 - (mm.max(0.0) / h_mm) as f32).clamp((next[1] + min_frac).min(1.0), 1.0),
+        _ => return,
+    }
+    let whole = next.iter().zip([0.0_f32, 0.0, 1.0, 1.0]).all(|(a, b)| (a - b).abs() < 1e-4);
+    let crop = (!whole).then_some(next);
+    if doc::shown(s).is_some_and(|p| p.crop == crop) {
+        return;
+    }
+    crate::history::transaction(s, "edge trim", |s| {
+        if let Some(p) = doc::shown_mut(s) {
+            p.crop_aside = None;
+            p.crop = crop;
+            p.stale_thumb();
+        }
+    });
+    doc::refresh_image(s, true);
+}
+
+/// Collapsible Precision numeric controls (manual tilt angle & exact mm edge trims).
+fn precision_crop_group(s: &State, k: &Kit, page: &doc::Page) -> El {
+    let o = page.effective_opts();
+    let (trims, (w_mm, h_mm)) = page_trims_mm(page);
+    let has_manual_angle = o.manual_angle_deg.is_some();
+    let has_trim = page.crop.is_some();
+    let summary = match (o.manual_angle_deg, has_trim) {
+        (Some(deg), true) => format!("{:+.2}° · Trimmed", deg),
+        (Some(deg), false) => format!("{:+.2}°", deg),
+        (None, true) => "Trimmed".into(),
+        (None, false) => "Auto".into(),
+    };
+    let header = disclosure(k, "crop-precision-toggle", "Precision", summary, s.crop_precision, |s| {
+        s.crop_precision = !s.crop_precision;
+    });
+    let mut section = col().w_full().gap(10.0).child(header);
+    if !s.crop_precision {
+        return section;
+    }
+    let fk = settings::fields(k);
+    let shown_deg = o.manual_angle_deg.or(page.angle).unwrap_or(0.0);
+    let angle_field = NumberField::new(&s.precision_angle)
+        .label("Manual tilt angle in degrees")
+        .controlled_value(Some(f64::from((shown_deg * 100.0).round() / 100.0)))
+        .range(-15.0..=15.0)
+        .step(0.05)
+        .decimals(2)
+        .fixed_decimals(true)
+        .suffix("°")
+        .alternate_decimal_separator(',')
+        .scrub_whole_field(true)
+        .stepper(true)
+        .allow_empty(false)
+        .width(None)
+        .on_edit(|s: &mut State| &mut s.precision_angle)
+        .on_commit(|s: &mut State, v| {
+            if let Some(v) = v {
+                edit_page(s, PageEdit::SetManualAngle(Some(v as f32)));
+            }
+        })
+        .build(&fk)
+        .key("crop-manual-angle");
+    let mut angle_head = row()
+        .w_full()
+        .center_y()
+        .child(caption(k, "Tilt angle").grow(1.0));
+    if has_manual_angle {
+        angle_head = angle_head.child(
+            Button::new("Auto")
+                .help("Return to automatic tilt detection")
+                .on_press(|s: &mut State| {
+                    edit_page(s, PageEdit::SetManualAngle(None));
+                })
+                .dress(k, Style::Text)
+                .key("crop-angle-auto"),
+        );
+    }
+    let angle_block = col().w_full().gap(px(6.0)).child(angle_head).child(angle_field);
+
+    let edge_field = |side: usize, title: &'static str, max_mm: f64| {
+        let f = NumberField::new(&s.precision_trims[side])
+            .label(format!("{title} trim in millimetres"))
+            .controlled_value(Some((trims[side] * 10.0).round() / 10.0))
+            .range(0.0..=max_mm.max(1.0))
+            .step(0.5)
+            .decimals(1)
+            .suffix("mm")
+            .alternate_decimal_separator(',')
+            .scrub_whole_field(true)
+            .allow_empty(false)
+            .width(None)
+            .on_edit(move |s: &mut State| &mut s.precision_trims[side])
+            .on_commit(move |s: &mut State, v| {
+                if let Some(v) = v {
+                    apply_trim_mm(s, side, v);
+                }
+            })
+            .build(&fk)
+            .key(format!("crop-trim-{side}"));
+        col()
+            .w(0.0)
+            .grow(1.0)
+            .gap(px(4.0))
+            .child(text(title).font(k.caption()).color(k.c.text_muted))
+            .child(f)
+    };
+    let mut trim_head = row().w_full().center_y().child(caption(k, "Edge trims").grow(1.0));
+    if has_trim {
+        trim_head = trim_head.child(
+            Button::new("Reset")
+                .help("Restore all four edges")
+                .on_press(|s: &mut State| {
+                    crate::history::transaction(s, "reset edge trims", |s| {
+                        if let Some(p) = doc::shown_mut(s) {
+                            p.crop = None;
+                            p.crop_aside = None;
+                            p.stale_thumb();
+                        }
+                    });
+                    doc::refresh_image(s, true);
+                })
+                .dress(k, Style::Text)
+                .key("crop-trims-reset"),
+        );
+    }
+    let trim_block = col()
+        .w_full()
+        .gap(px(8.0))
+        .child(trim_head)
+        .child(row().w_full().gap(px(8.0)).child(edge_field(0, "Left", w_mm * 0.9)).child(edge_field(2, "Right", w_mm * 0.9)))
+        .child(row().w_full().gap(px(8.0)).child(edge_field(1, "Top", h_mm * 0.9)).child(edge_field(3, "Bottom", h_mm * 0.9)));
+
+    let body = col()
+        .w_full()
+        .gap(px(14.0))
+        .child(angle_block)
+        .child(trim_block)
+        .child(hint(k, "Drag any field horizontally to scrub, or type an exact value."));
+    section = section.child(crate::ui::reveal_form(body));
+    section
 }
 
 /// The Crop and straighten workspace's page settings. Output sheet size & placement live in Page layout.
@@ -815,7 +1048,7 @@ fn crop_group(s: &State, k: &Kit, dpi: f32) -> El {
     input = input.child(text(estimate).key("content-extent").font(k.caption()).color(k.c.text_muted)
             .w_full().truncate().instant_changes()
             .help("Approximate bounds used for placement. Paper edges and blank margins may differ."));
-    col().w_full().gap(px(20.0)).child(body).child(group(k, "This scan", input))
+    col().w_full().gap(px(20.0)).child(body).child(precision_crop_group(s, k, page)).child(group(k, "This scan", input))
 }
 
 /// The Page layout workspace: output sheet size, Embed vs Blend mode, orientation, alignment,
@@ -1068,15 +1301,37 @@ fn colour_group(s: &State, k: &Kit) -> El {
 
 fn tone_group(s: &State, k: &Kit) -> El {
     let t = s.shown_tone();
+    let bw_readout = format!("{:.0} – {:.0}", t.black * 255.0, t.white * 255.0);
+    let bw_head = row()
+        .w_full()
+        .center_y()
+        .child(text("Black & white point").font(k.ty.text_small).color(k.c.text_base).grow(1.0).a11y_hidden())
+        .child(text(bw_readout).font(k.ty.text_small).color(k.c.text_muted).a11y_hidden());
+    let bw_range = RangeSlider::new("levels-range", t.black, t.white)
+        .range(0.0..=1.0)
+        .min_gap(crate::page_state::LEVELS_GAP)
+        .fill()
+        .low_label("Black point")
+        .high_label("White point")
+        .low_value_text(format!("{:.0}", t.black * 255.0))
+        .high_value_text(format!("{:.0}", t.white * 255.0))
+        .on_change(|s: &mut State, handle, v, done| {
+            let _ = match handle {
+                RangeHandle::Low => edit_tone_coalesced(s, ToneEdit::Black(v), done),
+                RangeHandle::High => edit_tone_coalesced(s, ToneEdit::White(v), done),
+            };
+        })
+        .build(k);
+    let bw = col()
+        .w_full()
+        .gap(2.0)
+        .child(bw_head)
+        .child(bw_range)
+        .help("Drag the left handle to set black point and the right handle to set white point");
     let tone = col()
         .w_full()
         .gap(10.0)
-        .child(slider(k, "black", "Black point", "Everything this dark or darker becomes black", t.black, 0.0..=0.5, format!("{:.0}", t.black * 255.0), |s, v, done| {
-            edit_tone_coalesced(s, ToneEdit::Black(v), done);
-        }))
-        .child(slider(k, "white", "White point", "Everything this light or lighter becomes white", t.white, 0.5..=1.0, format!("{:.0}", t.white * 255.0), |s, v, done| {
-            edit_tone_coalesced(s, ToneEdit::White(v), done);
-        }))
+        .child(bw)
         .child(slider(k, "gamma", "Midtones", "Lighten (higher) or darken (lower) the middle tones", t.gamma, 0.3..=3.0, format!("{:.2}", t.gamma), |s, v, done| {
             edit_tone_coalesced(s, ToneEdit::Gamma(v), done);
         }));

@@ -376,6 +376,9 @@ pub struct PageOptions {
     /// Per-page output color mode (`Color`, `Gray`, or `BlackAndWhite`).
     pub color: OutputColor,
     pub straighten: bool,
+    /// Explicit manual clockwise tilt correction in degrees (`-15.0..=15.0`).
+    /// When `Some`, overrides auto-straighten's measured skew (even if `straighten` is false).
+    pub manual_angle_deg: Option<f32>,
     pub crop: bool,
     /// Place the page at actual size on paper of this size in mm (e.g. a receipt on A4).
     pub paper: Option<(f32, f32)>,
@@ -409,7 +412,17 @@ pub struct PageOptions {
 impl PageOptions {
     /// Whether any page fix (not counting filters) is asked for.
     pub fn fixes(&self) -> bool {
-        self.color != OutputColor::Color || self.straighten || self.upright || self.crop || self.stains || self.despeckle || self.clean || self.darken || self.center || self.paper.is_some()
+        self.color != OutputColor::Color
+            || self.straighten
+            || self.manual_angle_deg.is_some_and(|a| a.abs() >= 0.005)
+            || self.upright
+            || self.crop
+            || self.stains
+            || self.despeckle
+            || self.clean
+            || self.darken
+            || self.center
+            || self.paper.is_some()
     }
 }
 
@@ -442,7 +455,13 @@ pub(crate) fn find_page_at(img: Pixels, opts: PageOptions, local_angle: Option<f
         let tilt = skew(&own, &wk);
         if tilt.abs() >= 0.3 { tilt } else { all }
     });
-    let angle = if opts.straighten { measured } else { 0.0 };
+    let angle = if let Some(manual) = opts.manual_angle_deg {
+        manual.clamp(-15.0, 15.0)
+    } else if opts.straighten {
+        measured
+    } else {
+        0.0
+    };
     if !opts.crop {
         return PageFit { measured_deg: measured, angle_deg: angle, crop: full, edges: [false; 4] };
     }
@@ -810,5 +829,80 @@ wide! {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod manual_angle_tests {
+    use super::*;
+
+    fn synthetic_line_page(w: u32, h: u32, tilt_deg: f32) -> Image16 {
+        let mut data = vec![65535u16; w as usize * h as usize * 4];
+        let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
+        let tan = tilt_deg.to_radians().tan();
+        for x in 40..w.saturating_sub(40) {
+            let y_center = cy + (x as f32 - cx) * tan;
+            for dy in -2i32..=2 {
+                let y = (y_center.round() as i32 + dy).clamp(0, h as i32 - 1) as usize;
+                let idx = (y * w as usize + x as usize) * 4;
+                data[idx] = 0;
+                data[idx + 1] = 0;
+                data[idx + 2] = 0;
+            }
+        }
+        Image16 { width: w, height: h, data, srgb: true }
+    }
+
+    fn dark_y_span(img: &Image16) -> f32 {
+        let (mut lo, mut hi) = (u32::MAX, 0u32);
+        for y in 0..img.height {
+            for x in 0..img.width {
+                let idx = (y as usize * img.width as usize + x as usize) * 4;
+                if img.data[idx] < 32768 {
+                    lo = lo.min(y);
+                    hi = hi.max(y);
+                }
+            }
+        }
+        if lo == u32::MAX { 0.0 } else { (hi - lo) as f32 }
+    }
+
+    #[test]
+    fn manual_angle_levels_tilted_line_and_clamps_range() {
+        let tilted = synthetic_line_page(400, 300, 4.0);
+        let before_span = dark_y_span(&tilted);
+        assert!(before_span > 20.0, "expected tilted line to span many rows, got {before_span}");
+
+        let opts = PageOptions {
+            straighten: false,
+            manual_angle_deg: Some(4.0),
+            ..Default::default()
+        };
+        assert!(opts.fixes());
+        let (fit, _) = crate::fit_scan(&tilted, 150.0, opts);
+        assert!((fit.angle_deg - 4.0).abs() < 1e-4);
+        let leveled = straighten(&tilted, &fit);
+        let after_span = dark_y_span(&leveled);
+        assert!(after_span < before_span * 0.4, "manual angle should level line ({before_span} -> {after_span})");
+
+        let clamped_opts = PageOptions { manual_angle_deg: Some(42.0), ..Default::default() };
+        let (clamped_fit, _) = crate::fit_scan(&tilted, 150.0, clamped_opts);
+        assert!((clamped_fit.angle_deg - 15.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn manual_angle_none_and_zero_do_no_harm() {
+        let straight = synthetic_line_page(320, 240, 0.0);
+        let (fit_default, _) = crate::fit_scan(&straight, 150.0, PageOptions::default());
+        let (fit_none, _) = crate::fit_scan(&straight, 150.0, PageOptions { manual_angle_deg: None, ..Default::default() });
+        assert_eq!(fit_default, fit_none);
+        let out_default = straighten(&straight, &fit_default);
+        let out_none = straighten(&straight, &fit_none);
+        assert_eq!(out_default.data, out_none.data);
+
+        let (fit_zero, _) = crate::fit_scan(&straight, 150.0, PageOptions { manual_angle_deg: Some(0.0), ..Default::default() });
+        assert!(fit_zero.is_noop(&straight));
+        let out_zero = straighten(&straight, &fit_zero);
+        assert_eq!(out_zero.data, straight.data);
     }
 }

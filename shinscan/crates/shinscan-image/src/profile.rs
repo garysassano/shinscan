@@ -397,6 +397,12 @@ fn trace_step(
 /// outline must not discard the angle of the print in favour of the glass.
 pub fn fit_scan<'a>(img: impl Into<Pixels<'a>>, dpi: f32, opts: page::PageOptions) -> (PageFit, bool) {
     let img = img.into();
+    // Explicit manual tilt always runs in the user's chosen rotated frame directly.
+    if opts.manual_angle_deg.is_some() {
+        let mut fit = page::find_page_at(img, opts, None);
+        crate::keep_printing(&mut fit, img, dpi);
+        return (fit, false);
+    }
     let outline = |it: crate::Item| {
         let mut fit = it.fit(img.size());
         if !opts.straighten || fit.angle_deg == 0.0 {

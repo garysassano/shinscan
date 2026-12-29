@@ -97,14 +97,14 @@ pub(crate) fn columns(width: f32, unit: f32, list: Option<f32>, wanted: f32) -> 
 }
 
 /// Builds the desktop shell for `s.inspector_style`.
-pub(crate) fn build(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height: f32, dark: bool, short: bool) -> El {
+pub(crate) fn build(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height: f32, dark: bool, short: bool, reduced: bool) -> El {
     let c = columns(width, px(1.0), s.pages_w, s.recipe_w);
     let rail = s.inspector_style == InspectorStyle::Rail;
     let panel_w = if rail { c.panel } else { c.panel + c.rail + 1.0 };
     let body_h = height - px(HEADER_H) - px(STATUS_H) - 2.0;
 
     let mut center = col().grow(1.0).h_full().min_w(0.0).child(canvas_stage(s, k, layer, dark, c.canvas, short));
-    if let Some(bar) = tool_bar(s, k, c.canvas) {
+    if let Some(bar) = tool_bar(s, k, c.canvas, reduced) {
         center = center.child(row().pin(None, None, None, Some(px(if short { 10.0 } else { 16.0 }))).w_full().justify_center().child(bar));
     }
     let right = match s.inspector_style {
@@ -137,7 +137,7 @@ pub(crate) fn build(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height:
         .child(top_bar(s, k, layer, width))
         .child(hline(k))
         .child(content)
-        .child(status_bar(s, k, width))
+        .child(status_bar(s, k, width, reduced))
 }
 
 /// The one main button of the window. It turns into Stop while a scan runs, in the same place
@@ -156,7 +156,7 @@ fn scan_button(s: &State, k: &Kit) -> El {
     } else {
         Button::new("Scan")
             .icon(&icons::SCAN)
-            .shortcut("Ctrl+Enter")
+            .shortcut(s.shortcuts.display_label(crate::keymap::CommandId::Scan))
             .help("Scan with the settings under the scanner's name")
             .disabled(s.caps.is_none() || s.busy != Busy::Idle)
             .on_press(|s: &mut State| start_scan(s))
@@ -175,7 +175,7 @@ fn history_buttons(s: &State, k: &Kit) -> El {
         None => "Nothing to redo".into(),
     };
     let undo = icon_button(k, &icons::UNDO, "Undo", 32.0, 32.0)
-        .shortcut("Ctrl+Z")
+        .shortcut(s.shortcuts.display_label(crate::keymap::CommandId::Undo))
         .help(undo_help)
         .disabled(!s.history.can_undo() || s.busy != Busy::Idle)
         .on_press(|s: &mut State| {
@@ -185,7 +185,7 @@ fn history_buttons(s: &State, k: &Kit) -> El {
         .radius(px(8.0))
         .key("undo-btn");
     let redo = icon_button(k, &icons::REDO, "Redo", 32.0, 32.0)
-        .shortcut("Ctrl+Shift+Z")
+        .shortcut(s.shortcuts.display_label(crate::keymap::CommandId::Redo))
         .help(redo_help)
         .disabled(!s.history.can_redo() || s.busy != Busy::Idle)
         .on_press(|s: &mut State| {
@@ -209,9 +209,10 @@ fn print_button(s: &State, k: &Kit, compact: bool) -> El {
         "Print this page".into()
     };
     let disabled = n == 0 || s.busy != Busy::Idle;
+    let print_key = s.shortcuts.display_label(crate::keymap::CommandId::Print);
     if compact {
         icon_button(k, &icons::PRINT, "Print", 36.0, 36.0)
-            .shortcut("Ctrl+P")
+            .shortcut(print_key)
             .help(help)
             .disabled(disabled)
             .on_press(|s: &mut State| doc::print_all(s))
@@ -221,7 +222,7 @@ fn print_button(s: &State, k: &Kit, compact: bool) -> El {
     } else {
         let b = Button::new("Print")
             .icon(&icons::PRINT)
-            .shortcut("Ctrl+P")
+            .shortcut(print_key)
             .help(help)
             .disabled(disabled)
             .on_press(|s: &mut State| doc::print_all(s));
@@ -234,7 +235,7 @@ fn export_button(s: &State, k: &Kit) -> El {
     let n = s.pages.len();
     let b = Button::new(if n > 1 { "Export all" } else { "Export" })
         .icon(&icons::EXPORT)
-        .shortcut("Ctrl+E")
+        .shortcut(s.shortcuts.display_label(crate::keymap::CommandId::Export))
         .help("Save as PDF, PNG, JPEG or TIFF, or drag out to another app")
         .disabled(n == 0 || s.busy != Busy::Idle)
         .on_press(|s: &mut State, tx: &mut rune::Tx| doc::export(s, tx));

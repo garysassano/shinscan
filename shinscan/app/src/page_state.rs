@@ -114,13 +114,15 @@ pub(crate) enum ActiveModal {
     None,
     TypePicker(identify::Picker),
     SizeGallery { group: usize },
-    CustomSize([rune::TextEdit; 2]),
+    CustomSize([rune_kit::NumberFieldState; 2]),
 
     ExportDialog,
     ExportHidden(hidden::Check),
     Settings(SettingsPage),
     /// Earlier scans, to open again.
     Earlier,
+    /// Quick Command Palette (`Ctrl+K`).
+    Palette(crate::palette::Palette),
 }
 
 /// A page of the Settings dialog.
@@ -164,6 +166,8 @@ pub(crate) enum PageField {
     Crop,
     #[serde(rename = "page.straighten")]
     Straighten,
+    #[serde(rename = "page.manual_angle")]
+    ManualAngle,
     #[serde(rename = "page.center")]
     Center,
     #[serde(rename = "page.clean")]
@@ -194,6 +198,7 @@ impl PageField {
             Self::Upright => "page.upright",
             Self::Crop => "page.crop",
             Self::Straighten => "page.straighten",
+            Self::ManualAngle => "page.manual_angle",
             Self::Center => "page.center",
             Self::Clean => "page.clean",
             Self::Darken => "page.darken",
@@ -227,6 +232,7 @@ pub(crate) enum PageEdit {
     SetSheetAlign(SheetAlign),
     ToggleCrop,
     ToggleStraighten,
+    SetManualAngle(Option<f32>),
     ToggleClean,
     ToggleDarken,
     ToggleStains,
@@ -264,6 +270,7 @@ pub(crate) fn blank_options(source: Source, profile: ItemProfile) -> PageOptions
         profile,
         color: shinscan_image::OutputColor::Color,
         straighten: false,
+        manual_angle_deg: None,
         upright: false,
         crop: false,
         stains: false,
@@ -293,6 +300,7 @@ fn copy_field(field: PageField, from: &PageOptions, to: &mut PageOptions) {
         PageField::Upright => to.upright = from.upright,
         PageField::Crop => to.crop = from.crop,
         PageField::Straighten => to.straighten = from.straighten,
+        PageField::ManualAngle => to.manual_angle_deg = from.manual_angle_deg,
         PageField::Center => to.center = from.center,
         PageField::Clean => to.clean = from.clean,
         PageField::Darken => to.darken = from.darken,
@@ -317,7 +325,7 @@ pub(crate) fn preserve_manual(p: &doc::Page, next: &mut PageOptions) {
 fn section_fields(section: usize) -> &'static [PageField] {
     use PageField::*;
     match section {
-        workspace::CROP => &[Crop, Straighten, Center],
+        workspace::CROP => &[Crop, Straighten, ManualAngle, Center],
         workspace::CLEAN => &[Clean, Stains, Despeckle, Strength, Descreen, Grain, Sharpen],
         workspace::LIGHT => &[ColorMode, Darken],
         workspace::LAYOUT => &[Paper, SheetMode],
@@ -465,6 +473,7 @@ fn page_edit_label(edit: PageEdit) -> &'static str {
         PageEdit::SetSheetAlign(_) => "item position",
         PageEdit::ToggleCrop => "crop to page edges",
         PageEdit::ToggleStraighten => "straighten",
+        PageEdit::SetManualAngle(_) => "manual tilt",
         PageEdit::ToggleClean => "whiten paper",
         PageEdit::ToggleDarken => "darken text",
         PageEdit::ToggleStains => "remove stains",
@@ -570,7 +579,12 @@ fn edit_page_inner(s: &mut State, edit: PageEdit) -> bool {
                 }
                 PageEdit::ToggleStraighten => {
                     o.straighten = !o.straighten;
+                    o.manual_angle_deg = None;
                     Some(PageField::Straighten)
+                }
+                PageEdit::SetManualAngle(deg) => {
+                    o.manual_angle_deg = deg.map(|d| (d.clamp(-15.0, 15.0) * 100.0).round() / 100.0);
+                    Some(PageField::ManualAngle)
                 }
                 PageEdit::ToggleClean => {
                     o.clean = !o.clean;

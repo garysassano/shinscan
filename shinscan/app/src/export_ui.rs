@@ -1,7 +1,7 @@
 //! The Export dialog: pages, file type, three quality choices and where the file goes, beside a
 //! picture of the first page. Advanced holds every setting the three choices stand for.
 
-use rune::{El, ScrollSpec, Tx, col, el, row, text};
+use rune::{Drag, El, Phase, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{Button, Dialog, Kit, Slider};
 use shinscan_image::{ExportDpi, ExportEncoding, ExportFormat, ExportOptions, OutputColor, SourceColorModel};
 use shinscan_settings as settings;
@@ -10,8 +10,10 @@ use crate::chrome::{Size, Style, button, disclosure, font, hline, look, px};
 use crate::page_state::{ActiveModal, Selection};
 use crate::{State, doc, jobs, options};
 
+/// Debounce delay before spawning an off-thread trial byte-size / 1:1 loupe render.
+const PREVIEW_DEBOUNCE_SECS: f64 = 0.14;
+
 /// What the open dialog knows besides the export options.
-#[derive(Default)]
 pub(crate) struct Flow {
     /// The next free name in the folder for scans.
     pub stem: String,
@@ -23,6 +25,159 @@ pub(crate) struct Flow {
     pub reveal: bool,
     /// The first page, in color or gray as it will be stored.
     picture: Option<(u64, bool, rune::Pixels)>,
+    /// Whether the left preview shows the 1:1 actual-pixel output loupe instead of the sheet stack.
+    pub loupe: bool,
+    /// Normalized `[0..1, 0..1]` center of the 1:1 loupe on the target page.
+    pub loupe_center: [f32; 2],
+    loupe_drag_start: [f32; 2],
+    /// Monotonic sequence number for off-thread size + 1:1 loupe estimation.
+    preview_seq: u64,
+    /// Fingerprint of the last queued preview inputs.
+    preview_fp: Option<u64>,
+    /// Fingerprint currently waiting for debounce to expire before dispatching.
+    pending_fp: Option<u64>,
+    /// Clock deadline when the pending debounced estimate should dispatch.
+    preview_due: Option<f64>,
+    /// True while a background preview estimate for `preview_seq` is in flight.
+    preview_busy: bool,
+    /// Last completed trial estimate: `(page_count, exact_bytes_for_first_page)`.
+    estimate: Option<(usize, u64)>,
+    /// Last completed 1:1 actual-pixel output patch rendered through the target encoder.
+    loupe_pixels: Option<rune::Pixels>,
+}
+
+impl Default for Flow {
+    fn default() -> Self {
+        Self {
+            stem: String::new(),
+            picked: None,
+            exact: false,
+            reveal: false,
+            picture: None,
+            loupe: false,
+            loupe_center: [0.5, 0.5],
+            loupe_drag_start: [0.5, 0.5],
+            preview_seq: 0,
+            preview_fp: None,
+            pending_fp: None,
+            preview_due: None,
+            preview_busy: false,
+            estimate: None,
+            loupe_pixels: None,
+        }
+    }
+}
+
+/// Human-readable file size (`"842 B"`, `"142 KB"`, `"1.4 MB"`).
+pub(crate) fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn preview_fingerprint(s: &State) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let targets = doc::export_targets(s);
+    let first = *targets.first()?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    first.id.hash(&mut h);
+    first.rev.hash(&mut h);
+    targets.len().hash(&mut h);
+    first.crop.map(|c| c.map(f32::to_bits)).hash(&mut h);
+    first.redactions.len().hash(&mut h);
+    first.tone.exposure.to_bits().hash(&mut h);
+    first.tone.black.to_bits().hash(&mut h);
+    first.tone.white.to_bits().hash(&mut h);
+    first.tone.gamma.to_bits().hash(&mut h);
+    s.export_opts.format.key().hash(&mut h);
+    s.export_opts.dpi.hash(&mut h);
+    s.export_opts.encoding.key().hash(&mut h);
+    s.export_opts.pdf_jpeg.hash(&mut h);
+    s.export_opts.jpeg_quality.hash(&mut h);
+    s.export_opts.bw_threshold.to_bits().hash(&mut h);
+    s.export_flow.loupe.hash(&mut h);
+    if s.export_flow.loupe {
+        ((s.export_flow.loupe_center[0] * 100.0).round() as i32).hash(&mut h);
+        ((s.export_flow.loupe_center[1] * 100.0).round() as i32).hash(&mut h);
+    }
+    Some(h.finish())
+}
+
+/// Schedules or dispatches the debounced background file-size & 1:1 loupe worker while the
+/// Export dialog is open. Zero work runs when the dialog is closed.
+pub(crate) fn sync_preview(s: &mut State, now: f64, tx: &mut Tx) {
+    if !matches!(s.modal, ActiveModal::ExportDialog) {
+        s.export_flow.preview_due = None;
+        s.export_flow.pending_fp = None;
+        return;
+    }
+    if s.export_opts.validate().is_err() {
+        return;
+    }
+    let Some(fp) = preview_fingerprint(s) else { return };
+    if s.export_flow.preview_fp == Some(fp) {
+        return;
+    }
+    if s.export_flow.pending_fp != Some(fp) {
+        s.export_flow.pending_fp = Some(fp);
+        // First estimate on open starts immediately; subsequent slider drags debounce cleanly.
+        let delay = if s.export_flow.estimate.is_none() && !s.export_flow.loupe {
+            0.0
+        } else {
+            PREVIEW_DEBOUNCE_SECS
+        };
+        let due = now + delay;
+        s.export_flow.preview_due = Some(due);
+        if delay > 0.0 {
+            tx.wake_at(due);
+            return;
+        }
+    }
+    if let Some(due) = s.export_flow.preview_due {
+        if now + 1e-4 < due {
+            tx.wake_at(due);
+            return;
+        }
+    }
+    s.export_flow.preview_due = None;
+    s.export_flow.pending_fp = None;
+    let targets = doc::export_targets(s);
+    let page_count = targets.len();
+    let Some(first) = targets.first().copied() else { return };
+    let Some(export_page) = doc::build_export_page(s, first) else { return };
+    s.export_flow.preview_fp = Some(fp);
+    s.export_flow.preview_seq = s.export_flow.preview_seq.wrapping_add(1);
+    s.export_flow.preview_busy = true;
+    jobs::estimate_export_preview(
+        s.export_flow.preview_seq,
+        export_page,
+        page_count,
+        s.export_opts,
+        s.export_flow.loupe,
+        s.export_flow.loupe_center,
+    );
+}
+
+/// Applies a completed background size / 1:1 loupe result if its sequence number is still current.
+pub(crate) fn preview_ready(
+    s: &mut State,
+    seq: u64,
+    page_count: usize,
+    bytes_first_page: Option<u64>,
+    loupe: Option<(u32, u32, Vec<u8>)>,
+) {
+    if seq != s.export_flow.preview_seq {
+        return;
+    }
+    s.export_flow.preview_busy = false;
+    s.export_flow.estimate = bytes_first_page.map(|b| (page_count, b));
+    if let Some((w, h, rgba)) = loupe {
+        s.export_flow.loupe_pixels = Some(rune::Pixels::from_rgba(w, h, rgba));
+    }
 }
 
 /// The choices that set resolution and color together.
@@ -243,6 +398,90 @@ pub(crate) fn proceed(s: &mut State) {
         return;
     }
     doc::export_now(s);
+}
+
+/// Pannable 1:1 actual-pixel output loupe rendered through the real export encoder.
+fn loupe_view(s: &State, k: &Kit) -> El {
+    let l = look(k);
+    let side = px(224.0);
+    let frame = match &s.export_flow.loupe_pixels {
+        Some(pixels) => el().pixels(pixels).w(side).h(side),
+        None => col()
+            .w(side)
+            .h(side)
+            .center()
+            .fill(k.c.bg_deep)
+            .child(text("Rendering 1:1…").font(font(13.0, 400.0)).color(k.c.text_muted)),
+    };
+    let box_el = el()
+        .key("export-loupe")
+        .w(side)
+        .h(side)
+        .radius(px(8.0))
+        .clip_corners([px(8.0); 4])
+        .border(1.0, l.edge_strong)
+        .cursor(rune::Cursor::Grab)
+        .role("img")
+        .label("1:1 output preview loupe, drag to pan")
+        .on_drag(|s: &mut State, d: &mut Drag, _: &mut Tx| match d.phase {
+            Phase::Down => s.export_flow.loupe_drag_start = s.export_flow.loupe_center,
+            Phase::Move => {
+                let scale = 1.0 / 320.0;
+                s.export_flow.loupe_center = [
+                    (s.export_flow.loupe_drag_start[0] - d.dx * scale).clamp(0.0, 1.0),
+                    (s.export_flow.loupe_drag_start[1] - d.dy * scale).clamp(0.0, 1.0),
+                ];
+            }
+            _ => {}
+        })
+        .child(frame);
+    col()
+        .items_center()
+        .gap(px(8.0))
+        .child(box_el)
+        .child(text("1:1 output pixels · drag to pan").font(font(12.0, 400.0)).color(k.c.text_muted))
+}
+
+/// Compact estimated file-size readout rendered outside `export-summary`.
+fn size_readout(s: &State, k: &Kit, targets_len: usize) -> El {
+    let label = match (s.export_flow.estimate, s.export_flow.preview_busy) {
+        (Some((n, bytes)), busy) if n == targets_len && bytes > 0 => {
+            let total = bytes.saturating_mul(n.max(1) as u64);
+            let approx = if n > 1 { "~" } else { "" };
+            let suffix = if busy { " …" } else { "" };
+            format!("Est. size: {approx}{}{suffix}", format_bytes(total))
+        }
+        (_, true) => "Estimating size…".into(),
+        _ => String::new(),
+    };
+    text(label)
+        .key("export-size-estimate")
+        .font(font(12.0, 500.0))
+        .color(k.c.text_muted)
+        .align(rune::Align::Center)
+        .w_full()
+        .h(px(18.0))
+}
+
+/// Compact preview mode switcher (`Sheet` / `1:1 Loupe`) above the Export dialog preview pane.
+fn preview_toggle(s: &State, k: &Kit) -> El {
+    let ids = ["export-preview-sheet".to_owned(), "export-preview-loupe".to_owned()];
+    let names = ["Sheet", "1:1 Loupe"];
+    let tips = [
+        Some("Whole-page sheet preview"),
+        Some("Inspect actual encoded output pixels at 1:1 (JPEG quality & B&W threshold)"),
+    ];
+    settings::segments_with_ids(
+        k,
+        "Preview mode",
+        &ids,
+        &names,
+        Some(usize::from(s.export_flow.loupe)),
+        &tips,
+        |s: &mut State, i| {
+            s.export_flow.loupe = i == 1;
+        },
+    )
 }
 
 /// The first page on its sheet, with the edges of the pages behind it.
@@ -503,10 +742,16 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
     let main = main.child(hline(k)).child(footer);
     let mut content = row().w_full().h(h).min_h(0.0).clip_corners([15.0; 4]).fill(l.popover);
     if let Some(p) = targets.first().filter(|_| !narrow) {
+        let preview = if s.export_flow.loupe {
+            loupe_view(s, k)
+        } else {
+            stack(s, p, targets.len())
+        };
         content = content.child(
-            col().w(px(320.0)).h_full().padding(px(24.0)).fill(crate::ui::canvas_grey(k.dark))
-                .child(col().w_full().grow(1.0).min_h(0.0).center().child(stack(s, p, targets.len())))
-                .child(summary(true)),
+            col().w(px(320.0)).h_full().padding(px(24.0)).gap(px(12.0)).fill(crate::ui::canvas_grey(k.dark))
+                .child(preview_toggle(s, k))
+                .child(col().w_full().grow(1.0).min_h(0.0).center().child(preview))
+                .child(col().w_full().gap(px(4.0)).child(summary(true)).child(size_readout(s, k, targets.len()))),
         );
     }
     Dialog::new("export-dialog", "Export")
@@ -637,5 +882,53 @@ mod tests {
         assert_eq!(name(&s), "invoice 3.2024.png");
         s.export_flow.picked = Some((std::path::Path::new("elsewhere").join("invoice 3.2024"), false));
         assert_eq!(name(&s), "invoice 3.2024.png", "the dot belongs to the name");
+    }
+
+    #[test]
+    fn trial_size_estimator_and_loupe_match_real_encoders() {
+        let mut s = crate::initial_state();
+        let req = ScanRequest { source: Source::Flatbed, resolution: 300, color_mode: ColorMode::Color, bit_depth: 8, area_mm: None };
+        let (w, h) = (320u32, 320u32);
+        let mut data = vec![65535u16; w as usize * h as usize * 4];
+        // Textured dark bars on white paper so JPEG quality & B&W thresholding show real differences.
+        for y in 40..280 {
+            for x in 40..280 {
+                if ((x + y) / 7) % 2 == 0 {
+                    let i = (y as usize * w as usize + x as usize) * 4;
+                    data[i] = 4000;
+                    data[i + 1] = 12000;
+                    data[i + 2] = 28000;
+                }
+            }
+        }
+        let img = Image16 { width: w, height: h, data, srgb: true };
+        let mut p = doc::new_page_with_meta(
+            &mut s,
+            img.clone(),
+            req,
+            SourceFacts::confirmed(300.0, 8, SourceColorModel::Rgb, "eSCL"),
+            "p1".into(),
+        );
+        p.rendered = Some(crate::packed(&img));
+        p.rendered_size = Some((w, h));
+        let ep = doc::build_export_page(&s, &p).expect("export page");
+
+        let hi_jpeg = ExportOptions { format: ExportFormat::Jpeg, jpeg_quality: 95, ..Default::default() };
+        let lo_jpeg = ExportOptions { format: ExportFormat::Jpeg, jpeg_quality: 45, ..Default::default() };
+        let (hi_bytes, hi_loupe) = jobs::compute_export_preview(&ep, hi_jpeg, true, [0.5, 0.5], 1).unwrap();
+        let (lo_bytes, _) = jobs::compute_export_preview(&ep, lo_jpeg, false, [0.5, 0.5], 2).unwrap();
+        assert!(hi_bytes > lo_bytes && lo_bytes > 500, "expected q95 ({hi_bytes}) > q45 ({lo_bytes})");
+        let (lw, lh, rgba) = hi_loupe.expect("1:1 JPEG loupe rendered");
+        assert_eq!((lw, lh), (224, 224));
+        assert_eq!(rgba.len(), 224 * 224 * 4);
+
+        let bw_pdf = ExportOptions { format: ExportFormat::Pdf, encoding: ExportEncoding::Bw1, ..Default::default() };
+        let (bw_bytes, bw_loupe) = jobs::compute_export_preview(&ep, bw_pdf, true, [0.5, 0.5], 3).unwrap();
+        assert!(bw_bytes > 200);
+        let (bw_w, bw_h, bw_rgba) = bw_loupe.expect("1:1 B&W loupe rendered");
+        assert_eq!((bw_w, bw_h), (224, 224));
+        assert!(bw_rgba.chunks_exact(4).all(|px| (px[0] == 0 || px[0] == 255) && px[0] == px[1] && px[1] == px[2] && px[3] == 255));
+        assert!(bw_rgba.chunks_exact(4).any(|px| px[0] == 0));
+        assert!(bw_rgba.chunks_exact(4).any(|px| px[0] == 255));
     }
 }

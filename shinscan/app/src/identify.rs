@@ -63,6 +63,8 @@ const INVOICES: [(&str, f32, f32); 8] = [
 ];
 
 impl Kind {
+    pub(crate) const ALL: &'static [Kind] = TYPES;
+
     // Stable key, gallery heading, example and processing summary.
     fn info(self) -> (&'static str, &'static str, &'static str, &'static str) {
         match self {
@@ -79,6 +81,12 @@ impl Kind {
             Photo => ("photo", "Photo print", "Any size, also postcards", "Color · reduce grain"),
             Magazine => ("magazine", "Magazine", "Halftone prints and ads", "Remove printing dots"),
         }
+    }
+    pub(crate) fn key(self) -> &'static str {
+        self.info().0
+    }
+    pub(crate) fn about(self) -> &'static str {
+        self.info().2
     }
     fn group(self) -> usize {
         match self {

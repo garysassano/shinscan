@@ -295,6 +295,8 @@ pub struct Saved {
     pub export_jpeg_quality: Option<u8>,
     /// Darkness of black and white of one's own.
     pub export_bw_threshold: Option<f32>,
+    /// Customized keyboard shortcuts (`command_id -> canonical shortcut`, or `""` for unbound).
+    pub shortcuts: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -435,6 +437,7 @@ pub fn snapshot(s: &State) -> Saved {
         export_separate: s.export_opts.separate,
         export_jpeg_quality: Some(s.export_opts.jpeg_quality).filter(|q| *q != s.export_opts.format.jpeg_quality()),
         export_bw_threshold: Some(s.export_opts.bw_threshold).filter(|t| *t != shinscan_image::ExportOptions::BW_THRESHOLD),
+        shortcuts: s.shortcuts.overrides().clone(),
         failed_routes: match crate::jobs::registry_if_ready() {
             Some(r) => r.failures().iter().map(FailedRoute::from).collect(),
             None => s.saved.as_ref().map_or(Vec::new(), |p| p.failed_routes.clone()),
@@ -488,6 +491,7 @@ pub fn apply_start(s: &mut State, saved: &Saved) {
     s.scan_times = old.chain(saved.scan_times.iter().map(|(k, v)| (k.clone(), v.clone()))).collect();
     s.capture = saved.capture.clone();
     s.last_device = saved.device.clone();
+    s.shortcuts.load_overrides(&saved.shortcuts);
     apply_settings(&mut s.panel, saved);
     s.panel.take_changes();
 }
@@ -630,6 +634,11 @@ pub fn fingerprint(s: &State) -> u64 {
         s.export_opts.jpeg_quality,
         s.export_opts.bw_threshold.to_bits(),
     ).hash(&mut h);
+    s.shortcuts.overrides().len().hash(&mut h);
+    for (k, v) in s.shortcuts.overrides() {
+        k.hash(&mut h);
+        v.hash(&mut h);
+    }
     if let Some(r) = crate::jobs::registry_if_ready() {
         let failures = r.failures();
         failures.len().hash(&mut h);
@@ -870,5 +879,16 @@ mod tests {
         s.panel.set(options::NAME, Value::Text("invoice####".into()));
         let f5 = fingerprint(&s);
         assert_ne!(f5, f4);
+
+        let custom: rune::Shortcut = "ctrl+alt+p".parse().unwrap();
+        s.shortcuts.set_binding(crate::keymap::CommandId::Print, Some(&custom)).unwrap();
+        let f6 = fingerprint(&s);
+        assert_ne!(f6, f5);
+        let snap = snapshot(&s);
+        assert_eq!(snap.shortcuts.get("print").map(String::as_str), Some("ctrl+alt+p"));
+
+        let mut s2 = crate::initial_state();
+        apply_start(&mut s2, &snap);
+        assert_eq!(s2.shortcuts.shortcut(crate::keymap::CommandId::Print), Some(custom));
     }
 }

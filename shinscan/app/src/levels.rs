@@ -122,6 +122,7 @@ pub fn strip(s: &State, k: &Kit, h: f32) -> El {
         .key("levels-strip")
         .w_full()
         .h(h)
+        .hit_slop(6.0)
         .role("slider")
         .label("Levels markers")
         .a11y_value(value)

@@ -92,6 +92,15 @@ pub enum Event {
     PrintPrepared { title: String, result: Result<PreparedPrint, String> },
     /// The watched Originals folder changed on disk while the Earlier scans dialog is open.
     EarlierChanged,
+    /// Off-thread Export dialog trial byte estimate and optional 1:1 output loupe patch.
+    ExportPreviewReady {
+        seq: u64,
+        page_count: usize,
+        bytes_first_page: Option<u64>,
+        loupe: Option<(u32, u32, Vec<u8>)>,
+    },
+    /// Developed RGBA8 preview rendered off the UI thread for the detached live preview window.
+    DetachedPreviewReady { seq: u64, w: u32, h: u32, rgba: Vec<u8> },
 }
 
 /// Rasterized print payload ready to hand to `rune::PrintJob::raster_pages`.
@@ -173,6 +182,10 @@ pub fn wake() {
     if let Some(h) = HANDLE.get() {
         h.wake();
     }
+}
+
+pub fn handle() -> Option<&'static AppHandle<State>> {
+    HANDLE.get()
 }
 
 pub(crate) fn send(e: Event) {
@@ -1244,7 +1257,7 @@ fn fix_item(
     if let Some((_, h_mm)) = opts.paper.filter(|_| opts.fed) {
         trim_padding(img, (h_mm / 25.4 * dpi).round() as u32);
     }
-    let card = (opts.profile == shinscan_image::ItemProfile::Card && opts.crop && !separate_item)
+    let card = (opts.profile == shinscan_image::ItemProfile::Card && opts.crop && !separate_item && opts.manual_angle_deg.is_none())
         .then(|| shinscan_image::find_cards(img.px(), dpi))
         .and_then(|cards| if let [card] = cards[..] { Some(card) } else { None });
     let (fit, outlined) = match card {
@@ -1657,6 +1670,210 @@ pub struct ExportPolicy {
     /// Grants the memory for making the next page while one is written; without it pages are
     /// made one after the other.
     pub memory: Option<Arc<crate::memory::CpuBudget>>,
+}
+
+/// Computes exact encoded bytes for the first export page and, when requested, a 224×224
+/// 1:1 actual-pixel loupe crop passed through the true target encoder (including 1-bit B&W
+/// thresholding and JPEG round-trip compression).
+pub(crate) fn compute_export_preview(
+    page: &ExportPage,
+    opts: shinscan_image::ExportOptions,
+    want_loupe: bool,
+    loupe_center: [f32; 2],
+    tag: u64,
+) -> Result<(u64, Option<(u32, u32, Vec<u8>)>), String> {
+    use shinscan_image::{ExportEncoding, ExportFormat};
+    opts.validate()?;
+    let cancel = AtomicBool::new(false);
+    let tmp = std::env::temp_dir().join(format!(
+        "shinscan-est-{}-{tag}.{}",
+        std::process::id(),
+        opts.format.ext()
+    ));
+    let single_opts = shinscan_image::ExportOptions { separate: false, ..opts };
+    let policy = ExportPolicy { confirmed: Some(tmp.clone()), ..Default::default() };
+    let written = write_export_protected(std::slice::from_ref(page), &tmp, single_opts, &[], &cancel, &policy);
+    let bytes = match written {
+        Ok(paths) => {
+            let sz = paths.first().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0);
+            for p in &paths {
+                let _ = std::fs::remove_file(p);
+            }
+            let _ = std::fs::remove_file(&tmp);
+            sz
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    };
+
+    let loupe = if want_loupe {
+        const PATCH: u32 = 224;
+        let base = resolve_export_base(page)?;
+        let (dst_w, dst_h, rgb16, _, out_dpi) =
+            prepare_export_page_materialized(base.as_ref(), page, single_opts, &cancel)?;
+        let pw = dst_w.min(PATCH).max(1);
+        let ph = dst_h.min(PATCH).max(1);
+        let max_x = dst_w.saturating_sub(pw);
+        let max_y = dst_h.saturating_sub(ph);
+        let x0 = ((loupe_center[0].clamp(0.0, 1.0) * dst_w as f32) - pw as f32 * 0.5)
+            .round()
+            .clamp(0.0, max_x as f32) as u32;
+        let y0 = ((loupe_center[1].clamp(0.0, 1.0) * dst_h as f32) - ph as f32 * 0.5)
+            .round()
+            .clamp(0.0, max_y as f32) as u32;
+
+        let rgba = if single_opts.encoding == ExportEncoding::Bw1 {
+            let eff_dpi = out_dpi.0.min(out_dpi.1);
+            let packed = shinscan_image::threshold_to_bw1_packed(&rgb16, dst_w, dst_h, eff_dpi, single_opts.bw_threshold);
+            let row_bytes = (dst_w as usize).div_ceil(8);
+            let mut out = vec![255u8; pw as usize * ph as usize * 4];
+            for dy in 0..ph as usize {
+                let sy = y0 as usize + dy;
+                let row = &packed[sy * row_bytes..(sy + 1) * row_bytes];
+                for dx in 0..pw as usize {
+                    let sx = x0 as usize + dx;
+                    let bit = (row[sx >> 3] >> (7 - (sx & 7))) & 1;
+                    let v = if bit != 0 { 255u8 } else { 0u8 };
+                    let o = (dy * pw as usize + dx) * 4;
+                    out[o] = v;
+                    out[o + 1] = v;
+                    out[o + 2] = v;
+                    out[o + 3] = 255;
+                }
+            }
+            out
+        } else {
+            let use_jpeg = single_opts.format == ExportFormat::Jpeg
+                || (single_opts.format == ExportFormat::Pdf && single_opts.pdf_jpeg);
+            let force_gray = matches!(single_opts.encoding, ExportEncoding::Gray8 | ExportEncoding::Gray16);
+            let mut patch_rgb16 = vec![0u16; pw as usize * ph as usize * 3];
+            for dy in 0..ph as usize {
+                let src = ((y0 as usize + dy) * dst_w as usize + x0 as usize) * 3;
+                let dst = dy * pw as usize * 3;
+                patch_rgb16[dst..dst + pw as usize * 3].copy_from_slice(&rgb16[src..src + pw as usize * 3]);
+            }
+            let decoded_jpeg = if use_jpeg {
+                let jtmp = std::env::temp_dir().join(format!("shinscan-loupe-{}-{tag}.jpg", std::process::id()));
+                let enc = shinscan_image::save_jpeg_streamed(
+                    &jtmp,
+                    pw,
+                    ph,
+                    Some(out_dpi),
+                    single_opts.jpeg_quality,
+                    force_gray,
+                    |sink| sink(0, ph as usize, &patch_rgb16),
+                );
+                let roundtrip = enc
+                    .ok()
+                    .and_then(|()| std::fs::read(&jtmp).ok())
+                    .and_then(|b| shinscan_devices::decode_native(&b).ok())
+                    .and_then(|(nat, _)| nat.to_rgba16().ok());
+                let _ = std::fs::remove_file(&jtmp);
+                roundtrip
+            } else {
+                None
+            };
+            if let Some(rt) = decoded_jpeg.filter(|i| i.width == pw && i.height == ph) {
+                let mut out = Vec::with_capacity(pw as usize * ph as usize * 4);
+                for px in rt.data.chunks_exact(4) {
+                    out.push(((px[0] as u32 + 128) / 257) as u8);
+                    out.push(((px[1] as u32 + 128) / 257) as u8);
+                    out.push(((px[2] as u32 + 128) / 257) as u8);
+                    out.push(255);
+                }
+                out
+            } else {
+                let mut out = Vec::with_capacity(pw as usize * ph as usize * 4);
+                for px in patch_rgb16.chunks_exact(3) {
+                    let r = ((px[0] as u32 + 128) / 257) as u8;
+                    let g = ((px[1] as u32 + 128) / 257) as u8;
+                    let b = ((px[2] as u32 + 128) / 257) as u8;
+                    out.extend_from_slice(&[r, g, b, 255]);
+                }
+                out
+            }
+        };
+        Some((pw, ph, rgba))
+    } else {
+        None
+    };
+
+    Ok((bytes, loupe))
+}
+
+/// Runs [`compute_export_preview`] off the UI thread and posts [`Event::ExportPreviewReady`].
+pub(crate) fn estimate_export_preview(
+    seq: u64,
+    page: ExportPage,
+    page_count: usize,
+    opts: shinscan_image::ExportOptions,
+    want_loupe: bool,
+    loupe_center: [f32; 2],
+) {
+    std::thread::spawn(move || {
+        let res = std::panic::catch_unwind(|| compute_export_preview(&page, opts, want_loupe, loupe_center, seq))
+            .unwrap_or_else(|_| Err("Export preview failed".into()));
+        let (bytes_first_page, loupe) = match res {
+            Ok((b, l)) => (Some(b), l),
+            Err(_) => (None, None),
+        };
+        send(Event::ExportPreviewReady { seq, page_count, bytes_first_page, loupe });
+    });
+}
+
+/// Renders a developed preview (up to `max_px` on its longest side) off the UI thread for
+/// the detached live preview window and posts [`Event::DetachedPreviewReady`].
+pub(crate) fn render_detached_preview(
+    seq: u64,
+    img: Arc<NativeImage>,
+    crop: Option<shinscan_image::CropRect>,
+    tone: Tone,
+    max_px: u32,
+) {
+    std::thread::spawn(move || {
+        let ok = std::panic::catch_unwind(|| {
+            let [x0, y0, x1, y1] = crop.map_or([0, 0, img.width, img.height], |c| {
+                shinscan_image::crop_pixels(c, img.width, img.height)
+            });
+            let (cw, ch) = ((x1 - x0).max(1), (y1 - y0).max(1));
+            let longest = cw.max(ch);
+            let (dw, dh) = if longest > max_px {
+                let s = max_px as f32 / longest as f32;
+                (((cw as f32 * s).round() as u32).max(1), ((ch as f32 * s).round() as u32).max(1))
+            } else {
+                (cw, ch)
+            };
+            let cancel = AtomicBool::new(false);
+            let mut rgba = Vec::with_capacity(dw as usize * dh as usize * 4);
+            let tone = Tone { srgb_input: img.srgb, ..tone };
+            shinscan_image::stream_export_rgb16_bands(
+                img.as_ref(),
+                crop,
+                &tone,
+                dw,
+                dh,
+                shinscan_image::ResampleMethod::Lanczos3AntiRing,
+                &[],
+                false,
+                &cancel,
+                |_y0, _y1, band| {
+                    for px in band.chunks_exact(3) {
+                        rgba.push(((px[0] as u32 + 128) / 257) as u8);
+                        rgba.push(((px[1] as u32 + 128) / 257) as u8);
+                        rgba.push(((px[2] as u32 + 128) / 257) as u8);
+                        rgba.push(255);
+                    }
+                    Ok(())
+                },
+            )?;
+            Ok::<_, String>((dw, dh, rgba))
+        });
+        if let Ok(Ok((w, h, rgba))) = ok {
+            send(Event::DetachedPreviewReady { seq, w, h, rgba });
+        }
+    });
 }
 
 pub fn export(

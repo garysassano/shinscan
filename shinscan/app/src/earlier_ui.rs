@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 
 use rune::{El, ScrollSpec, Tx, col, el, row, text};
-use rune_kit::{Button, Dialog, Kit, Loader, TextInput, glyphs};
+use rune_kit::{Button, Dialog, Kit, Loader, glyphs};
 
 use crate::chrome::{Size, Style, button, font, hline, look, px, vline};
 use crate::earlier::{self, Entry, Folder};
@@ -29,57 +29,21 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
     let files = button(k, Button::new("Choose files").icon(&glyphs::FOLDER_OPEN).shortcut("Ctrl+O")
         .help(if keep { "Images and PDFs from anywhere. A copy stays here with your edits." } else { "Images and PDFs from anywhere" })
         .on_press(|s: &mut State, tx: &mut Tx| crate::doc::open_dialog(s, tx)), Style::Bordered, Size::Normal).w_full().key("open-choose-files");
-    let visible_folders = earlier::filtered_folders(s);
-    let has_any = s.earlier.list.as_ref().is_some_and(|l| !l.is_empty());
-    let filtering = !s.earlier.query.text.trim().is_empty();
     let mut folders = col().w_full().gap(px(2.0)).px(px(12.0)).pb(px(12.0));
     if let Some(list) = &s.earlier.list {
-        for &i in &visible_folders {
-            folders = folders.child(folder(k, &list[i], i, i == s.earlier.at));
-        }
-        if filtering && visible_folders.is_empty() {
-            folders = folders.child(
-                text("No matching scans")
-                    .font(font(13.0, 400.0))
-                    .color(k.c.text_muted)
-                    .px(px(10.0))
-                    .py(px(8.0)),
-            );
+        for (i, f) in list.iter().enumerate() {
+            folders = folders.child(folder(k, f, i, i == s.earlier.at));
         }
     }
-    let mut nav = col().w(nav_w).h_full().min_h(0.0).fill(k.c.bg_base).child(heading)
+    let nav = col().w(nav_w).h_full().min_h(0.0).fill(k.c.bg_base).child(heading)
         .child(col().w_full().px(px(12.0)).child(files))
-        .child(text("Earlier scans").font(font(12.0, 600.0)).color(k.c.text_muted).px(px(22.0)).pt(px(18.0)).pb(px(6.0)).role("heading"));
-    if has_any {
-        let mut search = TextInput::new(&s.earlier.query)
-            .label("Search earlier scans")
-            .placeholder("Search scans…")
-            .width(None)
-            .on_edit(|s: &mut State| &mut s.earlier.query);
-        if filtering {
-            search = search.clear_button().on_action(|s: &mut State, _: &mut Tx| {
-                s.earlier.query = rune::TextEdit::default();
-                earlier::sync_filtered_selection(s);
-            });
-        }
-        nav = nav.child(col().w_full().px(px(12.0)).pb(px(8.0)).child(search.build(k).key("earlier-search")));
-    }
-    nav = nav.child(col().key("earlier-folders").w_full().grow(1.0).min_h(0.0).role("tablist").label("Earlier scans").scroll(ScrollSpec::default()).child(folders));
+        .child(text("Earlier scans").font(font(12.0, 600.0)).color(k.c.text_muted).px(px(22.0)).pt(px(18.0)).pb(px(6.0)).role("heading"))
+        .child(col().key("earlier-folders").w_full().grow(1.0).min_h(0.0).role("tablist").label("Earlier scans").scroll(ScrollSpec::default()).child(folders));
 
-    let shown = s.earlier.list.as_ref().and_then(|l| {
-        if filtering && visible_folders.is_empty() {
-            None
-        } else {
-            l.get(s.earlier.at)
-        }
-    });
+    let shown = s.earlier.list.as_ref().and_then(|l| l.get(s.earlier.at));
     let (body, folder_path) = match (&s.earlier.list, shown) {
         (_, Some(f)) => (pages(s, k, f, main_w), f.path.clone()),
         (None, _) => (note(k, "Looking for earlier scans", "", true), options::resolved_originals_folder(&s.panel)),
-        (Some(_), None) if filtering => (
-            note(k, "No matching scans", "Try a different date, filename, or document type.", false),
-            options::resolved_originals_folder(&s.panel),
-        ),
         (Some(_), None) => (
             note(k, "No earlier scans yet", "Every scan you make and every file you open is kept here as it was, as long as \u{201c}Keep originals\u{201d} is on in Settings.", false),
             options::resolved_originals_folder(&s.panel),

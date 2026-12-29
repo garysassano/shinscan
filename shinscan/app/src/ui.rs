@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 
 use rune::{Cx, Drag, El, Key, KeyEvent, LiveRegion, Phase, Tx, WheelEvent, col, row, text};
-use rune_kit::{Button, ButtonVariant, Callout, Kit, PaletteFocus, PaletteSeed, Progress, glyphs, root};
+use rune_kit::{Button, ButtonVariant, Callout, Kit, PaletteFocus, PaletteSeed, Progress, RollingText, glyphs, root};
 use shinscan_gpu as gw;
 use shinscan_image::View;
 
@@ -131,54 +131,18 @@ pub fn keys(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
         doc::open_dialog(s, tx);
         return true;
     }
+    if matches!(s.modal, ActiveModal::Palette(_)) {
+        return crate::palette::handle_key(s, e, tx);
+    }
     if !matches!(s.modal, ActiveModal::None) { return false; }
+    if let Some(cmd) = s.shortcuts.match_key(e, tx) {
+        return crate::keymap::execute(s, cmd, tx);
+    }
     let ctrl = e.mods.ctrl || e.mods.cmd;
     match (&e.key, ctrl) {
-        (Key::Enter, true) => start_scan(s),
-        (Key::Command('e'), true) | (Key::Text(_), true) if is_char(e, 'e') => {
-            if e.mods.shift { doc::export_selected(s, tx) } else { doc::export(s, tx) }
-        }
-        (Key::Command('s'), true) | (Key::Text(_), true) if is_char(e, 's') => {
-            if e.mods.shift { doc::export_selected(s, tx) } else { doc::export(s, tx) }
-        }
-        (Key::Command('p'), true) | (Key::Text(_), true) if is_char(e, 'p') => {
-            if e.mods.shift { doc::print_selected(s) } else { doc::print_all(s) }
-        }
-        (Key::Command('o'), true) | (Key::Text(_), true) if is_char(e, 'o') => {
-            crate::earlier::show(s);
-        }
-        (Key::Command('a'), true) | (Key::Text(_), true) if is_char(e, 'a') && !tx.text_focused() => {
-            doc::select_all(s);
-        }
-        (Key::Command('r'), true) | (Key::Text(_), true) if is_char(e, 'r') => doc::rotate(s, if e.mods.shift { -1 } else { 1 }),
-        (Key::Command('d'), true) | (Key::Text(_), true) if is_char(e, 'd') => doc::duplicate_selected(s),
         (Key::PageUp, _) => step_page(s, -1),
         (Key::PageDown, _) => step_page(s, 1),
-        (Key::Command('0'), true) | (Key::Text(_), true) if is_char(e, '0') => { s.view.zoom = 0.0; tx.instant(); }
-        (Key::Command('1'), true) | (Key::Text(_), true) if is_char(e, '1') => { zoom_to(s, 1.0); tx.instant(); }
-        (Key::Command('='), true) | (Key::Command('+'), true) => { zoom_by(s, 1.25); tx.instant(); }
-        (Key::Text(_), true) if is_char(e, '=') || is_char(e, '+') => { zoom_by(s, 1.25); tx.instant(); }
-        (Key::Command('-'), true) | (Key::Text(_), true) if is_char(e, '-') => { zoom_by(s, 0.8); tx.instant(); }
         (Key::Enter, false) if matches!(s.tool, CanvasTool::Crop(_)) => crate::crop::finish(s, true),
-        (Key::Command('y'), true) | (Key::Text(_), true) if is_char(e, 'y') && !tx.text_focused() => {
-            return crate::history::redo(s);
-        }
-        (Key::Command('z'), true) | (Key::Text(_), true) if is_char(e, 'z') && e.mods.shift && !tx.text_focused() => {
-            return crate::history::redo(s);
-        }
-        (Key::Command('z'), true) | (Key::Text(_), true) if is_char(e, 'z') && !tx.text_focused() => {
-            if crate::brush::unselect(s) {
-                return true;
-            }
-            if crate::history::undo(s) {
-                return true;
-            }
-            return if matches!(s.tool, CanvasTool::Redact(_)) {
-                crate::redact::undo(s)
-            } else {
-                crate::brush::undo(s)
-            };
-        }
         // Never the page behind it, also with nothing selected.
         (Key::Delete | Key::Backspace, false) if crate::brush::selecting(s) && !tx.text_focused() => crate::brush::erase_area(s),
         (Key::Escape, _) if crate::brush::unselect(s) => {}
@@ -220,7 +184,7 @@ fn is_char(e: &KeyEvent, c: char) -> bool {
     }
 }
 
-fn zoom_by(s: &mut State, f: f32) {
+pub(crate) fn zoom_by(s: &mut State, f: f32) {
     if s.view.zoom > 0.0 {
         let c = (s.rect_px.0 / 2.0, s.rect_px.1 / 2.0);
         s.view.zoom_at([c.0, c.1], s.rect_px, f);
@@ -228,7 +192,7 @@ fn zoom_by(s: &mut State, f: f32) {
 }
 
 /// `z` target pixels per image pixel, keeping the centre.
-fn zoom_to(s: &mut State, z: f32) {
+pub(crate) fn zoom_to(s: &mut State, z: f32) {
     if s.view.zoom > 0.0 {
         let f = z / s.view.zoom;
         zoom_by(s, f);
@@ -457,12 +421,15 @@ fn divider(s: &State, k: &Kit) -> Option<El> {
     let (hit, line, grip) = (px(30.0), 2.0, px(30.0));
     let set = |s: &mut State, at: f32| s.divider = at.clamp(0.02, 0.98);
     let edge = rune::Color::BLACK.alpha(0.45);
+    s.live_divider_offset.set([w * s.divider - hit / 2.0, 0.0]);
     Some(k.focus_ring(
         rune::el()
             .key("look-divider")
-            .absolute(w * s.divider - hit / 2.0, top)
+            .absolute(0.0, top)
+            .live_offset(&s.live_divider_offset)
             .w(hit)
             .h(end - top)
+            .hit_slop_xy(6.0, 4.0)
             .cursor(rune::Cursor::ResizeColumn)
             .instant_changes()
             .role("slider")
@@ -471,17 +438,35 @@ fn divider(s: &State, k: &Kit) -> Option<El> {
             .on_key(move |s: &mut State, e: &KeyEvent, tx: &mut Tx| {
                 let step = match e.key { Key::Left => -0.02, Key::Right => 0.02, _ => return false };
                 set(s, s.divider + step);
+                let cur_w = s.rect_px.0 / s.scale.max(1e-3);
+                s.live_divider_offset.set([cur_w * s.divider - hit / 2.0, 0.0]);
                 tx.instant();
                 true
             })
             .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
+                let cur_w = s.rect_px.0 / s.scale.max(1e-3);
                 match d.phase {
-                    Phase::Down if d.clicks == 2 => s.divider = 0.5,
-                    Phase::Down => d.data = s.divider,
-                    Phase::Move => set(s, d.data + d.dx * s.scale / s.rect_px.0.max(1.0)),
-                    _ => {}
+                    Phase::Down if d.clicks == 2 => {
+                        s.divider = 0.5;
+                        s.live_divider_offset.set([cur_w * 0.5 - hit / 2.0, 0.0]);
+                        s.live_canvas_tick.set(0.5);
+                        tx.instant();
+                    }
+                    Phase::Down => {
+                        d.data = s.divider;
+                        tx.live_only();
+                    }
+                    Phase::Move => {
+                        set(s, d.data + d.dx * s.scale / s.rect_px.0.max(1.0));
+                        s.live_divider_offset.set([cur_w * s.divider - hit / 2.0, 0.0]);
+                        s.live_canvas_tick.set(s.divider);
+                        tx.live_only();
+                    }
+                    _ => {
+                        s.live_divider_offset.set([cur_w * s.divider - hit / 2.0, 0.0]);
+                        tx.instant();
+                    }
                 }
-                tx.instant();
             })
             .child(rune::el().absolute((hit - line) / 2.0 - 1.0, 0.0).w(line + 2.0).h(end - top).fill(edge).inert().a11y_hidden())
             .child(rune::el().absolute((hit - line) / 2.0, 0.0).w(line).h(end - top).fill(rune::Color::WHITE).inert().a11y_hidden())
@@ -520,6 +505,16 @@ fn attach_canvas_input(el: El, s: &State) -> El {
                     Phase::Down => s.drag_center = s.view.center,
                     Phase::Move => {
                         s.view.center = [s.drag_center[0] - d.dx * s.scale / s.view.zoom, s.drag_center[1] - d.dy * s.scale / s.view.zoom];
+                        let has_pan_overlay = s.active_embed_sheet().is_some()
+                            || (s.show_bounds && has_bounds(s))
+                            || !matches!(s.tool, CanvasTool::Move)
+                            || (s.compare == Look::Split && s.split.is_some());
+                        if !has_pan_overlay {
+                            s.live_canvas_tick.set(s.view.center[0] + s.view.center[1] * 0.001);
+                            tx.live_only();
+                        } else {
+                            tx.instant();
+                        }
                     }
                     _ => s.panning = false,
                 }
@@ -544,6 +539,46 @@ fn attach_canvas_input(el: El, s: &State) -> El {
             // Keep image-space overlays (white sheet, red PDF bounds, crop/tool overlays)
             // locked frame-for-frame to the GPU shader view with zero layout-spring lag.
             tx.instant();
+            true
+        })
+        .on_magnify(|s: &mut State, ev: rune::MagnifyEvent, tx: &mut Tx| {
+            let factor = (1.0 + ev.delta).clamp(0.25, 4.0);
+            if (factor - 1.0).abs() > 1e-4 {
+                s.view.zoom_at([ev.x * s.scale, ev.y * s.scale], s.rect_px, factor);
+                tx.instant();
+            }
+            true
+        })
+        .on_smart_magnify(|s: &mut State, x: f32, y: f32, tx: &mut Tx| {
+            let fit_z = fit_zoom(s);
+            let cur_z = shown_zoom(s);
+            if cur_z > 0.0 && (s.view.zoom <= 0.0 || (fit_z > 0.0 && (cur_z - fit_z).abs() <= fit_z * 0.08)) {
+                if s.view.zoom <= 0.0 {
+                    s.view = fit_view(s);
+                }
+                s.view.zoom_at([x * s.scale, y * s.scale], s.rect_px, 1.0 / cur_z);
+            } else {
+                s.view.zoom = 0.0;
+            }
+            tx.instant();
+            true
+        })
+        .on_rotate(|s: &mut State, ev: rune::RotateEvent, tx: &mut Tx| {
+            match ev.phase {
+                rune::GesturePhase::Began => {
+                    s.gesture_rotate_deg = 0.0;
+                }
+                rune::GesturePhase::Moved => {
+                    s.gesture_rotate_deg += ev.degrees;
+                }
+                rune::GesturePhase::Ended => {
+                    let deg = std::mem::take(&mut s.gesture_rotate_deg);
+                    if deg.abs() >= 30.0 {
+                        doc::rotate(s, if deg > 0.0 { 1 } else { -1 });
+                        tx.instant();
+                    }
+                }
+            }
             true
         });
     if matches!(s.tool, CanvasTool::Brush(_)) {
@@ -571,7 +606,7 @@ fn attach_canvas_input(el: El, s: &State) -> El {
 /// How the page is looked at: before or after its changes, its image bounds and the zoom, floating over
 /// the bottom of the canvas in every style. What changes the page is in the panel.
 /// `room` is the canvas width: with little of it, what the keyboard and the wheel also do goes.
-pub(crate) fn tool_bar(s: &State, k: &Kit, room: f32) -> Option<El> {
+pub(crate) fn tool_bar(s: &State, k: &Kit, room: f32, reduced: bool) -> Option<El> {
     if s.image.is_none() || s.error.is_some() {
         return None;
     }
@@ -602,7 +637,7 @@ pub(crate) fn tool_bar(s: &State, k: &Kit, room: f32) -> Option<El> {
         .child(choice(s.compare == Look::Before, &icons::BEFORE, "Before", "The page before cleanup and color changes", "\\", "look-before", |s| crate::before::show(s, Look::Before)))
         .child(choice(s.compare == Look::After, &icons::AFTER, "After", "The page as it will be saved", "", "look-after", |s| crate::before::show(s, Look::After)));
     let split = choice(s.compare == Look::Split, &icons::COMPARE, "Split", "Both at once, with a divider to drag", "", "look-split", crate::before::toggle_split);
-    let zoom = |glyph: &'static rune::Icon, name: &'static str, keys: &'static str, by: f32, key: &'static str| {
+    let zoom = |glyph: &'static rune::Icon, name: &'static str, keys: String, by: f32, key: &'static str| {
         chrome::icon_button(k, glyph, name, side - 4.0, side).shortcut(keys)
             .on_press(move |s: &mut State, tx: &mut Tx| { zoom_by(s, by); tx.instant(); }).build(k).radius(px(8.0)).key(key)
     };
@@ -627,32 +662,51 @@ pub(crate) fn tool_bar(s: &State, k: &Kit, room: f32) -> Option<El> {
             .pressed(s.show_bounds && has_bounds(s)).on_press(|s: &mut State| s.show_bounds = !s.show_bounds).build(k)
             .fill(if s.show_bounds && has_bounds(s) { l.selected } else { rune::Color::TRANSPARENT }).radius(px(8.0)).key("tool-bounds"))
         .child(rule())
-        .child(zoom(&glyphs::MINUS, "Zoom out", "Ctrl+-", 0.8, "zoom-out"));
+        .child(zoom(&glyphs::MINUS, "Zoom out", s.shortcuts.display_label(crate::keymap::CommandId::ZoomOut), 0.8, "zoom-out"));
     if !tiny {
         let z = shown_zoom(s);
         let pct = if z > 0.0 { format!("{:.0}%", z * 100.0) } else { "–".into() };
-        bar = bar.child(text(pct).font(chrome::digits(13.0, 500.0)).color(l.soft).w(px(46.0)).align(rune::Align::Center).label("Zoom"));
+        let readout = RollingText::new("zoom-readout", pct)
+            .font(chrome::digits(13.0, 500.0))
+            .color(l.soft)
+            .duration(0.28)
+            .reduced_motion(reduced)
+            .build(k)
+            .px(3.0);
+        bar = bar.child(row().w(px(48.0)).center().label("Zoom").child(readout));
     }
-    bar = bar.child(zoom(&glyphs::PLUS, "Zoom in", "Ctrl+=", 1.25, "zoom-in"));
+    bar = bar.child(zoom(&glyphs::PLUS, "Zoom in", s.shortcuts.display_label(crate::keymap::CommandId::ZoomIn), 1.25, "zoom-in"));
     if !tiny {
-        let fit = Button::new("Fit").shortcut("Ctrl+0").help("Fit the page in the window").on_press(|s: &mut State, tx: &mut Tx| { s.view.zoom = 0.0; tx.instant(); });
+        let fit = Button::new("Fit").shortcut(s.shortcuts.display_label(crate::keymap::CommandId::ZoomFit)).help("Fit the page in the window").on_press(|s: &mut State, tx: &mut Tx| { s.view.zoom = 0.0; tx.instant(); });
         bar = bar.child(chrome::button(k, fit, chrome::Style::Quiet, chrome::Size::Normal).radius(px(8.0)).key("zoom-fit"));
     }
     Some(chrome::floating(bar))
 }
 
-/// Target pixels per image pixel as shown, also before the view has been touched.
-fn shown_zoom(s: &State) -> f32 {
-    match (s.view.zoom, &s.image) {
-        (z, _) if z > 0.0 => z,
-        (_, Some(i)) if s.rect_px.0 > 0.0 => {
+/// View that fits the current image or sheet inside the canvas slot.
+fn fit_view(s: &State) -> View {
+    match &s.image {
+        Some(i) if s.rect_px.0 > 0.0 => {
             let extent = s.active_embed_sheet().map_or_else(
                 || s.live_size.unwrap_or(i.size()),
                 |sh| (sh.sheet_px.0.max(1.0) as u32, sh.sheet_px.1.max(1.0) as u32),
             );
-            View::fit(extent, s.rect_px).zoom
+            View::fit(extent, s.rect_px)
         }
-        _ => 0.0,
+        _ => View::default(),
+    }
+}
+
+fn fit_zoom(s: &State) -> f32 {
+    fit_view(s).zoom
+}
+
+/// Target pixels per image pixel as shown, also before the view has been touched.
+fn shown_zoom(s: &State) -> f32 {
+    if s.view.zoom > 0.0 {
+        s.view.zoom
+    } else {
+        fit_zoom(s)
     }
 }
 
@@ -726,6 +780,7 @@ pub(crate) fn canvas_stage(s: &State, k: &Kit, layer: &mut Vec<El>, dark: bool, 
         }
         stage_box = stage_box.child(
             gw::slot(s.gpu_ready, gpu::IMAGE_SLOT, "image", || col().center().child(text("Preparing image…")))
+                .live_effect_data(0, &s.live_canvas_tick)
                 .w_full()
                 .grow(1.0),
         );
@@ -755,6 +810,7 @@ pub(crate) fn grip(k: &Kit, key: &'static str, label: &'static str, shown_width:
         .key(key)
         .w(5.0)
         .h_full()
+        .hit_slop_xy(4.0, 0.0)
         .fill(k.c.bg_base)
         .cursor(rune::Cursor::ResizeColumn)
         .label(label)
@@ -767,7 +823,7 @@ pub(crate) fn grip(k: &Kit, key: &'static str, label: &'static str, shown_width:
         })
 }
 
-pub(crate) fn status_bar(s: &State, k: &Kit, width: f32) -> El {
+pub(crate) fn status_bar(s: &State, k: &Kit, width: f32, reduced: bool) -> El {
     let progress = match &s.busy {
         Busy::Scanning { fraction, .. } => Some(*fraction),
         Busy::Discovering | Busy::Opening | Busy::Saving | Busy::Printing => Some(None),
@@ -785,7 +841,15 @@ pub(crate) fn status_bar(s: &State, k: &Kit, width: f32) -> El {
                 .truncate().grow(1.0).min_w(0.0).help(tip).live_region(LiveRegion::Polite)));
     if let Some(f) = progress {
         if let Some(n) = f {
-            bar = bar.child(text(format!("{:.0}%", n * 100.0)).key("status-progress-pct").font(chrome::digits(12.0, 500.0)).color(k.c.text_base).align(rune::Align::End).w(px(36.0)));
+            let pct = RollingText::new("status-progress-pct", format!("{:.0}%", n * 100.0))
+                .font(chrome::digits(12.0, 500.0))
+                .color(k.c.text_base)
+                .duration(0.22)
+                .trailing()
+                .reduced_motion(reduced)
+                .build(k)
+                .px(3.0);
+            bar = bar.child(row().w(px(40.0)).justify_end().center_y().child(pct));
         }
         bar = bar.child(col().key("status-progress").w(px(if width < px(900.0) { 80.0 } else { 160.0 })).child(Progress::new(f).build(k)));
     } else if width >= px(900.0) {
@@ -804,9 +868,11 @@ pub(crate) const MIN_WINDOW: (f32, f32) = (720.0, 500.0);
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // For checks: what a system asking for reduced motion gets (rune follows the system's own).
-    if std::env::var_os("SHINSCAN_REDUCED_MOTION").is_some_and(|v| v == "1") {
+    let env_reduced = std::env::var_os("SHINSCAN_REDUCED_MOTION").is_some_and(|v| v == "1");
+    if env_reduced {
         cx.reduced_motion(true);
     }
+    let reduced = env_reduced || cx.system_reduced_motion();
     let dark = match (std::env::var("SHINSCAN_THEME").ok().as_deref(), s.appearance) {
         (Some(t), _) => t == "dark",
         (None, rune::ColorScheme::Dark) => true,
@@ -825,7 +891,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     chrome::set_contrast(contrast);
     let k = kit(dark, contrast, scale);
     let mut layer = Vec::new();
-    let body = crate::layouts::build(s, &k, &mut layer, width, height, dark, short)
+    let body = crate::layouts::build(s, &k, &mut layer, width, height, dark, short, reduced)
         // Images and PDFs dropped anywhere on the window are added as pages.
         .on_drop_files(|s: &mut State, files: &[std::path::PathBuf], _: &mut Tx| {
             s.drop_over = false;
@@ -850,6 +916,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 
     crate::settings_ui::dialog(s, &k, &mut layer, width, height);
     crate::earlier_ui::dialog(s, &k, &mut layer, width, height);
+    crate::palette::dialog(s, &k, &mut layer, width, height);
     root(body, layer)
 }
 

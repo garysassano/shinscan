@@ -2,10 +2,11 @@
 //! Changes save as they are made.
 
 use rune::{El, ScrollSpec, Tx, col, el, row, text};
-use rune_kit::{Button, Dialog, Kit};
+use rune_kit::{Button, Dialog, Kit, ShortcutRecorder};
 use shinscan_settings as settings;
 
 use crate::chrome::{Size, Style, button, font, hline, look, px, switch_row, vline};
+use crate::keymap::CommandId;
 use crate::layouts::InspectorStyle;
 use crate::page_state::{ActiveModal, SettingsPage, open_modal};
 use crate::ui::{TEXT_SIZES, hint};
@@ -20,40 +21,16 @@ const PAGES: [(SettingsPage, &str, &str, &str); 6] = [
     (SettingsPage::About, "About", "This version of ShinScan and where it comes from.", "settings-about"),
 ];
 
-const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
-    ("Scan and files", &[
-        ("Scan a page", "Ctrl+Enter"),
-        ("Open a scan or file", "Ctrl+O"),
-        ("Export", "Ctrl+E"),
-        ("Export selected page(s)", "Ctrl+Shift+E"),
-        ("Print", "Ctrl+P"),
-        ("Print selected page(s)", "Ctrl+Shift+P"),
-    ]),
-    ("Pages and editing", &[
-        ("Undo", "Ctrl+Z"),
-        ("Redo", "Ctrl+Shift+Z, Ctrl+Y"),
-        ("Previous or next page", "Page Up, Page Down"),
-        ("Select multiple pages", "Ctrl+Click, Shift+Click"),
-        ("Select all pages", "Ctrl+A"),
-        ("Turn right, turn left", "Ctrl+R, Ctrl+Shift+R"),
-        ("Duplicate", "Ctrl+D"),
-        ("Move earlier or later", "Alt+Up, Alt+Down"),
-        ("Copy the page", "Ctrl+C"),
-        ("Remove", "Delete"),
-    ]),
-    ("View", &[
-        ("Zoom in, zoom out", "Ctrl+=, Ctrl+-"),
-        ("Fit the page", "Ctrl+0"),
-        ("Actual pixels", "Ctrl+1"),
-        ("Show the page before its changes", "\\"),
-    ]),
-    ("Tools", &[
-        ("Move the page with a tool open", "Space"),
-        ("Finish a crop", "Enter"),
-        ("Erase the selected area", "Delete"),
-        ("Leave a tool", "Esc"),
-        ("Smaller or larger brush", "[ and ]"),
-    ]),
+const TOOL_SHORTCUTS: [(&str, &str); 9] = [
+    ("Previous or next page", "Page Up, Page Down"),
+    ("Select multiple pages", "Ctrl+Click, Shift+Click"),
+    ("Move page earlier or later", "Alt+Up, Alt+Down"),
+    ("Copy the page", "Ctrl+C"),
+    ("Show the page before its changes", "\\"),
+    ("Move the page with a tool open", "Space"),
+    ("Finish a crop", "Enter"),
+    ("Erase the selected area", "Delete"),
+    ("Leave a tool / smaller or larger brush", "Esc · [ and ]"),
 ];
 
 pub(crate) fn open(s: &mut State) {
@@ -97,7 +74,7 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
         SettingsPage::Saving => saving(s, k, narrow, &mut own),
         SettingsPage::Originals => originals(s, k, narrow, &mut own),
         SettingsPage::NewPages => new_pages(s, k),
-        SettingsPage::Shortcuts => shortcuts(k),
+        SettingsPage::Shortcuts => shortcuts(s, k),
         SettingsPage::About => about_page(k),
     };
     let head = col().w_full().px(px(28.0)).pt(px(22.0)).pb(px(14.0)).gap(px(2.0))
@@ -402,19 +379,83 @@ fn new_pages(s: &State, k: &Kit) -> El {
     body
 }
 
-fn shortcuts(k: &Kit) -> El {
+fn shortcuts(s: &State, k: &Kit) -> El {
     let l = look(k);
     let mut body = col().w_full().gap(px(20.0));
-    for (group, list) in SHORTCUTS {
-        let mut c = col().w_full().child(text(group).font(font(13.0, 600.0)).color(k.c.text_base).pb(px(4.0)).role("heading"));
-        for (what, keys) in list {
-            c = c.child(row().w_full().h(px(36.0)).gap(px(12.0)).center_y().border_sides([0.0, 0.0, 1.0, 0.0], l.line)
-                .child(text(*what).font(font(14.0, 400.0)).color(l.soft).truncate().w(0.0).grow(1.0))
-                .child(text(*keys).font(font(13.0, 400.0)).color(k.c.text_muted)));
+    let mut header_row = row()
+        .w_full()
+        .center_y()
+        .gap(px(12.0))
+        .child(
+            text("Click any shortcut to record a new key combination. Press Backspace to clear, or Esc to cancel.")
+                .font(font(13.0, 400.0))
+                .color(k.c.text_muted)
+                .wrap()
+                .w(0.0)
+                .grow(1.0),
+        );
+    if s.shortcuts.is_customized() {
+        header_row = header_row.child(
+            button(
+                k,
+                Button::new("Reset to defaults").on_press(|s: &mut State| s.shortcuts.reset_all()),
+                Style::Bordered,
+                Size::Small,
+            )
+            .key("shortcuts-reset"),
+        );
+    }
+    body = body.child(header_row);
+
+    for group_name in ["Scan and files", "Pages and editing", "View"] {
+        let mut c = col()
+            .w_full()
+            .child(text(group_name).font(font(13.0, 600.0)).color(k.c.text_base).pb(px(4.0)).role("heading"));
+        for cmd in CommandId::ALL.into_iter().filter(|cmd| cmd.group() == group_name) {
+            let recorder = ShortcutRecorder::new(
+                format!("shortcut-{}", cmd.id()),
+                s.shortcuts.recorder(cmd),
+                move |s: &mut State| s.shortcuts.recorder_mut(cmd),
+            )
+            .label(cmd.label())
+            .width(px(188.0))
+            .on_change(move |s: &mut State, next, _: &mut Tx| s.shortcuts.set_binding(cmd, next))
+            .error_message(|err, proposed| match (err, proposed) {
+                (rune::ShortcutError::Conflict, Some(sc)) => format!("{} is already used by another command.", sc),
+                _ => rune_kit::shortcut_error_message(err, proposed),
+            })
+            .build(k);
+            c = c.child(
+                row()
+                    .w_full()
+                    .min_h(px(42.0))
+                    .py(px(4.0))
+                    .gap(px(12.0))
+                    .center_y()
+                    .border_sides([0.0, 0.0, 1.0, 0.0], l.line)
+                    .child(text(cmd.label()).font(font(14.0, 400.0)).color(l.soft).truncate().w(0.0).grow(1.0))
+                    .child(recorder),
+            );
         }
         body = body.child(c);
     }
-    body
+
+    let mut tools = col()
+        .w_full()
+        .child(text("Tools and navigation").font(font(13.0, 600.0)).color(k.c.text_base).pb(px(4.0)).role("heading"));
+    for (what, keys) in TOOL_SHORTCUTS {
+        tools = tools.child(
+            row()
+                .w_full()
+                .h(px(36.0))
+                .gap(px(12.0))
+                .center_y()
+                .border_sides([0.0, 0.0, 1.0, 0.0], l.line)
+                .child(text(what).font(font(14.0, 400.0)).color(l.soft).truncate().w(0.0).grow(1.0))
+                .child(text(keys).font(font(13.0, 400.0)).color(k.c.text_muted)),
+        );
+    }
+    body.child(tools)
 }
 
 /// The version, the author and the project page.

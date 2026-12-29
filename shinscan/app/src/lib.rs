@@ -26,11 +26,13 @@ mod gpu;
 mod history;
 mod icons;
 mod jobs;
+mod keymap;
 mod layouts;
 mod memory;
 mod ocr;
 mod options;
 mod page_state;
+mod palette;
 mod before;
 mod brush;
 mod multi;
@@ -42,6 +44,7 @@ mod window_frame;
 mod crop;
 mod curves;
 mod panels;
+mod preview_win;
 mod redact;
 mod scan_ui;
 mod settings_ui;
@@ -208,6 +211,10 @@ pub struct State {
     pub(crate) selection_anchor: Option<u64>,
     /// Unified document undo / redo history.
     pub(crate) history: history::History,
+    /// Declarative keyboard shortcut bindings & user overrides.
+    pub(crate) shortcuts: keymap::ShortcutMap,
+    /// Detached live preview window state (`SharedWindowSpec`).
+    pub(crate) preview_win: preview_win::PreviewWindow,
     next_id: Arc<std::sync::atomic::AtomicU64>,
     /// Number of pages accepted so far in the currently active scan job.
     active_scan_delivered: usize,
@@ -219,6 +226,13 @@ pub struct State {
     pub(crate) split: Option<(u64, Arc<NativeImage>)>,
     /// Where the divider stands, as a part of the canvas width.
     pub(crate) divider: f32,
+    /// Zero-commit live offset for the split divider handle (`Tx::live_only`).
+    pub(crate) live_divider_offset: rune::Live<[f32; 2]>,
+    /// Zero-commit live signal bound to `IMAGE_SLOT` so pure-pan / split-divider `Tx::live_only`
+    /// frames always schedule a GPU redraw without running `view()` or layout.
+    pub(crate) live_canvas_tick: rune::Live<f32>,
+    /// Accumulated two-finger trackpad rotation gesture angle (snaps to ±90° on release).
+    pub(crate) gesture_rotate_deg: f32,
     pub(crate) before: Option<before::Before>,
     /// Show red outline of the embedded raster image bounds inside the PDF/sheet.
     pub(crate) show_bounds: bool,
@@ -235,6 +249,11 @@ pub struct State {
     pub(crate) clean_advanced: bool,
     /// The same in Light and color.
     pub(crate) light_advanced: bool,
+    /// Crop and straighten: whether the collapsible Precision numeric controls section is expanded.
+    pub(crate) crop_precision: bool,
+    /// Numeric field states for Precision manual tilt angle and [left, top, right, bottom] edge trims.
+    pub(crate) precision_angle: rune_kit::NumberFieldState,
+    pub(crate) precision_trims: [rune_kit::NumberFieldState; 4],
     /// User's saved whole-app default scan recipe (applied to newly scanned or opened pages).
     pub(crate) default_recipe: Option<prefs::DefaultRecipe>,
     /// Technical tooltip detail for the status line (kept out of the main bar for calm readability).
@@ -380,12 +399,17 @@ fn initial_state() -> State {
         selected_extra: std::collections::BTreeSet::new(),
         selection_anchor: None,
         history: history::History::default(),
+        shortcuts: keymap::ShortcutMap::new(),
+        preview_win: preview_win::PreviewWindow::default(),
         next_id: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         active_scan_delivered: 0,
         render_rev: 0,
         compare: before::Look::After,
         split: None,
         divider: 0.5,
+        live_divider_offset: rune::Live::new([0.0, 0.0]),
+        live_canvas_tick: rune::Live::new(0.0),
+        gesture_rotate_deg: 0.0,
         before: None,
         show_bounds: true,
         pending_crop_edit: None,
@@ -394,6 +418,9 @@ fn initial_state() -> State {
         capture_open: true,
         clean_advanced: false,
         light_advanced: false,
+        crop_precision: false,
+        precision_angle: rune_kit::NumberFieldState::new(Some(0.0)),
+        precision_trims: std::array::from_fn(|_| rune_kit::NumberFieldState::new(Some(0.0))),
         default_recipe: None,
         status_detail: String::new(),
         embed_sheet: None,
@@ -1579,6 +1606,12 @@ fn handle(s: &mut State, e: Event) {
         Event::EarlierPicture { turn, index, picture } => earlier::drawn(s, turn, index, picture),
         Event::EarlierLoaded { path, result } => earlier::loaded(s, path, result),
         Event::EarlierChanged => earlier::refresh(s),
+        Event::ExportPreviewReady { seq, page_count, bytes_first_page, loupe } => {
+            export_ui::preview_ready(s, seq, page_count, bytes_first_page, loupe);
+        }
+        Event::DetachedPreviewReady { seq, w, h, rgba } => {
+            preview_win::ready(s, seq, w, h, rgba);
+        }
         Event::CopyNotKept(e) => s.status = format!("Opened, but no copy could be kept with your earlier scans: {e}"),
         Event::EditsNotKept(e) => s.status = format!("Couldn't keep your edits beside the original: {e}"),
         Event::PageCopied { number, seq, result } if seq == s.copy_seq => match result {
@@ -1893,9 +1926,6 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         }
     }
     changed |= sides::settle(s) | earlier::settle(s);
-    if matches!(s.modal, ActiveModal::Earlier) {
-        earlier::sync_filtered_selection(s);
-    }
     earlier::track(s, t, tx);
     if s.auto_export.is_some() && s.busy == Busy::Idle && !s.pages.is_empty() && s.pages.iter().all(|p| !p.pending && p.rendered.is_some()) {
         let path = s.auto_export.take().unwrap();
@@ -1914,6 +1944,8 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     if std::mem::take(&mut s.export_flow.reveal) {
         tx.scroll_into_view("export-exact");
     }
+    export_ui::sync_preview(s, t, tx);
+    preview_win::sync(s);
     if std::mem::take(&mut s.reveal_page) {
         match s.selection {
             Selection::Page(id) => tx.scroll_into_view(format!("page-{id}")),
