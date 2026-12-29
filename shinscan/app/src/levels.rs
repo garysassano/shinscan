@@ -13,7 +13,7 @@
 use rune::{Drag, El, Key, LineCap, Phase, Shape, Tx, canvas_with, el};
 use rune_kit::Kit;
 
-use crate::page_state::{ToneEdit, edit_tone};
+use crate::page_state::{ToneEdit, edit_tone, edit_tone_coalesced};
 use crate::{State, doc};
 
 /// The slider ranges, so markers and sliders agree.
@@ -39,14 +39,14 @@ fn gamma_for(black: f32, white: f32, x: f32) -> f32 {
 }
 
 /// Moves marker `m` to input level `x` (0..1), keeping black below white.
-fn put(s: &mut State, m: Marker, x: f32) {
+fn put(s: &mut State, m: Marker, x: f32, done: bool) {
     let Some(t) = doc::shown(s).map(|p| p.tone) else { return };
     let edit = match m {
         Marker::Black => ToneEdit::Black(x),
         Marker::White => ToneEdit::White(x),
         Marker::Grey => ToneEdit::Gamma(gamma_for(t.black, t.white, x)),
     };
-    edit_tone(s, edit);
+    edit_tone_coalesced(s, edit, done);
 }
 
 fn positions(s: &State) -> [(Marker, f32); 3] {
@@ -72,9 +72,10 @@ fn drag(s: &mut State, d: &Drag) {
         }
     }
     if d.cancelled() {
+        crate::history::end_coalesce(s);
         return;
     }
-    put(s, s.levels_marker, x);
+    put(s, s.levels_marker, x, d.phase == Phase::Up);
 }
 
 fn key(s: &mut State, ev: &rune::KeyEvent) -> bool {
@@ -82,8 +83,8 @@ fn key(s: &mut State, ev: &rune::KeyEvent) -> bool {
     let m = s.levels_marker;
     let at = positions(s).into_iter().find(|p| p.0 == m).map_or(0.0, |p| p.1);
     match ev.key {
-        Key::Left => put(s, m, at - step),
-        Key::Right => put(s, m, at + step),
+        Key::Left => put(s, m, at - step, true),
+        Key::Right => put(s, m, at + step, true),
         Key::Tab if !ev.mods.shift && m != Marker::White => s.levels_marker = if m == Marker::Black { Marker::Grey } else { Marker::White },
         _ => return false,
     }

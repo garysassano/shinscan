@@ -20,7 +20,7 @@ use rune_kit::{Button, Kit};
 use shinscan_gpu as gw;
 use shinscan_image::{CURVE_MAX, Curve, Tone};
 
-use crate::page_state::{ToneEdit, edit_tone};
+use crate::page_state::{ToneEdit, edit_tone, edit_tone_coalesced};
 use crate::{State, gpu};
 
 /// Smallest x gap between neighbouring points.
@@ -142,7 +142,7 @@ fn drag(s: &mut State, d: &Drag) {
         Phase::Up => {
             let Some(g) = s.curve_edit.grab.take() else { return };
             if d.cancelled() {
-                edit_tone(s, ToneEdit::SetCurve { channel: ch, curve: g.before });
+                edit_tone_coalesced(s, ToneEdit::SetCurve { channel: ch, curve: g.before }, true);
                 return;
             }
             if g.tearing && remove(&mut pts, g.i) {
@@ -150,7 +150,7 @@ fn drag(s: &mut State, d: &Drag) {
             }
         }
     }
-    edit_tone(s, ToneEdit::SetCurve { channel: ch, curve: Curve::new(&pts) });
+    edit_tone_coalesced(s, ToneEdit::SetCurve { channel: ch, curve: Curve::new(&pts) }, d.phase == Phase::Up);
 }
 
 fn key(s: &mut State, ev: &rune::KeyEvent) -> bool {

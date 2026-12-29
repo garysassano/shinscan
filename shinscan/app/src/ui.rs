@@ -141,8 +141,14 @@ pub fn keys(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
         (Key::Command('s'), true) | (Key::Text(_), true) if is_char(e, 's') => {
             if e.mods.shift { doc::export_selected(s, tx) } else { doc::export(s, tx) }
         }
+        (Key::Command('p'), true) | (Key::Text(_), true) if is_char(e, 'p') => {
+            if e.mods.shift { doc::print_selected(s) } else { doc::print_all(s) }
+        }
         (Key::Command('o'), true) | (Key::Text(_), true) if is_char(e, 'o') => {
             crate::earlier::show(s);
+        }
+        (Key::Command('a'), true) | (Key::Text(_), true) if is_char(e, 'a') && !tx.text_focused() => {
+            doc::select_all(s);
         }
         (Key::Command('r'), true) | (Key::Text(_), true) if is_char(e, 'r') => doc::rotate(s, if e.mods.shift { -1 } else { 1 }),
         (Key::Command('d'), true) | (Key::Text(_), true) if is_char(e, 'd') => doc::duplicate_selected(s),
@@ -154,8 +160,25 @@ pub fn keys(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
         (Key::Text(_), true) if is_char(e, '=') || is_char(e, '+') => { zoom_by(s, 1.25); tx.instant(); }
         (Key::Command('-'), true) | (Key::Text(_), true) if is_char(e, '-') => { zoom_by(s, 0.8); tx.instant(); }
         (Key::Enter, false) if matches!(s.tool, CanvasTool::Crop(_)) => crate::crop::finish(s, true),
-        (Key::Command('z'), true) | (Key::Text(_), true) if is_char(e, 'z') && matches!(s.tool, CanvasTool::Redact(_)) => return crate::redact::undo(s),
-        (Key::Command('z'), true) | (Key::Text(_), true) if is_char(e, 'z') => return crate::brush::undo(s),
+        (Key::Command('y'), true) | (Key::Text(_), true) if is_char(e, 'y') && !tx.text_focused() => {
+            return crate::history::redo(s);
+        }
+        (Key::Command('z'), true) | (Key::Text(_), true) if is_char(e, 'z') && e.mods.shift && !tx.text_focused() => {
+            return crate::history::redo(s);
+        }
+        (Key::Command('z'), true) | (Key::Text(_), true) if is_char(e, 'z') && !tx.text_focused() => {
+            if crate::brush::unselect(s) {
+                return true;
+            }
+            if crate::history::undo(s) {
+                return true;
+            }
+            return if matches!(s.tool, CanvasTool::Redact(_)) {
+                crate::redact::undo(s)
+            } else {
+                crate::brush::undo(s)
+            };
+        }
         // Never the page behind it, also with nothing selected.
         (Key::Delete | Key::Backspace, false) if crate::brush::selecting(s) && !tx.text_focused() => crate::brush::erase_area(s),
         (Key::Escape, _) if crate::brush::unselect(s) => {}
@@ -168,8 +191,9 @@ pub fn keys(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
         (Key::Text(t), false) if t.as_str() == " " && s.over_canvas && !tx.text_focused() && !tx.focus_visible() => s.hand = true,
         (Key::Text(t), false) if matches!(s.tool, CanvasTool::Brush(_)) && t.as_str() == "[" => crate::brush::resize(s, 0.8),
         (Key::Text(t), false) if matches!(s.tool, CanvasTool::Brush(_)) && t.as_str() == "]" => crate::brush::resize(s, 1.25),
-        (Key::Escape, _) if matches!(s.busy, Busy::Scanning { .. } | Busy::Saving) => s.cancel.store(true, Ordering::Relaxed),
+        (Key::Escape, _) if matches!(s.busy, Busy::Scanning { .. } | Busy::Saving | Busy::Printing) => s.cancel.store(true, Ordering::Relaxed),
         (Key::Escape, _) if s.busy == Busy::WaitingForPaper => crate::stop_waiting(s),
+        (Key::Escape, _) if doc::clear_multi_select(s) => {}
         _ => return false,
     }
     true
@@ -746,7 +770,7 @@ pub(crate) fn grip(k: &Kit, key: &'static str, label: &'static str, shown_width:
 pub(crate) fn status_bar(s: &State, k: &Kit, width: f32) -> El {
     let progress = match &s.busy {
         Busy::Scanning { fraction, .. } => Some(*fraction),
-        Busy::Discovering | Busy::Opening | Busy::Saving => Some(None),
+        Busy::Discovering | Busy::Opening | Busy::Saving | Busy::Printing => Some(None),
         Busy::Idle | Busy::WaitingForPaper => None,
     };
     let l = chrome::look(k);
@@ -815,8 +839,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.drop_over {
         layer.push(drop_hint(&k));
     }
-    if let Some(t) = &s.toast {
-        layer.push(toast(t, &k));
+    if !s.toasts.entries().is_empty() {
+        layer.push(toast_region(s, &k));
     }
     // Before an export, whichever tab is showing.
     crate::panels::size_gallery(s, &k, &mut layer, width, height);
@@ -829,33 +853,49 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     root(body, layer)
 }
 
-/// The export toast, above the status bar on the right (a polite live region, like the status).
-fn toast(t: &crate::Toast, k: &Kit) -> El {
-    let glyph = if t.error { &glyphs::WARNING } else { &glyphs::CIRCLE_CHECK };
-    let mut toast = rune_kit::Toast::new("export-toast", t.title.clone())
-        .icon(k, glyph)
-        .description(t.detail.clone())
-        .width(sz(360.0))
-        .on_hover_change(|s: &mut State, over: bool, _: &mut Tx| {
-            if let Some(t) = &mut s.toast {
-                t.hovered = over;
-                if !over {
-                    t.until = 0.0; // poll gives it a fresh few seconds
-                }
-            }
-        })
-        .on_close(|s: &mut State| s.toast = None);
-    if let Some(path) = t.path.clone() {
-        let reveal = path.clone();
-        toast = toast
-            .action(k, "Open", true, move |_: &mut State, tx: &mut Tx| {
-                tx.open_path(&path).ok();
+/// Stacked notifications above the status bar on the right (export, print, and error toasts
+/// coexist cleanly with render-clock countdown bars and hover pause).
+fn toast_region(s: &State, k: &Kit) -> El {
+    let entries = s.toasts.entries();
+    let start = entries.len().saturating_sub(rune_kit::headless::toast::VISIBLE);
+    let mut region = rune_kit::ToastRegion::new()
+        .pin(None, None, Some(px(16.0)), Some(px(crate::layouts::STATUS_H + 14.0)));
+    for entry in &entries[start..] {
+        let t = &entry.options;
+        let id = entry.id;
+        let glyph = if t.error { &glyphs::WARNING } else { &glyphs::CIRCLE_CHECK };
+        let mut toast = rune_kit::Toast::new(entry.key.clone(), t.title.clone())
+            .icon(k, glyph)
+            .description(t.detail.clone())
+            .role(if t.error { "alert" } else { "status" })
+            .width(sz(360.0))
+            .countdown(entry.timer, t.duration_secs, s.clock_secs)
+            .on_hover_change(|s: &mut State, over: bool, _: &mut Tx| {
+                let ev = if over {
+                    rune_kit::ToastEvent::PointerOver { now: s.clock_secs }
+                } else {
+                    rune_kit::ToastEvent::PointerLeft { now: s.clock_secs }
+                };
+                let _ = s.toasts.step(ev);
+                s.toast_wake_at = None;
             })
-            .action(k, "Show in folder", false, move |_: &mut State, tx: &mut Tx| {
-                tx.reveal_path(&reveal).ok();
+            .on_close(move |s: &mut State| {
+                let _ = s.toasts.step(rune_kit::ToastEvent::Dismissed { id: Some(id), now: s.clock_secs });
+                s.toast_wake_at = None;
             });
+        if let Some(path) = t.path.clone() {
+            let reveal = path.clone();
+            toast = toast
+                .action(k, "Open", true, move |_: &mut State, tx: &mut Tx| {
+                    tx.open_path(&path).ok();
+                })
+                .action(k, "Show in folder", false, move |_: &mut State, tx: &mut Tx| {
+                    tx.reveal_path(&reveal).ok();
+                });
+        }
+        region = region.toast(toast.build(k));
     }
-    rune_kit::ToastRegion::new().pin(None, None, Some(px(16.0)), Some(px(crate::layouts::STATUS_H + 14.0))).toast(toast.build(k)).build(k)
+    region.build(k)
 }
 
 /// Shown while files are dragged over the window: where they will go.

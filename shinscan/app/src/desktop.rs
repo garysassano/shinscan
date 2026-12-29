@@ -18,7 +18,21 @@ pub(crate) fn window_ready(window: &WindowHandle) {
     WINDOW.with(|w| *w.borrow_mut() = Some(window.clone()));
     if !crate::window_frame::headless() && std::env::var_os("SHINSCAN_DEMO").is_none() {
         install_jump_list();
+        let _ = rune_notify::register(&rune_notify::Identity::new(crate::APP_ID, "ShinScan"));
     }
+}
+
+/// Posts a silent OS background notification only when the main window is hidden/minimized or
+/// occluded, never during headless tests or demo runs.
+pub(crate) fn notify_background(tx: &Tx, id: &str, title: &str, body: &str) {
+    if tx.window_visible() || crate::window_frame::headless() || std::env::var_os("SHINSCAN_DEMO").is_some() {
+        return;
+    }
+    let _ = rune_notify::post(
+        &rune_notify::Notification::new(id, title)
+            .body(body)
+            .sound(false),
+    );
 }
 
 /// Key of the live main window (for `Tx::focus_window`), defaulting to `"main"`.
@@ -52,7 +66,7 @@ fn progress(busy: &Busy) -> TaskbarProgress {
             let step = (f.clamp(0.0, 1.0) * 100.0).round() / 100.0;
             TaskbarProgress::Value(step)
         }
-        Busy::Scanning { .. } | Busy::Saving => TaskbarProgress::Busy,
+        Busy::Scanning { .. } | Busy::Saving | Busy::Printing => TaskbarProgress::Busy,
         Busy::WaitingForPaper => TaskbarProgress::Paused,
         _ => TaskbarProgress::None,
     }
@@ -143,7 +157,7 @@ pub(crate) fn deliver_copy(s: &mut State, tx: &mut Tx) {
 // ---------------------------------------------------------------------------------------------
 
 /// Every entry runs the same function as its button or shortcut (docs/CONTROLS.md).
-fn page_menu(index: usize, count: usize, exportable: bool) -> PopupMenu {
+fn page_menu(index: usize, count: usize, selected_count: usize, exportable: bool) -> PopupMenu {
     let item = |id: &str, title: &str, keys: &str| {
         let item = PopupItem::new(id, title);
         match keys.parse::<rune::Shortcut>() {
@@ -151,25 +165,40 @@ fn page_menu(index: usize, count: usize, exportable: bool) -> PopupMenu {
             Err(_) => item,
         }
     };
+    let multi = selected_count > 1;
+    let export_lbl = if multi { format!("Export {selected_count} pages…") } else { "Export this page…".into() };
+    let print_lbl = if multi { format!("Print {selected_count} pages…") } else { "Print this page…".into() };
+    let left_lbl = if multi { format!("Turn {selected_count} pages left") } else { "Turn left".into() };
+    let right_lbl = if multi { format!("Turn {selected_count} pages right") } else { "Turn right".into() };
+    let dup_lbl = if multi { format!("Duplicate {selected_count} pages") } else { "Duplicate page".into() };
+    let rm_lbl = if multi { format!("Remove {selected_count} pages") } else { "Remove page".into() };
     PopupMenu::new()
-        .item(item("copy", "Copy image", "ctrl+c").enabled(exportable))
-        .item(item("export", "Export this page…", "ctrl+shift+e").enabled(exportable))
+        .item(item("copy", "Copy image", "ctrl+c").enabled(exportable && !multi))
+        .item(item("export", &export_lbl, "ctrl+shift+e").enabled(exportable))
+        .item(item("print", &print_lbl, "ctrl+shift+p").enabled(exportable))
         .separator()
-        .item(item("left", "Turn left", "ctrl+shift+r"))
-        .item(item("right", "Turn right", "ctrl+r"))
+        .item(item("left", &left_lbl, "ctrl+shift+r"))
+        .item(item("right", &right_lbl, "ctrl+r"))
         .separator()
         .item(item("earlier", "Move earlier", "alt+up").enabled(index > 0))
         .item(item("later", "Move later", "alt+down").enabled(index + 1 < count))
-        .item(item("duplicate", "Duplicate page", "ctrl+d"))
+        .item(item("duplicate", &dup_lbl, "ctrl+d"))
         .separator()
-        .item(item("remove", "Remove page", "delete").destructive(true))
+        .item(item("remove", &rm_lbl, "delete").destructive(true))
 }
 
-/// Selects page `id`, as a click does, and opens its menu at the pointer.
+/// Selects page `id` (preserving multi-selection if `id` is already part of one) and opens its
+/// menu at the pointer.
 pub(crate) fn open_page_menu(s: &mut State, id: u64, at: PointerPress, tx: &mut Tx) {
     let Some(index) = s.pages.iter().position(|p| p.id == id) else { return };
-    doc::select_id(s, id);
-    let menu = page_menu(index, s.pages.len(), s.pages[index].exportable(s));
+    if !(doc::selected_count(s) > 1 && doc::is_selected(s, id)) {
+        doc::select_id(s, id);
+    }
+    let sel = doc::selected_ids(s);
+    let exportable = sel
+        .iter()
+        .all(|&pid| doc::find(s, pid).is_some_and(|p| p.exportable(s)));
+    let menu = page_menu(index, s.pages.len(), sel.len(), exportable);
     tx.popup_menu(menu, at, move |s: &mut State, picked, tx| {
         if let Some(action) = picked {
             run_page_action(s, id, action, tx);
@@ -177,17 +206,18 @@ pub(crate) fn open_page_menu(s: &mut State, id: u64, at: PointerPress, tx: &mut 
     });
 }
 
-/// Acts on page `id` only: the list may have changed while the menu was open.
+/// Acts on the targeted page (or preserved multi-selection containing `id`).
 fn run_page_action(s: &mut State, id: u64, action: &str, tx: &mut Tx) {
     if !s.pages.iter().any(|p| p.id == id) {
         return;
     }
-    if s.selection != Selection::Page(id) {
+    if !doc::is_selected(s, id) {
         doc::select_id(s, id);
     }
     match action {
         "copy" => copy_page(s),
         "export" => doc::export_selected(s, tx),
+        "print" => doc::print_selected(s),
         "left" => doc::rotate(s, -1),
         "right" => doc::rotate(s, 1),
         "earlier" => doc::move_selected(s, -1),
@@ -223,17 +253,21 @@ mod tests {
 
     #[test]
     fn page_menu_has_valid_shortcuts_and_disables_what_cannot_run() {
-        let menu = page_menu(0, 1, false);
-        for id in ["copy", "export", "earlier", "later"] {
+        let menu = page_menu(0, 1, 1, false);
+        for id in ["copy", "export", "print", "earlier", "later"] {
             assert!(!menu.find(id).unwrap().is_enabled(), "{id}");
         }
         for id in ["left", "right", "duplicate", "remove"] {
             assert!(menu.find(id).unwrap().is_enabled(), "{id}");
         }
-        let menu = page_menu(1, 3, true);
-        for id in ["copy", "export", "left", "right", "earlier", "later", "duplicate", "remove"] {
+        let menu = page_menu(1, 3, 1, true);
+        for id in ["copy", "export", "print", "left", "right", "earlier", "later", "duplicate", "remove"] {
             let item = menu.find(id).unwrap();
             assert!(item.is_enabled() && item.key_equivalent_shortcut().is_some(), "{id}");
         }
+        let multi = page_menu(1, 3, 2, true);
+        assert!(!multi.find("copy").unwrap().is_enabled(), "multi-select copy stays disabled");
+        assert!(multi.find("export").unwrap().is_enabled());
+        assert!(multi.find("print").unwrap().is_enabled());
     }
 }

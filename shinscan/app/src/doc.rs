@@ -604,7 +604,127 @@ pub fn render_now(s: &mut State, id: u64) {
     s.evict_to_budget(0);
 }
 
-/// Shows page `i` of the document.
+/// Whether page `id` is currently selected (either primary or in multi-selection).
+pub fn is_selected(s: &State, id: u64) -> bool {
+    s.selection == Selection::Page(id) || s.selected_extra.contains(&id)
+}
+
+/// All currently selected page IDs in document order.
+pub fn selected_ids(s: &State) -> Vec<u64> {
+    s.pages.iter().filter(|p| is_selected(s, p.id)).map(|p| p.id).collect()
+}
+
+/// Number of currently selected pages.
+pub fn selected_count(s: &State) -> usize {
+    let primary = match s.selection {
+        Selection::Page(id) if s.pages.iter().any(|p| p.id == id) => 1,
+        _ => 0,
+    };
+    primary + s.selected_extra.iter().filter(|&&id| s.pages.iter().any(|p| p.id == id)).count()
+}
+
+/// Drops any stale IDs from `selected_extra` (never containing the primary or removed pages).
+pub(crate) fn sanitize_selection(s: &mut State) {
+    let primary = match s.selection {
+        Selection::Page(id) => Some(id),
+        Selection::None => None,
+    };
+    s.selected_extra.retain(|&id| Some(id) != primary && s.pages.iter().any(|p| p.id == id));
+}
+
+/// Clears multi-selection back to the primary shown page. Returns `true` if extra pages were cleared.
+pub fn clear_multi_select(s: &mut State) -> bool {
+    let had = !s.selected_extra.is_empty();
+    s.selected_extra.clear();
+    if let Selection::Page(id) = s.selection {
+        s.selection_anchor = Some(id);
+    }
+    had
+}
+
+/// Selects every page in the document while keeping the current primary page on canvas.
+pub fn select_all(s: &mut State) {
+    if s.pages.is_empty() {
+        return;
+    }
+    if s.selection == Selection::None {
+        select(s, 0);
+    }
+    let Selection::Page(primary) = s.selection else { return };
+    s.selected_extra = s.pages.iter().map(|p| p.id).filter(|&id| id != primary).collect();
+    if s.pages.len() > 1 {
+        s.status = format!("All {} pages selected.", s.pages.len());
+    }
+}
+
+/// Toggles page `id` in the multi-selection (`Ctrl+Click` / `Cmd+Click`).
+pub fn select_toggle(s: &mut State, id: u64) {
+    if !s.pages.iter().any(|p| p.id == id) {
+        return;
+    }
+    match s.selection {
+        Selection::None => select_id(s, id),
+        Selection::Page(primary) if primary == id => {
+            if let Some(next) = s.pages.iter().map(|p| p.id).find(|x| s.selected_extra.contains(x)) {
+                s.selected_extra.remove(&next);
+                set_primary_keep_multi(s, next);
+            }
+        }
+        Selection::Page(_) if s.selected_extra.remove(&id) => {
+            s.selection_anchor = Some(id);
+        }
+        Selection::Page(primary) => {
+            s.selected_extra.insert(primary);
+            s.selection_anchor = Some(id);
+            set_primary_keep_multi(s, id);
+        }
+    }
+    let n = selected_count(s);
+    if n > 1 {
+        s.status = format!("{n} pages selected.");
+    }
+}
+
+/// Selects a contiguous range from the anchor (or current primary) to `id` (`Shift+Click`).
+pub fn select_range(s: &mut State, id: u64) {
+    let Some(to) = s.pages.iter().position(|p| p.id == id) else { return };
+    let anchor = s
+        .selection_anchor
+        .and_then(|aid| s.pages.iter().position(|p| p.id == aid))
+        .or_else(|| selected_index(s))
+        .unwrap_or(to);
+    let (lo, hi) = (anchor.min(to), anchor.max(to));
+    s.selected_extra.clear();
+    for p in &s.pages[lo..=hi] {
+        if p.id != id {
+            s.selected_extra.insert(p.id);
+        }
+    }
+    if s.selection_anchor.is_none() {
+        s.selection_anchor = s.pages.get(anchor).map(|p| p.id);
+    }
+    set_primary_keep_multi(s, id);
+    let n = selected_count(s);
+    if n > 1 {
+        s.status = format!("{n} pages selected.");
+    }
+}
+
+fn set_primary_keep_multi(s: &mut State, id: u64) {
+    if !s.pages.iter().any(|p| p.id == id) {
+        return;
+    }
+    crate::page_state::set_tool(s, CanvasTool::Move);
+    crate::page_state::close_page_overlays(s);
+    s.selected_extra.remove(&id);
+    s.selection = Selection::Page(id);
+    s.compare = Look::After;
+    s.reveal_page = true;
+    refresh_image(s, true);
+    crate::multi::offer(s);
+}
+
+/// Shows page `i` of the document (clearing any multi-selection).
 pub fn select(s: &mut State, i: usize) {
     let Some(id) = s.pages.get(i).map(|p| p.id) else {
         return;
@@ -612,18 +732,14 @@ pub fn select(s: &mut State, i: usize) {
     select_id(s, id);
 }
 
-/// Shows page `id` of the document.
+/// Shows page `id` of the document (clearing any multi-selection).
 pub fn select_id(s: &mut State, id: u64) {
     if !s.pages.iter().any(|p| p.id == id) {
         return;
     }
-    crate::page_state::set_tool(s, CanvasTool::Move);
-    crate::page_state::close_page_overlays(s);
-    s.selection = Selection::Page(id);
-    s.compare = Look::After;
-    s.reveal_page = true;
-    refresh_image(s, true);
-    crate::multi::offer(s);
+    s.selected_extra.clear();
+    s.selection_anchor = Some(id);
+    set_primary_keep_multi(s, id);
 }
 
 /// Puts the shown page on the canvas (its rendered copy, or the original for Before);
@@ -767,24 +883,38 @@ fn all_gone(s: &mut State) {
 
 pub fn delete_selected(s: &mut State) {
     crate::page_state::set_tool(s, CanvasTool::Move);
-    let fallback_index = match s.selection {
-        Selection::Page(id) => {
-            if let Some(i) = s.pages.iter().position(|p| p.id == id) {
-                let page = s.pages.remove(i);
-                crate::earlier::put_aside(s, &page);
-                s.selection = Selection::None;
-                s.pages.len().checked_sub(1).map(|last| i.min(last))
+    let ids = selected_ids(s);
+    if ids.is_empty() {
+        return;
+    }
+    let label = if ids.len() == 1 { "remove page".to_owned() } else { format!("remove {} pages", ids.len()) };
+    crate::history::transaction(s, label, |s| {
+        let first_idx = s.pages.iter().position(|p| ids.contains(&p.id)).unwrap_or(0);
+        let id_set: std::collections::BTreeSet<u64> = ids.iter().copied().collect();
+        let mut removed = Vec::new();
+        let mut kept = Vec::with_capacity(s.pages.len().saturating_sub(ids.len()));
+        for page in std::mem::take(&mut s.pages) {
+            if id_set.contains(&page.id) {
+                removed.push(page);
             } else {
-                s.selection = Selection::None;
-                (!s.pages.is_empty()).then_some(0)
+                kept.push(page);
             }
         }
-        Selection::None => return,
-    };
-    match fallback_index {
-        Some(i) => select(s, i),
-        None => all_gone(s),
-    }
+        s.pages = kept;
+        for page in &removed {
+            crate::earlier::put_aside(s, page);
+        }
+        s.selection = Selection::None;
+        s.selected_extra.clear();
+        s.selection_anchor = None;
+        match s.pages.len().checked_sub(1).map(|last| first_idx.min(last)) {
+            Some(i) => select(s, i),
+            None => all_gone(s),
+        }
+        if removed.len() > 1 {
+            s.status = format!("Removed {} pages. Ctrl+Z to undo.", removed.len());
+        }
+    });
     s.prune_unreferenced_captures();
 }
 
@@ -792,41 +922,116 @@ pub fn delete_selected(s: &mut State) {
 /// the shown page shown where it can.
 pub fn remove_page(s: &mut State, id: u64) {
     let Some(i) = s.pages.iter().position(|p| p.id == id) else { return };
-    let was_shown = s.selection == Selection::Page(id);
-    let page = s.pages.remove(i);
-    crate::earlier::put_aside(s, &page);
-    if was_shown {
-        s.selection = Selection::None;
-        match s.pages.len().checked_sub(1).map(|last| i.min(last)) {
-            Some(j) => select(s, j),
-            None => all_gone(s),
+    crate::history::transaction(s, "remove page", |s| {
+        let was_shown = s.selection == Selection::Page(id);
+        s.selected_extra.remove(&id);
+        let page = s.pages.remove(i);
+        crate::earlier::put_aside(s, &page);
+        if was_shown {
+            s.selection = Selection::None;
+            match s.pages.len().checked_sub(1).map(|last| i.min(last)) {
+                Some(j) => select(s, j),
+                None => all_gone(s),
+            }
         }
-    }
+    });
     s.prune_unreferenced_captures();
 }
 
-/// Moves the selected page `delta` places (−1 up, +1 down).
+/// Moves the selected page(s) `delta` places (−1 up, +1 down).
 pub fn move_selected(s: &mut State, delta: i32) {
-    let Some(i) = selected_index(s) else { return };
-    let j = i as i32 + delta;
-    if j < 0 || j as usize >= s.pages.len() {
+    let ids = selected_ids(s);
+    if ids.is_empty() || delta == 0 {
         return;
     }
-    s.pages.swap(i, j as usize);
-    s.reveal_page = true;
-    refresh_image(s, false);
+    if ids.len() == 1 {
+        let Some(i) = selected_index(s) else { return };
+        let j = i as i32 + delta;
+        if j < 0 || j as usize >= s.pages.len() {
+            return;
+        }
+        crate::history::transaction(s, "reorder page", |s| {
+            s.pages.swap(i, j as usize);
+            s.reveal_page = true;
+            refresh_image(s, false);
+        });
+        return;
+    }
+    let indices: Vec<usize> = ids.iter().filter_map(|id| s.pages.iter().position(|p| p.id == *id)).collect();
+    let Some(&first) = indices.first() else { return };
+    let Some(&last) = indices.last() else { return };
+    if (delta < 0 && first == 0) || (delta > 0 && last + 1 >= s.pages.len()) {
+        return;
+    }
+    let to_index = if delta < 0 { first - 1 } else { first + 1 };
+    let id_strings: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+    reorder_pages(s, &id_strings, to_index);
 }
 
-/// Puts a copy of the selected page right after it and shows the copy. The copy shares the
-/// original scan (never duplicated in memory or on disk) and starts with the same recipe, which
-/// is then its own: e.g. one copy in colour, one in black and white, or a page twice in a PDF.
+/// Puts copies of the selected page(s) right after them and selects the copies. Each copy shares
+/// its original scan (never duplicated in memory or on disk) and starts with the same recipe.
 pub fn duplicate_selected(s: &mut State) {
     crate::page_state::set_tool(s, CanvasTool::Move);
-    let Some(i) = selected_index(s) else { return };
-    let new_id = s.alloc_id();
-    let tick = s.captures.next_tick();
-    let p = &s.pages[i];
-    let copy = Page {
+    let ids = selected_ids(s);
+    if ids.is_empty() {
+        return;
+    }
+    let label = if ids.len() == 1 { "duplicate page".to_owned() } else { format!("duplicate {} pages", ids.len()) };
+    crate::history::transaction(s, label, |s| {
+        if ids.len() == 1 {
+            let Some(i) = selected_index(s) else { return };
+            let copy = {
+                let p = s.pages[i].id;
+                let idx = s.pages.iter().position(|x| x.id == p).unwrap();
+                let snapshot_src = &s.pages[idx];
+                // Borrow-split via helper fields
+                let new_id = s.alloc_id();
+                let tick = s.captures.next_tick();
+                let mut c = clone_page_fields(snapshot_src, new_id, tick);
+                c.last_used_tick = tick;
+                c
+            };
+            let id = copy.id;
+            let ready = !copy.pending && copy.rendered.is_some();
+            s.pages.insert(i + 1, copy);
+            if !ready {
+                render(s, id);
+            }
+            select_id(s, id);
+            s.status = format!("Page {} copied as page {}.", i + 1, i + 2);
+            return;
+        }
+        let last_idx = s.pages.iter().rposition(|p| ids.contains(&p.id)).unwrap_or(0);
+        let mut copies = Vec::with_capacity(ids.len());
+        let mut to_render = Vec::new();
+        for &src_id in &ids {
+            let new_id = s.alloc_id();
+            let tick = s.captures.next_tick();
+            if let Some(src) = s.pages.iter().find(|p| p.id == src_id) {
+                let copy = clone_page_fields(src, new_id, tick);
+                if copy.pending || copy.rendered.is_none() {
+                    to_render.push(copy.id);
+                }
+                copies.push(copy);
+            }
+        }
+        let new_ids: Vec<u64> = copies.iter().map(|p| p.id).collect();
+        let insert_at = last_idx + 1;
+        s.pages.splice(insert_at..insert_at, copies);
+        for id in to_render {
+            render(s, id);
+        }
+        if let Some(&first_new) = new_ids.first() {
+            s.selected_extra = new_ids.iter().skip(1).copied().collect();
+            s.selection_anchor = Some(first_new);
+            set_primary_keep_multi(s, first_new);
+            s.status = format!("Duplicated {} pages.", new_ids.len());
+        }
+    });
+}
+
+fn clone_page_fields(p: &Page, new_id: u64, tick: u64) -> Page {
+    Page {
         id: new_id,
         capture_id: p.capture_id,
         original_size: p.original_size,
@@ -834,7 +1039,6 @@ pub fn duplicate_selected(s: &mut State) {
         overview: p.overview.clone(),
         source_meta: p.source_meta.clone(),
         region: p.region,
-        // A copy of a joined page is a picture of its own; only the first can be taken apart.
         sides: Vec::new(),
         req: p.req.clone(),
         name: p.name.clone(),
@@ -874,15 +1078,7 @@ pub fn duplicate_selected(s: &mut State) {
         original_file: p.original_file.clone(),
         rev: 0,
         last_used_tick: tick,
-    };
-    let id = copy.id;
-    let ready = !copy.pending && copy.rendered.is_some();
-    s.pages.insert(i + 1, copy);
-    if !ready {
-        render(s, id);
     }
-    select_id(s, id);
-    s.status = format!("Page {} copied as page {}.", i + 1, i + 2);
 }
 
 /// Moves page `from` to place `to` (drag and drop), keeping the selection on the same page.
@@ -890,11 +1086,64 @@ pub fn move_page(s: &mut State, from: usize, to: usize) {
     if from >= s.pages.len() || to >= s.pages.len() || from == to {
         return;
     }
-    let p = s.pages.remove(from);
-    s.pages.insert(to, p);
-    s.reveal_page = true;
-    refresh_image(s, false);
-    s.status = format!("Page {} moved to place {}.", from + 1, to + 1);
+    crate::history::transaction(s, "reorder page", |s| {
+        let p = s.pages.remove(from);
+        s.pages.insert(to, p);
+        s.reveal_page = true;
+        refresh_image(s, false);
+        s.status = format!("Page {} moved to place {}.", from + 1, to + 1);
+    });
+}
+
+/// Reorders one or more pages (by stringified stable ID) to post-removal destination index
+/// `to_index`, matching `rune_kit::SortableMultiMove`.
+pub fn reorder_pages(s: &mut State, item_ids: &[String], to_index: usize) {
+    let move_ids: Vec<u64> = item_ids.iter().filter_map(|id| id.parse::<u64>().ok()).collect();
+    if move_ids.is_empty() {
+        return;
+    }
+    let before_order: Vec<u64> = s.pages.iter().map(|p| p.id).collect();
+    let move_set: std::collections::HashSet<u64> = move_ids.iter().copied().collect();
+    let mut kept_order = Vec::with_capacity(before_order.len());
+    let mut moving_order = Vec::with_capacity(move_ids.len());
+    for id in &before_order {
+        if move_set.contains(id) {
+            moving_order.push(*id);
+        } else {
+            kept_order.push(*id);
+        }
+    }
+    let at = to_index.min(kept_order.len());
+    kept_order.splice(at..at, moving_order.iter().copied());
+    if kept_order == before_order {
+        return;
+    }
+    let label = if moving_order.len() == 1 {
+        "reorder page".to_owned()
+    } else {
+        format!("reorder {} pages", moving_order.len())
+    };
+    crate::history::transaction(s, label, |s| {
+        let mut moving = Vec::with_capacity(moving_order.len());
+        let mut kept = Vec::with_capacity(s.pages.len());
+        for page in std::mem::take(&mut s.pages) {
+            if move_set.contains(&page.id) {
+                moving.push(page);
+            } else {
+                kept.push(page);
+            }
+        }
+        let at = to_index.min(kept.len());
+        kept.splice(at..at, moving);
+        s.pages = kept;
+        s.reveal_page = true;
+        refresh_image(s, false);
+        s.status = if moving_order.len() == 1 {
+            format!("Page moved to place {}.", at + 1)
+        } else {
+            format!("Moved {} pages to place {}.", moving_order.len(), at + 1)
+        };
+    });
 }
 
 #[cfg(test)]
@@ -999,11 +1248,11 @@ mod tests {
         select_id(&mut s, id2);
 
         // Whole-binder target includes both pages.
-        s.export_page_id = None;
+        s.export_page_ids = None;
         assert_eq!(export_targets(&s).iter().map(|p| p.id).collect::<Vec<_>>(), vec![id1, id2]);
 
         // Single-page target selects ONLY page 2 and leaves the 2-page binder intact.
-        s.export_page_id = Some(id2);
+        s.export_page_ids = Some(vec![id2]);
         let single = export_targets(&s);
         assert_eq!(single.len(), 1);
         assert_eq!(single[0].id, id2);
@@ -1085,17 +1334,141 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn multi_selection_batch_rotate_duplicate_delete_and_reorder_undo_cleanly() {
+        let mut s = crate::initial_state();
+        let ids: Vec<u64> = (0..4)
+            .map(|_| {
+                let p = sheet(&mut s);
+                let id = p.id;
+                s.pages.push(p);
+                render_now(&mut s, id);
+                id
+            })
+            .collect();
+        select_id(&mut s, ids[0]);
+        select_range(&mut s, ids[2]);
+        assert_eq!(selected_ids(&s), vec![ids[0], ids[1], ids[2]]);
+        assert_eq!(selected_count(&s), 3);
+
+        // Toggle off middle page with Ctrl+Click semantics.
+        select_toggle(&mut s, ids[1]);
+        assert_eq!(selected_ids(&s), vec![ids[0], ids[2]]);
+
+        // Batch rotate rotates both selected pages in one undoable step.
+        rotate(&mut s, 1);
+        assert_eq!(s.pages.iter().map(|p| p.turns).collect::<Vec<_>>(), vec![1, 0, 1, 0]);
+        assert!(crate::history::undo(&mut s));
+        assert_eq!(s.pages.iter().map(|p| p.turns).collect::<Vec<_>>(), vec![0, 0, 0, 0]);
+
+        // Multi-item reorder moves selected non-contiguous pages together to end and undoes cleanly.
+        let move_ids = vec![ids[0].to_string(), ids[2].to_string()];
+        reorder_pages(&mut s, &move_ids, 2);
+        assert_eq!(s.pages.iter().map(|p| p.id).collect::<Vec<_>>(), vec![ids[1], ids[3], ids[0], ids[2]]);
+        assert!(crate::history::undo(&mut s));
+        assert_eq!(s.pages.iter().map(|p| p.id).collect::<Vec<_>>(), ids);
+
+        // Batch duplicate + undo.
+        duplicate_selected(&mut s);
+        assert_eq!(s.pages.len(), 6);
+        assert!(crate::history::undo(&mut s));
+        assert_eq!(s.pages.len(), 4);
+
+        // Batch delete + undo restores all removed pages.
+        delete_selected(&mut s);
+        assert_eq!(s.pages.iter().map(|p| p.id).collect::<Vec<_>>(), vec![ids[1], ids[3]]);
+        assert!(crate::history::undo(&mut s));
+        assert_eq!(s.pages.iter().map(|p| p.id).collect::<Vec<_>>(), ids);
+
+        // Select all & Esc clears back to primary.
+        select_all(&mut s);
+        assert_eq!(selected_count(&s), 4);
+        assert!(clear_multi_select(&mut s));
+        assert_eq!(selected_count(&s), 1);
+    }
+
+    #[test]
+    fn print_preparation_composites_embed_sheet_preserves_redactions_and_drag_out_is_lazy() {
+        let mut s = crate::initial_state();
+        let req = ScanRequest {
+            source: Source::Flatbed,
+            resolution: 100,
+            color_mode: ColorMode::Color,
+            bit_depth: 8,
+            area_mm: None,
+        };
+        let img = Image16 { width: 200, height: 100, data: vec![50_000; 200 * 100 * 4], srgb: true };
+        let mut p = new_page(&mut s, img, req, "card.png".into());
+        let id = p.id;
+        p.opts = Some(PageOptions {
+            paper: Some((210.0, 297.0)),
+            sheet_mode: shinscan_image::SheetMode::Embed,
+            ..Default::default()
+        });
+        p.redactions.push([0.0, 0.0, 0.5, 0.5]);
+        s.pages.push(p);
+        render_now(&mut s, id);
+        select_id(&mut s, id);
+
+        let ep = build_export_page(&s, &s.pages[0]).unwrap();
+        let prepared = jobs::prepare_print_pages(&[ep], &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        assert_eq!(prepared.pages.len(), 1);
+        assert_eq!(prepared.paper, rune::PaperSize::A4);
+        assert_eq!(prepared.orientation, rune::PageOrientation::Portrait);
+        let page0 = &prepared.pages[0];
+        // A4 at 100 dpi ≈ 827 × 1169 px; top-left corner of sheet is white paper (255).
+        assert!(page0.width() >= 820 && page0.height() >= 1160);
+        assert_eq!(&page0.rgba()[0..4], &[255, 255, 255, 255], "sheet background must be white paper");
+        // Verify burned redaction appears inside the centered item on the sheet (black pixels exist).
+        let black_px = page0
+            .rgba()
+            .chunks_exact(4)
+            .filter(|px| px[0] < 8 && px[1] < 8 && px[2] < 8 && px[3] == 255)
+            .count();
+        assert!(black_px > 2000, "burned redaction must appear in prepared print raster (got {black_px})");
+
+        // Validate PrintJob encoding through Rune's print pipeline without launching an OS dialog.
+        let pdf_bytes = rune::PrintJob::raster_pages(prepared.pages)
+            .job_name("ShinScan test")
+            .paper_size(prepared.paper)
+            .orientation(prepared.orientation)
+            .margins(rune::PrintMargins::none())
+            .to_pdf()
+            .unwrap();
+        assert!(pdf_bytes.starts_with(b"%PDF-"), "PrintJob::to_pdf must produce valid PDF bytes");
+
+        // Lazy drag-out PromisedFile carries a sanitized PDF promise.
+        s.busy = Busy::Idle;
+        let item = drag_out_item(&s, Some(&[id])).expect("drag item must be built");
+        assert_eq!(item.promises().len(), 1);
+        assert!(item.promises()[0].name().ends_with(".pdf"));
+    }
 }
 
-/// Turns the shown page by `quarters` × 90° (lossless; part of its recipe).
+/// Turns the selected page(s) by `quarters` × 90° (lossless; part of their recipe).
 pub fn rotate(s: &mut State, quarters: i32) {
     crate::page_state::set_tool(s, CanvasTool::Move);
-    let Some(p) = shown_mut(s) else { return };
-    // From how it is seen now, even while its way up is still looked for.
-    p.look_up = false;
-    turn(p, quarters);
-    let id = p.id;
-    render(s, id);
+    let ids = selected_ids(s);
+    if ids.is_empty() {
+        return;
+    }
+    let dir = if quarters.rem_euclid(4) == 3 { "turn left" } else { "turn right" };
+    let label = if ids.len() == 1 {
+        dir.to_owned()
+    } else {
+        format!("{dir} ({} pages)", ids.len())
+    };
+    crate::history::transaction(s, label, |s| {
+        for &id in &ids {
+            if let Some(p) = find_mut(s, id) {
+                // From how it is seen now, even while its way up is still looked for.
+                p.look_up = false;
+                turn(p, quarters);
+            }
+            render(s, id);
+        }
+    });
 }
 
 /// Turns a page with everything placed on it; it needs a new render.
@@ -1176,31 +1549,109 @@ pub(crate) fn picture(p: &Page, max: u32, gray: bool) -> Option<rune::Pixels> {
     Some(rune::Pixels::from_rgba(small.width, small.height, rgba))
 }
 
-/// Pages targeted by the active export flow (`Some(id)` = that single page, `None` = entire binder).
+/// Pages targeted by the active export flow (`Some(ids)` = those pages in binder order,
+/// `None` = entire binder).
 pub(crate) fn export_targets(s: &State) -> Vec<&Page> {
-    match s.export_page_id {
-        Some(id) => s.pages.iter().filter(|p| p.id == id).collect(),
+    match &s.export_page_ids {
+        Some(ids) => s.pages.iter().filter(|p| ids.contains(&p.id)).collect(),
         None => s.pages.iter().collect(),
     }
 }
 
 /// Export: opens the Export dialog for every page (format, output resolution, color & depth).
 pub fn export(s: &mut State, _tx: &mut Tx) {
-    s.export_page_id = None;
+    s.export_page_ids = None;
     start_export(s);
 }
 
-/// Export only the currently selected document page (without affecting other pages in the binder).
+/// Export only the currently selected page(s) (without affecting other pages in the binder).
 pub fn export_selected(s: &mut State, _tx: &mut Tx) {
-    let Some(id) = (match s.selection {
-        Selection::Page(id) => Some(id),
-        Selection::None => None,
-    }) else {
+    let ids = selected_ids(s);
+    if ids.is_empty() {
         s.status = "Select a scanned page first to export it on its own.".into();
         return;
-    };
-    s.export_page_id = Some(id);
+    }
+    s.export_page_ids = Some(ids);
     start_export(s);
+}
+
+/// Prints all pages (or all selected pages when multiple pages are selected) via the native OS
+/// print dialog (`Ctrl+P`).
+pub fn print_all(s: &mut State) {
+    let ids = selected_ids(s);
+    if ids.len() > 1 {
+        start_print(s, Some(ids));
+    } else {
+        start_print(s, None);
+    }
+}
+
+/// Prints only the currently selected page(s) via the native OS print dialog (`Ctrl+Shift+P`).
+pub fn print_selected(s: &mut State) {
+    let ids = selected_ids(s);
+    if ids.is_empty() {
+        s.status = "Select a scanned page first to print it.".into();
+        return;
+    }
+    start_print(s, Some(ids));
+}
+
+fn start_print(s: &mut State, only_ids: Option<Vec<u64>>) {
+    if s.workers.closing || s.busy != Busy::Idle {
+        return;
+    }
+    crate::page_state::set_tool(s, CanvasTool::Move);
+    let targets: Vec<&Page> = match &only_ids {
+        Some(ids) => s.pages.iter().filter(|p| ids.contains(&p.id)).collect(),
+        None => s.pages.iter().collect(),
+    };
+    if targets.is_empty() {
+        s.status = "Nothing to print yet: scan or open some pages first.".into();
+        return;
+    }
+    if let Some(p) = targets.iter().find(|p| !p.exportable(s)) {
+        let num = s.pages.iter().position(|q| q.id == p.id).map_or(1, |i| i + 1);
+        s.status = format!("Page {num} is still being prepared; print in a moment.");
+        return;
+    }
+    let Some(pages): Option<Vec<jobs::ExportPage>> = targets.iter().map(|p| build_export_page(s, p)).collect() else {
+        s.status = "A page's source pixels are unavailable for printing.".into();
+        return;
+    };
+    let count = pages.len();
+    let title = if count == 1 {
+        let num = s.pages.iter().position(|p| p.id == targets[0].id).map_or(1, |i| i + 1);
+        format!("ShinScan - Page {num}")
+    } else {
+        format!("ShinScan - {count} pages")
+    };
+    s.busy = Busy::Printing;
+    s.status = format!("Preparing {count} page{} to print…", if count == 1 { "" } else { "s" });
+    s.cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    s.workers.export = Some(jobs::prepare_print(pages, title, s.cancel.clone()));
+}
+
+/// Builds a lazy OS drag-out [`rune::DragItem`] for `only_ids` (`None` = all pages in the binder).
+/// Never renders pixels until the user drops onto an external application.
+pub(crate) fn drag_out_item(s: &State, only_ids: Option<&[u64]>) -> Option<rune::DragItem> {
+    if matches!(s.busy, Busy::Scanning { .. } | Busy::Saving | Busy::Printing) || s.pages.is_empty() {
+        return None;
+    }
+    let targets: Vec<&Page> = match only_ids {
+        Some(ids) => s.pages.iter().filter(|p| ids.contains(&p.id)).collect(),
+        None => s.pages.iter().collect(),
+    };
+    if targets.is_empty() || targets.iter().any(|p| !p.exportable(s)) {
+        return None;
+    }
+    let pages: Vec<jobs::ExportPage> = targets.iter().map(|p| build_export_page(s, p)).collect::<Option<Vec<_>>>()?;
+    let stem = if pages.len() == 1 && s.pages.len() > 1 {
+        let num = s.pages.iter().position(|p| p.id == targets[0].id).map_or(1, |i| i + 1);
+        format!("shinscan-p{num}")
+    } else {
+        "shinscan".to_owned()
+    };
+    jobs::drag_out_promised_file(pages, s.export_opts, &stem)
 }
 
 fn start_export(s: &mut State) {
@@ -1210,7 +1661,7 @@ fn start_export(s: &mut State) {
     }
     let targets = export_targets(s);
     if targets.is_empty() {
-        s.export_page_id = None;
+        s.export_page_ids = None;
         s.status = "Nothing to export yet: scan or open some pages first.".into();
         return;
     }
@@ -1226,7 +1677,7 @@ fn start_export(s: &mut State) {
 
 /// Forgets everything that was for one export only.
 pub(crate) fn end_export(s: &mut State) {
-    s.export_page_id = None;
+    s.export_page_ids = None;
     s.export_keep.clear();
     s.export_flow = Default::default();
 }
@@ -1254,7 +1705,11 @@ pub(crate) fn export_dest(s: &State) -> std::path::PathBuf {
         return named_for(path, format);
     }
     let stem = &s.export_flow.stem;
-    let page = s.export_page_id.filter(|_| s.pages.len() > 1).and_then(|id| s.pages.iter().position(|p| p.id == id));
+    let page = s
+        .export_page_ids
+        .as_deref()
+        .and_then(|ids| (ids.len() == 1 && s.pages.len() > 1).then_some(ids[0]))
+        .and_then(|id| s.pages.iter().position(|p| p.id == id));
     let name = match page {
         Some(i) => format!("{stem}-p{}.{}", i + 1, format.ext()),
         None => format!("{stem}.{}", format.ext()),
@@ -1302,7 +1757,7 @@ pub(crate) fn export_now(s: &mut State) {
     export_with_consent(s, dest, opts, confirmed);
 }
 
-/// Exports targeted pages (all pages, or the single selected page when `s.export_page_id` is set)
+/// Exports targeted pages (all pages, or the selected page(s) when `s.export_page_ids` is set)
 /// to `path` using the validated [`shinscan_image::ExportOptions`].
 pub fn export_to(s: &mut State, path: std::path::PathBuf, opts: shinscan_image::ExportOptions) {
     export_with_consent(s, path, opts, None);
@@ -1356,24 +1811,28 @@ fn export_with_consent(
     }
     crate::page_state::set_tool(s, CanvasTool::Move);
     if let Err(err) = opts.validate() {
-        s.export_page_id = None;
+        s.export_page_ids = None;
         s.status = err;
         return;
     }
-    let single_num = s.export_page_id.and_then(|id| s.pages.iter().position(|p| p.id == id).map(|i| i + 1));
+    let single_num = s
+        .export_page_ids
+        .as_deref()
+        .and_then(|ids| (ids.len() == 1).then_some(ids[0]))
+        .and_then(|id| s.pages.iter().position(|p| p.id == id).map(|i| i + 1));
     let targets = export_targets(s);
     if targets.is_empty() || targets.iter().any(|p| !p.exportable(s)) {
-        s.export_page_id = None;
+        s.export_page_ids = None;
         s.status = "A page is still updating. Export when the preview is ready.".into();
         return;
     }
     let Some(pages): Option<Vec<jobs::ExportPage>> = targets.into_iter().map(|p| build_export_page(s, p)).collect() else {
-        s.export_page_id = None;
+        s.export_page_ids = None;
         s.status = "A page's source pixels are unavailable for export.".into();
         return;
     };
     let count = pages.len();
-    s.export_page_id = None;
+    s.export_page_ids = None;
     s.busy = Busy::Saving;
     s.status = match single_num {
         Some(num) if s.pages.len() > 1 => format!("Exporting page {num}…"),

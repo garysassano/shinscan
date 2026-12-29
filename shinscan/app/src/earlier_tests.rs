@@ -316,7 +316,7 @@ fn a_changed_original_opens_without_edits_made_on_another_picture() {
     let mut s = state(&dir.0);
     reopen(&mut s, &dir.0, 0, None);
     assert_eq!((s.pages[0].original_size, s.pages[0].turns), ((150, 160), 0));
-    assert!(s.toast.is_some() && s.status.contains("changed"));
+    assert!(!s.toasts.entries().is_empty() && s.status.contains("changed"));
 }
 
 #[test]
@@ -339,6 +339,41 @@ fn finds_every_folder_and_loose_pictures_newest_first() {
     write_scan(&dir.0, "from-elsewhere.tif", &image(20, 20, 1));
     assert!(list(&dir.0, NOW).iter().any(|f| f.title == "Loose files" && f.entries.len() == 1));
     assert!(list(&dir.0.join("missing"), NOW).is_empty());
+}
+
+#[test]
+fn fuzzy_search_folds_case_and_accents_across_titles_files_and_kinds() {
+    let dir = Dir::new("search");
+    let cafe = dir.0.join("2026-12-22 10.00.00 Café Invoice");
+    let tax = dir.0.join("2026-12-21 09.00.00 Steuerbescheid");
+    let f1 = write_scan(&cafe, "beleg-01.tif", &image(20, 20, 1));
+    let _f2 = write_scan(&tax, "straße-scan.tif", &image(20, 20, 2));
+    let mut s = state(&dir.0);
+    let id = scan(&mut s, &f1);
+    page(&mut s, id).kind = crate::identify::Kind::Receipt;
+    close_app(&mut s);
+
+    let mut s = state(&dir.0);
+    s.earlier.list = Some(list(&dir.0, NOW));
+    assert_eq!(filtered_folders(&s).len(), 2);
+
+    // Accent-insensitive match: "cafe" matches "Café Invoice".
+    s.earlier.query = rune::TextEdit::new("cafe");
+    let hits = filtered_folders(&s);
+    assert_eq!(hits.len(), 1);
+    assert!(s.earlier.list.as_ref().unwrap()[hits[0]].title.contains("Café"));
+
+    // Case-folding ß -> ss match on filename.
+    s.earlier.query = rune::TextEdit::new("strasse");
+    let hits = filtered_folders(&s);
+    assert_eq!(hits.len(), 1);
+    assert!(s.earlier.list.as_ref().unwrap()[hits[0]].title.contains("Steuerbescheid"));
+
+    // Recognized page type match ("receipt").
+    s.earlier.query = rune::TextEdit::new("receipt");
+    let hits = filtered_folders(&s);
+    assert_eq!(hits.len(), 1);
+    assert!(s.earlier.list.as_ref().unwrap()[hits[0]].title.contains("Café"));
 }
 
 #[test]

@@ -88,6 +88,17 @@ pub enum Event {
     CaptureReloadSuperseded { capture_id: u64, reload_gen: u64 },
     /// Next unused filename stem computed off the UI thread for Settings → Saving.
     NextStem { seq: u64, stem: String },
+    /// Rasterized pages ready for the native OS print dialog on the UI thread.
+    PrintPrepared { title: String, result: Result<PreparedPrint, String> },
+    /// The watched Originals folder changed on disk while the Earlier scans dialog is open.
+    EarlierChanged,
+}
+
+/// Rasterized print payload ready to hand to `rune::PrintJob::raster_pages`.
+pub struct PreparedPrint {
+    pub pages: Vec<rune::PrintPage>,
+    pub paper: rune::PaperSize,
+    pub orientation: rune::PageOrientation,
 }
 
 /// Decodes one image file.
@@ -1662,6 +1673,169 @@ pub fn export(
         }).unwrap_or_else(|_| Err("Export worker stopped unexpectedly".into()));
         send(Event::Saved(result));
     })
+}
+
+/// Prepares print pages off the UI thread through ShinScan's export pipeline (crop, tone,
+/// cleanup, outward-rounded redactions, and Embed/Blend sheet composition) at up to 300 dpi,
+/// then sends `Event::PrintPrepared` so the native print dialog runs on the UI thread.
+pub fn prepare_print(
+    pages: Vec<ExportPage>,
+    title: String,
+    cancel: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let result = std::panic::catch_unwind(|| prepare_print_pages(&pages, &cancel))
+            .unwrap_or_else(|_| Err("Print preparation stopped unexpectedly".into()));
+        send(Event::PrintPrepared { title, result });
+    })
+}
+
+/// Infers Rune's [`rune::PaperSize`] and [`rune::PageOrientation`] from physical mm dimensions.
+fn infer_print_paper(w_mm: f32, h_mm: f32) -> (rune::PaperSize, rune::PageOrientation) {
+    let orientation = if w_mm > h_mm + 1.0 {
+        rune::PageOrientation::Landscape
+    } else {
+        rune::PageOrientation::Portrait
+    };
+    let (short, long) = (w_mm.min(h_mm), w_mm.max(h_mm));
+    let near = |a: f32, b: f32, tw: f32, th: f32| (a - tw).abs() <= 3.0 && (b - th).abs() <= 3.0;
+    let paper = if near(short, long, 210.0, 297.0) {
+        rune::PaperSize::A4
+    } else if near(short, long, 215.9, 279.4) {
+        rune::PaperSize::Letter
+    } else if near(short, long, 215.9, 355.6) {
+        rune::PaperSize::Legal
+    } else {
+        rune::PaperSize::Custom {
+            width_pt: (short * 72.0 / 25.4).max(72.0),
+            height_pt: (long * 72.0 / 25.4).max(72.0),
+        }
+    };
+    (paper, orientation)
+}
+
+/// Renders every targeted page into a print-ready RGBA8 [`rune::PrintPage`] (compositing
+/// `SheetMode::Embed` items onto their physical white sheet so cards and receipts print at real
+/// physical scale) capped at 300 dpi.
+pub(crate) fn prepare_print_pages(
+    pages: &[ExportPage],
+    cancel: &AtomicBool,
+) -> Result<PreparedPrint, String> {
+    use shinscan_image::{ExportDpi, ExportEncoding, ExportFormat, ExportOptions};
+    if pages.is_empty() {
+        return Err("Nothing to print.".into());
+    }
+    let print_opts = ExportOptions {
+        format: ExportFormat::Png,
+        dpi: ExportDpi::Max(300),
+        encoding: ExportEncoding::Rgb8,
+        ..Default::default()
+    };
+    let mut out = Vec::with_capacity(pages.len());
+    let mut first_mm: Option<(f32, f32)> = None;
+
+    for p in pages {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("Printing cancelled.".into());
+        }
+        let base = resolve_export_base(p)?;
+        let (dst_w, dst_h, rgb16, phys_mm, out_dpi) =
+            prepare_export_page_materialized(base.as_ref(), p, print_opts, cancel)?;
+        let (page_w, page_h, rgba, mm) = if let Some(sheet) = p.sheet {
+            let sw = (sheet.size_mm.0 * out_dpi.0 / 25.4).round().max(dst_w as f32) as u32;
+            let sh = (sheet.size_mm.1 * out_dpi.1 / 25.4).round().max(dst_h as f32) as u32;
+            let ox = (sheet.offset_mm.0 * out_dpi.0 / 25.4)
+                .round()
+                .clamp(0.0, sw.saturating_sub(dst_w) as f32) as u32;
+            let oy = (sheet.offset_mm.1 * out_dpi.1 / 25.4)
+                .round()
+                .clamp(0.0, sh.saturating_sub(dst_h) as f32) as u32;
+            let mut canvas = vec![255u8; sw as usize * sh as usize * 4];
+            let src_stride = dst_w as usize * 3;
+            let dst_stride = sw as usize * 4;
+            for y in 0..dst_h as usize {
+                let srow = &rgb16[y * src_stride..(y + 1) * src_stride];
+                let drow = &mut canvas[(oy as usize + y) * dst_stride + ox as usize * 4..];
+                for (x, px) in srow.chunks_exact(3).enumerate() {
+                    let o = x * 4;
+                    drow[o] = ((px[0] as u32 + 128) / 257) as u8;
+                    drow[o + 1] = ((px[1] as u32 + 128) / 257) as u8;
+                    drow[o + 2] = ((px[2] as u32 + 128) / 257) as u8;
+                    drow[o + 3] = 255;
+                }
+            }
+            (sw, sh, canvas, sheet.size_mm)
+        } else {
+            let mut rgba = Vec::with_capacity(dst_w as usize * dst_h as usize * 4);
+            for px in rgb16.chunks_exact(3) {
+                rgba.push(((px[0] as u32 + 128) / 257) as u8);
+                rgba.push(((px[1] as u32 + 128) / 257) as u8);
+                rgba.push(((px[2] as u32 + 128) / 257) as u8);
+                rgba.push(255);
+            }
+            (dst_w, dst_h, rgba, phys_mm)
+        };
+        if first_mm.is_none() {
+            first_mm = Some(mm);
+        }
+        let page = rune::PrintPage::from_rgba(page_w, page_h, rgba)
+            .map_err(|e| format!("Print page invalid: {e}"))?;
+        out.push(page);
+    }
+
+    let (w_mm, h_mm) = first_mm.unwrap_or((210.0, 297.0));
+    let (paper, orientation) = infer_print_paper(w_mm, h_mm);
+    Ok(PreparedPrint { pages: out, paper, orientation })
+}
+
+/// Builds a lazy OS [`rune::DragItem`] backed by [`rune::PromisedFile`] so dragging pages out
+/// of ShinScan onto Explorer, Mail, or Slack runs the export pipeline off the UI thread ONLY
+/// when actually dropped. Multiple pages always export as a single combined PDF; a single page
+/// uses the current export format (defaulting to PDF or PNG).
+pub(crate) fn drag_out_promised_file(
+    pages: Vec<ExportPage>,
+    mut opts: shinscan_image::ExportOptions,
+    stem: &str,
+) -> Option<rune::DragItem> {
+    use shinscan_image::ExportFormat;
+    if pages.is_empty() {
+        return None;
+    }
+    // Multi-page drag-out always delivers one self-contained PDF.
+    if pages.len() > 1 {
+        opts.format = ExportFormat::Pdf;
+        opts.separate = false;
+        if opts.format.check_encoding(opts.encoding).is_err() {
+            opts.encoding = shinscan_image::ExportEncoding::MatchPage;
+        }
+    }
+    if opts.validate().is_err() {
+        opts = shinscan_image::ExportOptions::default();
+    }
+    let ext = opts.format.ext();
+    let mime = match opts.format {
+        ExportFormat::Pdf => "application/pdf",
+        ExportFormat::Png => "image/png",
+        ExportFormat::Jpeg => "image/jpeg",
+        ExportFormat::Tiff => "image/tiff",
+    };
+    let clean_stem = if stem.trim().is_empty() { "scan" } else { stem.trim() };
+    let filename = format!("{clean_stem}.{ext}");
+    let promise = rune::PromisedFile::new(filename, move |dest| {
+        // Export writes via StagedFile (`publish_new` refuses to overwrite existing files);
+        // Rune's promise staging creates an empty target or supplies a fresh path inside a
+        // temp staging directory, so allow replacing `dest` itself while keeping originals safe.
+        let policy = ExportPolicy {
+            protected: pages.iter().filter_map(|p| p.source_path.clone()).collect(),
+            confirmed: Some(dest.to_path_buf()),
+            memory: None,
+        };
+        write_export_protected(&pages, dest, opts, &[], &AtomicBool::new(false), &policy)
+            .map(|_| ())
+            .map_err(std::io::Error::other)
+    })
+    .mime(mime);
+    Some(rune::DragItem::new().promised_file(promise))
 }
 
 /// Most pixels a copied page holds: as 8-bit colour they always fit Rune's 32 MiB clipboard

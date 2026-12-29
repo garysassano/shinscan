@@ -25,10 +25,16 @@ const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
         ("Scan a page", "Ctrl+Enter"),
         ("Open a scan or file", "Ctrl+O"),
         ("Export", "Ctrl+E"),
-        ("Export this page only", "Ctrl+Shift+E"),
+        ("Export selected page(s)", "Ctrl+Shift+E"),
+        ("Print", "Ctrl+P"),
+        ("Print selected page(s)", "Ctrl+Shift+P"),
     ]),
-    ("Pages", &[
+    ("Pages and editing", &[
+        ("Undo", "Ctrl+Z"),
+        ("Redo", "Ctrl+Shift+Z, Ctrl+Y"),
         ("Previous or next page", "Page Up, Page Down"),
+        ("Select multiple pages", "Ctrl+Click, Shift+Click"),
+        ("Select all pages", "Ctrl+A"),
         ("Turn right, turn left", "Ctrl+R, Ctrl+Shift+R"),
         ("Duplicate", "Ctrl+D"),
         ("Move earlier or later", "Alt+Up, Alt+Down"),
@@ -46,7 +52,6 @@ const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
         ("Finish a crop", "Enter"),
         ("Erase the selected area", "Delete"),
         ("Leave a tool", "Esc"),
-        ("Undo a mark or a black box", "Ctrl+Z"),
         ("Smaller or larger brush", "[ and ]"),
     ]),
 ];

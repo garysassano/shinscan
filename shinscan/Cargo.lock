@@ -1189,6 +1189,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-fs-watch"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rune-win32",
+]
+
+[[package]]
 name = "rune-gpu"
 version = "0.0.1"
 dependencies = [
@@ -1340,6 +1348,18 @@ name = "rune-motion"
 version = "0.1.0"
 dependencies = [
  "rune-alloc",
+]
+
+[[package]]
+name = "rune-notify"
+version = "0.0.1"
+dependencies = [
+ "js-sys",
+ "rune-core",
+ "rune-dbus",
+ "rune-objc",
+ "rune-win32",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -1783,7 +1803,9 @@ dependencies = [
  "png",
  "rayon",
  "rune",
+ "rune-fs-watch",
  "rune-kit",
+ "rune-notify",
  "serde",
  "serde_json",
  "shinscan-devices",

@@ -277,16 +277,23 @@ pub(crate) fn unselect(s: &mut State) -> bool {
 }
 
 fn commit(s: &mut State, mark: Mark) {
-    let cpu = s.budgets.cpu.clone();
-    let Some(p) = doc::shown_mut(s) else { return };
-    // Switched off before: a new edit is seen together with the others.
-    p.marks.splice(0..0, std::mem::take(&mut p.marks_aside));
-    p.marks.push(mark);
-    doc::remark_in(p, &cpu);
-    let n = p.marks.len();
-    doc::refresh_image(s, false);
-    s.evict_to_budget(0);
-    s.status = format!("{n} manual edit{} on this page. Ctrl+Z to undo.", if n == 1 { "" } else { "s" });
+    let label = match &mark {
+        Mark::Stroke { erase: true, .. } => "eraser stroke",
+        Mark::Stroke { erase: false, .. } => "spot removal",
+        Mark::WhiteArea(_) => "erase area",
+    };
+    crate::history::transaction(s, label, |s| {
+        let cpu = s.budgets.cpu.clone();
+        let Some(p) = doc::shown_mut(s) else { return };
+        // Switched off before: a new edit is seen together with the others.
+        p.marks.splice(0..0, std::mem::take(&mut p.marks_aside));
+        p.marks.push(mark);
+        doc::remark_in(p, &cpu);
+        let n = p.marks.len();
+        doc::refresh_image(s, false);
+        s.evict_to_budget(0);
+        s.status = format!("{n} manual edit{} on this page. Ctrl+Z to undo.", if n == 1 { "" } else { "s" });
+    });
 }
 
 /// Takes the last stroke back (Ctrl+Z). Whether there was one.
@@ -305,22 +312,26 @@ pub fn undo(s: &mut State) -> bool {
 /// All edits by hand off, and on again as they were.
 pub(crate) fn switch(s: &mut State) {
     end(s);
-    let cpu = s.budgets.cpu.clone();
-    let Some(p) = doc::shown_mut(s) else { return };
-    std::mem::swap(&mut p.marks, &mut p.marks_aside);
-    doc::remark_in(p, &cpu);
-    crate::before::edited(s);
-    doc::refresh_image(s, false);
+    crate::history::transaction(s, "toggle manual cleanup", |s| {
+        let cpu = s.budgets.cpu.clone();
+        let Some(p) = doc::shown_mut(s) else { return };
+        std::mem::swap(&mut p.marks, &mut p.marks_aside);
+        doc::remark_in(p, &cpu);
+        crate::before::edited(s);
+        doc::refresh_image(s, false);
+    });
 }
 
 pub fn clear(s: &mut State) {
     unselect(s);
-    let cpu = s.budgets.cpu.clone();
-    let Some(p) = doc::shown_mut(s) else { return };
-    p.marks.clear();
-    p.marks_aside.clear();
-    doc::remark_in(p, &cpu);
-    doc::refresh_image(s, false);
+    crate::history::transaction(s, "clear manual cleanup", |s| {
+        let cpu = s.budgets.cpu.clone();
+        let Some(p) = doc::shown_mut(s) else { return };
+        p.marks.clear();
+        p.marks_aside.clear();
+        doc::remark_in(p, &cpu);
+        doc::refresh_image(s, false);
+    });
 }
 
 /// The ring under the pointer and the stroke being painted.

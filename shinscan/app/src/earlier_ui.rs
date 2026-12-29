@@ -1,13 +1,18 @@
 //! The Open dialog: files from anywhere, and the folders of originals on the left; on the right
 //! the raw scans of one, and below them the pages made from them.
 
+use std::borrow::Cow;
+
 use rune::{El, ScrollSpec, Tx, col, el, row, text};
-use rune_kit::{Button, Dialog, Kit, Loader, glyphs};
+use rune_kit::{Button, Dialog, Kit, Loader, TextInput, glyphs};
 
 use crate::chrome::{Size, Style, button, font, hline, look, px, vline};
 use crate::earlier::{self, Entry, Folder};
 use crate::page_state::ActiveModal;
 use crate::{State, options};
+
+/// Threshold above which an Earlier folder section switches to `El::virtual_grid`.
+const VIRTUAL_GRID_THRESHOLD: usize = 24;
 
 pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height: f32) {
     if !matches!(s.modal, ActiveModal::Earlier) {
@@ -24,19 +29,57 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
     let files = button(k, Button::new("Choose files").icon(&glyphs::FOLDER_OPEN).shortcut("Ctrl+O")
         .help(if keep { "Images and PDFs from anywhere. A copy stays here with your edits." } else { "Images and PDFs from anywhere" })
         .on_press(|s: &mut State, tx: &mut Tx| crate::doc::open_dialog(s, tx)), Style::Bordered, Size::Normal).w_full().key("open-choose-files");
+    let visible_folders = earlier::filtered_folders(s);
+    let has_any = s.earlier.list.as_ref().is_some_and(|l| !l.is_empty());
+    let filtering = !s.earlier.query.text.trim().is_empty();
     let mut folders = col().w_full().gap(px(2.0)).px(px(12.0)).pb(px(12.0));
-    for (i, f) in s.earlier.list.iter().flatten().enumerate() {
-        folders = folders.child(folder(k, f, i, i == s.earlier.at));
+    if let Some(list) = &s.earlier.list {
+        for &i in &visible_folders {
+            folders = folders.child(folder(k, &list[i], i, i == s.earlier.at));
+        }
+        if filtering && visible_folders.is_empty() {
+            folders = folders.child(
+                text("No matching scans")
+                    .font(font(13.0, 400.0))
+                    .color(k.c.text_muted)
+                    .px(px(10.0))
+                    .py(px(8.0)),
+            );
+        }
     }
-    let nav = col().w(nav_w).h_full().min_h(0.0).fill(k.c.bg_base).child(heading)
+    let mut nav = col().w(nav_w).h_full().min_h(0.0).fill(k.c.bg_base).child(heading)
         .child(col().w_full().px(px(12.0)).child(files))
-        .child(text("Earlier scans").font(font(12.0, 600.0)).color(k.c.text_muted).px(px(22.0)).pt(px(18.0)).pb(px(6.0)).role("heading"))
-        .child(col().key("earlier-folders").w_full().grow(1.0).min_h(0.0).role("tablist").label("Earlier scans").scroll(ScrollSpec::default()).child(folders));
+        .child(text("Earlier scans").font(font(12.0, 600.0)).color(k.c.text_muted).px(px(22.0)).pt(px(18.0)).pb(px(6.0)).role("heading"));
+    if has_any {
+        let mut search = TextInput::new(&s.earlier.query)
+            .label("Search earlier scans")
+            .placeholder("Search scans…")
+            .width(None)
+            .on_edit(|s: &mut State| &mut s.earlier.query);
+        if filtering {
+            search = search.clear_button().on_action(|s: &mut State, _: &mut Tx| {
+                s.earlier.query = rune::TextEdit::default();
+                earlier::sync_filtered_selection(s);
+            });
+        }
+        nav = nav.child(col().w_full().px(px(12.0)).pb(px(8.0)).child(search.build(k).key("earlier-search")));
+    }
+    nav = nav.child(col().key("earlier-folders").w_full().grow(1.0).min_h(0.0).role("tablist").label("Earlier scans").scroll(ScrollSpec::default()).child(folders));
 
-    let shown = s.earlier.list.as_ref().and_then(|l| l.get(s.earlier.at));
+    let shown = s.earlier.list.as_ref().and_then(|l| {
+        if filtering && visible_folders.is_empty() {
+            None
+        } else {
+            l.get(s.earlier.at)
+        }
+    });
     let (body, folder_path) = match (&s.earlier.list, shown) {
         (_, Some(f)) => (pages(s, k, f, main_w), f.path.clone()),
         (None, _) => (note(k, "Looking for earlier scans", "", true), options::resolved_originals_folder(&s.panel)),
+        (Some(_), None) if filtering => (
+            note(k, "No matching scans", "Try a different date, filename, or document type.", false),
+            options::resolved_originals_folder(&s.panel),
+        ),
         (Some(_), None) => (
             note(k, "No earlier scans yet", "Every scan you make and every file you open is kept here as it was, as long as \u{201c}Keep originals\u{201d} is on in Settings.", false),
             options::resolved_originals_folder(&s.panel),
@@ -147,11 +190,43 @@ fn pages(s: &State, k: &Kit, f: &Folder, width: f32) -> El {
         .child(text(about).font(font(13.0, 400.0)).color(k.c.text_muted).wrap().w_full());
 
     let inner = width - pad * 2.0;
+    let folder_at = s.earlier.at;
     let grid = |entries: std::ops::Range<usize>, least: f32, tall: f32| {
         let cols = (((inner + gap) / px(least)).floor() as usize).clamp(2, 8);
         let cell = (inner - gap * (cols - 1) as f32) / cols as f32;
-        let mut grid = col().w_full().gap(gap);
         let from = entries.start;
+        let count = entries.len();
+        if count > VIRTUAL_GRID_THRESHOLD {
+            let cell_h = px(tall) + px(6.0 + 18.0);
+            let kit = k.clone();
+            return col()
+                .w_full()
+                .gap(gap)
+                .virtual_grid(
+                    count,
+                    (cell, cell_h),
+                    move |_: &State, idx| Cow::Owned(format!("earlier-cell-{}", from + idx)),
+                    move |s: &State, idx| {
+                        let i = from + idx;
+                        let Some(folder) = s.earlier.list.as_ref().and_then(|l| l.get(folder_at)) else {
+                            return el().w(cell).h(cell_h);
+                        };
+                        let Some(entry) = folder.entries.get(i) else {
+                            return el().w(cell).h(cell_h);
+                        };
+                        let name = if i >= raws {
+                            format!("Page {}", i - from + 1)
+                        } else if one {
+                            "Raw scan".into()
+                        } else {
+                            format!("Scan {}", i + 1)
+                        };
+                        page(s, &kit, folder, entry, i, name, (cell, px(tall)))
+                    },
+                )
+                .virtual_grid_cols(cols);
+        }
+        let mut grid = col().w_full().gap(gap);
         for line in entries.collect::<Vec<_>>().chunks(cols) {
             grid = grid.child(row().w_full().gap(gap).children(line.iter().map(|&i| {
                 let name = if i >= raws { format!("Page {}", i - from + 1) } else if one { "Raw scan".into() } else { format!("Scan {}", i + 1) };
@@ -219,3 +294,4 @@ fn page(s: &State, k: &Kit, f: &Folder, e: &Entry, i: usize, name: String, (w, h
         .child(words.a11y_hidden());
     k.focus_ring(k.apply_interaction_motion(item), 2.0, 2.0)
 }
+

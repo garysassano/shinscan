@@ -5,7 +5,7 @@
 use rune::{El, ScrollSpec, col, row, text};
 use rune_kit::{Button, Kit, glyphs};
 
-use crate::chrome::{Size, Style, button, changed_dot, chevron, font, hline, look, px, vline};
+use crate::chrome::{Size, Style, button, changed_dot, chevron, font, hline, icon_button, look, px, vline};
 use crate::page_state::{reset_section, section_changed, use_on_all_pages};
 use crate::panels::{pages_panel, panel_body};
 use crate::ui::{canvas_stage, grip, select_workspace, status_bar, tool_bar};
@@ -164,21 +164,93 @@ fn scan_button(s: &State, k: &Kit) -> El {
     button(k, b, if scanning || waiting { Style::Danger } else { Style::Primary }, Size::Bar).w(px(98.0)).key("primary-scan")
 }
 
-/// Exports every page; each card in the list has a button for its page alone.
+/// Compact Undo / Redo icon buttons for the top bar.
+fn history_buttons(s: &State, k: &Kit) -> El {
+    let undo_help = match s.history.undo_label() {
+        Some(what) => format!("Undo {what}"),
+        None => "Nothing to undo".into(),
+    };
+    let redo_help = match s.history.redo_label() {
+        Some(what) => format!("Redo {what}"),
+        None => "Nothing to redo".into(),
+    };
+    let undo = icon_button(k, &icons::UNDO, "Undo", 32.0, 32.0)
+        .shortcut("Ctrl+Z")
+        .help(undo_help)
+        .disabled(!s.history.can_undo() || s.busy != Busy::Idle)
+        .on_press(|s: &mut State| {
+            crate::history::undo(s);
+        })
+        .build(k)
+        .radius(px(8.0))
+        .key("undo-btn");
+    let redo = icon_button(k, &icons::REDO, "Redo", 32.0, 32.0)
+        .shortcut("Ctrl+Shift+Z")
+        .help(redo_help)
+        .disabled(!s.history.can_redo() || s.busy != Busy::Idle)
+        .on_press(|s: &mut State| {
+            crate::history::redo(s);
+        })
+        .build(k)
+        .radius(px(8.0))
+        .key("redo-btn");
+    row().gap(px(2.0)).center_y().child(undo).child(redo)
+}
+
+/// Prints the document (or the current multi-selection) through the native OS print dialog.
+fn print_button(s: &State, k: &Kit, compact: bool) -> El {
+    let n = s.pages.len();
+    let sel = doc::selected_count(s);
+    let help = if sel > 1 {
+        format!("Print {sel} selected pages")
+    } else if n > 1 {
+        "Print all pages".into()
+    } else {
+        "Print this page".into()
+    };
+    let disabled = n == 0 || s.busy != Busy::Idle;
+    if compact {
+        icon_button(k, &icons::PRINT, "Print", 36.0, 36.0)
+            .shortcut("Ctrl+P")
+            .help(help)
+            .disabled(disabled)
+            .on_press(|s: &mut State| doc::print_all(s))
+            .build(k)
+            .radius(px(8.0))
+            .key("print")
+    } else {
+        let b = Button::new("Print")
+            .icon(&icons::PRINT)
+            .shortcut("Ctrl+P")
+            .help(help)
+            .disabled(disabled)
+            .on_press(|s: &mut State| doc::print_all(s));
+        button(k, b, Style::Quiet, Size::Bar).key("print")
+    }
+}
+
+/// Exports every page; dragging out drops a clean PDF/image into another app.
 fn export_button(s: &State, k: &Kit) -> El {
     let n = s.pages.len();
     let b = Button::new(if n > 1 { "Export all" } else { "Export" })
         .icon(&icons::EXPORT)
         .shortcut("Ctrl+E")
-        .help("Save as PDF, PNG, JPEG or TIFF")
+        .help("Save as PDF, PNG, JPEG or TIFF, or drag out to another app")
         .disabled(n == 0 || s.busy != Busy::Idle)
         .on_press(|s: &mut State, tx: &mut rune::Tx| doc::export(s, tx));
-    button(k, b, Style::Bordered, Size::Bar).key("export")
+    let el = button(k, b, Style::Bordered, Size::Bar).key("export");
+    if n > 0 && s.busy == Busy::Idle {
+        el.drag_out(|s: &State| doc::drag_out_item(s, None))
+    } else {
+        el
+    }
 }
 
 fn top_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32) -> El {
+    let compact_print = width < px(860.0);
     // Buttons, gaps and padding take about this much beside the scanner button.
-    let scanner_w = (width - px(352.0)).clamp(px(150.0), px(300.0));
+    let reserve = if compact_print { 446.0 } else { 496.0 };
+    let scanner_w = (width - px(reserve)).clamp(px(150.0), px(300.0));
     row()
         .key("top-header")
         .w_full()
@@ -190,6 +262,8 @@ fn top_bar(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32) -> El {
         .child(crate::scan_ui::scanner_button(s, k, layer, scanner_w))
         .child(scan_button(s, k))
         .child(col().grow(1.0))
+        .child(history_buttons(s, k))
+        .child(print_button(s, k, compact_print))
         .child(export_button(s, k))
 }
 
@@ -235,9 +309,16 @@ fn section_actions(s: &State, k: &Kit, i: usize) -> Option<El> {
         .disabled(!changed(s, i))
         .help("Back to what this type of page starts with")
         .on_press(move |s: &mut State| reset_section(s, i));
-    let copy = Button::new("Use on all pages")
+    let sel = doc::selected_count(s);
+    let copy_label = if sel > 1 { format!("Use on {sel} selected") } else { "Use on all pages".into() };
+    let copy_help = if sel > 1 {
+        "Give the selected pages the settings of this section. Crops drawn by hand stay on their own page."
+    } else {
+        "Give every page the settings of this section. Crops drawn by hand stay on their own page."
+    };
+    let copy = Button::new(copy_label)
         .disabled(s.pages.len() < 2)
-        .help("Give every page the settings of this section. Crops drawn by hand stay on their own page.")
+        .help(copy_help)
         .on_press(move |s: &mut State| use_on_all_pages(s, i));
     Some(
         row()

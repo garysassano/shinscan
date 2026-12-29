@@ -65,48 +65,60 @@ fn add(s: &mut State, a: [f32; 2], b: [f32; 2]) {
     if rect[2] <= rect[0] || rect[3] <= rect[1] {
         return;
     }
-    let cpu = s.budgets.cpu.clone();
-    let Some(p) = doc::shown_mut(s) else { return };
-    p.redactions.push(rect);
-    doc::remark_in(p, &cpu);
-    let n = p.redactions.len();
-    doc::refresh_image(s, false);
-    s.evict_to_budget(0);
-    s.status = format!("{n} area{} blacked out on this page, burned into what you export. Ctrl+Z takes the last one back.", if n == 1 { "" } else { "s" });
+    crate::history::transaction(s, "redaction", |s| {
+        let cpu = s.budgets.cpu.clone();
+        let Some(p) = doc::shown_mut(s) else { return };
+        p.redactions.push(rect);
+        doc::remark_in(p, &cpu);
+        let n = p.redactions.len();
+        doc::refresh_image(s, false);
+        s.evict_to_budget(0);
+        s.status = format!("{n} area{} blacked out on this page, burned into what you export. Ctrl+Z takes the last one back.", if n == 1 { "" } else { "s" });
+    });
 }
 
-/// Takes the last box back (Ctrl+Z while the tool is out). Whether there was one.
+/// Takes the last box back (or via the floating redaction bar). Whether there was one.
 pub fn undo(s: &mut State) -> bool {
-    let cpu = s.budgets.cpu.clone();
-    let Some(p) = doc::shown_mut(s) else { return false };
-    if p.redactions.pop().is_none() {
+    let has = doc::shown(s).is_some_and(|p| !p.redactions.is_empty());
+    if !has {
         return false;
     }
-    doc::remark_in(p, &cpu);
-    doc::refresh_image(s, false);
-    true
+    crate::history::transaction(s, "remove redaction", |s| {
+        let cpu = s.budgets.cpu.clone();
+        let Some(p) = doc::shown_mut(s) else { return false };
+        if p.redactions.pop().is_none() {
+            return false;
+        }
+        doc::remark_in(p, &cpu);
+        doc::refresh_image(s, false);
+        true
+    })
 }
 
 pub fn clear(s: &mut State) {
-    let cpu = s.budgets.cpu.clone();
-    let Some(p) = doc::shown_mut(s) else { return };
-    p.redactions.clear();
-    doc::remark_in(p, &cpu);
-    doc::refresh_image(s, false);
+    crate::history::transaction(s, "clear redactions", |s| {
+        let cpu = s.budgets.cpu.clone();
+        let Some(p) = doc::shown_mut(s) else { return };
+        p.redactions.clear();
+        doc::remark_in(p, &cpu);
+        doc::refresh_image(s, false);
+    });
 }
 
 /// Takes box `i` back.
 fn remove(s: &mut State, i: usize) {
-    let cpu = s.budgets.cpu.clone();
-    let Some(p) = doc::shown_mut(s) else { return };
-    if i >= p.redactions.len() {
-        return;
-    }
-    p.redactions.remove(i);
-    doc::remark_in(p, &cpu);
-    s.redaction_hover = None;
-    doc::refresh_image(s, false);
-    s.status = "Redaction taken back: what was under it shows again.".into();
+    crate::history::transaction(s, "remove redaction", |s| {
+        let cpu = s.budgets.cpu.clone();
+        let Some(p) = doc::shown_mut(s) else { return };
+        if i >= p.redactions.len() {
+            return;
+        }
+        p.redactions.remove(i);
+        doc::remark_in(p, &cpu);
+        s.redaction_hover = None;
+        doc::refresh_image(s, false);
+        s.status = "Redaction taken back: what was under it shows again.".into();
+    });
 }
 
 /// The box being drawn (black, as it will be), or the listed box being pointed at, in a red

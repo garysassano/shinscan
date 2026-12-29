@@ -225,15 +225,17 @@ pub(crate) fn combine(s: &mut State, j: usize) {
         s.status = "Cutting out the card…".into();
         return;
     }
-    let lower = s.pages.remove(b);
-    s.pages.insert(a + 1, lower);
-    if join(s, a) {
-        doc::select(s, a);
-        s.status = format!("Pages {} and {} are on one page now.", a + 1, b + 1);
-    } else {
-        let lower = s.pages.remove(a + 1);
-        s.pages.insert(b, lower);
-    }
+    crate::history::transaction(s, "combine sides", |s| {
+        let lower = s.pages.remove(b);
+        s.pages.insert(a + 1, lower);
+        if join(s, a) {
+            doc::select(s, a);
+            s.status = format!("Pages {} and {} are on one page now.", a + 1, b + 1);
+        } else {
+            let lower = s.pages.remove(a + 1);
+            s.pages.insert(b, lower);
+        }
+    });
 }
 
 /// Joins pages `i` and `i + 1`.
@@ -303,27 +305,33 @@ pub(crate) fn allows(p: &doc::Page, change: Change) -> bool {
 /// Changes one item and lays the sheet out again, keeping the sheet's own settings.
 pub(crate) fn change(s: &mut State, change: Change) {
     let Some(i) = doc::selected_index(s).filter(|&i| allows(&s.pages[i], change)) else { return };
-    let mut old = s.pages.remove(i);
-    let mut sides = std::mem::take(&mut old.sides);
-    match change {
-        Change::Turn(k) => doc::turn(&mut sides[k], 1),
-        Change::Swap => sides.swap(0, 1),
-    }
-    let paper = old.opts.and_then(|o| o.paper);
-    for (k, mut p) in sides.into_iter().enumerate() {
-        if let Some(o) = p.opts.as_mut().filter(|_| paper.is_some()) {
-            o.paper = paper;
+    let label = match change {
+        Change::Turn(_) => "turn side",
+        Change::Swap => "swap sides",
+    };
+    crate::history::transaction(s, label, |s| {
+        let mut old = s.pages.remove(i);
+        let mut sides = std::mem::take(&mut old.sides);
+        match change {
+            Change::Turn(k) => doc::turn(&mut sides[k], 1),
+            Change::Swap => sides.swap(0, 1),
         }
-        s.pages.insert(i + k, p);
-    }
-    if !join(s, i) {
+        let paper = old.opts.and_then(|o| o.paper);
+        for (k, mut p) in sides.into_iter().enumerate() {
+            if let Some(o) = p.opts.as_mut().filter(|_| paper.is_some()) {
+                o.paper = paper;
+            }
+            s.pages.insert(i + k, p);
+        }
+        if !join(s, i) {
+            doc::select(s, i);
+            return;
+        }
+        let p = &mut s.pages[i];
+        (p.id, p.opts, p.tone, p.tone_aside, p.kind, p.manual) = (old.id, old.opts, old.tone, old.tone_aside, old.kind, old.manual);
+        doc::render(s, old.id);
         doc::select(s, i);
-        return;
-    }
-    let p = &mut s.pages[i];
-    (p.id, p.opts, p.tone, p.tone_aside, p.kind, p.manual) = (old.id, old.opts, old.tone, old.tone_aside, old.kind, old.manual);
-    doc::render(s, old.id);
-    doc::select(s, i);
+    });
     s.prune_unreferenced_captures();
 }
 
@@ -337,15 +345,17 @@ pub(crate) fn separate(s: &mut State) {
     let Some(i) = doc::selected_index(s).filter(|&i| !s.pages[i].sides.is_empty() && can_separate(&s.pages[i])) else {
         return;
     };
-    let sides = std::mem::take(&mut s.pages[i].sides);
-    let ids: Vec<u64> = sides.iter().map(|p| p.id).collect();
-    s.pages.splice(i..=i, sides);
-    for id in ids {
-        doc::render(s, id);
-    }
-    doc::select(s, i);
+    crate::history::transaction(s, "separate sides", |s| {
+        let sides = std::mem::take(&mut s.pages[i].sides);
+        let ids: Vec<u64> = sides.iter().map(|p| p.id).collect();
+        s.pages.splice(i..=i, sides);
+        for id in ids {
+            doc::render(s, id);
+        }
+        doc::select(s, i);
+        s.status = "The two pages are separate again.".into();
+    });
     s.prune_unreferenced_captures();
-    s.status = "The two pages are separate again.".into();
 }
 
 #[cfg(test)]

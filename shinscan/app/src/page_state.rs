@@ -338,27 +338,41 @@ pub(crate) fn section_changed(p: &doc::Page, section: usize) -> bool {
 }
 
 pub(crate) fn reset_section(s: &mut State, section: usize) {
-    if section == workspace::LIGHT {
-        edit_tone(s, ToneEdit::ResetAll);
-    }
-    edit_page(s, PageEdit::ResetSection(section));
+    let label = format!("reset {}", workspace::get(section).name.to_lowercase());
+    crate::history::transaction(s, label, |s| {
+        if section == workspace::LIGHT {
+            edit_tone(s, ToneEdit::ResetAll);
+        }
+        edit_page(s, PageEdit::ResetSection(section));
+    });
 }
 
 pub(crate) fn use_on_all_pages(s: &mut State, section: usize) {
-    if section == workspace::LIGHT {
-        edit_tone(s, ToneEdit::CopyToAll);
-    }
-    edit_page(s, PageEdit::CopySection(section));
+    let label = if doc::selected_count(s) > 1 {
+        format!("apply {} to selected pages", workspace::get(section).name.to_lowercase())
+    } else {
+        format!("apply {} to all pages", workspace::get(section).name.to_lowercase())
+    };
+    crate::history::transaction(s, label, |s| {
+        if section == workspace::LIGHT {
+            edit_tone(s, ToneEdit::CopyToAll);
+        }
+        edit_page(s, PageEdit::CopySection(section));
+    });
 }
 
-/// Gives every other page this page's settings of one section. A crop drawn by hand stays on
-/// its own page, and each page keeps its way of filling the sheet unless it was chosen here.
+/// Gives other target pages (selected pages when multi-selecting, else every page) this page's
+/// settings of one section. A crop drawn by hand stays on its own page, and each page keeps its
+/// way of filling the sheet unless it was chosen here.
 fn copy_section(s: &mut State, section: usize) -> bool {
     let Some((id, film, from, manual)) = doc::shown(s).map(|p| (p.id, p.film(), p.effective_opts(), p.manual.clone())) else {
         return false;
     };
+    let multi = doc::selected_count(s) > 1;
+    let selected: std::collections::BTreeSet<u64> = doc::selected_ids(s).into_iter().collect();
+    let target_count = if multi { selected.len() } else { s.pages.len() };
     let mut changed = Vec::new();
-    for p in s.pages.iter_mut().filter(|p| p.id != id && p.film() == film) {
+    for p in s.pages.iter_mut().filter(|p| p.id != id && p.film() == film && (!multi || selected.contains(&p.id))) {
         let mut o = p.effective_opts();
         for &f in section_fields(section) {
             if f != PageField::SheetMode || manual.contains(&f) {
@@ -379,7 +393,11 @@ fn copy_section(s: &mut State, section: usize) -> bool {
     for id in &changed {
         doc::render(s, *id);
     }
-    s.status = format!("{} is now the same on all {} pages.", workspace::get(section).name, s.pages.len());
+    s.status = if multi {
+        format!("{} applied to {} selected pages.", workspace::get(section).name, target_count)
+    } else {
+        format!("{} is now the same on all {} pages.", workspace::get(section).name, s.pages.len())
+    };
     !changed.is_empty()
 }
 
@@ -437,9 +455,35 @@ pub(crate) fn close_page_overlays(s: &mut State) {
     }
 }
 
+fn page_edit_label(edit: PageEdit) -> &'static str {
+    match edit {
+        PageEdit::SetPaper(_) => "output size",
+        PageEdit::ResetSection(_) => "reset section",
+        PageEdit::CopySection(_) => "apply settings",
+        PageEdit::SetSheetMode(_) => "sheet mode",
+        PageEdit::SetSheetOrientation(_) => "sheet orientation",
+        PageEdit::SetSheetAlign(_) => "item position",
+        PageEdit::ToggleCrop => "crop to page edges",
+        PageEdit::ToggleStraighten => "straighten",
+        PageEdit::ToggleClean => "whiten paper",
+        PageEdit::ToggleDarken => "darken text",
+        PageEdit::ToggleStains => "remove stains",
+        PageEdit::ToggleDespeckle => "remove dust",
+        PageEdit::SetColor(_) => "color mode",
+        PageEdit::ToggleDescreen => "descreen",
+        PageEdit::SetGrain(_) => "reduce grain",
+        PageEdit::SetSharpen(_) => "sharpen",
+        PageEdit::ApplyKind(_) => "page type",
+    }
+}
+
 /// Applies a page recipe edit synchronously to the currently shown page and triggers
 /// a background re-render if its processing options changed.
 pub(crate) fn edit_page(s: &mut State, edit: PageEdit) -> bool {
+    crate::history::transaction(s, page_edit_label(edit), |s| edit_page_inner(s, edit))
+}
+
+fn edit_page_inner(s: &mut State, edit: PageEdit) -> bool {
     if let PageEdit::CopySection(section) = edit {
         return copy_section(s, section);
     }
@@ -578,17 +622,73 @@ pub(crate) fn edit_page(s: &mut State, edit: PageEdit) -> bool {
     changed
 }
 
+fn tone_edit_label(edit: ToneEdit) -> &'static str {
+    match edit {
+        ToneEdit::Exposure(_) => "brightness",
+        ToneEdit::Black(_) => "black point",
+        ToneEdit::White(_) => "white point",
+        ToneEdit::Gamma(_) => "midtones",
+        ToneEdit::Dmax(_) => "density range",
+        ToneEdit::ToggleInvert => "negative inversion",
+        ToneEdit::Toggle => "brightness and tint",
+        ToneEdit::SetLevels(_) => "color levels",
+        ToneEdit::SetFilmBase(_) => "film base",
+        ToneEdit::ResetLevels => "clear picked colors",
+        ToneEdit::ResetAll => "reset light and color",
+        ToneEdit::CopyToAll => "apply light and color",
+        ToneEdit::SetCurve { .. } => "tone curve",
+        ToneEdit::ResetCurve { .. } => "reset tone curve",
+    }
+}
+
+fn tone_coalesce_key(page_id: u64, edit: ToneEdit) -> Option<crate::history::CoalesceKey> {
+    use crate::history::CoalesceKey;
+    match edit {
+        ToneEdit::Exposure(_) => Some(CoalesceKey::Exposure(page_id)),
+        ToneEdit::Black(_) => Some(CoalesceKey::Black(page_id)),
+        ToneEdit::White(_) => Some(CoalesceKey::White(page_id)),
+        ToneEdit::Gamma(_) => Some(CoalesceKey::Gamma(page_id)),
+        ToneEdit::Dmax(_) => Some(CoalesceKey::Dmax(page_id)),
+        ToneEdit::SetCurve { channel, .. } => Some(CoalesceKey::Curve(page_id, channel)),
+        _ => None,
+    }
+}
+
+/// Applies a live GPU tone edit synchronously to the currently shown page as one undo step.
+pub(crate) fn edit_tone(s: &mut State, edit: ToneEdit) -> bool {
+    crate::history::transaction(s, tone_edit_label(edit), |s| edit_tone_inner(s, edit))
+}
+
+/// Applies a continuous live GPU tone edit (slider, levels strip, or curve drag) coalescing
+/// intermediate drag updates into a single undo entry until `done` is `true`.
+pub(crate) fn edit_tone_coalesced(s: &mut State, edit: ToneEdit, done: bool) -> bool {
+    let Some(page_id) = doc::shown(s).map(|p| p.id) else {
+        return false;
+    };
+    match tone_coalesce_key(page_id, edit) {
+        Some(key) => crate::history::coalesced(s, tone_edit_label(edit), key, done, |s| edit_tone_inner(s, edit)),
+        None => edit_tone(s, edit),
+    }
+}
+
 /// Applies a live GPU tone edit synchronously to the currently shown page.
 /// Enforces consistent clamping (`black <= white - LEVELS_GAP`) across both markers and sliders.
-pub(crate) fn edit_tone(s: &mut State, edit: ToneEdit) -> bool {
+fn edit_tone_inner(s: &mut State, edit: ToneEdit) -> bool {
     if let ToneEdit::CopyToAll = edit {
         let Some(t) = doc::shown(s).map(|p| (p.tone, p.tone_aside)) else {
             return false;
         };
-        for p in &mut s.pages {
+        let multi = doc::selected_count(s) > 1;
+        let selected: std::collections::BTreeSet<u64> = doc::selected_ids(s).into_iter().collect();
+        for p in s.pages.iter_mut().filter(|p| !multi || selected.contains(&p.id)) {
             (p.tone, p.tone_aside) = t;
+            p.stale_thumb();
         }
-        s.status = "Color and tone copied to every page.".into();
+        s.status = if multi {
+            format!("Color and tone copied to {} selected pages.", selected.len())
+        } else {
+            "Color and tone copied to every page.".into()
+        };
         return true;
     }
     let Some(page) = doc::shown_mut(s) else {

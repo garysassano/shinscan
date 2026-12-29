@@ -195,9 +195,11 @@ pub(crate) fn split(s: &mut State) {
     let Some((_, items)) = s.multi_items.take() else { return };
     if items.len() >= 2 {
         let n = items.len();
-        split_page(s, i, items);
-        doc::select(s, i);
-        s.status = format!("Split into {n} pages. Undo split brings the scan back.");
+        crate::history::transaction(s, "split items", |s| {
+            split_page(s, i, items);
+            doc::select(s, i);
+            s.status = format!("Split into {n} pages. Ctrl+Z or Undo split brings the scan back.");
+        });
     }
 }
 
@@ -216,19 +218,21 @@ pub(crate) fn can_join(s: &State) -> bool {
 /// Undoes a split: the scan is one page again and shows its items, to be split another way.
 pub(crate) fn join(s: &mut State) {
     let Some(of) = parts(s) else { return };
-    let i = of[0];
-    let p = &s.pages[i];
-    let (id, capture_id, req, name, path) = (p.id, p.capture_id, p.req.clone(), p.name.clone(), p.original_file.clone());
-    let mut whole = doc::new_page_for_capture(s, capture_id, req, name, Some(id));
-    whole.original_file = path;
-    let items: Vec<_> = of.iter().filter_map(|&i| Some((s.pages[i].region?, s.pages[i].kind))).collect();
-    whole.offer = Some(Offer { new: true, ..Offer::new(&items) });
-    s.pages.retain(|p| p.capture_id != capture_id);
-    s.pages.insert(i, whole);
-    s.multi_items = None;
-    doc::render(s, id);
-    doc::select(s, i);
-    s.status = "The scan is one page again. Its items can be changed and split once more.".into();
+    crate::history::transaction(s, "undo split", |s| {
+        let i = of[0];
+        let p = &s.pages[i];
+        let (id, capture_id, req, name, path) = (p.id, p.capture_id, p.req.clone(), p.name.clone(), p.original_file.clone());
+        let mut whole = doc::new_page_for_capture(s, capture_id, req, name, Some(id));
+        whole.original_file = path;
+        let items: Vec<_> = of.iter().filter_map(|&i| Some((s.pages[i].region?, s.pages[i].kind))).collect();
+        whole.offer = Some(Offer { new: true, ..Offer::new(&items) });
+        s.pages.retain(|p| p.capture_id != capture_id);
+        s.pages.insert(i, whole);
+        s.multi_items = None;
+        doc::render(s, id);
+        doc::select(s, i);
+        s.status = "The scan is one page again. Its items can be changed and split once more.".into();
+    });
 }
 
 fn split_page(s: &mut State, i: usize, items: Vec<Candidate>) {

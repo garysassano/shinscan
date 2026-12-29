@@ -406,19 +406,31 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
     let mut body = col().w_full().gap(px(20.0))
         .child(text("Export").font(font(19.0, 600.0)).color(k.c.text_base).role("heading"));
     if s.pages.len() > 1 {
+        let sel = doc::selected_ids(s);
         let one = match s.selection {
             Selection::Page(id) => Some(id),
-            _ => s.export_page_id,
-        }.or(s.pages.first().map(|p| p.id));
+            _ => s.export_page_ids.as_deref().and_then(|v| v.first().copied()),
+        }
+        .or(s.pages.first().map(|p| p.id));
         let number = s.pages.iter().position(|p| Some(p.id) == one).map_or(1, |i| i + 1);
+        let subset_ids: Vec<u64> = if sel.len() > 1 {
+            sel
+        } else {
+            one.into_iter().collect()
+        };
+        let subset_label = if subset_ids.len() > 1 {
+            format!("{} selected pages", subset_ids.len())
+        } else {
+            format!("Page {number} only")
+        };
         let n = s.pages.len();
         // Only a PDF can hold several pages; the other types make a file for each anyway.
         let scopes = if opts.format == ExportFormat::Pdf {
-            vec![(Scope::Together, "All in one PDF".to_owned()), (Scope::Separate, format!("{n} separate PDFs")), (Scope::Page, format!("Page {number} only"))]
+            vec![(Scope::Together, "All in one PDF".to_owned()), (Scope::Separate, format!("{n} separate PDFs")), (Scope::Page, subset_label)]
         } else {
-            vec![(Scope::Together, format!("All {n} pages")), (Scope::Page, format!("Page {number} only"))]
+            vec![(Scope::Together, format!("All {n} pages")), (Scope::Page, subset_label)]
         };
-        let now = match s.export_page_id {
+        let now = match s.export_page_ids {
             Some(_) => Scope::Page,
             None if opts.format == ExportFormat::Pdf && opts.separate => Scope::Separate,
             None => Scope::Together,
@@ -428,7 +440,7 @@ pub(crate) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32, height
         let at = scopes.iter().position(|(c, _)| *c == now);
         body = body.child(group(k, "Pages", settings::segments_with_ids(k, "Pages", &ids, &names, at, &[], move |s: &mut State, i| {
             let scope = scopes[i].0;
-            s.export_page_id = if scope == Scope::Page { one } else { None };
+            s.export_page_ids = if scope == Scope::Page { Some(subset_ids.clone()) } else { None };
             if s.export_opts.format == ExportFormat::Pdf && scope != Scope::Page {
                 s.export_opts.separate = scope == Scope::Separate;
             }

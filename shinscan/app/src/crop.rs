@@ -101,13 +101,18 @@ pub fn finish(s: &mut State, keep: bool) {
         }
     } else if keep {
         let whole = e.rect.iter().zip(WHOLE).all(|(a, b)| (a - b).abs() < 1e-4);
-        if let Some(p) = doc::shown_mut(s) {
-            let crop = (!whole).then_some(e.rect);
-            p.crop_aside = None;
-            if p.crop != crop {
-                p.crop = crop;
-                p.stale_thumb();
-            }
+        let crop = (!whole).then_some(e.rect);
+        let will_change = doc::shown(s).is_some_and(|p| p.crop != crop || p.crop_aside.is_some());
+        if will_change {
+            crate::history::transaction(s, "crop", |s| {
+                if let Some(p) = doc::shown_mut(s) {
+                    p.crop_aside = None;
+                    if p.crop != crop {
+                        p.crop = crop;
+                        p.stale_thumb();
+                    }
+                }
+            });
         }
     }
     doc::refresh_image(s, true);
@@ -116,10 +121,12 @@ pub fn finish(s: &mut State, keep: bool) {
 /// The crop drawn by hand off and on again; its box is kept.
 pub(crate) fn switch(s: &mut State) {
     crate::page_state::set_tool(s, CanvasTool::Move);
-    let Some(p) = doc::shown_mut(s) else { return };
-    std::mem::swap(&mut p.crop, &mut p.crop_aside);
-    p.stale_thumb();
-    doc::refresh_image(s, true);
+    crate::history::transaction(s, "toggle manual crop", |s| {
+        let Some(p) = doc::shown_mut(s) else { return };
+        std::mem::swap(&mut p.crop, &mut p.crop_aside);
+        p.stale_thumb();
+        doc::refresh_image(s, true);
+    });
 }
 
 pub fn toggle(s: &mut State) {

@@ -2,13 +2,19 @@
 //! the right.
 
 use crate::chrome::Dress as _;
-use rune::{El, Key, KeyEvent, LiveRegion, ScrollSpec, Tx, col, el, row, text};
-use rune_kit::{Button, Callout, Dialog, Kit, Slider, glyphs};
+use rune::{El, Key, KeyEvent, LiveRegion, Mods, ScrollSpec, Tx, col, el, row, text};
+use rune_kit::{
+    Button, Callout, Dialog, Kit, Slider, SortableDragPresentation, SortableItem, SortableKeyboardMode, SortableList,
+    glyphs, watch_scroll_viewport,
+};
 use shinscan_devices::Source;
 use shinscan_image::{SheetAlign, SheetMode, SheetOrientation, Strength, resolve_sheet_mm};
 use shinscan_settings as settings;
 
-use crate::page_state::{ActiveModal, CanvasTool, PageEdit, PageField, ToneEdit, edit_page, edit_tone, open_modal, toggle_sampler};
+use crate::page_state::{
+    ActiveModal, CanvasTool, PageEdit, PageField, ToneEdit, edit_page, edit_tone, edit_tone_coalesced, open_modal,
+    toggle_sampler,
+};
 use crate::chrome::{Size, Style, button, caption, digits, disclosure, font, icon_button, look, px, switch_row};
 use crate::earlier::{self, Card};
 use crate::ui::{hint, label, step_page, sz};
@@ -41,7 +47,17 @@ impl Cards {
 }
 
 /// A page in the list: its picture, number and type.
-fn card(k: &Kit, c: Cards, thumb: Option<&rune::Pixels>, aspect: f32, selected: bool, number: String, kind: &str, name: String) -> El {
+fn card(
+    k: &Kit,
+    c: Cards,
+    thumb: Option<&rune::Pixels>,
+    aspect: f32,
+    primary: bool,
+    selected: bool,
+    number: String,
+    kind: &str,
+    name: String,
+) -> El {
     let l = look(k);
     let w = c.picture_w(aspect);
     let img = match thumb {
@@ -52,7 +68,16 @@ fn card(k: &Kit, c: Cards, thumb: Option<&rune::Pixels>, aspect: f32, selected: 
         .child(text(number).font(digits(12.0, 600.0)).color(k.c.text_base));
     if !kind.is_empty() {
         foot = foot.child(text(kind.to_owned()).font(font(12.0, 400.0)).color(k.c.text_muted).align(rune::Align::End).truncate().w(0.0).grow(1.0));
+    } else if selected && !primary {
+        foot = foot.child(col().grow(1.0)).child(rune::icon(&glyphs::CHECK, px(12.0)).color(k.c.text_base).a11y_hidden());
     }
+    let border_col = if primary {
+        k.c.text_base
+    } else if selected {
+        k.c.border_focus
+    } else {
+        l.line
+    };
     col()
         .w_full()
         .gap(px(8.0))
@@ -62,10 +87,10 @@ fn card(k: &Kit, c: Cards, thumb: Option<&rune::Pixels>, aspect: f32, selected: 
         .pb(px(8.0))
         .radius(px(10.0))
         .fill(if selected { l.raised } else { k.c.bg_base })
-        .border(1.5, if selected { k.c.text_base } else { l.line })
+        .border(1.5, border_col)
         .motion(k.motion.control)
         .hover_fill(l.raised)
-        .hover_border(if selected { k.c.text_base } else { l.edge_strong })
+        .hover_border(if selected { border_col } else { l.edge_strong })
         .offset_motion(k.motion.control)
         .focusable(true)
         .child(img)
@@ -92,73 +117,99 @@ pub(crate) fn aspect(p: &doc::Page) -> f32 {
     }
 }
 
-/// Drag to reorder: Down notes the card's height, Move works out the target, Up drops.
-fn drag_page(s: &mut State, i: usize, c: Cards, d: &mut rune::Drag) {
-    use rune::Phase;
-    let travel = d.dy;
-    let selected = doc::selected_index(s);
-    // Cards differ in their picture's height, and the selected one has its buttons.
-    let own = |s: &State, j: usize| {
-        let picture = s.pages.get(j).map_or(0.0, |p| { let a = aspect(p); c.picture_w(a) / a });
-        picture + if selected == Some(j) { c.actions } else { 0.0 }
-    };
-    match d.phase {
-        Phase::Down => {
-            s.page_drag = None;
-            d.data = d.h;
-        }
-        Phase::Move => {
-            if s.page_drag.is_none() && travel.abs() < 6.0 {
-                return; // a click, not a drag yet
-            }
-            let frame = (d.data - own(s, i)).max(0.0);
-            let extent = |s: &State, j: usize| own(s, j) + frame + c.gap;
-            let mut to = i;
-            let mut acc = 0.0;
-            if travel > 0.0 {
-                for j in i + 1..s.pages.len() {
-                    if travel > acc + extent(s, j) / 2.0 {
-                        to = j;
-                        acc += extent(s, j);
-                    } else {
-                        break;
-                    }
-                }
-            } else {
-                for j in (0..i).rev() {
-                    if -travel > acc + extent(s, j) / 2.0 {
-                        to = j;
-                        acc += extent(s, j);
-                    } else {
-                        break;
-                    }
-                }
-            }
-            s.page_drag = Some(crate::PageDrag { from: i, to, travel, step: d.data + c.gap });
-        }
-        _ => {
-            let drop = s.page_drag.take();
-            if let Some(g) = drop.filter(|_| !d.cancelled()) {
-                doc::move_page(s, g.from, g.to);
-            }
-        }
-    }
+/// Exact estimated card height in points for virtualized `SortableList` rows.
+fn card_height(c: Cards, p: &doc::Page, primary: bool) -> f32 {
+    let a = aspect(p).max(0.05);
+    let picture_h = c.picture_w(a) / a;
+    let base = picture_h + px(18.0 + 8.0 + 18.0) + 3.0;
+    if primary { base + c.actions } else { base }
 }
 
-/// Turn, duplicate, export and remove, on the selected card.
-fn card_actions(k: &Kit, c: Cards, in_document: bool) -> El {
+/// Turn, duplicate, export (with OS drag-out) and remove, on the primary selected card.
+fn card_actions(k: &Kit, c: Cards, in_document: bool, multi: bool) -> El {
     let n = if in_document { 4.0 } else { 2.0 };
     let w = ((c.inner - px(2.0 * (n - 1.0))) / n / px(1.0)).min(32.0);
     let act = |icon: &'static rune::Icon, name: &str, keys: &str, key: &'static str, f: fn(&mut State, &mut Tx)| {
-        icon_button(k, icon, name, w, 30.0).shortcut(keys.to_owned()).on_press(move |s: &mut State, tx: &mut Tx| f(s, tx)).build(k).radius(px(7.0)).key(key)
+        icon_button(k, icon, name, w, 30.0)
+            .shortcut(keys.to_owned())
+            .on_press(move |s: &mut State, tx: &mut Tx| f(s, tx))
+            .build(k)
+            .radius(px(7.0))
+            .key(key)
     };
-    let mut r = row().gap(px(2.0)).center().child(act(&icons::ROTATE_RIGHT, "Turn right", "Ctrl+R", "turn-page", |s, _| doc::rotate(s, 1)));
+    let mut r = row().gap(px(2.0)).center().child(act(
+        &icons::ROTATE_RIGHT,
+        if multi { "Turn selected right" } else { "Turn right" },
+        "Ctrl+R",
+        "turn-page",
+        |s, _| doc::rotate(s, 1),
+    ));
     if in_document {
+        let export_btn = icon_button(
+            k,
+            &icons::EXPORT,
+            if multi { "Export selected (or drag out)" } else { "Export this page (or drag out)" },
+            w,
+            30.0,
+        )
+        .shortcut("Ctrl+Shift+E".to_owned())
+        .on_press(|s: &mut State, tx: &mut Tx| doc::export_selected(s, tx))
+        .build(k)
+        .radius(px(7.0))
+        .key("export-page")
+        .drag_out(|s: &State| {
+            let ids = doc::selected_ids(s);
+            (!ids.is_empty()).then(|| doc::drag_out_item(s, Some(&ids))).flatten()
+        });
         r = r
-            .child(act(&glyphs::COPY, "Duplicate page", "Ctrl+D", "duplicate-page", |s, _| doc::duplicate_selected(s)))
-            .child(act(&icons::EXPORT, "Export this page", "Ctrl+Shift+E", "export-page", doc::export_selected));
+            .child(act(
+                &glyphs::COPY,
+                if multi { "Duplicate selected" } else { "Duplicate page" },
+                "Ctrl+D",
+                "duplicate-page",
+                |s, _| doc::duplicate_selected(s),
+            ))
+            .child(export_btn);
     }
-    r.child(act(&icons::TRASH, "Remove page", "Delete", "remove-page", |s, _| doc::delete_selected(s)))
+    r.child(act(
+        &icons::TRASH,
+        if multi { "Remove selected" } else { "Remove page" },
+        "Delete",
+        "remove-page",
+        |s, _| doc::delete_selected(s),
+    ))
+}
+
+/// Builds a single page card element for `SortableList::virtual_rows`.
+fn build_page_row(s: &State, i: usize, k: &Kit, cards: Cards) -> SortableItem {
+    let p = &s.pages[i];
+    let id = p.id;
+    let primary = s.selection == crate::page_state::Selection::Page(id);
+    let selected = doc::is_selected(s, id);
+    let multi = doc::selected_count(s) > 1;
+    // A page without a type says nothing rather than "Unspecified".
+    let kind = if p.kind == crate::identify::Kind::Raw { "" } else { p.kind.title() };
+    let name = if kind.is_empty() { format!("Page {}", i + 1) } else { format!("Page {}, {kind}", i + 1) };
+    let mut t = card(k, cards, p.thumb.as_ref().map(|t| &t.1), aspect(p), primary, selected, (i + 1).to_string(), kind, name.clone())
+        .key(format!("page-{id}"))
+        .on_press(move |s: &mut State| doc::select_id(s, id))
+        .on_press_with(Mods::CMD, move |s: &mut State| doc::select_toggle(s, id))
+        .on_press_with(Mods::SHIFT, move |s: &mut State| doc::select_range(s, id))
+        .on_secondary_press(move |s: &mut State, at, tx: &mut Tx| crate::desktop::open_page_menu(s, id, at, tx));
+    if primary {
+        t = t.child(card_actions(k, cards, true, multi));
+    }
+    let how = match p.auto_turns.min(if p.turns == 0 { 3 } else { 0 }) {
+        1 => Some("on its right side"),
+        2 => Some("upside down"),
+        3 => Some("on its left side"),
+        _ => None,
+    };
+    if let Some(how) = how {
+        t = t.help(format!("Turned upright by itself: it was {how}. If that is wrong, turn it with the arrow on its card."));
+    }
+    let el = k.focus_ring(k.apply_interaction_motion(t), 2.0, 2.0);
+    SortableItem::new(id.to_string(), name, el).selected(selected)
 }
 
 pub fn pages_panel(s: &State, k: &Kit, width: f32, height: f32) -> El {
@@ -175,80 +226,84 @@ pub fn pages_panel(s: &State, k: &Kit, width: f32, height: f32) -> El {
         gap: px(10.0),
         actions: px(38.0),
     };
-    let mut list = col().w_full().gap(cards.gap);
     let shown = earlier::cards(s);
     let selected_card = earlier::selected_card(s);
     let opening = shown.iter().any(|c| matches!(c, Card::Slot(_)));
-    for (n, &at) in shown.iter().enumerate() {
-        let selected = selected_card == Some(at);
-        let i = match at {
-            Card::Page(i) => i,
-            Card::Slot(slot) => {
-                let l = earlier::slot(s, slot);
-                let kind = if l.kind == crate::identify::Kind::Raw { "" } else { l.kind.title() };
-                let mut t = card(k, cards, l.picture.as_ref(), l.aspect, selected, (n + 1).to_string(), kind, format!("Page {}, opening", n + 1)).key(format!("opening-{slot}"));
-                if selected {
-                    // Room for the buttons it will have.
-                    t = t.child(el().h(px(30.0)));
-                }
-                list = list.child(t);
-                continue;
-            }
-        };
-        let p = &s.pages[i];
-        // A page without a type says nothing rather than "Unspecified".
-        let kind = if p.kind == crate::identify::Kind::Raw { "" } else { p.kind.title() };
-        let name = if kind.is_empty() { format!("Page {}", n + 1) } else { format!("Page {}, {kind}", n + 1) };
-        let mut t = card(k, cards, p.thumb.as_ref().map(|t| &t.1), aspect(p), selected, (n + 1).to_string(), kind, name)
-            .key(format!("page-{}", p.id))
-            .on_press(move |s: &mut State| doc::select(s, i))
-            .on_secondary_press({
-                let id = p.id;
-                move |s: &mut State, at, tx: &mut Tx| crate::desktop::open_page_menu(s, id, at, tx)
-            });
-        // Pages can be moved once all have their place.
-        if !opening {
-            t = t.on_drag(move |s: &mut State, d: &mut rune::Drag, _: &mut Tx| drag_page(s, i, cards, d));
-        }
-        if selected {
-            t = t.child(card_actions(k, cards, true));
-        }
-        if let Some(g) = s.page_drag {
-            let shift = if i == g.from {
-                g.travel
-            } else if g.from < i && i <= g.to {
-                -g.step
-            } else if g.to <= i && i < g.from {
-                g.step
-            } else {
-                0.0
-            };
-            t = t.offset(0.0, shift);
-            if i == g.from {
-                t = t.offset_motion(rune::Anim::INSTANT).raise().fill(l.raised).border(1.5, k.c.border_focus).opacity(0.92);
-            }
-        }
-        let how = match p.auto_turns.min(if p.turns == 0 { 3 } else { 0 }) {
-            1 => Some("on its right side"),
-            2 => Some("upside down"),
-            3 => Some("on its left side"),
-            _ => None,
-        };
-        if let Some(how) = how {
-            t = t.help(format!("Turned upright by itself: it was {how}. If that is wrong, turn it with the arrow on its card."));
-        }
-        list = list.child(k.focus_ring(k.apply_interaction_motion(t), 2.0, 2.0));
-    }
+
+    let mut content = col().w_full().gap(cards.gap);
     if shown.is_empty() {
-        // In line with the title above.
-        list = col().w_full().pt(px(4.0)).px(px(4.0)).child(
+        content = col().w_full().pt(px(4.0)).px(px(4.0)).child(
             text("Scanned pages and opened files show up here.").font(font(13.0, 400.0)).color(k.c.text_muted).wrap().w_full(),
         );
+    } else if opening {
+        for (n, &at) in shown.iter().enumerate() {
+            let selected = selected_card == Some(at);
+            match at {
+                Card::Page(i) => {
+                    let p = &s.pages[i];
+                    let id = p.id;
+                    let kind = if p.kind == crate::identify::Kind::Raw { "" } else { p.kind.title() };
+                    let name = if kind.is_empty() { format!("Page {}", n + 1) } else { format!("Page {}, {kind}", n + 1) };
+                    let mut t = card(k, cards, p.thumb.as_ref().map(|t| &t.1), aspect(p), selected, selected, (n + 1).to_string(), kind, name)
+                        .key(format!("page-{id}"))
+                        .on_press(move |s: &mut State| doc::select_id(s, id))
+                        .on_secondary_press(move |s: &mut State, at, tx: &mut Tx| crate::desktop::open_page_menu(s, id, at, tx));
+                    if selected {
+                        t = t.child(card_actions(k, cards, true, false));
+                    }
+                    content = content.child(k.focus_ring(k.apply_interaction_motion(t), 2.0, 2.0));
+                }
+                Card::Slot(slot) => {
+                    let slot_info = earlier::slot(s, slot);
+                    let kind = if slot_info.kind == crate::identify::Kind::Raw { "" } else { slot_info.kind.title() };
+                    let mut t = card(k, cards, slot_info.picture.as_ref(), slot_info.aspect, selected, selected, (n + 1).to_string(), kind, format!("Page {}, opening", n + 1)).key(format!("opening-{slot}"));
+                    if selected {
+                        t = t.child(el().h(px(30.0)));
+                    }
+                    content = content.child(t);
+                }
+            }
+        }
+    } else {
+        let est_h = (cards.thumb * 1.35 + px(44.0)).max(px(120.0));
+        let row_kit = k.clone();
+        let primary_id = match s.selection {
+            crate::page_state::Selection::Page(id) => Some(id.to_string()),
+            crate::page_state::Selection::None => None,
+        };
+        let order_ver: Vec<u64> = s.pages.iter().map(|p| p.id).collect();
+        let sortable = SortableList::<State>::new("pages-sortable")
+            .label("Pages")
+            .gap(cards.gap)
+            .scrollable(false)
+            .scroll_viewport_key("pages-scroll")
+            .drag_presentation(SortableDragPresentation::Lift)
+            .clamp_drag_to_viewport(true)
+            .keyboard_mode(SortableKeyboardMode::AltArrowsOnly)
+            .state(&s.pages_sortable, |s| &mut s.pages_sortable)
+            .virtual_rows(
+                s.pages.len(),
+                est_h,
+                |s: &State, i| std::borrow::Cow::Owned(s.pages[i].id.to_string()),
+                move |s: &State, i| build_page_row(s, i, &row_kit, cards),
+            )
+            .virtual_row_heights(move |s: &State, i| {
+                s.pages.get(i).map(|p| card_height(cards, p, s.selection == crate::page_state::Selection::Page(p.id)))
+            })
+            .virtual_selected(|s: &State, i| s.pages.get(i).is_some_and(|p| doc::is_selected(s, p.id)))
+            .virtual_rows_version(order_ver)
+            .virtual_selected_row(primary_id.as_deref())
+            .reveal_selected(true)
+            .on_move_multi(|s: &mut State, mv| {
+                doc::reorder_pages(s, &mv.item_ids, mv.to_index);
+            })
+            .build(k);
+        content = content.child(sortable);
     }
     let left_out = s.skipped_blanks.len();
     if left_out > 0 {
         let what = if left_out == 1 { "1 blank page left out".to_owned() } else { format!("{left_out} blank pages left out") };
-        list = list.child(
+        content = content.child(
             col().w_full().padding(px(10.0)).gap(px(6.0)).radius(px(10.0)).fill(l.raised)
                 .child(text(what).font(font(12.0, 400.0)).color(l.soft).wrap().w_full())
                 .child(row().child(button(k, Button::new("Restore").help("Bring back the last page that was left out")
@@ -258,10 +313,16 @@ pub fn pages_panel(s: &State, k: &Kit, width: f32, height: f32) -> El {
     // A slim list has room for the name and both buttons; its cards are numbered anyway.
     let slim = width < px(150.0);
     let side = if slim { 28.0 } else { 36.0 };
+    let sel_count = doc::selected_count(s);
     let mut title = row().w_full().h(px(48.0)).pl(pad + px(4.0)).pr(px(6.0)).gap(px(if slim { 2.0 } else { 7.0 })).center_y()
         .child(text("Pages").font(font(14.0, 600.0)).color(k.c.text_base).truncate().shrink().role("heading"));
     if !shown.is_empty() && !slim {
-        title = title.child(text(shown.len().to_string()).key("page-count").font(digits(13.0, 400.0)).color(k.c.text_muted));
+        let count_text = if sel_count > 1 {
+            format!("{sel_count}/{}", shown.len())
+        } else {
+            shown.len().to_string()
+        };
+        title = title.child(text(count_text).key("page-count").font(digits(13.0, 400.0)).color(k.c.text_muted));
     }
     let title = title.child(col().grow(1.0)).child(
         icon_button(k, &glyphs::PLUS, "Open", side, side)
@@ -272,15 +333,32 @@ pub fn pages_panel(s: &State, k: &Kit, width: f32, height: f32) -> El {
             .radius(px(8.0))
             .key("pages-open"),
     );
+    let scroll_el = col()
+        .key("pages-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(pad)
+        .pt(px(4.0))
+        .pb(px(12.0))
+        .scroll(ScrollSpec::default())
+        .child(content);
+    let scroll_el = if !opening && !shown.is_empty() {
+        watch_scroll_viewport(scroll_el, "pages-sortable")
+    } else {
+        scroll_el
+    };
     col().w(width).h_full().min_h(0.0)
         .child(title)
-        .child(col().key("pages-scroll").w_full().grow(1.0).min_h(0.0).px(pad).pt(px(4.0)).pb(px(12.0)).scroll(ScrollSpec::default()).child(list))
+        .child(scroll_el)
         .key("pages-panel").fill(k.c.bg_base).role("region").label("Pages")
         .focusable(true)
         .on_key(|s: &mut State, e: &KeyEvent, _: &mut Tx| {
             match e.key {
                 Key::Delete | Key::Backspace => doc::delete_selected(s),
                 Key::Command('c') => crate::desktop::copy_page(s),
+                Key::Command('a') => doc::select_all(s),
+                Key::Escape if doc::clear_multi_select(s) => {}
                 Key::Up | Key::Left if e.mods.alt => doc::move_selected(s, -1),
                 Key::Down | Key::Right if e.mods.alt => doc::move_selected(s, 1),
                 Key::Up | Key::Left => step_page(s, -1),
@@ -297,13 +375,29 @@ pub fn pages_panel(s: &State, k: &Kit, width: f32, height: f32) -> El {
 
 /// A labelled slider with its value shown at the right of the label (and spoken).
 #[allow(clippy::too_many_arguments)]
-fn slider(k: &Kit, key: &'static str, name: &str, help: &str, v: f32, range: std::ops::RangeInclusive<f32>, shown: String, set: fn(&mut State, f32)) -> El {
+fn slider(
+    k: &Kit,
+    key: &'static str,
+    name: &str,
+    help: &str,
+    v: f32,
+    range: std::ops::RangeInclusive<f32>,
+    shown: String,
+    set: fn(&mut State, f32, bool),
+) -> El {
     let head = row()
         .w_full()
         .center_y()
         .child(text(name.to_owned()).font(k.ty.text_small).color(k.c.text_base).grow(1.0).a11y_hidden())
         .child(text(shown.clone()).font(k.ty.text_small).color(k.c.text_muted).a11y_hidden());
-    let s = Slider::new(key, v).range(range).label(name.to_owned()).hide_label().value_text(shown).fill().on_change(move |s: &mut State, v, _| set(s, v)).build(k);
+    let s = Slider::new(key, v)
+        .range(range)
+        .label(name.to_owned())
+        .hide_label()
+        .value_text(shown)
+        .fill()
+        .on_change(move |s: &mut State, v, done| set(s, v, done))
+        .build(k);
     col().w_full().gap(2.0).child(head).child(s).help(help.to_owned())
 }
 
@@ -917,7 +1011,9 @@ fn color_mode(k: &Kit, page: &doc::Page) -> El {
 fn light_group(s: &State, k: &Kit) -> El {
     let t = doc::shown(s).and_then(|p| p.tone_aside).unwrap_or_else(|| s.shown_tone());
     let ev = |v: f32| format!("{}{v:.1} EV", if v > 0.0 { "+" } else { "" });
-    slider(k, "exposure", "Brightness", "Brighten or darken everything (in camera stops)", t.exposure, -2.0..=2.0, ev(t.exposure), |s, v| { edit_tone(s, ToneEdit::Exposure(v)); })
+    slider(k, "exposure", "Brightness", "Brighten or darken everything (in camera stops)", t.exposure, -2.0..=2.0, ev(t.exposure), |s, v, done| {
+        edit_tone_coalesced(s, ToneEdit::Exposure(v), done);
+    })
 }
 
 fn colour_group(s: &State, k: &Kit) -> El {
@@ -975,9 +1071,15 @@ fn tone_group(s: &State, k: &Kit) -> El {
     let tone = col()
         .w_full()
         .gap(10.0)
-        .child(slider(k, "black", "Black point", "Everything this dark or darker becomes black", t.black, 0.0..=0.5, format!("{:.0}", t.black * 255.0), |s, v| { edit_tone(s, ToneEdit::Black(v)); }))
-        .child(slider(k, "white", "White point", "Everything this light or lighter becomes white", t.white, 0.5..=1.0, format!("{:.0}", t.white * 255.0), |s, v| { edit_tone(s, ToneEdit::White(v)); }))
-        .child(slider(k, "gamma", "Midtones", "Lighten (higher) or darken (lower) the middle tones", t.gamma, 0.3..=3.0, format!("{:.2}", t.gamma), |s, v| { edit_tone(s, ToneEdit::Gamma(v)); }));
+        .child(slider(k, "black", "Black point", "Everything this dark or darker becomes black", t.black, 0.0..=0.5, format!("{:.0}", t.black * 255.0), |s, v, done| {
+            edit_tone_coalesced(s, ToneEdit::Black(v), done);
+        }))
+        .child(slider(k, "white", "White point", "Everything this light or lighter becomes white", t.white, 0.5..=1.0, format!("{:.0}", t.white * 255.0), |s, v, done| {
+            edit_tone_coalesced(s, ToneEdit::White(v), done);
+        }))
+        .child(slider(k, "gamma", "Midtones", "Lighten (higher) or darken (lower) the middle tones", t.gamma, 0.3..=3.0, format!("{:.2}", t.gamma), |s, v, done| {
+            edit_tone_coalesced(s, ToneEdit::Gamma(v), done);
+        }));
     group(k, "Black, white and midtones", tone)
 }
 
@@ -1112,7 +1214,9 @@ pub(crate) fn adjust_tab(s: &State, k: &Kit, width: f32) -> El {
             .gap(8.0)
             .child(switch_row(k, "Negative", "Turns film negatives into positives", t.invert, |s: &mut State| { edit_tone(s, ToneEdit::ToggleInvert); }))
             .child(sampler_button(s, k, Sampler::FilmBase, "Pick film base", "Click unexposed film so its orange mask is removed"))
-            .child(slider(k, "dmax", "Density range", "How many stops the negative spans", t.dmax, 1.0..=8.0, format!("{:.1}", t.dmax), |s, v| { edit_tone(s, ToneEdit::Dmax(v)); }));
+            .child(slider(k, "dmax", "Density range", "How many stops the negative spans", t.dmax, 1.0..=8.0, format!("{:.1}", t.dmax), |s, v, done| {
+                edit_tone_coalesced(s, ToneEdit::Dmax(v), done);
+            }));
         c = c.child(group(k, "Film", f));
     }
     // By hand: everything the two above do, point by point.

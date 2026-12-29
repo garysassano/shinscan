@@ -23,6 +23,7 @@ mod earlier;
 mod earlier_ui;
 mod export_ui;
 mod gpu;
+mod history;
 mod icons;
 mod jobs;
 mod layouts;
@@ -99,17 +100,16 @@ impl Sampler {
     }
 }
 
-/// A toast in the bottom-right corner after an export (DESIGN §7a): what happened, and the file.
+/// One notification inside ShinScan's [`rune_kit::ToastStack`].
 #[derive(Clone, Debug)]
-pub(crate) struct Toast {
+pub(crate) struct ToastItem {
     pub(crate) title: String,
     pub(crate) detail: String,
     pub(crate) error: bool,
-    /// The first file written (Open / Show in folder).
+    /// Optional exported file path (enables Open / Show in folder buttons).
     pub(crate) path: Option<PathBuf>,
-    /// When it goes (clock seconds); 0 until `poll` schedules it. Paused while hovered.
-    pub(crate) until: f64,
-    pub(crate) hovered: bool,
+    /// Auto-dismiss duration in seconds (for the countdown bar).
+    pub(crate) duration_secs: f64,
 }
 
 /// A folder for a one-line label: whole if short, else its start and its last folder
@@ -127,20 +127,10 @@ pub(crate) fn short_path(p: &std::path::Path) -> String {
     }
 }
 
-/// How long a toast stays.
+/// How long an informational toast stays before auto-dismissing.
 const TOAST_SECS: f64 = 6.0;
-
-/// A page thumbnail being dragged to a new place in the list.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct PageDrag {
-    pub(crate) from: usize,
-    /// Where it would land if dropped now.
-    pub(crate) to: usize,
-    /// Pointer travel since the press, in points.
-    pub(crate) travel: f32,
-    /// Tile extent along the list, including the gap.
-    pub(crate) step: f32,
-}
+/// Error toasts stay slightly longer so failure details are readable.
+const ERROR_TOAST_SECS: f64 = 9.0;
 
 /// An unanswered sensor query gives us no reason to tell the user to load paper.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,6 +179,7 @@ pub(crate) enum Busy {
     /// A feeder scan asked for with the feeder empty: starts when its sensor sees paper.
     WaitingForPaper,
     Saving,
+    Printing,
 }
 
 #[derive(Default)]
@@ -210,9 +201,13 @@ pub struct State {
     pub(crate) copy_ready: Option<(usize, rune::ClipboardImage)>,
     /// Scanner capture and output preferences only. Never holds per-page edits.
     panel: SettingsPanel,
-    /// The document: pages in order, and stable-ID selection.
+    /// The document: pages in order, stable-ID primary selection, and optional multi-selection.
     pub(crate) pages: Vec<doc::Page>,
     pub(crate) selection: Selection,
+    pub(crate) selected_extra: std::collections::BTreeSet<u64>,
+    pub(crate) selection_anchor: Option<u64>,
+    /// Unified document undo / redo history.
+    pub(crate) history: history::History,
     next_id: Arc<std::sync::atomic::AtomicU64>,
     /// Number of pages accepted so far in the currently active scan job.
     active_scan_delivered: usize,
@@ -260,8 +255,8 @@ pub struct State {
     export_keep: Vec<(String, String)>,
     /// Export format, output DPI cap, and sample encoding (independent of scanner capture DPI).
     pub(crate) export_opts: shinscan_image::ExportOptions,
-    /// When `Some(id)`, the active Export flow saves only that single page instead of all pages.
-    pub(crate) export_page_id: Option<u64>,
+    /// When `Some(ids)`, the active Export flow saves only those pages instead of all pages.
+    pub(crate) export_page_ids: Option<Vec<u64>>,
     /// What the Export dialog shows besides the options.
     pub(crate) export_flow: export_ui::Flow,
     /// The edits kept beside the originals, and the dialog that opens them again.
@@ -328,8 +323,13 @@ pub struct State {
     /// A failed scan, shown on the canvas with Try again.
     error: Option<String>,
     last_saved: Option<PathBuf>,
-    pub(crate) toast: Option<Toast>,
-    pub(crate) page_drag: Option<PageDrag>,
+    pub(crate) toasts: rune_kit::ToastStack<ToastItem>,
+    pub(crate) clock_secs: f64,
+    toast_wake_at: Option<f64>,
+    toast_page_visible: bool,
+    /// Background OS notification waiting to fire in `poll()` if the window is unfocused.
+    pending_bg_notify: Option<(&'static str, String, String)>,
+    pub(crate) pages_sortable: rune_kit::SortableState,
     /// Files from another app are being dragged over the window.
     pub(crate) drop_over: bool,
     /// Proposed regions and page types for the selected full scan.
@@ -377,6 +377,9 @@ fn initial_state() -> State {
         panel: SettingsPanel::new(options::schema()),
         pages: Vec::new(),
         selection: Selection::None,
+        selected_extra: std::collections::BTreeSet::new(),
+        selection_anchor: None,
+        history: history::History::default(),
         next_id: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         active_scan_delivered: 0,
         render_rev: 0,
@@ -401,7 +404,7 @@ fn initial_state() -> State {
         text_size: 1.0,
         export_keep: Vec::new(),
         export_opts: shinscan_image::ExportOptions::default(),
-        export_page_id: None,
+        export_page_ids: None,
         export_flow: export_ui::Flow::default(),
         earlier: earlier::Earlier::default(),
         auto_started: false,
@@ -443,8 +446,12 @@ fn initial_state() -> State {
         scan_times: std::collections::HashMap::new(),
         error: None,
         last_saved: None,
-        toast: None,
-        page_drag: None,
+        toasts: rune_kit::ToastStack::default(),
+        clock_secs: 0.0,
+        toast_wake_at: None,
+        toast_page_visible: true,
+        pending_bg_notify: None,
+        pages_sortable: rune_kit::SortableState::new(),
         drop_over: false,
         multi_items: None,
         other_side: None,
@@ -971,15 +978,29 @@ impl State {
         }
     }
 
-    /// Removes capture records no longer referenced by any page or skipped blank.
+    /// Pushes or updates a toast in the stacked notification queue.
+    pub(crate) fn push_toast(&mut self, key: impl Into<String>, item: ToastItem) {
+        let secs = item.duration_secs;
+        let _ = self.toasts.step(rune_kit::ToastEvent::Shown {
+            key: key.into(),
+            options: item,
+            secs: Some(secs),
+            now: self.clock_secs,
+        });
+        self.toast_wake_at = None;
+    }
+
+    /// Removes capture records no longer referenced by any page, skipped blank, or undo/redo
+    /// snapshot.
     pub(crate) fn prune_unreferenced_captures(&mut self) {
-        let live: std::collections::HashSet<u64> = self
+        let mut live: std::collections::HashSet<u64> = self
             .pages
             .iter()
             .chain(self.skipped_blanks.iter())
             .flat_map(|p| std::iter::once(p).chain(&p.sides))
             .map(|p| p.capture_id)
             .collect();
+        self.history.collect_captures(&mut live);
         self.captures.prune_unreferenced(&live, &self.budgets.scratch_disk);
     }
 }
@@ -1275,6 +1296,11 @@ fn handle(s: &mut State, e: Event) {
                         s.status = "The scanner sent no pages (is the feeder empty?).".into();
                     } else if comp.pages_delivered > 1 {
                         s.status = format!("{} pages scanned. Choose a type for each page.", comp.pages_delivered);
+                        s.pending_bg_notify = Some((
+                            "scan-complete",
+                            format!("{} pages scanned", comp.pages_delivered),
+                            "Ready to review and export in ShinScan.".into(),
+                        ));
                     }
                 }
                 Err(e) if e.kind == shinscan_devices::ErrorKind::NoDocument => {
@@ -1436,14 +1462,16 @@ fn handle(s: &mut State, e: Event) {
                 }
                 s.original_saves.insert(capture_id, OriginalSaveState::Failed(e.clone()));
                 s.status = format!("Couldn't keep the original: {e}");
-                s.toast = Some(Toast {
-                    title: "Original not saved".into(),
-                    detail: e,
-                    error: true,
-                    path: None,
-                    until: 0.0,
-                    hovered: false,
-                });
+                s.push_toast(
+                    "original-error",
+                    ToastItem {
+                        title: "Original not saved".into(),
+                        detail: e,
+                        error: true,
+                        path: None,
+                        duration_secs: ERROR_TOAST_SECS,
+                    },
+                );
             }
         },
         Event::CaptureReloadSuperseded { capture_id, reload_gen } => {
@@ -1497,14 +1525,16 @@ fn handle(s: &mut State, e: Event) {
                         }
                     }
                     s.status = format!("Couldn't reload original: {err}");
-                    s.toast = Some(Toast {
-                        title: "Original file unavailable".into(),
-                        detail: err,
-                        error: true,
-                        path: None,
-                        until: 0.0,
-                        hovered: false,
-                    });
+                    s.push_toast(
+                        "reload-error",
+                        ToastItem {
+                            title: "Original file unavailable".into(),
+                            detail: err,
+                            error: true,
+                            path: None,
+                            duration_secs: ERROR_TOAST_SECS,
+                        },
+                    );
                 }
             }
         }
@@ -1548,6 +1578,7 @@ fn handle(s: &mut State, e: Event) {
         Event::EarlierFound { turn, folders } => earlier::found(s, turn, folders),
         Event::EarlierPicture { turn, index, picture } => earlier::drawn(s, turn, index, picture),
         Event::EarlierLoaded { path, result } => earlier::loaded(s, path, result),
+        Event::EarlierChanged => earlier::refresh(s),
         Event::CopyNotKept(e) => s.status = format!("Opened, but no copy could be kept with your earlier scans: {e}"),
         Event::EditsNotKept(e) => s.status = format!("Couldn't keep your edits beside the original: {e}"),
         Event::PageCopied { number, seq, result } if seq == s.copy_seq => match result {
@@ -1559,6 +1590,73 @@ fn handle(s: &mut State, e: Event) {
             s.next_stem_preview = Some(stem);
         }
         Event::NextStem { .. } => {}
+        Event::PrintPrepared { title, result } => {
+            s.workers.export.take();
+            s.busy = Busy::Idle;
+            match result {
+                Ok(prepared) => {
+                    let count = prepared.pages.len();
+                    let job = rune::PrintJob::raster_pages(prepared.pages)
+                        .job_name(title)
+                        .paper_size(prepared.paper)
+                        .orientation(prepared.orientation)
+                        .margins(rune::PrintMargins::none());
+                    let outcome = if window_frame::headless() {
+                        Ok(rune::PrintOutcome::Unsupported)
+                    } else {
+                        job.print()
+                    };
+                    match outcome {
+                        Ok(rune::PrintOutcome::Submitted) => {
+                            let summary = format!("Sent {count} page{} to the printer", if count == 1 { "" } else { "s" });
+                            s.status = format!("{summary}.");
+                            s.push_toast(
+                                "print-toast",
+                                ToastItem {
+                                    title: summary,
+                                    detail: "Printed with your current crops, tone and redactions.".into(),
+                                    error: false,
+                                    path: None,
+                                    duration_secs: TOAST_SECS,
+                                },
+                            );
+                        }
+                        Ok(rune::PrintOutcome::Cancelled) => {
+                            s.status = "Printing cancelled.".into();
+                        }
+                        Ok(rune::PrintOutcome::Unsupported) => {
+                            s.status = "Printing isn't available in this environment.".into();
+                        }
+                        Err(e) => {
+                            s.status = format!("Couldn't print: {e}");
+                            s.push_toast(
+                                "print-error",
+                                ToastItem {
+                                    title: "Couldn't print".into(),
+                                    detail: e.to_string(),
+                                    error: true,
+                                    path: None,
+                                    duration_secs: ERROR_TOAST_SECS,
+                                },
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    s.status = format!("Couldn't print: {e}");
+                    s.push_toast(
+                        "print-error",
+                        ToastItem {
+                            title: "Couldn't print".into(),
+                            detail: e,
+                            error: true,
+                            path: None,
+                            duration_secs: ERROR_TOAST_SECS,
+                        },
+                    );
+                }
+            }
+        }
         Event::Saved(result) => {
             s.workers.export.take();
             if result.is_ok() {
@@ -1576,11 +1674,24 @@ fn handle(s: &mut State, e: Event) {
                         n => format!("Exported {n} files"),
                     };
                     let folder = paths.first().and_then(|p| p.parent()).map(short_path).unwrap_or_default();
-                    Toast { title, detail: format!("In {folder}"), error: false, path: paths.first().cloned(), until: 0.0, hovered: false }
+                    s.pending_bg_notify = Some(("export-complete", title.clone(), format!("Saved in {folder}")));
+                    ToastItem {
+                        title,
+                        detail: format!("In {folder}"),
+                        error: false,
+                        path: paths.first().cloned(),
+                        duration_secs: TOAST_SECS,
+                    }
                 }
-                Err(e) => Toast { title: "Couldn't export".into(), detail: e.to_string(), error: true, path: None, until: 0.0, hovered: false },
+                Err(e) => ToastItem {
+                    title: "Couldn't export".into(),
+                    detail: e.to_string(),
+                    error: true,
+                    path: None,
+                    duration_secs: ERROR_TOAST_SECS,
+                },
             };
-            s.toast = Some(toast);
+            s.push_toast("export-toast", toast);
             s.status = match result {
                 Ok(paths) => {
                     s.last_saved = paths.first().cloned();
@@ -1606,8 +1717,16 @@ fn request_close(s: &mut State) -> rune::QuitResponse {
     s.workers.closing = false;
     if let Some(error) = s.workers.failure.take() {
         s.status = format!("Save failed. Close again to exit. {error}");
-        s.toast = Some(Toast { title: "Save failed. Close again to exit.".into(), detail: error,
-            error: true, path: None, until: 0.0, hovered: false });
+        s.push_toast(
+            "close-error",
+            ToastItem {
+                title: "Save failed. Close again to exit.".into(),
+                detail: error,
+                error: true,
+                path: None,
+                duration_secs: ERROR_TOAST_SECS,
+            },
+        );
         return rune::QuitResponse::Defer;
     }
     rune::QuitResponse::Quit
@@ -1710,6 +1829,7 @@ pub(crate) fn handle_launch_args(
 }
 
 fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
+    s.clock_secs = t;
     let mut changed = READY.get().is_some_and(|r| r.sync(&mut s.gpu_ready, tx));
     if std::mem::take(&mut s.cold_args_pending) {
         if let Some((args, cwd)) = COLD_ARGS.get() {
@@ -1722,21 +1842,41 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         handle(s, e);
         changed = true;
     }
+    if let Some((id, title, body)) = s.pending_bg_notify.take() {
+        desktop::notify_background(tx, id, &title, &body);
+    }
     desktop::sync(s, tx);
     desktop::deliver_copy(s, tx);
+    s.history.sync_menu(tx);
     if s.workers.closing && !saves_pending(s) {
         s.workers.closing = false;
         tx.request_quit();
     }
-    // The toast's timer: scheduled when it appears or the pointer leaves it, ended when due.
-    if let Some(toast) = &mut s.toast {
-        if toast.until == 0.0 {
-            toast.until = t + TOAST_SECS;
-            tx.wake_at(toast.until);
-        } else if t >= toast.until && !toast.hovered {
-            s.toast = None;
+    // Stacked toast lifecycle: pause when hidden/hovered, expire cleanly, wake only at next due.
+    let vis = tx.window_visible();
+    if vis != s.toast_page_visible {
+        s.toast_page_visible = vis;
+        let _ = s.toasts.step(rune_kit::ToastEvent::Page {
+            page: if vis { rune_kit::ToastPage::Shown } else { rune_kit::ToastPage::Hidden },
+            now: t,
+        });
+        s.toast_wake_at = None;
+    }
+    if s.toasts.next_due().is_some_and(|due| t >= due) {
+        let before = s.toasts.entries().len();
+        let _ = s.toasts.step(rune_kit::ToastEvent::Tick { now: t });
+        s.toast_wake_at = None;
+        if s.toasts.entries().len() != before {
             changed = true;
         }
+    }
+    if let Some(due) = s.toasts.next_due() {
+        if s.toast_wake_at != Some(due) {
+            s.toast_wake_at = Some(due);
+            tx.wake_at(due);
+        }
+    } else {
+        s.toast_wake_at = None;
     }
     let changes = s.panel.take_changes();
     // A new source or bit depth changes the valid resolution/depth combinations on offer.
@@ -1753,6 +1893,9 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         }
     }
     changed |= sides::settle(s) | earlier::settle(s);
+    if matches!(s.modal, ActiveModal::Earlier) {
+        earlier::sync_filtered_selection(s);
+    }
     earlier::track(s, t, tx);
     if s.auto_export.is_some() && s.busy == Busy::Idle && !s.pages.is_empty() && s.pages.iter().all(|p| !p.pending && p.rendered.is_some()) {
         let path = s.auto_export.take().unwrap();

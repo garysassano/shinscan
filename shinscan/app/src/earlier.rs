@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -202,6 +202,68 @@ fn resolve(root: &Path, folder: &Path, name: &str) -> Option<PathBuf> {
 // Keeping
 // ---------------------------------------------------------------------------------------------
 
+/// Live filesystem watcher active ONLY while `ActiveModal::Earlier` is open.
+/// Dropping it stops the watcher and debounce thread cleanly with zero lingering handles.
+struct EarlierWatcher {
+    _watcher: rune_fs_watch::Watcher,
+    stop: Arc<AtomicBool>,
+    tx: Sender<()>,
+}
+
+impl Drop for EarlierWatcher {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.tx.send(());
+    }
+}
+
+impl EarlierWatcher {
+    fn start(root: PathBuf) -> Option<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = channel::<()>();
+        let stop_bg = stop.clone();
+        std::thread::spawn(move || {
+            let debounce = Duration::from_millis(300);
+            while rx.recv().is_ok() {
+                if stop_bg.load(Ordering::SeqCst) {
+                    return;
+                }
+                // Coalesce bursts of filesystem events into one refresh.
+                loop {
+                    match rx.recv_timeout(debounce) {
+                        Ok(()) => {
+                            if stop_bg.load(Ordering::SeqCst) {
+                                return;
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+                if !stop_bg.load(Ordering::SeqCst) {
+                    jobs::send(Event::EarlierChanged);
+                }
+            }
+        });
+        let tx_ev = tx.clone();
+        let mut watcher = rune_fs_watch::Watcher::new(move |res| {
+            let Ok(ev) = res else { return };
+            // Ignore ShinScan's own edits.json and atomic temp staging files to avoid refresh loops.
+            let relevant = ev.paths.is_empty()
+                || ev.paths.iter().any(|p| {
+                    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    name != FILE && !name.starts_with(".shinscan-") && !name.ends_with(".tmp")
+                });
+            if relevant {
+                let _ = tx_ev.send(());
+            }
+        })
+        .ok()?;
+        let _ = watcher.watch_when_present(&root, rune_fs_watch::RecursiveMode::Recursive);
+        Some(Self { _watcher: watcher, stop, tx })
+    }
+}
+
 /// What the app knows of the kept edits, and what the open dialog shows.
 #[derive(Default)]
 pub(crate) struct Earlier {
@@ -215,6 +277,10 @@ pub(crate) struct Earlier {
     checked: f64,
     waiting: bool,
     pub list: Option<Vec<Folder>>,
+    /// Live search query filtering earlier scan folders (Unicode case + accent folding).
+    pub query: rune::TextEdit,
+    /// Active filesystem watcher while the Earlier dialog is open.
+    watcher: Option<EarlierWatcher>,
     /// The folder shown, and its picked pages (none: all).
     pub at: usize,
     pub picked: BTreeSet<usize>,
@@ -567,34 +633,122 @@ fn day((y, m, d): (i64, u32, u32), now: Time) -> String {
 /// Counts up whenever the dialog shows something else, so older work stops.
 static TURN: AtomicU64 = AtomicU64::new(0);
 
-/// Opens the dialog.
+/// Opens the dialog and starts watching the Originals folder for live changes.
 pub(crate) fn show(s: &mut State) {
     save(s);
     close(s);
     crate::page_state::open_modal(s, ActiveModal::Earlier);
-    let (turn, root) = (TURN.load(Ordering::SeqCst), options::resolved_originals_folder(&s.panel));
+    let root = options::resolved_originals_folder(&s.panel);
+    if !crate::window_frame::headless() {
+        s.earlier.watcher = EarlierWatcher::start(root.clone());
+    }
+    let turn = TURN.load(Ordering::SeqCst);
     std::thread::spawn(move || {
         flush();
         jobs::send(Event::EarlierFound { turn, folders: list(&root, jobs::local_now()) });
     });
 }
 
-/// Closes the dialog and forgets its pictures.
+/// Re-scans the Originals folder in the background when filesystem changes arrive while the
+/// dialog is open, preserving the active folder and search query.
+pub(crate) fn refresh(s: &mut State) {
+    if !matches!(s.modal, ActiveModal::Earlier) {
+        return;
+    }
+    let root = options::resolved_originals_folder(&s.panel);
+    let turn = TURN.fetch_add(1, Ordering::SeqCst) + 1;
+    std::thread::spawn(move || {
+        jobs::send(Event::EarlierFound { turn, folders: list(&root, jobs::local_now()) });
+    });
+}
+
+/// Closes the dialog, stops the filesystem watcher, and forgets its pictures.
 pub(crate) fn close(s: &mut State) {
     TURN.fetch_add(1, Ordering::SeqCst);
     if matches!(s.modal, ActiveModal::Earlier) {
         s.modal = ActiveModal::None;
     }
     let e = &mut s.earlier;
+    e.watcher = None;
+    e.query = rune::TextEdit::default();
     (e.list, e.at) = (None, 0);
     e.picked.clear();
     e.pictures.clear();
 }
 
+/// Indices into `s.earlier.list` matching `s.earlier.query` via Unicode case/accent folding
+/// (`rune_kit::search::Fold`). Matches folder title, date, filenames, and recognized page types.
+pub(crate) fn filtered_folders(s: &State) -> Vec<usize> {
+    let Some(folders) = s.earlier.list.as_ref() else {
+        return Vec::new();
+    };
+    let q = s.earlier.query.text.trim();
+    if q.is_empty() {
+        return (0..folders.len()).collect();
+    }
+    let searcher = rune_kit::search::FoldSearcher::new(rune_kit::search::Fold::default(), q);
+    let mut scratch = rune_kit::search::FoldScratch::default();
+    folders
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| folder_matches(f, &searcher, &mut scratch))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn folder_matches(
+    f: &Folder,
+    searcher: &rune_kit::search::FoldSearcher,
+    scratch: &mut rune_kit::search::FoldScratch,
+) -> bool {
+    if searcher.contains(&f.title, scratch) {
+        return true;
+    }
+    if f.day.as_deref().is_some_and(|d| searcher.contains(d, scratch)) {
+        return true;
+    }
+    for e in &f.entries {
+        if let Some(kind) = e.kind.or_else(|| e.saved.as_ref().map(|p| p.kind))
+            && kind != Kind::Raw
+            && searcher.contains(kind.title(), scratch)
+        {
+            return true;
+        }
+        for file in &e.files {
+            if let Some(name) = file.file_name().and_then(|n| n.to_str())
+                && searcher.contains(name, scratch)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Keeps the active folder synchronized with the live search filter.
+pub(crate) fn sync_filtered_selection(s: &mut State) {
+    let matches = filtered_folders(s);
+    if !matches.is_empty() && !matches.contains(&s.earlier.at) {
+        show_folder(s, matches[0]);
+    }
+}
+
 pub(crate) fn found(s: &mut State, turn: u64, folders: Vec<Folder>) {
     if turn == TURN.load(Ordering::SeqCst) {
+        let prev_path = s.earlier.list.as_ref().and_then(|l| l.get(s.earlier.at)).map(|f| f.path.clone());
+        let next_at = prev_path
+            .and_then(|p| folders.iter().position(|f| f.path == p))
+            .unwrap_or(0);
         s.earlier.list = Some(folders);
-        show_folder(s, 0);
+        let matches = filtered_folders(s);
+        let pick = if matches.is_empty() {
+            next_at
+        } else if matches.contains(&next_at) {
+            next_at
+        } else {
+            matches[0]
+        };
+        show_folder(s, pick);
     }
 }
 
@@ -1019,14 +1173,16 @@ fn done(s: &mut State, mut o: Opening) {
     }
     if !o.failed.is_empty() {
         s.status = o.failed[0].clone();
-        s.toast = Some(crate::Toast {
-            title: if opened == 0 { "Couldn't open the scan".into() } else { "Some edits are missing".into() },
-            detail: o.failed.join("\n"),
-            error: true,
-            path: None,
-            until: 0.0,
-            hovered: false,
-        });
+        s.push_toast(
+            "earlier-error",
+            crate::ToastItem {
+                title: if opened == 0 { "Couldn't open the scan".into() } else { "Some edits are missing".into() },
+                detail: o.failed.join("\n"),
+                error: true,
+                path: None,
+                duration_secs: crate::ERROR_TOAST_SECS,
+            },
+        );
     }
 }
 

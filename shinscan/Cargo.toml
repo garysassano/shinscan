@@ -37,7 +37,9 @@ rune = { path = "../third_party/rune/crates/rune", default-features = false, fea
     "wayland-csd-title",
     "x11",
 ] }
-rune-kit = { path = "../third_party/rune/crates/rune-kit", default-features = false }
+rune-kit = { path = "../third_party/rune/crates/rune-kit", default-features = false, features = ["sortable"] }
+rune-fs-watch = { path = "../third_party/rune/crates/rune-fs-watch" }
+rune-notify = { path = "../third_party/rune/crates/rune-notify" }
 bytemuck = { version = "1", features = ["derive"] }
 rayon = "1"
 tiff = "0.10"
