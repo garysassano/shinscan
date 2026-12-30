@@ -11,6 +11,6 @@ ShinScan (`SCAN-LAB`) is a full-Rust native scanning app built on **pure upstrea
 - **Image filter test rule:** every filter or detector change must include *paired* unit tests—positive ("fixes the target artifact") AND do-no-harm ("preserves crisp text/edges and upright orientation").
 - **Test documents are invented:** draw them with `shinscan/tools/test-documents.py`, never add a real scan. Every kind of document has one, checked by `shinscan/app/src/document_tests.rs`.
 - **Single binary rule:** keep release builds on `#![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]` and use `.lnk` shortcuts / `--layout=...` rather than duplicating `.exe` files (avoids Windows Terminal popups and repeated Firewall/Defender prompts).
-- **Commits and PR titles:** Conventional Commits, `type(scope): summary`, such as `fix(cards): keep the grain of a card up to its rim`. PRs are squash-merged, so the PR title becomes the commit on `main`.
+- **Commits and PR titles** follow Conventional Commits (`type(scope): summary`). Put backticks around code identifiers in PR titles, as in ``fix(scan): hide the test scanner unless `SHINSCAN_DEMO` is set``. A squash merge makes the title the commit subject on `main`.
 - `spikes/`: throw-away prototypes.
 - Run side sessions strictly one at a time (no 100% CPU/GPU).
